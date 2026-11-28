@@ -6,6 +6,7 @@
 
 from dataclasses import dataclass
 from functools import cached_property
+import inspect
 
 import torch
 from b12x.norm import hyperconnection
@@ -17,11 +18,23 @@ from ignition.components.readiness import ReadinessTimings
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.linear import QuantizedProjection
 from ignition.components.collectives import PreparedAllGather, PreparedChunkedAllReduce
+try:
+    from ignition.components.collectives import PreparedAllToAll
+except ImportError:
+    PreparedAllToAll = None
 from ignition.components.state import gather_rows, save_hidden
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.runtime_core import FileSource
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tuning import declare
 from ignition.progress import phase
+
+
+def _supports_compact_heads() -> bool:
+    return (
+        "heads" in inspect.signature(EngramInputs.allocate).parameters
+        and "head_indices" in inspect.signature(PreparedEngramRequests.__init__).parameters
+    )
 
 
 @dataclass(frozen=True)
@@ -36,6 +49,14 @@ class Tables:
     row_mapping: dict
     columns: torch.Tensor
     readiness_runtime: object = None
+
+    @property
+    def staged_heads(self) -> int:
+        if self.inputs:
+            return next(iter(self.inputs.values())).hashes.shape[1]
+        if _supports_compact_heads() and self.shard.world_size > 1 and 24 % self.shard.world_size == 0:
+            return 24 // self.shard.world_size
+        return 24
 
     @classmethod
     def prepare(cls, manifest, config, *, tokens, device, sequence, frame, host_allocator, progress=None, shard=None):
@@ -53,6 +74,8 @@ class Tables:
             base_table_size=text["engram_vocab_size"], compressed_vocab_size=size)
         if geometry.num_embeddings != tuple(text["engram_num_embeddings"]):
             raise ValueError("Engram hash geometry differs from checkpoint tables")
+        compact_heads = _supports_compact_heads() and shard.world_size > 1 and 24 % shard.world_size == 0
+        staged_heads = 24 // shard.world_size if compact_heads else 24
         sources, inputs, mailboxes, row_mapping = {}, {}, {}, {}
         timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids))
         with phase(progress, "Prepare embedding tables") as stage:
@@ -69,8 +92,12 @@ class Tables:
                 partition = EmbeddingHeadPartition.for_rank(geometry.offsets[index], rows,
                                                             shard.rank, shard.world_size)
                 row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
-                inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index)
-                mailboxes[layer] = host_allocator(f"engram_{layer}_requests", (tokens * 24 + 1,), torch.int64)
+                if compact_heads:
+                    inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index,
+                                                          heads=staged_heads)
+                else:
+                    inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index)
+                mailboxes[layer] = host_allocator(f"engram_{layer}_requests", (tokens * staged_heads + 1,), torch.int64)
                 mailboxes[layer].host_view.zero_()
             stage.update(f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in checkpoint spans")
         columns = persistent_copy(torch.tensor([head * 256 + column for head in range(shard.rank, 24, shard.world_size)
@@ -92,13 +119,14 @@ class Tables:
 
     def resident_catalog(self):
         """Source spans and native bindings for shared RAM delivery without core export."""
+        staged_heads = self.staged_heads
         return {"vocabulary": len(self.token_map), "tables": [
             {"planes": [{"segments": [
                             {"path": str(source.path), "offset": source.offset + first * row_bytes,
                              "nbytes": (last - first) * row_bytes}
                             for first, last in partition.source_rows], "row_bytes": row_bytes}
                         for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)],
-             "heads": 24, "weights": f"engram_{layer}_weights", "scales": f"engram_{layer}_scales",
+             "heads": staged_heads, "weights": f"engram_{layer}_weights", "scales": f"engram_{layer}_scales",
              "hashes": f"engram_{layer}_hashes", "event": f"engram_{layer}_ready",
              "request": f"engram_{layer}_requests"}
             for ordinal, layer in enumerate(self.geometry.layer_ids)
@@ -149,11 +177,17 @@ class PreparedTableRequests:
         self.pool = pool
         history = torch.zeros((metadata.starts.numel(), 3), dtype=torch.int64, device=metadata.starts.device)
         self.token_map = tables.device_token_map
-        self.operations = tuple(PreparedEngramRequests(inputs, metadata.token_ids, metadata.query_start_loc,
-            history, metadata.live_counts, tables.mailboxes[layer].device_view, tables.sequence,
-            layer=layer, token_map=tables.token_map, geometry=tables.geometry, session=session,
-            name=f"{name}.{layer}", row_mapping=tables.row_mapping[layer]).functional()
-            for layer, inputs in tables.inputs.items())
+        operations = []
+        for ordinal, (layer, inputs) in enumerate(tables.inputs.items()):
+            extra = (
+                {"head_indices": tables.partition(ordinal, tables.shard.rank).heads}
+                if inputs.hashes.shape[1] < 24 else {}
+            )
+            operations.append(PreparedEngramRequests(inputs, metadata.token_ids, metadata.query_start_loc,
+                history, metadata.live_counts, tables.mailboxes[layer].device_view, tables.sequence,
+                layer=layer, token_map=tables.token_map, geometry=tables.geometry, session=session,
+                name=f"{name}.{layer}", row_mapping=tables.row_mapping[layer], **extra).functional())
+        self.operations = tuple(operations)
 
     def __call__(self, metadata):
         m = metadata
@@ -189,11 +223,27 @@ class EngramScratch:
     projected: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, device, *, world=1):
+    def allocate(cls, tokens, device, *, world=1, examples=None, needs_gathered=True):
+        if examples is not None:
+            def decl(role, shape, dtype):
+                return declaration_tensor(examples, role, shape, dtype, device)
+            projected = decl("decl.a", (tokens, 25600), torch.bfloat16)
+            partial = projected if world == 1 else decl("decl.b", (tokens, 25600), torch.bfloat16)
+            if needs_gathered or world == 1:
+                gathered = decl("decl.c", (tokens, 6144), torch.bfloat16)
+                local = gathered if world == 1 else decl("decl.norm", (tokens, 6144 // world), torch.bfloat16)
+            else:
+                gathered = torch.zeros((tokens, 0), dtype=torch.bfloat16, device=device)
+                local = decl("decl.norm", (tokens, 6144 // world), torch.bfloat16)
+            return cls(decl("decl.engram_mask", (tokens,), torch.bool), gathered, local, partial, projected)
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
-        gathered = zeros((tokens, 6144), torch.bfloat16)
-        local = gathered if world == 1 else zeros((tokens, 6144 // world), torch.bfloat16)
+        if needs_gathered or world == 1:
+            gathered = zeros((tokens, 6144), torch.bfloat16)
+            local = gathered if world == 1 else zeros((tokens, 6144 // world), torch.bfloat16)
+        else:
+            gathered = zeros((tokens, 0), torch.bfloat16)
+            local = zeros((tokens, 6144 // world), torch.bfloat16)
         partial = zeros((tokens, 25600), torch.bfloat16)
         projected = partial if world == 1 else zeros((tokens, 25600), torch.bfloat16)
         return cls(zeros(tokens, torch.bool), gathered, local, partial, projected)
@@ -201,26 +251,40 @@ class EngramScratch:
 
 class PreparedEngram:
     def __init__(self, layer, weights, tables, source, output, metadata, pool, *, scratch, session, name, workspace,
-                 runtime=None, coordinator=None, examples=None, defer_reduce_functional=False, row_shard=None):
+                 runtime=None, coordinator=None, examples=None, defer_reduce_functional=False, row_shard=None,
+                 min_gather_chunks: int = 1):
         self.pool = pool
         tokens, device = metadata.token_ids.numel(), source.device
+        self.tokens = tokens
         self.mask, self.gathered, self.projected = scratch.mask, scratch.gathered, scratch.projected
         self.local, self.partial = scratch.local, scratch.partial
         self.columns = tables.columns
         self.sharded = tables.shard.world_size > 1
         if self.sharded and runtime is None:
             raise ValueError("sharded Engram projection requires a collective runtime")
-        for tensor, shape, dtype in ((self.mask, (tokens,), torch.bool),
-                (self.gathered, (tokens, 6144), torch.bfloat16),
-                (self.local, (tokens, 6144 // tables.shard.world_size), torch.bfloat16),
-                (self.partial, (tokens, 25600), torch.bfloat16),
-                (self.projected, (tokens, 25600), torch.bfloat16)):
+        hashes = getattr(tables.inputs[layer], "hashes", None)
+        staged_heads = 24 if hashes is None else hashes.shape[1]
+        expected_local_heads = 24 // tables.shard.world_size
+        if staged_heads not in (24, expected_local_heads):
+            raise ValueError("Engram staged head width must match full or rank-local heads")
+        self.compact_lookup = self.sharded and staged_heads == expected_local_heads
+        from b12x.comm import pcie
+        needs_gathered = (not self.compact_lookup) or (
+            isinstance(runtime, pcie.DmaAllReduce) and "projection_full" in weights and tokens >= 512
+        )
+        checks = [(self.mask, (tokens,), torch.bool),
+                  (self.local, (tokens, 6144 // tables.shard.world_size), torch.bfloat16),
+                  (self.partial, (tokens, 25600), torch.bfloat16),
+                  (self.projected, (tokens, 25600), torch.bfloat16)]
+        if needs_gathered:
+            checks.append((self.gathered, (tokens, 6144), torch.bfloat16))
+        for tensor, shape, dtype in checks:
             if tensor.shape != shape or tensor.dtype != dtype or tensor.device != device or not tensor.is_contiguous():
                 raise ValueError("Engram scratch must match the contiguous lookup and projection geometry")
-        self.lookup = PreparedEngramLookup(tables.inputs[layer], self.gathered, metadata.live_counts[:1],
+        lookup_output = self.local if self.compact_lookup else self.gathered
+        self.lookup = PreparedEngramLookup(tables.inputs[layer], lookup_output, metadata.live_counts[:1],
             layer=layer, token_map=tables.token_map, geometry=tables.geometry,
             session=session, name=name + ".lookup", runtime=tables.readiness_runtime, coordinator=coordinator).functional(session=session)
-        from b12x.comm import pcie
         # For prefills >= 512 tokens on local PCIe DMA runtimes, gather the 6144-col
         # Engram activations first and run one full projection (`projection_full`).
         # Note: the full projection accumulates across all 24 heads in FP32 before a
@@ -233,40 +297,92 @@ class PreparedEngram:
             and "projection_full" in weights
             and tokens >= 512
         )
-        self.row_shard = True if (row_shard is not None and self.use_all_gather) else None
+        self.world_size = tables.shard.world_size
+        self.local_cols = 6144 // self.world_size
+        self.row_shard = (
+            True
+            if (row_shard is not None and (
+                self.use_all_gather
+                or (self.sharded and isinstance(runtime, pcie.DmaAllReduce) and tokens >= 512)
+            ))
+            else None
+        )
+        self.use_all_to_all = False
         if self.row_shard is not None:
             rank, half_tokens, shard_rows = row_shard
             if 2 * half_tokens != tokens or shard_rows <= 0 or rank < 0 or (rank + 1) * shard_rows > half_tokens:
                 raise ValueError("Engram row shard must partition both microbatch halves within the chunk")
             s0 = rank * shard_rows
+            self.half_tokens = half_tokens
+            self.shard_rows = shard_rows
             self.row_shard_indices = persistent_copy(torch.cat((
                 torch.arange(s0, s0 + shard_rows, dtype=torch.int64, device=device),
                 torch.arange(half_tokens + s0, half_tokens + s0 + shard_rows, dtype=torch.int64, device=device),
             )))
             mix_tokens = 2 * shard_rows
         else:
+            self.half_tokens = 0
+            self.shard_rows = 0
             self.row_shard_indices = None
             mix_tokens = tokens
         self.gather_parts = ()
         self.gather_bounds = ()
         if self.use_all_gather:
-            world = tables.shard.world_size
-            local_cols = 6144 // world
-            max_rows = runtime.shard_capacity // (local_cols * 2)
-            if max_rows < 1:
-                raise ValueError("DMA runtime shard capacity is too small for Engram all-gather")
-            chunks = max(1, (tokens + max_rows - 1) // max_rows)
-            step = (tokens + chunks - 1) // chunks
-            self.gather_bounds = tuple((start, min(start + step, tokens)) for start in range(0, tokens, step))
-            self.gather_parts = tuple(
-                PreparedAllGather(
-                    self.local[begin:end],
-                    self.gathered[begin:end].view(world, end - begin, local_cols),
-                    runtime=runtime, session=session, coordinator=coordinator,
-                    name=name + ".gather" if len(self.gather_bounds) == 1 else f"{name}.gather.{index}",
+            if type(min_gather_chunks) is not int or min_gather_chunks < 1:
+                raise ValueError("Engram min_gather_chunks must be a positive integer")
+            world = self.world_size
+            local_cols = self.local_cols
+            if self.row_shard is not None and PreparedAllToAll is not None:
+                total_a2a_rows = 2 * self.shard_rows
+                max_a2a_rows = min(
+                    runtime.shard_capacity // (local_cols * 2),
+                    runtime.max_bytes // (world * local_cols * 2),
                 )
-                for index, (begin, end) in enumerate(self.gather_bounds)
-            )
+                if max_a2a_rows >= 1:
+                    a2a_chunks = min(
+                        total_a2a_rows,
+                        max(min_gather_chunks, (total_a2a_rows + max_a2a_rows - 1) // max_a2a_rows),
+                    )
+                    a2a_step = min(max_a2a_rows, (total_a2a_rows + a2a_chunks - 1) // a2a_chunks)
+                    a2a_bounds = tuple(
+                        (start, min(start + a2a_step, total_a2a_rows))
+                        for start in range(0, total_a2a_rows, a2a_step)
+                    )
+                    if all(
+                        PreparedAllToAll.fits(
+                            runtime,
+                            self.local[:world * (end - begin)].view(world, end - begin, local_cols),
+                            self.gathered[:end - begin].view(world, end - begin, local_cols),
+                        )
+                        for begin, end in a2a_bounds
+                    ):
+                        self.use_all_to_all = True
+                        self.gather_bounds = a2a_bounds
+                        self.gather_parts = tuple(
+                            PreparedAllToAll(
+                                self.local[:world * (end - begin)].view(world, end - begin, local_cols),
+                                self.gathered[:end - begin].view(world, end - begin, local_cols),
+                                runtime=runtime, session=session, coordinator=coordinator,
+                                name=name + ".a2a" if len(a2a_bounds) == 1 else f"{name}.a2a.{index}",
+                            )
+                            for index, (begin, end) in enumerate(a2a_bounds)
+                        )
+            if not self.use_all_to_all:
+                max_rows = runtime.shard_capacity // (local_cols * 2)
+                if max_rows < 1:
+                    raise ValueError("DMA runtime shard capacity is too small for Engram all-gather")
+                chunks = max(min_gather_chunks, (tokens + max_rows - 1) // max_rows)
+                step = min(max_rows, (tokens + chunks - 1) // chunks)
+                self.gather_bounds = tuple((start, min(start + step, tokens)) for start in range(0, tokens, step))
+                self.gather_parts = tuple(
+                    PreparedAllGather(
+                        self.local[begin:end],
+                        self.gathered[begin:end].view(world, end - begin, local_cols),
+                        runtime=runtime, session=session, coordinator=coordinator,
+                        name=name + ".gather" if len(self.gather_bounds) == 1 else f"{name}.gather.{index}",
+                    )
+                    for index, (begin, end) in enumerate(self.gather_bounds)
+                )
             if not defer_reduce_functional:
                 for part in self.gather_parts:
                     part.functional(session=session)
@@ -295,12 +411,33 @@ class PreparedEngram:
 
     def lookup_local(self, source, metadata):
         gathered = self.lookup(source, metadata.live_counts[:1])
-        return torch.index_select(gathered, 1, self.columns) if self.sharded else gathered
+        return gathered if (not self.sharded or getattr(self, "compact_lookup", False)) else torch.index_select(gathered, 1, self.columns)
+
+    def prepare_all_to_all_chunk(self, local, begin, end):
+        """Pack peer-targeted owner-row slice [world, end - begin, local_cols] for AllToAll."""
+        st, world, cols = self.shard_rows, self.world_size, self.local_cols
+        if end <= st:
+            chunk = local[:self.half_tokens].view(world, st, cols)[:, begin:end, :]
+        elif begin >= st:
+            chunk = local[self.half_tokens:].view(world, st, cols)[:, begin - st:end - st, :]
+        else:
+            chunk = (
+                local.view(2, world, st, cols)
+                .permute(1, 0, 2, 3)
+                .reshape(world, 2 * st, cols)[:, begin:end, :]
+            )
+        return chunk.contiguous()
+
+    def slice_exchange_chunk(self, partial, begin, end):
+        """Extract one contiguous collective chunk from local Engram embeddings."""
+        if getattr(self, "use_all_to_all", False):
+            return self.prepare_all_to_all_chunk(partial, begin, end)
+        return partial[begin:end]
 
     def project_gathered(self, gathered_chunks):
         reordered = [chunk.permute(1, 0, 2).reshape(chunk.shape[1], 6144) for chunk in gathered_chunks]
         full = reordered[0].contiguous() if len(reordered) == 1 else torch.cat(reordered, dim=0)
-        if self.row_shard_indices is not None:
+        if self.row_shard_indices is not None and not getattr(self, "use_all_to_all", False):
             full = torch.index_select(full, 0, self.row_shard_indices)
         return self.projection(full)
 
@@ -317,13 +454,31 @@ class PreparedEngram:
             eps=self.eps, plan=self.mix_plan, out=output.view(source.shape[0], -1), token_mask=mask)
         return output
 
+    def mix_half(self, source, projected, metadata, half_idx):
+        """Apply Engram residual injection to one row-sharded microbatch half."""
+        if self.row_shard_indices is None:
+            raise ValueError("half-chunk Engram mixing requires row-sharded Engram")
+        shard_rows = source.shape[0]
+        sl = slice(0, shard_rows) if half_idx == 0 else slice(shard_rows, 2 * shard_rows)
+        mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
+        mask = torch.index_select(mask, 0, self.row_shard_indices[sl])
+        output = torch.empty_like(source)
+        hyperconnection.run_engram_mix(source.view(shard_rows, -1), projected, self.norm_weight,
+            eps=self.eps, plan=self.mix_plan, out=output.view(shard_rows, -1), token_mask=mask)
+        return output
+
     def __call__(self, source, metadata):
         if self.use_all_gather:
             local = self.lookup_local(source, metadata)
-            chunks = [part(local[begin:end]) for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True)]
+            chunks = [
+                part(self.slice_exchange_chunk(local, begin, end))
+                for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True)
+            ]
             projected = self.project_gathered(chunks)
             return self.mix(source, projected, metadata)
         projected = self.project(source, metadata)
         if self.sharded:
-            projected = self.reduce(projected.view(-1, 5120)).view(source.shape[0], 25600)
+            projected = self.reduce(projected.view(-1, 5120)).view(self.tokens, 25600)
+        if self.row_shard_indices is not None:
+            projected = torch.index_select(projected, 0, self.row_shard_indices)
         return self.mix(source, projected, metadata)

@@ -4,17 +4,30 @@
 
 """DeepSeek V4.1 Flash checkpoint and tensor-parallel memory geometry."""
 
+import os
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, Speculation
+from .config import replicated_attention_bytes
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
     from ignition.preparation.rank_group import prepare_group
-    from .bootstrap import PreparationConfig, prepare_rank
+    from .bootstrap import PreparationConfig, parse_copy_verify_shapes, prepare_rank
+
+    if any(gpu.capability == (8, 9) for gpu in plan.gpus):
+        # Prevent RTX 4090 D 4-stream copy-engine parking deadlocks before worker processes
+        # initialize CUDA. Recipe.b12x_environment accepts only B12X_* variables.
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
 
     speculation = plan.speculation
+    copy_verify_shapes = (
+        () if speculation is None else (
+            getattr(speculation, "copy_verify_shapes", ())
+            or parse_copy_verify_shapes(os.environ.get("FLARE_COPY_VERIFY_SHAPES"))
+        )
+    )
     drafting = {} if speculation is None else {
         "speculative_widths": speculation.widths, "speculative_token_capacity": plan.speculative_token_capacity,
         "speculative_graph_budget": speculation.graph_budget,
@@ -22,7 +35,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         "draft_prefix_selection": speculation.draft_prefix_selection,
         "draft_head_quantization": speculation.draft_head_quantization,
         "markov_head_quantization": speculation.markov_head_quantization,
-        "vocabulary_parallel_sampling": speculation.vocabulary_parallel_sampling}
+        "vocabulary_parallel_sampling": speculation.vocabulary_parallel_sampling,
+        "copy_verify_shapes": copy_verify_shapes}
     config = PreparationConfig(mtp_only=plan.speculation is not None and plan.speculation.mtp_only,
         prompt_logprobs=plan.prompt_logprobs,
         compile_workers=plan.compile_workers, autotune_effort=plan.autotune_effort, tuning_replica=plan.tuning_replica,
@@ -39,7 +53,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         dspark=speculation is not None,
         stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression,
         mla_compute_mode=plan.mla_compute_mode,
-        row_shard_prefill=plan.row_shard_prefill, **drafting)
+        row_shard_prefill=plan.row_shard_prefill,
+        row_shard_attention=getattr(plan, "row_shard_attention", False), **drafting)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
 
@@ -50,7 +65,7 @@ def usage(prepared):
 
 RECIPE = Recipe(
     name="deepseek41", served_model_name="DeepSeek-V4.1-Flash", prepare=prepare, usage=usage,
-    mla_compute_modes=("auto", "bf16"), mla_compute_mode="bf16", expert_scale_compression="csf",
+    mla_compute_modes=("auto", "bf16", "fp8"), mla_compute_mode="bf16", expert_scale_compression="csf",
     draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("nvfp4", "fp8"),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
@@ -67,8 +82,21 @@ RECIPE = Recipe(
     max_draft_tokens=7, max_images=4, image_bytes=32 << 20,
     # Single-row decode runs the shared expert on an auxiliary stream.
     stream_overlap=True,
-    joint_tuning=True, vocabulary_parallel_world_sizes=(4, 6),
-    row_shard_prefill_world_sizes=(4,),
-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)}),
-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (3, 4, 6)}),
+    joint_tuning=True, vocabulary_parallel_world_sizes=(4, 6, 8),
+    row_shard_prefill_world_sizes=(4, 8),
+    **({"row_shard_attention_world_sizes": (4, 8)}
+       if "row_shard_attention_world_sizes" in Recipe.__dataclass_fields__ else {}),
+    **({"replicated_attention_bytes": replicated_attention_bytes}
+       if "replicated_attention_bytes" in Recipe.__dataclass_fields__ else {}),
+    ranks=MappingProxyType({
+        **{world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (3, 4, 6)},
+        # TP8 targets 48 GB cards (44.988 GiB usable); Lean TP8 keeps graph/runtime overhead <= 4.0 GiB.
+        8: RankCosts(3_043_840, 113_920, 4 << 30),
+    }),
+    plain_ranks=MappingProxyType({
+        **{world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (3, 4, 6)},
+        8: RankCosts(2_841_088, 113_920, 7 << 29),
+    }),
 )
+if not hasattr(RECIPE, "replicated_attention_bytes"):
+    object.__setattr__(RECIPE, "replicated_attention_bytes", replicated_attention_bytes)

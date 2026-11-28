@@ -21,7 +21,7 @@ def test_four_hosts_may_each_use_their_own_gpu_zero():
         bootstrap.PreparationConfig(devices=(0,) * 4, hosts=("hertz",) * 4)
 
 
-@pytest.mark.parametrize("world", [3, 4, 6])
+@pytest.mark.parametrize("world", [3, 4, 6, 8])
 @pytest.mark.parametrize("draft_tokens", [5, 7])
 @pytest.mark.parametrize("remote", [False, True])
 def test_recipe_dispatches_the_complete_plan_to_the_rank_group(monkeypatch, remote, draft_tokens, world):
@@ -33,7 +33,8 @@ def test_recipe_dispatches_the_complete_plan_to_the_rank_group(monkeypatch, remo
         reserve_bytes=6 << 30, speculation=Speculation(draft_tokens=draft_tokens, token_capacity=128,
             packed_verification=True, draft_prefix_selection="gpu"),
         expert_scale_compression="csf")
-    ranks = SimpleNamespace(hosts=("hertz", "faraday", "ampere", "maxwell", "kelvin", "curie")[:world]) if remote else None
+    hosts = ("hertz", "faraday", "ampere", "maxwell", "kelvin", "curie", "gauss", "tesla")
+    ranks = SimpleNamespace(hosts=hosts[:world]) if remote else None
     calls, result, storage = [], object(), object()
     monkeypatch.setattr(rank_group, "prepare_group", lambda *args, **kwargs: calls.append((args, kwargs)) or result)
     assert recipe.prepare("checkpoint", plan, compile_forwards=True, kernel_cache=None, progress=None,
@@ -102,10 +103,67 @@ def test_local_target_and_draft_channels_preserve_their_element_widths(monkeypat
 
 
 def test_draft_factory_uses_its_bf16_channel_without_changing_target(monkeypatch):
-    target_runtime, draft_runtime = object(), object()
+    target_runtime, draft_runtime, embed_runtime = object(), object(), object()
     calls = []
     monkeypatch.setattr(bootstrap, 'PreparedDraft', lambda *args, **kwargs: calls.append(kwargs) or object())
-    target, draft = bootstrap._forward_factories('bf16', vision=None, draft_vocabulary_runtime=draft_runtime)
+    target, draft = bootstrap._forward_factories('bf16', vision=None, draft_vocabulary_runtime=draft_runtime,
+                                                 embedding_runtime=embed_runtime)
     draft(vocabulary_runtime=target_runtime)
     assert calls[0]['vocabulary_runtime'] is draft_runtime
+    assert calls[0]['embedding_runtime'] is embed_runtime
+    assert target.keywords['embedding_runtime'] is embed_runtime
     assert target.keywords['mla_compute_mode'] == calls[0]['mla_compute_mode'] == 'bf16'
+
+
+def test_vocab_parallel_sampling_omits_draft_vocab_and_caps_target_vocab_rows(monkeypatch):
+    config = bootstrap.PreparationConfig(
+        devices=tuple(range(8)),
+        max_active=32,
+        speculative_widths=tuple(range(1, 9)),
+        vocabulary_parallel_sampling=True,
+    )
+    channels = []
+
+    def gather(group, device, **kwargs):
+        result = object()
+        channels.append((result, kwargs))
+        return result
+
+    monkeypatch.setattr(bootstrap, 'create_all_gather_runtime', gather)
+    for name in ('create_all_reduce_runtime', 'create_dma_all_reduce_runtime', 'create_result_broadcast_runtime'):
+        monkeypatch.setattr(bootstrap, name, lambda *args, **kwargs: object())
+    result = bootstrap._collective_runtimes(
+        config, None, None,
+        coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=object()),
+        verification_samples=256,
+    )
+    assert len(channels) == 1
+    assert result[2] is channels[0][0]
+    assert result[4] is None
+    assert channels[0][1]['max_rows'] == config.request_capacity == 32
+    assert channels[0][1]['columns'] == 2 * 129536
+
+
+def test_embedding_gather_runtime_sizes_local_and_reuses_roce(monkeypatch):
+    config = bootstrap.PreparationConfig(devices=tuple(range(8)), max_active=32, prefill_chunk_size=4096)
+    roce = object()
+    assert bootstrap._embedding_gather_runtime(
+        config, None, None, coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=object()), collective=roce, sharded_embedding=False,
+    ) is None
+    assert bootstrap._embedding_gather_runtime(
+        config, None, None, coordinator=SimpleNamespace(spans_hosts=True),
+        core_storage=SimpleNamespace(peer_storage=object()), collective=roce, sharded_embedding=True,
+    ) is roce
+
+    calls = []
+    marker = object()
+    monkeypatch.setattr(bootstrap, 'create_all_gather_runtime', lambda g, d, **kw: calls.append(kw) or marker)
+    got = bootstrap._embedding_gather_runtime(
+        config, None, None, coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=object()), collective=roce, sharded_embedding=True,
+    )
+    assert got is marker
+    assert calls[0]['max_rows'] == 512
+    assert calls[0]['columns'] == 5120

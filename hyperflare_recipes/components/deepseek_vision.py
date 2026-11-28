@@ -15,6 +15,7 @@ from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from hyperflare_recipes.components.weights import MLPWeights
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 
 @dataclass(frozen=True)
@@ -68,7 +69,34 @@ class VisionScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches, device, *, hidden):
+    def allocate(cls, patches, device, *, hidden, examples=None):
+        if examples is not None:
+            def decl(role, *shape):
+                return declaration_tensor(examples, role, shape, torch.bfloat16, device)
+
+            # Allocate largest tensors first in each role so each prepared kernel's
+            # inputs and outputs remain disjoint while serving forwards allocate fresh storage.
+            mlp_intermediate = decl("decl.a", patches, 2816)
+            mlp_gate_up = decl("decl.b", patches, 5632)
+            qkv_heads = decl("decl.b", 3, patches, 16, 64)
+            query, key, value = qkv_heads[0], qkv_heads[1], qkv_heads[2]
+            qkv = decl("decl.b", patches, 3072)
+            residual = decl("decl.b", patches, 1024)
+            projected = decl("decl.b", patches, 1024)
+            mlp_output = decl("decl.b", patches, 1024)
+            aligned = decl("decl.b", patches // 9, hidden)
+            output = decl("decl.b", patches // 9, hidden)
+            normalized = decl("decl.a", patches, 1024)
+            attended = decl("decl.a", patches, 1024)
+            merged = decl("decl.a", patches // 9, 9216)
+            patches_tensor = decl("decl.a", patches, 588)
+            activated = decl("decl.a", patches // 9, hidden)
+            return cls(
+                patches_tensor, residual, normalized, qkv, query, key, value,
+                attended, projected, MLPScratch(mlp_gate_up, mlp_intermediate, mlp_output),
+                merged, aligned, activated, output,
+            )
+
         def zeros(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 

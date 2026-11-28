@@ -51,8 +51,8 @@ def _make_plan(*, gpus: tuple[Gpu, ...], row_shard_prefill: bool, joint_tuning: 
     )
 
 
-def test_recipe_and_plan_gate_row_shard_prefill_to_tp4_without_joint_tuning(monkeypatch):
-    assert ds_recipe.RECIPE.row_shard_prefill_world_sizes == (4,)
+def test_recipe_and_plan_gate_row_shard_prefill_to_tp4_and_tp8_without_joint_tuning(monkeypatch):
+    assert ds_recipe.RECIPE.row_shard_prefill_world_sizes == (4, 8)
 
     default_cfg = PreparationConfig()
     assert default_cfg.row_shard_prefill is False
@@ -63,6 +63,8 @@ def test_recipe_and_plan_gate_row_shard_prefill_to_tp4_without_joint_tuning(monk
 
     valid_plan = _make_plan(gpus=_sm120_gpus(4), row_shard_prefill=True, joint_tuning=False)
     assert valid_plan.row_shard_prefill is True
+    valid_tp8_plan = _make_plan(gpus=_sm120_gpus(8, capability=(8, 9)), row_shard_prefill=True, joint_tuning=False)
+    assert valid_tp8_plan.row_shard_prefill is True
 
     captured = {}
 
@@ -318,7 +320,7 @@ def test_prepared_decoder_row_shard_eligibility_and_embedding_partition(monkeypa
     [
         {"row_shard_prefill": False},
         {"tokens": 512},
-        {"tokens": 1536},  # >= 1024 and divisible by 8, but per-rank half-shard 192 % 128 != 0
+        {"tokens": 1152},  # >= 1024 and divisible by 8, but half-batch 576 % 128 != 0 and shard 144 % 32 != 0
         {"scoring": True},
         {"mode": "decode", "tokens": 32, "encoder_only": False},
         {"overlap": False},
@@ -517,14 +519,19 @@ def test_prepared_engram_row_shard_eligibility_and_owner_row_selection(monkeypat
     monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDmaRuntime)
 
     class FakeLookup:
-        def __init__(self, *args, **kwargs):
-            pass
+        def __init__(self, inputs, output, *args, **kwargs):
+            self.tokens = output.shape[0]
 
         def functional(self, **kwargs):
             return self
 
         def __call__(self, source, count):
-            return torch.zeros((source.shape[0], 6144), dtype=torch.bfloat16)
+            return (
+                torch.arange(self.tokens, dtype=torch.float32)[:, None]
+                .expand(self.tokens, 6144)
+                .to(torch.bfloat16)
+                .contiguous()
+            )
 
     class FakeAllGather:
         def __init__(self, source, output, **kwargs):
@@ -540,6 +547,9 @@ def test_prepared_engram_row_shard_eligibility_and_owner_row_selection(monkeypat
 
         def functional(self, **kwargs):
             return self
+
+        def __call__(self, tensor):
+            return tensor
 
     projection_shapes = []
 
@@ -676,11 +686,22 @@ def test_prepared_engram_row_shard_eligibility_and_owner_row_selection(monkeypat
     )
     assert small_engram.use_all_gather is False and small_engram.row_shard is None
 
+    # Sharded-projection Engram (omitting projection_full, as on TP8) still supports row-sharded mix.
     no_full_weights = {"projection": "proj_sharded_w", "weight": torch.ones(5120, dtype=torch.bfloat16)}
     sharded_proj_engram, _ = build_engram(
         tok=tokens, rank=0, w_size=world, runtime=dma_rt, weights=no_full_weights, row_shard=(0, half, shard_rows)
     )
-    assert sharded_proj_engram.use_all_gather is False and sharded_proj_engram.row_shard is None
+    assert sharded_proj_engram.use_all_gather is False and sharded_proj_engram.row_shard is True
+    assert sharded_proj_engram.row_shard_indices.tolist() == (
+        list(range(0, shard_rows)) + list(range(half, half + shard_rows))
+    )
+    local_src_r0 = torch.cat((full_source[:shard_rows], full_source[half : half + shard_rows]), dim=0)
+    sharded_out_r0 = sharded_proj_engram(local_src_r0, meta)
+    assert sharded_out_r0.shape == (2 * shard_rows, 4, 5120)
+    assert torch.equal(
+        sharded_out_r0,
+        torch.cat((expected_mixed[:shard_rows], expected_mixed[half : half + shard_rows]), dim=0),
+    )
 
     for bad_row_shard in ((4, half, shard_rows), (-1, half, shard_rows), (0, 256, shard_rows), (0, half, 0)):
         with pytest.raises(ValueError, match="Engram row shard must partition both microbatch halves"):

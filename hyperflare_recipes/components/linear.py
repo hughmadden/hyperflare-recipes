@@ -293,7 +293,7 @@ class QuantizedProjection:
                 self.encoded = mxfp8.dense_rows_from_bases(*self.encoded_bases)
                 self.quantizer_plan = mxfp8.plan(mxfp8.query_from_call(
                     source, self.encoded.values, self.encoded.scale_rows, self.encoded.scale_mma,
-                    min_amax=mxfp8_min_amax, release_dependents=rhs_prefetch_ready and rows <= 8))
+                    min_amax=mxfp8_min_amax, release_dependents=rhs_prefetch_ready))
             else:
                 self.encoded_bases = (encoded.values, encoded.scale_rows.view(torch.uint8),
                                       mxfp8.dense_scale_storage(encoded.scale_mma))
@@ -302,7 +302,9 @@ class QuantizedProjection:
                     raise ValueError("prepared MXFP8 activation rows must match their BF16 producer")
             encoded = self.encoded
             packed = weight.weight
-            self.parts = packed.values, mxfp8.dense_scale_storage(packed.scale_mma), None
+            weight_scale = (mxfp8.dense_scale_storage(packed.scale_mma)
+                            if packed.scale_mma.ndim == 6 else packed.scale_mma.view(torch.uint8))
+            self.parts = packed.values, weight_scale, None
             for tensor in (packed.values, packed.scale_rows, packed.scale_mma):
                 record_numeric_tensor(tensor)
             raw_source = encoded.values.view(rows, columns, 1), encoded.scale_mma

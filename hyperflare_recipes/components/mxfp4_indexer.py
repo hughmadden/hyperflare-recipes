@@ -10,6 +10,7 @@ from b12x.attention import dsa_indexer as dsa
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle
 
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.fixtures.mxfp4_indexer import acquire_inputs, benchmark_call
@@ -56,16 +57,19 @@ def _select_fake(query, scales, weights, cache, pages, lengths, active, output, 
 class PreparedMXFP4Indexer:
     def __init__(self, query, weights, cache, pages, lengths, active, output, *, page_size,
                  session, name, workspace, candidates=None, counts=None, candidates_out=None, counts_out=None,
-                 buffers=None, mode="decode"):
+                 buffers=None, mode="decode", examples=None):
         self.query, self.cache, self.output = query, cache, output
         # Each call quantizes the query into these before selecting, so a graph's `buffers` may hold them.
         packed, scales = (*query.shape[:-1], 64), (*query.shape[:-1], 4)
-        if buffers is None:
-            self.packed = torch.zeros(packed, dtype=torch.uint8, device=query.device)
-            self.scales = torch.full(scales, 127, dtype=torch.uint8, device=query.device)
-        else:
+        if buffers is not None:
             self.packed = buffers.zeros(packed, torch.uint8)
             self.scales = buffers.full(scales, 127, torch.uint8)
+        elif examples is not None:
+            self.packed = declaration_tensor(examples, "mxfp4_indexer.packed", packed, torch.uint8, query.device)
+            self.scales = declaration_tensor(examples, "mxfp4_indexer.scales", scales, torch.uint8, query.device)
+        else:
+            self.packed = torch.zeros(packed, dtype=torch.uint8, device=query.device)
+            self.scales = torch.full(scales, 127, dtype=torch.uint8, device=query.device)
         caps = dsa.Caps(device=query.device, num_q_heads=query.shape[1], max_q_rows=query.shape[0],
             max_page_table_width=pages.shape[1], topk=512, page_size=page_size, cache_format="mxfp4", mode=mode,
             max_candidates=0 if candidates is None else candidates.shape[1],

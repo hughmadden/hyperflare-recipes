@@ -148,9 +148,18 @@ class PreparedRouter:
             logits_row_stride=logits.stride(0), topk_row_stride=scratch.selected_logits.stride(0),
             ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0)))
         options = dict(self.options)
-        declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
-            run=lambda: state.run(logits, scratch.selected_logits, scratch.ids, scratch.weights, **options),
-            owners=(logits, scratch))),))
+
+        def prepare(state, *, retain_owners):
+            return PreparedCall(
+                run=lambda: state.run(logits, scratch.selected_logits, scratch.ids, scratch.weights, **options),
+                owners=(logits, scratch) if retain_owners else (),
+            )
+
+        declare(session, (self.plan.request(
+            name=name,
+            prepare_call=lambda state: prepare(state, retain_owners=False),
+            benchmark_call=lambda state: prepare(state, retain_owners=True),
+        ),))
 
     def functional(self, *, session):
         """Return route destinations allocated within the traced forward."""
@@ -311,7 +320,7 @@ class PreparedRoutedExperts:
             benchmark_call=partial(moe_fixtures.scale_expansion_benchmark_call,
                 source=source, experts=experts, top_k=ids.shape[1], session=session, name=name,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan,
-                integrated_query=integrated_query, output_template=output)),)
+                integrated_query=integrated_query, output_template=output, a_scales=a_scales)),)
         declare(session, (*scale_requests, self.plan.request(name=name, prepare_call=prepare_call,
             dependencies=tuple(request.name for request in scale_requests),
             benchmark_call=partial(moe_fixtures.benchmark_call, source=source, experts=experts,

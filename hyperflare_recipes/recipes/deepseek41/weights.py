@@ -5,16 +5,23 @@
 """Native FP8/MXFP4 checkpoint transfers and tensor-parallel partitions."""
 
 from dataclasses import dataclass, replace
+import inspect
 
 import torch
 
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
+try:
+    from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
+except ImportError:
+    def should_pack_unpadded_k64(width: int, device: torch.device) -> bool:
+        del width, device
+        return False
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
 
-from .config import ModelConfig
+from .config import ModelConfig, row_shard_attention_encoder_layers
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -37,6 +44,21 @@ class LayerWeights:
     engram: dict | None
 
 
+def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
+    """Return this rank's output-row slice for ``mtp.0.main_proj``, or ``None`` if replicated.
+
+    Sharding output rows along ``dim=0`` keeps each rank's full ``K`` reduction intact so a
+    subsequent column ``AllGather`` reproduces the replicated BF16 output bit-for-bit (0 ULP)
+    while reducing per-rank weight storage and bandwidth by ``world_size``. Sharding requires
+    ``world_size > 1`` and 64-column-aligned rank slices matching ``create_all_gather_runtime``
+    and checkpoint block-scale alignment.
+    """
+    alignment = max(64, block_size)
+    if shard.world_size > 1 and hidden_size % (shard.world_size * alignment) == 0:
+        return shard.partition(hidden_size, alignment=alignment)
+    return None
+
+
 @weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
@@ -56,8 +78,13 @@ class DSparkWeights:
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
+        main_rows = main_projection_partition(
+            loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+        )
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
-            loader.load_linear("mtp.0.main_proj"),
+            loader.load_linear("mtp.0.main_proj", rows=main_rows),
+            # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: sharding would save
+            # less bandwidth than a second AllGather.
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
             loader.load_tensor(last + ".norm.weight"), loader.load_tensor(last + ".markov_head.embed.weight"),
@@ -78,17 +105,26 @@ class ModelWeights:
     draft: DSparkWeights | None
     allocated_bytes: int
     vision: dict | None = None
+    replicated_attention: dict | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
-             vocabulary_parallel_sampling=False, engram_full_projection=None):
+             vocabulary_parallel_sampling=False, engram_full_projection=None,
+             row_shard_attention=False, sharded_embedding=False):
         config = ModelConfig.load(manifest.metadata_path)
+        if row_shard_attention and shard.world_size > 1:
+            config.require_planned_attention_schedule()
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if sharded_embedding and shard.world_size > 1:
+                columns = slice(*shard.partition(config.text["hidden_size"], alignment=64))
+                embedding = loader.load_tensor("embed.weight", extent=(slice(None), columns))
+                norm = loader.load_tensor("norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
@@ -106,8 +142,13 @@ class ModelWeights:
             vision = ({name: loader.load_tensor(name) for name in loader._sources
                        if name.startswith(("vision.", "aligner.", "image_"))}
                       if config.vision is not None else None)
+            replicated_attention = (
+                {i: loader.load_replicated_attention(i)
+                 for i in row_shard_attention_encoder_layers(config)}
+                if row_shard_attention and shard.world_size > 1 else None
+            )
         return cls(config, shard, embedding, norm, head, layers, draft,
-                   allocated_tensor_bytes(device) - before, vision)
+                   allocated_tensor_bytes(device) - before, vision, replicated_attention)
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
@@ -139,6 +180,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     or name.startswith(("vision.", "aligner.", "image_"))
                     or name in ("embed.weight", "norm.weight", "head.weight"))
                 and ".engram.embed." not in name}
+
+    def load_replicated_attention(self, layer):
+        text = self.config.text
+        attn = f"layers.{layer}.attn"
+        all_heads = (0, text["num_attention_heads"] * text["head_dim"])
+        all_groups = (0, text["o_groups"] * text["o_lora_rank"])
+        all_sink = (0, text["num_attention_heads"])
+        return {
+            "q_b_full": self.load_linear_group((attn + ".wq_b",), row_ranges=(all_heads,), pad=True),
+            "output_full": self.load_attention_output(attn, all_groups, pad=True),
+            "sink_full": self.load_padded_tensor(attn + ".attn_sink", rows=all_sink),
+        }
 
     def load_layer(self, layer, *, draft=False):
         prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
@@ -174,8 +227,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         experts = self.load_experts(
             [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
             interval)
+        shared_w2_k64 = (
+            should_pack_unpadded_k64(interval[1] - interval[0], self.device)
+            and "k_alignment" in inspect.signature(self.load_linear_group).parameters
+        )
+        shared_down = (
+            self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
+            if shared_w2_k64
+            else self.load_linear(ffn + ".shared_experts.w2", columns=interval)
+        )
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
-            row_ranges=(interval, interval)), self.load_linear(ffn + ".shared_experts.w2", columns=interval))
+            row_ranges=(interval, interval)), shared_down)
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
             self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None)

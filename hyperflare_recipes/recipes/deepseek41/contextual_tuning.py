@@ -210,6 +210,9 @@ class CatalogLayerFixture:
             starts, lengths = self._set_metadata(seed, partial=ordinal == 1)
             readonly, indices = self._cache_inputs(torch.Generator().manual_seed(seed))
             embedding = self.target_decoder.weights.embedding[metadata.token_ids]
+            if embedding.shape[1] != scratch.residual.shape[-1]:
+                embedding = self.target_decoder.embedding(
+                    token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
             scratch.residual.copy_(embedding[:, None, :])
             scratch.pre_mix.zero_()
             scratch.pre_mix[:, 0].fill_(1)
