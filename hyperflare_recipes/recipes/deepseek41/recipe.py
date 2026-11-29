@@ -8,7 +8,42 @@ import os
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, Speculation
+from hyperflare_recipes.components.runtime_overlay import DEFAULT_POOL_VECTORS
 from .config import replicated_attention_bytes
+
+
+def parse_max_overlays(value) -> int:
+    """Parse and validate runtime overlay slot count (0 disables; 1..16 enables)."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() in ("off", "none"):
+            return 0
+        try:
+            value = int(text)
+        except ValueError as error:
+            raise ValueError("max_overlays must be an integer in [0, 16]") from error
+    if type(value) is not int or not 0 <= value <= 16:
+        raise ValueError("max_overlays must be an integer in [0, 16]")
+    return value
+
+
+def parse_overlay_pool_vectors(value) -> int:
+    """Parse and validate shared 5120-d FP32 direction vector pool capacity (1..4096)."""
+    if value is None:
+        return DEFAULT_POOL_VECTORS
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return DEFAULT_POOL_VECTORS
+        try:
+            value = int(text)
+        except ValueError as error:
+            raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]") from error
+    if type(value) is not int or not 1 <= value <= 4096:
+        raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]")
+    return value
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -37,6 +72,19 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         "markov_head_quantization": speculation.markov_head_quantization,
         "vocabulary_parallel_sampling": speculation.vocabulary_parallel_sampling,
         "copy_verify_shapes": copy_verify_shapes}
+    plan_max_overlays = getattr(plan, "max_overlays", None)
+    max_overlays = parse_max_overlays(
+        plan_max_overlays
+        if plan_max_overlays is not None and not (type(plan_max_overlays) is int and plan_max_overlays == 0)
+        else os.environ.get("FLARE_MAX_OVERLAYS")
+    )
+    plan_pool_vectors = getattr(plan, "overlay_pool_vectors", None)
+    overlay_pool_vectors = parse_overlay_pool_vectors(
+        plan_pool_vectors
+        if plan_pool_vectors is not None
+        and not (type(plan_pool_vectors) is int and plan_pool_vectors == DEFAULT_POOL_VECTORS)
+        else os.environ.get("FLARE_OVERLAY_POOL_VECTORS")
+    )
     config = PreparationConfig(mtp_only=plan.speculation is not None and plan.speculation.mtp_only,
         prompt_logprobs=plan.prompt_logprobs,
         compile_workers=plan.compile_workers, autotune_effort=plan.autotune_effort, tuning_replica=plan.tuning_replica,
@@ -54,7 +102,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression,
         mla_compute_mode=plan.mla_compute_mode,
         row_shard_prefill=plan.row_shard_prefill,
-        row_shard_attention=getattr(plan, "row_shard_attention", False), **drafting)
+        row_shard_attention=getattr(plan, "row_shard_attention", False),
+        max_overlays=max_overlays,
+        overlay_pool_vectors=overlay_pool_vectors, **drafting)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
 
