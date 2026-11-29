@@ -30,6 +30,7 @@ from hyperflare_recipes.components.mhc_overlap import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
+from hyperflare_recipes.components.runtime_overlay import PreparedOverlayProjection, SITE_SHARED_W2
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.examples import declaration_tensor
@@ -551,13 +552,16 @@ class PreparedDecoderBoundary:
 
 
 class PreparedLayer:
+    overlay_shared = None
+
     def __init__(self, index, weights, tables, scratch, metadata, pool, rotary, *, shard, mode,
                  runtime, coordinator, session, name, workspace, carry, defer_post,
                  boundary=None, replay_start=None, window_staging=None, mla_compute_mode="auto",
                  window_metadata=None, examples=None, pipelined_ffn=False, pipelined_attn_hc=False,
                  defer_mlp_b=False, defer_engram_reduce=False, pipelined_attn=None,
                  row_shard_dma=False, shard_rows=None, replicated_attention=None,
-                 kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None):
+                 kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None,
+                 overlay_state=None):
         s, text = scratch, pool.config.text
         self.scratch, self.carry = s, carry
         self.metadata = metadata
@@ -746,7 +750,21 @@ class PreparedLayer:
             qkv_encoded=attn_qkv_encoded,
             shard_tokens=self.shard_tokens if self.row_shard_attention else None,
             replicated_weights=replicated_attention if self.row_shard_attention else None,
-            dfly_target_layer=dfly_target_layer)
+            dfly_target_layer=dfly_target_layer,
+            overlay_state=overlay_state)
+        shared_overlay_tokens = h if (self.row_shard_dma or self.pipelined_ffn) else tokens
+        self.overlay_shared = (
+            None if overlay_state is None else PreparedOverlayProjection(
+                s.shared.output[:shared_overlay_tokens],
+                metadata.requests[:shared_overlay_tokens],
+                overlay_state,
+                site=SITE_SHARED_W2,
+                layer=index,
+                session=session,
+                name=name + ".overlay_shared",
+                single_request=(metadata.starts.numel() == 1),
+            )
+        )
         if self.row_shard_dma:
             st = self.shard_tokens
             self.attention_reduce = None
@@ -1271,7 +1289,12 @@ class PreparedLayer:
             .view(self.half_tokens, kv_cols)
         )
 
-    def _run_ffn_gathered(self, vals_full_bf16, meta_full=None):
+    def _apply_shared_overlay(self, shared, requests):
+        if self.overlay_shared is not None:
+            shared = self.overlay_shared(shared, requests)
+        return shared
+
+    def _run_ffn_gathered(self, vals_full_bf16, meta_full=None, *, requests=None):
         if getattr(self, "ffn_packed_gather", False):
             hidden = 2 * self.ffn_vals_bf16_cols
             full_vals, full_srows, full_smma, route_ids, route_weights = _unpack_ffn_gathered(
@@ -1281,9 +1304,9 @@ class PreparedLayer:
             routed = self.experts(full_vals, route_ids, route_weights,
                                   a_scales=full_srows, router_logits=None,
                                   selected_logits=None, image_mask=None)
-            if getattr(self.shared, "supports_residual", False):
+            if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
-            shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+            shared = self._apply_shared_overlay(self.shared(full_vals, encoded_bases=ffn_encoded_bases), requests)
             return routed + shared, route_ids
         full_rows = vals_full_bf16.shape[0]
         if self.ffn_quantizer_plan is not None:
@@ -1301,9 +1324,9 @@ class PreparedLayer:
             routed = self.experts(full_vals, route_ids, route_weights,
                                   a_scales=full_srows, router_logits=None,
                                   selected_logits=None, image_mask=None)
-            if getattr(self.shared, "supports_residual", False):
+            if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
-            shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+            shared = self._apply_shared_overlay(self.shared(full_vals, encoded_bases=ffn_encoded_bases), requests)
             return routed + shared, route_ids
         route_words = meta_full.contiguous().view(torch.int32)
         top_k = route_words.shape[1] // 2
@@ -1312,9 +1335,9 @@ class PreparedLayer:
         RouteRecord(route_words).read(route_ids, route_weights)
         routed = self.experts(vals_full_bf16, route_ids, route_weights,
                               router_logits=None, selected_logits=None, image_mask=None)
-        if getattr(self.shared, "supports_residual", False):
+        if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
             return self.shared(vals_full_bf16, residual=routed), route_ids
-        shared = self.shared(vals_full_bf16)
+        shared = self._apply_shared_overlay(self.shared(vals_full_bf16), requests)
         return routed + shared, route_ids
 
     def _run_row_shard_dma(self, incoming, pre_mix, metadata, indices, selection, *,
@@ -1732,7 +1755,8 @@ class PreparedLayer:
         if ffn_eng_0 is not None:
             p_eng_0 = _start_concurrent(
                 cr_e0, eng_src_0, dependencies=(_ffn_pending_output(p_ffn_b),), copy_input=False)
-        partial_a, _ = self._run_ffn_gathered(vals_a_full, meta_a_full)
+        partial_a, _ = self._run_ffn_gathered(
+            vals_a_full, meta_a_full, requests=metadata.requests[:self.half_tokens])
         vals_b_full, meta_b_full, mlp0_dep = _finish_ffn_gather(1, p_ffn_b, partial_a)
         if p_eng_0 is not None:
             eng_chunk_0 = cr_e0.finish(p_eng_0, mlp0_dep)
@@ -1758,7 +1782,8 @@ class PreparedLayer:
         if ffn_eng_1 is not None:
             p_eng_1 = _start_concurrent(
                 cr_e1, eng_src_1, dependencies=(p_mlp_a.output,), copy_input=False)
-        partial_b, _ = self._run_ffn_gathered(vals_b_full, meta_b_full)
+        partial_b, _ = self._run_ffn_gathered(
+            vals_b_full, meta_b_full, requests=metadata.requests[self.half_tokens:])
         mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
         mlp1_dep = mlp_a
         if p_eng_1 is not None:
@@ -1973,10 +1998,10 @@ class PreparedLayer:
             route_a = self.router(logits_a, image_mask=mask_a)
             routed_a = self.experts(norm_a, route_a.ids, route_a.weights, router_logits=logits_a,
                 selected_logits=route_a.selected_logits, image_mask=mask_a)
-            if getattr(self.shared, "supports_residual", False):
+            if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
                 partial_a = self.shared(norm_a, residual=routed_a)
             else:
-                shared_a = self.shared(norm_a)
+                shared_a = self._apply_shared_overlay(self.shared(norm_a), metadata.requests[:h])
                 partial_a = routed_a + shared_a
             att_b = self.cr_att_1.finish(p_att_b, partial_a)
 
@@ -1989,10 +2014,10 @@ class PreparedLayer:
             route_b = self.router(logits_b, image_mask=mask_b)
             routed_b = self.experts(norm_b, route_b.ids, route_b.weights, router_logits=logits_b,
                 selected_logits=route_b.selected_logits, image_mask=mask_b)
-            if getattr(self.shared, "supports_residual", False):
+            if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
                 partial_b = self.shared(norm_b, residual=routed_b)
             else:
-                shared_b = self.shared(norm_b)
+                shared_b = self._apply_shared_overlay(self.shared(norm_b), metadata.requests[h:])
                 partial_b = routed_b + shared_b
             mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
 
@@ -2051,6 +2076,7 @@ class PreparedLayer:
                                   prequant_a_values=prequant_v, prequant_a_scales=prequant_s)
             shared = (self.shared(normalized) if self.concurrent_shared is None
                       else self.concurrent_shared.finish(pending, routed))
+            shared = self._apply_shared_overlay(shared, metadata.requests)
             if pending_ffn_hc is not None:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
                 incoming = (routed, shared, residual, post, comb)
@@ -2076,13 +2102,15 @@ class PreparedLayer:
         route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
         routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                               selected_logits=route.selected_logits, image_mask=image_mask)
-        if (self.concurrent_shared is None
+        if (self.overlay_shared is None
+                and self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and getattr(self.shared, "supports_residual", False)):
             output = self.mlp_reduce(self.shared(normalized, residual=routed))
         else:
             shared = (self.shared(normalized) if self.concurrent_shared is None
                       else self.concurrent_shared.finish(pending, routed))
+            shared = self._apply_shared_overlay(shared, metadata.requests)
             output = (self.mlp_reduce(routed, addend=shared)
                       if getattr(self.mlp_reduce, "fused_addend", False) else self.mlp_reduce(routed + shared))
         incoming = ((self.post(output, residual, post, comb),) if self.post is not None
@@ -2095,7 +2123,7 @@ class PreparedDecoder:
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
                  suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
-                 row_shard_attention=False, lookahead_inputs=None):
+                 row_shard_attention=False, lookahead_inputs=None, overlay_state=None):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -2366,7 +2394,8 @@ class PreparedDecoder:
                 ),
                 kv_runtime=layer_kv_runtime,
                 engram_min_gather_chunks=engram_min_chunks,
-                incoming_post=incoming_post)
+                incoming_post=incoming_post,
+                overlay_state=overlay_state)
             if pipelined_attn_hc:
                 prev_plan = self.layers[index - 1].cr_mlp_1.reduce.plan
                 if (prepared_layer.engram is not None

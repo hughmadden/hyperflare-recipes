@@ -26,13 +26,18 @@ VISION_FRONTEND = c.frontend(tools=p.DSML, tag_separator=" ", assistant_marker="
     image_preparation=p.DEEPSEEK_ROW_MAJOR_IMAGE_PREPARATION, image_layout=p.DEEPSEEK_ROW_MAJOR_IMAGE_LAYOUT)
 
 
-def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=()):
+def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(), overlay_state=None):
     regions = list(regions)
     for name, tensor in pool.pages.items():
         layer = int(name.split(".")[0].removeprefix("layer"))
         regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
             tokens_per_record=pool.config.text["compress_ratios"][layer]))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    if overlay_state is not None:
+        overlay_binding = overlay_state.input_binding()
+        for kind, kind_inputs in inputs.items():
+            if kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
+                kind_inputs[overlay_binding["buffer"]] = overlay_binding
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
@@ -47,4 +52,5 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=graphs, vision={**VISION, "feature_slots": image_slots} if vision else TEXT_VISION,
-        frontend=VISION_FRONTEND if vision else FRONTEND)
+        frontend=VISION_FRONTEND if vision else FRONTEND,
+        core_parameters=() if overlay_state is None else overlay_state.core_parameters())

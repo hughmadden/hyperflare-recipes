@@ -32,6 +32,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
 )
+from hyperflare_recipes.components.runtime_overlay import DEFAULT_POOL_VECTORS, overlay_state_bytes
 from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 
 
@@ -102,6 +103,26 @@ class DeepSeek41Parameters(RecipeParameters):
              " replicated attention projections and KV gathers; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    max_overlays: int = param(
+        0,
+        flag="--max-overlays",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="reserve runtime low-rank overlay slots (0 disables overlays; 1..16 enables"
+             " runtime-loaded --overlay variants via flare run without re-exporting)",
+        status_label=lambda v: f"runtime overlays ({v} slots)" if v else None,
+    )
+    overlay_pool_vectors: int = param(
+        DEFAULT_POOL_VECTORS,
+        flag="--overlay-pool-vectors",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label=f"{DEFAULT_POOL_VECTORS} FP32 vectors",
+        help="number of shared 5120-d FP32 direction vectors reserved per GPU when"
+             " --max-overlays > 0 (512 vectors = 10 MiB/GPU)",
+        status_label=lambda v: f"overlay pool ({v} vectors)" if v != DEFAULT_POOL_VECTORS else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
@@ -111,6 +132,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if type(self.max_overlays) is not int or not 0 <= self.max_overlays <= 16:
+            raise ValueError("max_overlays must be an integer in [0, 16]")
+        if type(self.overlay_pool_vectors) is not int or not 1 <= self.overlay_pool_vectors <= 4096:
+            raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -176,6 +201,10 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.max_overlays > 0:
+            weights_bytes += overlay_state_bytes(
+                self.max_overlays, 40, 5120, pool_vectors=self.overlay_pool_vectors
+            )
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,

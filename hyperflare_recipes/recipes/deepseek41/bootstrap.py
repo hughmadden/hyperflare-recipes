@@ -51,6 +51,7 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.runtime_overlay import OVERLAY_SLOT_PARAMETER, RuntimeOverlayState
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import INDEXER_QUERY_ROWS
 from .config import DFly2Config
@@ -112,7 +113,8 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None, **k
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, examples=None,
-                       row_shard_prefill=False, row_shard_attention=False, dfly2=False):
+                       row_shard_prefill=False, row_shard_attention=False, dfly2=False,
+                       overlay_state=None):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
@@ -122,7 +124,7 @@ def _forward_factories(mla_compute_mode, *, vision,
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention),
+                    row_shard_attention=row_shard_attention, overlay_state=overlay_state),
             draft_factory)
 
 
@@ -187,6 +189,14 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def row_shard_attention(self) -> bool:
         return self.parameters.row_shard_attention
+
+    @property
+    def max_overlays(self) -> int:
+        return self.parameters.max_overlays
+
+    @property
+    def overlay_pool_vectors(self) -> int:
+        return self.parameters.overlay_pool_vectors
 
     @property
     def packed_verification(self) -> bool:
@@ -630,6 +640,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         identity_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
+        if config.max_overlays > 0:
+            identity_payload["max_overlays"] = config.max_overlays
+            identity_payload["overlay_pool_vectors"] = config.overlay_pool_vectors
         if dfly_identity is not None:
             identity_payload["speculative_method"] = "dfly2"
             identity_payload["dfly2"] = dfly_identity
@@ -667,18 +680,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        overlay_state = (
+            RuntimeOverlayState.allocate(
+                max_overlays=config.max_overlays,
+                num_layers=len(weights.layers),
+                hidden_size=5120,
+                request_capacity=slots,
+                device=device,
+                pool_vectors=config.overlay_pool_vectors,
+            )
+            if config.max_overlays > 0 else None
+        )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
             kv_runtime=kv_collective, examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
-            dfly2=config.is_dfly2)
+            dfly2=config.is_dfly2,
+            overlay_state=overlay_state)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        if overlay_state is not None:
+            buffers.update(overlay_state.buffers())
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
             if tables.prefetch_mailboxes else None
@@ -753,7 +780,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (
+            (*inputs.buffers(), "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
+            if overlay_state is not None else (*inputs.buffers(), "sampling_grammar_mask")
+        )
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -821,7 +851,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, logits_dtype=torch.float32,
                     workspace=arena)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_fields = (
+                    (*row_inputs, "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
+                    if overlay_state is not None else (*row_inputs, "sampling_grammar_mask")
+                )
+                add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -886,7 +920,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             rows=max(config.speculative_widths) if (config.dspark and config.copy_verify_shapes) else None,
-            embedding_tables=range(len(tables.sources)))}
+            embedding_tables=range(len(tables.sources)), overlay_state=overlay_state)}
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,
@@ -941,11 +975,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
+                           *(() if overlay_state is None else overlay_state.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges()),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
-        resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
+        resources=(scoring, overlay_state, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool),
