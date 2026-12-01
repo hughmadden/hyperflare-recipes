@@ -127,12 +127,13 @@ def test_vision_text_and_draft_scratch_share_storage(checkpoint_config):
         footprints.append(sum(t.nbytes for t in values))
         assert all(t.untyped_storage()._cdata in owners for t in values)
         if execution is vision:
-            persistent = [vision.patches, vision.hidden, vision.normalized,
-                          vision.projected, vision.reduced]
-            stages = [persistent + [vision.qkv, vision.query, vision.key, vision.value, vision.attended],
-                      persistent + [vision.mlp_up, vision.activated],
-                      persistent + [vision.first_input, vision.first_output, vision.second_input,
-                                    vision.second_output, vision.second_reduced, vision.output]]
+            stages = [[vision.hidden, vision.patches],
+                      [vision.hidden, vision.projected, vision.normalized, vision.qkv, vision.query,
+                       vision.key, vision.value, vision.attended],
+                      [vision.hidden, vision.projected, vision.normalized, vision.mlp_up, vision.activated],
+                      [vision.hidden, vision.projected, vision.reduced],
+                      [vision.hidden, vision.first_input, vision.first_output, vision.second_input,
+                       vision.second_output, vision.second_reduced, vision.output]]
         else:
             private = {"attention", "dense", "shared", "router_logits", "router", "experts", "partial"}
             persistent = [t for field in fields(execution) if field.name not in private
@@ -149,7 +150,7 @@ def test_vision_text_and_draft_scratch_share_storage(checkpoint_config):
             for ranges in intervals.values():
                 ordered = sorted(ranges)
                 assert all(left[1] <= right[0] for left, right in zip(ordered, ordered[1:]))
-    assert vision.patches.untyped_storage()._cdata == text.embedding.untyped_storage()._cdata
+    assert vision.hidden.untyped_storage()._cdata == text.embedding.untyped_storage()._cdata
     assert (text.embedding.untyped_storage()._cdata == decode.embedding.untyped_storage()._cdata
             == draft.embedding.untyped_storage()._cdata)
     assert sum(footprints) - pool.nbytes > 400 << 20

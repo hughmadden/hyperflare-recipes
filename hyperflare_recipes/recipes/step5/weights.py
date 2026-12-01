@@ -6,25 +6,48 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
+import os
 
 import torch
 
+from hyperflare_recipes.components.sm89 import is_sm89
+from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
+    GroupedLinearWeights,
     MLPWeights,
     _aligned_range,
     quantize_bf16_linear_as_mxfp8,
 )
+from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy, persistent_empty
 
 from .config import ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
 
 
+def prefer_online_mxfp8(device, world_size: int) -> bool:
+    """Use load-time MXFP8 on attention/MLP/MTP dense weights on SM89 TP8."""
+    raw = os.environ.get("FLARE_SM89_STEP5_ONLINE_MXFP8", "").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    return is_sm89(device) and int(world_size) == 8
+
+
+def prefer_sm89_w4a8_moe(device) -> bool:
+    """Opt-in SM89 native W4A8 NVFP4 MoE path (default off: W4A16 fused wins on Step-5 E=352, I=192)."""
+    if not is_sm89(device):
+        return False
+    raw = os.environ.get("FLARE_SM89_STEP5_W4A8_MOE", "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
 @weight_container(('qkvg', 'output', 'q_norm', 'k_norm', 'input_norm', 'post_attention_norm', 'mlp', 'router', 'correction', 'experts', 'indexer'))
 @dataclass(frozen=True)
 class LayerWeights:
-    qkvg: torch.Tensor
-    output: torch.Tensor
+    qkvg: object
+    output: object
     q_norm: torch.Tensor
     k_norm: torch.Tensor
     input_norm: torch.Tensor
@@ -51,12 +74,15 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=True,
-             expert_scale_compression=None, core_storage=None):
-        before = torch.cuda.memory_allocated(device)
+             expert_scale_compression=None, online_mxfp8=None, core_storage=None):
+        before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
+        if online_mxfp8 is None:
+            online_mxfp8 = prefer_online_mxfp8(device, shard.world_size)
         # Reuse conversion buffers across layers before retiring the loading pool.
         with loading(), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
-                                         expert_scale_compression=expert_scale_compression) as loader:
+                                         expert_scale_compression=expert_scale_compression,
+                                         online_mxfp8=online_mxfp8) as loader:
             config = loader.config
             scale_scratch = loader.scale_scratch
             first, last = shard.partition(config.hidden)
@@ -67,16 +93,17 @@ class ModelWeights:
             draft = tuple(loader.load_predictor(i) for i in range(config.text["num_nextn_predict_layers"])) if mtp else None
             from .vision_weights import VisionWeights
             vision = VisionWeights.load(loader)
-        return cls(config, shard, embedding, norm, head, layers, torch.cuda.memory_allocated(device) - before,
+        return cls(config, shard, embedding, norm, head, layers, allocated_tensor_bytes(device) - before,
                    draft, vision, scale_scratch)
 
 
 class Step5WeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, mtp=True,
-                 expert_scale_compression=None):
+                 expert_scale_compression=None, online_mxfp8=False):
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         self.mtp = mtp
+        self.online_mxfp8 = bool(online_mxfp8)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Step-5 expert scale compression must be None or 'csf'")
         self.expert_scale_compression = expert_scale_compression
@@ -88,9 +115,10 @@ class Step5WeightLoader(DirectWeightLoader):
             return ()
         c = self.config.text
         first, last = self.shard.partition(c["moe_intermediate_size"], alignment=32)
-        padded = (last - first + 127) // 128 * 128
-        # Routed layers run serially; A4 and padded A16 layouts share these allocations.
-        return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
+        local = last - first
+        padded = local if (is_sm89(self.device) and local % 64 == 0) else (local + 127) // 128 * 128
+        # Routed layers run serially; A4, A8 and padded A16 layouts share these allocations.
+        return tuple(persistent_empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
             for shape in ((c["moe_num_experts"], 2 * padded, c["hidden_size"] // 16),
                           (c["moe_num_experts"], c["hidden_size"], padded // 16)))
 
@@ -127,12 +155,15 @@ class Step5WeightLoader(DirectWeightLoader):
             raise ValueError(f"{name}: expected a {width}-element FP32 normalization parameter")
         return self.load_tensor(name)
 
-    def head(self, name):
+    def head(self, name, *, temporary=False):
         source = self._sources[name]
         if source.dtype != torch.bfloat16 or source.shape != (self.config.vocabulary, self.config.hidden):
             raise ValueError(f"{name}: expected the checkpoint's BF16 vocabulary projection")
         first, last, width = self.config.vocabulary_partition(self.shard)
-        output = torch.zeros((width, self.config.hidden), dtype=torch.bfloat16, device=self.device)
+        alloc = torch.empty if temporary else persistent_empty
+        output = alloc((width, self.config.hidden), dtype=torch.bfloat16, device=self.device)
+        if last - first < width:
+            output[last - first:].zero_()
         self._copy(output[:last-first], source[first:last])
         self._session.flush()
         return output
@@ -140,14 +171,28 @@ class Step5WeightLoader(DirectWeightLoader):
     def load_predictor(self, index):
         layer = self.config.layers + index
         prefix = f"model.layers.{layer}"
+        if self.online_mxfp8:
+            projection = quantize_bf16_linear_as_mxfp8(self.load_linear_group((prefix + ".eh_proj",), temporary=True))
+            draft_head_mode = os.environ.get("FLARE_SM89_STEP5_DRAFT_HEAD", "mxfp8").strip().lower()
+            raw_head = self.head(prefix + ".transformer.shared_head.output.weight", temporary=True)
+            if draft_head_mode == "nvfp4":
+                head = nvfp4_draft_head(raw_head)
+            elif draft_head_mode == "mxfp8":
+                head = mxfp8_draft_head(raw_head)
+            else:
+                head = self.head(prefix + ".transformer.shared_head.output.weight")
+            del raw_head
+        else:
+            projection = self.load_linear(prefix + ".eh_proj")
+            head = self.head(prefix + ".transformer.shared_head.output.weight")
         return {"layer": self.load_layer(layer),
             "enorm": self.norm(prefix + ".enorm.weight", self.config.hidden),
             "hnorm": self.norm(prefix + ".hnorm.weight", self.config.hidden),
-            "projection": self.load_linear(prefix + ".eh_proj"),
+            "projection": projection,
             "norm": self.norm(prefix + ".transformer.shared_head.norm.weight", self.config.hidden),
-            "head": self.head(prefix + ".transformer.shared_head.output.weight")}
+            "head": head}
 
-    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None):
+    def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, temporary=False):
         prefixes = tuple(prefixes)
         formats = {self.config.projection_format(p) for p in prefixes}
         if formats != {"bf16"}:
@@ -163,8 +208,9 @@ class Step5WeightLoader(DirectWeightLoader):
             r0, r1 = _aligned_range(rows, source.shape[0], 1)
             c0, c1 = _aligned_range(column_range, source.shape[1], 1)
             views.append(source[r0:r1, c0:c1])
-        output = torch.empty((sum(v.shape[0] for v in views), views[0].shape[1]),
-                             dtype=torch.bfloat16, device=self.device)
+        alloc = torch.empty if temporary else persistent_empty
+        output = alloc((sum(v.shape[0] for v in views), views[0].shape[1]),
+                       dtype=torch.bfloat16, device=self.device)
         offset = 0
         for source in views:
             self._copy(output[offset:offset + source.shape[0]], source)
@@ -175,11 +221,15 @@ class Step5WeightLoader(DirectWeightLoader):
     def mlp(self, prefix, intermediate):
         interval = self.shard.partition(intermediate, alignment=32)
         gate_up = self.load_linear_group((prefix + ".gate_proj", prefix + ".up_proj"),
-                                        row_ranges=(interval, interval))
+                                        row_ranges=(interval, interval), temporary=True)
         if isinstance(gate_up, torch.Tensor):
             gate_up = quantize_bf16_linear_as_mxfp8(gate_up)
-        return MLPWeights(gate_up,
-                          self.load_linear(prefix + ".down_proj", columns=interval))
+        if self.online_mxfp8 and self.config.projection_format(prefix + ".down_proj") == "bf16":
+            down = quantize_bf16_linear_as_mxfp8(
+                self.load_linear_group((prefix + ".down_proj",), column_range=interval, temporary=True))
+        else:
+            down = self.load_linear(prefix + ".down_proj", columns=interval)
+        return MLPWeights(gate_up, down)
 
     def load_layer(self, layer):
         c, shard = self.config.text, self.shard
@@ -190,21 +240,42 @@ class Step5WeightLoader(DirectWeightLoader):
         attention = prefix + ".self_attn"
         rows = ((q0 * a.dimension, q1 * a.dimension), (k0 * a.dimension, k1 * a.dimension),
                 (k0 * a.dimension, k1 * a.dimension), (q0, q1))
-        projections = tuple(attention + "." + p + "_proj" for p in ("q", "k", "v", "g"))
-        projection_rows = rows
-        output = self.load_linear(attention + ".o_proj", columns=rows[0])
+        projections = tuple(attention + "." + p + "_proj" for p in ("q", "k", "v"))
+        projection_rows = rows[:3]
+        if self.online_mxfp8 and self.config.projection_format(attention + ".o_proj") == "bf16":
+            output = quantize_bf16_linear_as_mxfp8(
+                self.load_linear_group((attention + ".o_proj",), column_range=rows[0], temporary=True))
+        else:
+            output = self.load_linear(attention + ".o_proj", columns=rows[0])
         indexer = None
         if a.window < 0:
             sparse = self.config.sparse
             dim = sparse["proxy_dim"]
             per_group = sparse["sparse_indexer_num_heads"] // sparse["num_provider_groups"]
             h0, h1 = k0 * per_group, k1 * per_group
-            projections += tuple(attention + ".sparse_indexer_" + p for p in ("q", "k", "z", "w"))
-            projection_rows += ((h0 * dim, h1 * dim), None, None, (h0, h1))
-            indexer = {"q_norm": self.norm(attention + ".sparse_indexer_q_norm.weight", dim).bfloat16(),
-                "k_norm": self.norm(attention + ".sparse_indexer_k_norm.weight", dim).bfloat16(),
-                "k_bias": self.norm(attention + ".sparse_indexer_k_norm.bias", dim).bfloat16()}
-        qkvg = self.load_linear_group(projections, row_ranges=projection_rows)
+            projections += tuple(attention + ".sparse_indexer_" + p for p in ("q", "k", "z"))
+            projection_rows += ((h0 * dim, h1 * dim), None, None)
+            mxfp8_count = 6
+            projections += (attention + ".g_proj", attention + ".sparse_indexer_w")
+            projection_rows += (rows[3], (h0, h1))
+            indexer = {
+                "q_norm": persistent_copy(self.norm(attention + ".sparse_indexer_q_norm.weight", dim).bfloat16()),
+                "k_norm": persistent_copy(self.norm(attention + ".sparse_indexer_k_norm.weight", dim).bfloat16()),
+                "k_bias": persistent_copy(self.norm(attention + ".sparse_indexer_k_norm.bias", dim).bfloat16()),
+            }
+        else:
+            mxfp8_count = 3
+            projections += (attention + ".g_proj",)
+            projection_rows += (rows[3],)
+        if self.online_mxfp8 and all(self.config.projection_format(p) == "bf16" for p in projections[:mxfp8_count]):
+            qkv_raw = self.load_linear_group(projections[:mxfp8_count], row_ranges=projection_rows[:mxfp8_count], temporary=True)
+            qkv_width = qkv_raw.shape[0]
+            qkv_mxfp8 = quantize_bf16_linear_as_mxfp8(qkv_raw)
+            del qkv_raw
+            rest_bf16 = self.load_linear_group(projections[mxfp8_count:], row_ranges=projection_rows[mxfp8_count:])
+            qkvg = GroupedLinearWeights((qkv_mxfp8, rest_bf16), (qkv_width, rest_bf16.shape[0]))
+        else:
+            qkvg = self.load_linear_group(projections, row_ranges=projection_rows)
         routed = layer in c["moe_layer_list"]
         mlp = self.mlp(prefix + (".share_expert" if routed else ".mlp"),
                        c["share_expert_dim"] if routed else c["intermediate_size"])
@@ -223,12 +294,19 @@ class Step5WeightLoader(DirectWeightLoader):
         count = c["moe_num_experts"]
         interval = self.shard.partition(c["moe_intermediate_size"], alignment=32)
         local = interval[1] - interval[0]
+        use_sm89_w4a8 = (
+            prefer_sm89_w4a8_moe(self.device)
+            and c["hidden_size"] % 64 == 0
+            and local % 64 == 0
+        )
         if self.config.expert_format(prefix) == "bf16":
+            padded = local if (is_sm89(self.device) and local % 64 == 0) else (local + 127) // 128 * 128
             return self.load_bf16_experts_as_nvfp4(prefix, num_experts=count,
                 hidden_size=c["hidden_size"], intermediate_size=c["moe_intermediate_size"],
                 intermediate_range=interval, swiglu_limit=limit, swiglu_clamp_after_silu=True,
                 scale_compression=self.expert_scale_compression,
-                scale_scratch=self.expert_scale_scratch((local + 127) // 128 * 128))
+                scale_scratch=self.expert_scale_scratch(padded),
+                activation_mode="a8" if use_sm89_w4a8 else "a16")
         projections = ("up_proj", "gate_proj", "down_proj")
         vectors = {}
         for p in projections:
@@ -253,13 +331,17 @@ class Step5WeightLoader(DirectWeightLoader):
                         name = f"{target}.{p}.{suffix}"
                         self._sources[name] = value[i]
                         aliases.append(name)
+            expert_mode = ("a8" if use_sm89_w4a8 else "a16") if is_sm89(self.device) else "a4"
             return self.load_fp4_experts(prefixes, hidden_size=c["hidden_size"],
                 intermediate_size=c["moe_intermediate_size"],
                 intermediate_range=interval,
-                format="nvfp4", activation_mode="a4", swiglu_limit=limit, swiglu_clamp_after_silu=True,
+                format="nvfp4", activation_mode=expert_mode,
+                swiglu_limit=limit, swiglu_clamp_after_silu=True,
                 scale_compression=self.expert_scale_compression, scale_scratch=self.expert_scale_scratch(local),
-                scale_vectors=(vectors["up_proj", "weight_scale_2"], vectors["down_proj", "weight_scale_2"],
-                               vectors["up_proj", "input_scale"].reciprocal(), vectors["down_proj", "input_scale"].reciprocal()))
+                scale_vectors=(
+                    (vectors["up_proj", "weight_scale_2"], vectors["down_proj", "weight_scale_2"],
+                     vectors["up_proj", "input_scale"].reciprocal(), vectors["down_proj", "input_scale"].reciprocal())
+                    if expert_mode == "a4" else None))
         finally:
             for name in aliases:
                 del self._sources[name]

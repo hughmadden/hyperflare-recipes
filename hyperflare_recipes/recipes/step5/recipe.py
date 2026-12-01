@@ -4,6 +4,7 @@
 
 """Step-5 Preview NVFP4 text, causal MTP, and perception-encoder preparation."""
 
+import os
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -24,6 +25,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
     if ranks is not None:
         raise ValueError("Step-5 preparation requires GPUs on one host")
+    if any(gpu.capability == (8, 9) for gpu in plan.gpus):
+        # Prevent RTX 4090 D 4-stream copy-engine parking deadlocks before worker processes
+        # initialize CUDA.
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
     speculation = plan.speculation
     config = PreparationConfig(mtp_only=plan.speculation is not None and plan.speculation.mtp_only,
         prompt_logprobs=plan.prompt_logprobs,
@@ -56,12 +61,20 @@ RECIPE = Recipe(name="step5", served_model_name="Step-5-Preview", prepare=prepar
         revision="bc246cc2848e17b37f377eda8fd825c5b3018d1f", architecture="Step5ForConditionalGeneration",
         # W4A16 experts and MXFP8 gate/up include maximum scale padding across TP4/8/16.
         stored_bytes=394_164_831_232, device_bytes=367_482_051_584, draft_bytes=4_713_730_560,
-        # Planning assumes 6% resident-weight savings; loading measures the encoded allocation.
-        scale_compressed_device_bytes={"csf": 345_326_999_491},
+        # Planning assumes measured TP8 CSF + SM89 online-MXFP8 resident allocation (~39.69 GiB/GPU).
+        scale_compressed_device_bytes={"csf": 335_000_000_000},
         # Replicated MTP projections add up to fifteen copies of three BF16 4096x8192 matrices.
         expansion_bytes=(2 << 30) + 3 * (4096 * 8192 * 2) * 15),),
     context=1048576, page_tokens=128, concurrency=32, max_concurrency=64, prefill_chunk=4096,
     speculation=Speculation(draft_tokens=3, token_capacity=128), max_draft_tokens=3, max_images=4, image_bytes=32 << 20,
     verification_rows=0, stream_overlap=True,
-    ranks=MappingProxyType({world: RankCosts(15_667_968, 1_224_704, 8 << 30) for world in (4, 8, 16)}),
-    plain_ranks=MappingProxyType({world: RankCosts(14_987_520, 1_224_704, 8 << 30) for world in (4, 8, 16)}))
+    ranks=MappingProxyType({
+        **{world: RankCosts(15_667_968, 1_224_704, 8 << 30) for world in (4, 16)},
+        # TP8 targets 48 GB cards (44.47 GiB usable) with CSF + online-MXFP8 (~39.7 GiB weights)
+        # and functional compilation (zero retained graph/private buffer pools).
+        8: RankCosts(15_667_968, 1_224_704, 1_536 << 20),
+    }),
+    plain_ranks=MappingProxyType({
+        **{world: RankCosts(14_987_520, 1_224_704, 8 << 30) for world in (4, 16)},
+        8: RankCosts(14_987_520, 1_224_704, 1_536 << 20),
+    }))

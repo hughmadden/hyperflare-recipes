@@ -308,10 +308,16 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
     impl = getattr(prepared, '_impl', None)
     if impl is None:
         return
+    from .sm89 import is_sm89
     w13 = getattr(impl, 'w1_fp4', None)
     w2 = getattr(impl, 'w2_fp4', None)
     s13 = getattr(impl, 'w1_blockscale', None)
     s2 = getattr(impl, 'w2_blockscale', None)
+    if (w13 is not None and is_sm89(w13.device)
+            and 'w4a8_nvfp4' in getattr(getattr(impl, 'plan', None), 'quant_modes', ())):
+        # SM89 W4A8 NVFP4 repacks w1_fp4/w2_fp4 in-place into unpadded N32/K32 tiles;
+        # leave them unprovenanced rather than claiming raw checkpoint byte identity.
+        return
     eligible = lambda tensor: (tensor is not None and tensor.element_size() == 1
                                and tensor.dim() == 3)
     w13_ok, w2_ok, s13_ok, s2_ok = (eligible(tensor) for tensor in (w13, w2, s13, s2))
@@ -1194,7 +1200,7 @@ class DirectWeightLoader:
     def load_bf16_experts_as_nvfp4(
         self, prefix, *, num_experts, hidden_size, intermediate_size,
         intermediate_range=None, swiglu_limit=None, swiglu_clamp_after_silu=False,
-        scale_compression=None, scale_scratch=None,
+        scale_compression=None, scale_scratch=None, activation_mode="a16",
     ):
         """Quantize stacked BF16 expert shards once for NVFP4 W4A16 execution.
 
@@ -1204,9 +1210,39 @@ class DirectWeightLoader:
         CSF compression requires two caller-owned scale expansion buffers.
         """
         import torch
-        from flashinfer import fp4_quantize
         from b12x.moe import fused_moe as moe
         from ignition.preparation.tensor_metadata import record_numeric_tensor
+        from .sm89 import is_sm89
+
+        sm89 = is_sm89(self.device)
+        if sm89:
+            from b12x._lib.intrinsics.reference import (
+                _fp4_encode_nibbles,
+                _fp4_quantize_values,
+                swizzle_block_scale,
+            )
+
+            def quantize_nvfp4(source_tensor, inv_gain):
+                rows, cols = source_tensor.shape
+                sliced = source_tensor.float().view(rows, cols // 16, 16)
+                block_max = sliced.abs().amax(dim=-1, keepdim=True)
+                scale = (inv_gain * (block_max / 6.0)).to(torch.float8_e4m3fn).to(torch.float32)
+                denom = scale / inv_gain
+                out_scale = torch.where(denom == 0, torch.zeros_like(denom), 1.0 / denom)
+                clipped = torch.clamp(sliced * out_scale, -6.0, 6.0).view(rows, cols)
+                nibbles = _fp4_encode_nibbles(_fp4_quantize_values(clipped))
+                packed = (nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)).contiguous()
+                blocks = swizzle_block_scale(scale.squeeze(-1).to(torch.float8_e4m3fn))
+                return packed, blocks
+        else:
+            from flashinfer import fp4_quantize
+
+            def quantize_nvfp4(source_tensor, inv_gain):
+                return fp4_quantize(
+                    source_tensor, inv_gain.reshape(1),
+                    sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True,
+                    nvfp4_4over6=None,
+                )
 
         self._require_open()
         sources = {}
@@ -1222,12 +1258,12 @@ class DirectWeightLoader:
             raise ValueError("NVFP4 W4A16 experts require hidden size divisible by 128")
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)
         local = last - first
-        padded = (local + 127) // 128 * 128
+        padded = local if (sm89 and local % 64 == 0) else (local + 127) // 128 * 128
         # BF16 experts quantized here are a numerical repack: they stay
         # unprovenanced rather than claiming checkpoint equivalence.
         plan = moe.plan_weights(
             source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
-            activation=moe.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16,
+            activation=moe.ActivationSpec(mode=activation_mode, nonlinearity="silu", io_dtype=torch.bfloat16,
                 swiglu_limit=swiglu_limit, swiglu_clamp_after_silu=swiglu_clamp_after_silu),
             geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
                                      intermediate_size=padded),
@@ -1254,9 +1290,7 @@ class DirectWeightLoader:
                 if not bool(torch.isfinite(amax)):
                     raise ValueError(f"{prefix}: expert {expert} contains nonfinite BF16 weights")
                 gain = torch.where(amax > 0, (amax / (448 * 6)).clamp_min(torch.finfo(torch.float32).tiny), 1.)
-                packed, blocks = fp4_quantize(source, gain.reciprocal().reshape(1),
-                    sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True,
-                    nvfp4_4over6=None)
+                packed, blocks = quantize_nvfp4(source, gain.reciprocal())
                 values[expert].copy_(packed)
                 scales[expert].copy_(blocks.view(torch.float8_e4m3fn))
                 gains[expert].copy_(gain)

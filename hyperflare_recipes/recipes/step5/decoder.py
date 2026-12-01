@@ -5,6 +5,8 @@
 """Prepared Step-5 layers with FP32 residuals, expert overlap, and vocabulary sharding."""
 
 from dataclasses import dataclass
+import math
+import os
 
 import torch
 
@@ -16,9 +18,20 @@ from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.sm89 import is_sm89
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import AttentionScratch, PreparedAttention
+
+
+def prefer_split_collectives(device, world_size: int) -> bool:
+    """Prefer split Hier-4+4 AllReduce + RMSNorm over flat fused pull on SM89 TP8."""
+    raw = os.environ.get("FLARE_SM89_STEP5_SPLIT_AR", "").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    return is_sm89(device) and int(world_size) == 8
 
 
 @dataclass(frozen=True)
@@ -40,15 +53,51 @@ class Scratch:
     logits: torch.Tensor
 
     @classmethod
-    def allocate(cls, config, shard, tokens, samples, context, device, *, buffers=None):
+    def allocate(cls, config, shard, tokens, samples, context, device, *, buffers=None, examples=None):
         from ignition.preparation.scratch import GraphBufferPool
 
         c = config.text
+        width = config.vocabulary_partition(shard)[2]
+        if examples is not None:
+            def decl(role, *shape, dtype=torch.bfloat16):
+                nbytes = math.prod(shape) * dtype.itemsize
+                key = ("bytes", role, device)
+                backing = examples.get(key)
+                if backing is None or backing.numel() < nbytes:
+                    backing = examples[key] = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+                return backing[:nbytes].view(dtype).view(shape)
+
+            # Allocate attention first so selected_tokens/partial establish max role sizes.
+            attention = AttentionScratch.allocate(config, shard, tokens, context, device, requests=samples, examples=examples)
+            normalized = decl("a", tokens, config.hidden)
+            hidden = decl("a", samples, config.hidden)
+            residual = decl("b", tokens, config.hidden, dtype=torch.float32)
+            reduced = decl("b", tokens, config.hidden, dtype=torch.float32)
+            embedding = decl("b", tokens, config.hidden)
+            router_logits = decl("b", tokens, c["moe_num_experts"], dtype=torch.float32)
+            partial = decl("c", tokens, config.hidden, dtype=torch.float32)
+            local_embedding = decl("c", tokens, config.hidden // shard.world_size)
+            logits = decl("c", samples, config.vocabulary)
+            local_logits = decl("d", samples, width)
+            experts = decl("e", tokens, config.hidden)
+            dense_inter = c["intermediate_size"] // shard.world_size
+            shared_inter = c["share_expert_dim"] // shard.world_size
+            dense = MLPScratch(decl("b", tokens, 2 * dense_inter), decl("c", tokens, dense_inter),
+                               decl("d", tokens, config.hidden))
+            shared = MLPScratch(decl("b", tokens, 2 * shared_inter), decl("c", tokens, shared_inter),
+                                decl("d", tokens, config.hidden))
+            router = RouterScratch(
+                decl("e", tokens, c["moe_top_k"], dtype=torch.float32),
+                decl("c", tokens, c["moe_top_k"], dtype=torch.int32),
+                decl("d", tokens, c["moe_top_k"], dtype=torch.float32),
+            )
+            return cls(embedding, local_embedding, normalized, residual, attention, dense, shared,
+                router_logits, router, experts, partial, reduced, hidden, local_logits, logits)
+
         if buffers is None:
             buffers = GraphBufferPool(device, chunk_bytes=2 << 20).cursor()
         def zeros(rows, columns, dtype=torch.bfloat16, *, cursor=buffers):
             return cursor.zeros((rows, columns), dtype)
-        width = config.vocabulary_partition(shard)[2]
         embedding, local_embedding = zeros(tokens, config.hidden), zeros(tokens, config.hidden // shard.world_size)
         normalized, residual = zeros(tokens, config.hidden), zeros(tokens, config.hidden, torch.float32)
         reduced = zeros(tokens, config.hidden, torch.float32)
@@ -76,8 +125,11 @@ class PreparedFeedForward(torch.nn.Module):
                  reduce_output=True, activation_mode="auto"):
         super().__init__()
         self.scratch = scratch
+        self.is_functional = False
         source = scratch.normalized
+        source_rows = source.shape[0]
         routed = weights.experts is not None
+        self.has_experts = routed
         mlp_scratch = scratch.shared if routed else scratch.dense
         self.mlp = PreparedMLP(source, weights.mlp, mlp_scratch.gate_up, mlp_scratch.intermediate, mlp_scratch.output,
             session=session, name=name + ".shared" if routed else name + ".dense", workspace=workspace,
@@ -94,24 +146,71 @@ class PreparedFeedForward(torch.nn.Module):
             self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids, scratch.router.weights,
                 scratch.experts, session=session, name=name + ".experts", workspace=workspace,
                 router_plan=self.router.plan)
-            if overlap and source.shape[0] <= 256:
+            if overlap and source_rows <= 256:
                 self.concurrent = ConcurrentSharedExpert(self.mlp, parallel_plans=(self.router_projection.plan,
                     self.router.plan, self.experts.plan), session=session, workspace=workspace)
                 def finalize_overlap():
                     binding = getattr(self.experts, "binding", None)
                     self.concurrent.defer_launch = (
-                        source.shape[0] <= 2 and binding is not None and binding.implementation == "micro")
+                        source_rows <= 2 and binding is not None and binding.implementation == "micro")
                 register_finalizer(session, finalize_overlap, workspace=workspace)
-        self.reduction = PreparedAllReduce(scratch.partial, scratch.reduced, runtime=runtime, coordinator=coordinator,
-                                           session=session, name=name + ".reduce") if reduce_output else None
+        self.bf16_reduce = bool(reduce_output and not routed and is_sm89(source.device))
+        if reduce_output:
+            if self.bf16_reduce:
+                reduced_bf16 = (
+                    scratch.reduced.reshape(-1)
+                    .view(torch.bfloat16)[:scratch.dense.output.numel()]
+                    .view_as(scratch.dense.output)
+                )
+                self.reduction = PreparedAllReduce(scratch.dense.output, reduced_bf16, runtime=runtime,
+                                                   coordinator=coordinator, session=session, name=name + ".reduce")
+            else:
+                self.reduction = PreparedAllReduce(scratch.partial, scratch.reduced, runtime=runtime,
+                                                   coordinator=coordinator, session=session, name=name + ".reduce")
+        else:
+            self.reduction = None
+
+    def functional(self, *, session):
+        if not self.is_functional:
+            if self.concurrent is not None:
+                self.concurrent.functional(session=session)
+            else:
+                self.mlp.functional(session=session)
+            if self.experts is not None:
+                self.router_projection.functional(session=session)
+                self.router.functional(session=session)
+                self.experts.functional(session=session)
+            if self.reduction is not None:
+                self.reduction.functional(session=session)
+            self.scratch = None
+            self.is_functional = True
+        return self
 
     def forward(self, hidden):
+        if self.is_functional:
+            if not self.has_experts:
+                projected = self.mlp(hidden)
+                if self.reduction is None:
+                    return projected
+                if self.bf16_reduce:
+                    return self.reduction(projected)
+                return self.reduction(projected.float()).bfloat16()
+            pending = None if self.concurrent is None else self.concurrent.start(hidden)
+            routes = self.router(self.router_projection(hidden))
+            routed = self.experts(hidden, routes.ids, routes.weights)
+            shared = self.mlp(hidden) if pending is None else self.concurrent.finish(pending, routed)
+            partial = shared.float() + routed.float()
+            if self.reduction is None:
+                return partial
+            return self.reduction(partial)
         s = self.scratch
         s.normalized.copy_(hidden)
         if self.experts is None:
             projected = self.mlp(s.normalized)
             if self.reduction is None:
                 return projected
+            if self.bf16_reduce:
+                return self.reduction(projected)
             s.partial.copy_(projected)
         else:
             if self.concurrent is not None:
@@ -131,6 +230,7 @@ class PreparedDecoderLayer(torch.nn.Module):
                  runtime=None, coordinator=None, input_normalized=False, next_norm=None):
         super().__init__()
         self.attention, self.feed_forward = attention, feed_forward
+        self.is_functional = False
         self.input_norm = None if input_normalized else PreparedRMSNorm(scratch.residual, weights.input_norm, scratch.normalized,
             eps=epsilon, session=session, name=name + ".input_norm", zero_centered=True,
             residual=scratch.reduced if accumulate else None)
@@ -149,7 +249,31 @@ class PreparedDecoderLayer(torch.nn.Module):
             name=name + ".mlp_reduce_norm", zero_centered=True,
             reduction_dtype=torch.bfloat16 if weights.experts is None else None)
 
-    def forward(self, residual, update=None):
+    def functional(self, *, session):
+        if not self.is_functional:
+            if self.input_norm is not None:
+                self.input_norm = self.input_norm.functional()
+            self.attention.functional(session=session)
+            if self.fused_attention:
+                self.post_attention_norm.functional(session=session)
+            else:
+                self.post_attention_norm = self.post_attention_norm.functional()
+            self.feed_forward.functional(session=session)
+            if self.output_norm is not None:
+                self.output_norm.functional(session=session)
+            self.is_functional = True
+        return self
+
+    def forward(self, residual, update=None, metadata=None, *, proposal=None):
+        if self.is_functional:
+            hidden = update if self.input_norm is None else self.input_norm(residual, update)
+            attended, record = self.attention(hidden, metadata, proposal=proposal)
+            normalized = (self.post_attention_norm(attended, residual) if self.fused_attention
+                          else self.post_attention_norm(residual, attended))
+            update = self.feed_forward(normalized)
+            if self.output_norm is not None:
+                update = self.output_norm(update, residual)
+            return update, record
         hidden = update if self.input_norm is None else self.input_norm(residual, update)
         attended = self.attention(hidden)
         normalized = (self.post_attention_norm(attended, residual) if self.fused_attention
@@ -160,69 +284,73 @@ class PreparedDecoderLayer(torch.nn.Module):
 
 class PreparedDecoder:
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime, vocabulary_runtime,
-                 coordinator, session, name, workspace, overlap=True, vision=None, buffers=None, scoring=None):
-        self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
+                 coordinator, session, name, workspace, overlap=True, vision=None, scoring=None, return_embedded=False):
+        self.weights, self.scratch, self.pool = weights, scratch, pool
         self.vision = vision if mode == "prefill" else None
-        self.auxiliary = ((torch.zeros_like(scratch.embedding) if buffers is None
-                           else buffers.zeros(scratch.embedding.shape, scratch.embedding.dtype))
-                          if weights.draft is not None else None)
+        self.return_embedded = bool(return_embedded)
+        self.auxiliary = scratch.embedding if weights.draft is not None else None
         self.embedding = PreparedShardedEmbedding(weights.embedding, metadata.token_ids, scratch.local_embedding,
             scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
-            name=name + ".embedding", num_rows=metadata.live_counts[:1])
+            name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
-        fused = PreparedAllReduceRMSNorm.fits(runtime, scratch.partial)
+        fused = (
+            False
+            if prefer_split_collectives(scratch.partial.device, weights.shard.world_size)
+            else PreparedAllReduceRMSNorm.fits(runtime, scratch.partial)
+        )
         for index, w in enumerate(weights.layers):
             prefix = f"{name}.layer{index}"
             common = {"runtime": runtime, "coordinator": coordinator, "session": session, "workspace": workspace}
             attention = PreparedAttention(index, w, weights.config, weights.shard, scratch.normalized,
-                scratch.attention, metadata, pool, mode=mode, name=prefix + ".attention", reduce_output=not fused, buffers=buffers, **common)
+                scratch.attention, metadata, pool, mode=mode, name=prefix + ".attention", reduce_output=not fused, **common)
             next_norm = weights.layers[index + 1].input_norm if fused and index + 1 < len(weights.layers) else None
             feed_forward = PreparedFeedForward(index, w, weights.config, scratch, name=prefix + ".mlp",
                                                overlap=overlap, reduce_output=next_norm is None, **common)
             self.layers.append(PreparedDecoderLayer(w, attention, feed_forward, scratch,
                 weights.config.text["rms_norm_eps"], session=session, name=prefix, accumulate=index > 0,
-                runtime=runtime, coordinator=coordinator, input_normalized=fused and index > 0, next_norm=next_norm))
-        self.sampled_hidden = (torch.empty_like(scratch.hidden) if buffers is None
-                               else buffers.zeros(scratch.hidden.shape, scratch.hidden.dtype))
-        self.norm = PreparedRMSNorm(self.sampled_hidden, weights.norm, scratch.hidden,
-            eps=weights.config.text["rms_norm_eps"], session=session, name=name + ".norm", zero_centered=True)
+                runtime=runtime, coordinator=coordinator, input_normalized=fused and index > 0,
+                next_norm=next_norm).functional(session=session))
+        self.norm = PreparedRMSNorm(scratch.hidden, weights.norm, scratch.hidden,
+            eps=weights.config.text["rms_norm_eps"], session=session, name=name + ".norm", zero_centered=True).functional()
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator,
-            name=name + ".prompt", copy_source=True)
-        self.score_norm = None if self.scoring is None else PreparedRMSNorm(self.scoring.source, weights.norm,
-            self.scoring.source, eps=weights.config.text["rms_norm_eps"], session=session,
-            name=name + ".prompt_norm", zero_centered=True)
+            name=name + ".prompt", copy_source=True).functional(session=session)
+        self.score_norm = None if self.scoring is None else PreparedRMSNorm(scratch.embedding, weights.norm,
+            scratch.embedding, eps=weights.config.text["rms_norm_eps"], session=session,
+            name=name + ".prompt_norm", zero_centered=True).functional()
         self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", buffers=buffers)
+            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head").functional(session=session)
 
-    def __call__(self):
-        local = self.embedding.lookup()
+    def release_outputs(self):
+        self.scratch = self.auxiliary = None
+
+    def __call__(self, metadata):
+        local = self.embedding.lookup(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         if self.vision is not None:
-            self.vision.inject(self.metadata, local)
-        residual = self.scratch.residual
-        residual.copy_(self.embedding.gather(local))
+            self.vision.inject(metadata, local)
+        embedded = self.embedding.gather(local)
+        residual = embedded.float()
         update = None
+        records = []
         for layer in self.layers:
-            update = layer(residual, update)
+            update, record = layer(residual, update, metadata)
+            records.append(record)
             if layer.output_norm is None:
                 # Dense blocks narrow their reduced output before residual addition.
                 update = update.float()
         residual.add_(update)
-        if self.auxiliary is not None:
-            self.auxiliary.copy_(residual)
+        if self.weights.draft is not None:
+            aux_hidden = residual.to(torch.bfloat16)
+            auxiliary = (aux_hidden, embedded) if self.return_embedded else aux_hidden
+        else:
+            auxiliary = None
         # The checkpoint narrows the residual before its final normalization.
-        self.sampled_hidden.copy_(residual[self.metadata.sample_indices])
-        self.norm(self.sampled_hidden)
+        hidden = self.norm(residual[metadata.sample_indices].to(torch.bfloat16))
         if self.scoring is not None:
-            self.scoring.source.copy_(residual)
-            self.score_norm(self.scoring.source)
-            self.scoring()
-        self.head(self.scratch.hidden)
+            self.scoring(self.score_norm(residual.to(torch.bfloat16)))
+        logits = self.head(hidden)
+        return hidden, logits, auxiliary, tuple(records)
 
-    def commit(self, counts):
-        for layer in self.layers:
-            layer.attention.commit(counts)
-
-    def scratch_tensors(self):
-        return (self.auxiliary, self.sampled_hidden, self.head.gathered,
-                *(layer.attention.scratch_tensors() for layer in self.layers))
+    def commit(self, counts, records, metadata):
+        for layer, record in zip(self.layers, records, strict=True):
+            layer.attention.commit(counts, record, metadata)

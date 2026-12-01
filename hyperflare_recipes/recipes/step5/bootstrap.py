@@ -5,8 +5,10 @@
 """Prepare Step-5 text, MTP, and image graphs for the shared native runtime."""
 
 import contextlib
+import gc
 import hashlib
 import json
+import os
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -66,13 +68,24 @@ from .speculative import PreparedRound
 from .vision import (
     FEATURES,
     PATCH_CAPACITIES,
+    SECOND_CHUNK,
+    VISION_CHUNK,
     PreparedVision,
     VisionInputs,
     VisionScratch,
 )
 from .vision_state import PreparedVisionGeneration
-from .weights import ModelWeights
+from .weights import ModelWeights, prefer_online_mxfp8
 from ignition.preparation.bootstrap import BasePreparationConfig
+
+
+def _apply_graph_instantiation_flags(graphs, *, stream_overlap: bool) -> None:
+    """Preserve per-node stream priority attributes when Helios instantiates exported graphs."""
+    if not stream_overlap:
+        return
+    for graph in graphs.values():
+        if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
+            graph._flare_instantiation_flags = 9
 
 
 @dataclass(frozen=True)
@@ -137,8 +150,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         expert_scale_compression=config.expert_scale_compression, core_storage=core_storage)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    torch.cuda.empty_cache()
+    if progress is not None and rank == 0:
+        progress(f"after weights: {torch.cuda.memory_allocated(device) >> 20} MiB torch_alloc, "
+                 f"{torch.cuda.memory_reserved(device) >> 20} MiB torch_reserved, "
+                 f"{weights.allocated_bytes >> 20} MiB weights, "
+                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
     layout = continuation_layout(weights.config, shard, mtp=config.mtp)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -153,7 +170,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, shard, state_rows + 1, pages, device, mtp=config.mtp,
             storage=core_storage, maximum_pages=total_memory // page_bytes(weights.config, shard),
-            maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + 2 * slots))
+            maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + slots))
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
         inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
@@ -165,17 +182,24 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         coordinator = CollectivePreparation(group)
         collective = create_all_reduce_runtime(group, device, max_tokens=max(decode_tokens, draft_tokens),
             hidden_size=weights.config.hidden, element_bytes=4, ipc=core_storage.peer_storage)
-        prefill_collective = create_dma_all_reduce_runtime(group, device, max_tokens=tokens,
-            hidden_size=weights.config.hidden, element_bytes=4, ipc=core_storage.peer_storage)
-        vision_collective = create_dma_all_reduce_runtime(group, device, max_tokens=PATCH_CAPACITIES[-1],
-            hidden_size=1536, ipc=core_storage.peer_storage)
+        dma_bytes = max(
+            tokens * weights.config.hidden * 4,
+            min(PATCH_CAPACITIES[-1], VISION_CHUNK) * 1536 * 2,
+            min(PATCH_CAPACITIES[-1] // 16, SECOND_CHUNK) * 6144 * 2,
+        )
+        prefill_collective = vision_collective = create_dma_all_reduce_runtime(
+            group, device, max_tokens=dma_bytes // 4, hidden_size=1, element_bytes=4,
+            ipc=core_storage.peer_storage)
         vocabulary_collective = create_all_gather_runtime(group, device, max_rows=decode_tokens,
             columns=weights.config.vocabulary_partition(shard)[2] * shard.world_size, ipc=core_storage.peer_storage)
         embedding_collective = create_all_gather_runtime(group, device, max_rows=tokens,
             columns=weights.config.hidden, ipc=core_storage.peer_storage)
         identity = hashlib.sha256(json.dumps({"config": weights.config.text, "vision": weights.config.vision,
             "quantization": weights.config.quantization, "headers": headers, "world_size": shard.world_size,
-            "contract": "step5.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
+            "online_mxfp8": prefer_online_mxfp8(device, shard.world_size),
+            "vision_chunk": VISION_CHUNK, "second_chunk": SECOND_CHUNK,
+            "dma_pieces": os.environ.get("B12X_PCIE_DMA_PIECES", "1"),
+            "contract": "step5.graph-inputs.v3"}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -187,37 +211,67 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                  restore=pool.clear_for_preparation)
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
-        graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
-        private_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
-        with core_storage.scratch_pool() as scratch_pool:
-            vision_inputs = VisionInputs.allocate(device)
-            vision_storage = VisionScratch.allocate(PATCH_CAPACITIES[-1], shard, device, buffers=graph_buffers.cursor())
-            prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, config.context,
-                                               device, buffers=graph_buffers.cursor())
-            decode_storage = Scratch.allocate(weights.config, shard, decode_tokens, decode_tokens, config.context,
-                                              device, buffers=graph_buffers.cursor())
-            draft_storage = (Scratch.allocate(weights.config, shard, draft_tokens, draft_tokens, config.context,
-                                             device, buffers=graph_buffers.cursor()) if config.mtp else None)
         vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
-        vision_state = VisionState(inputs, vision_prefill, requests, image_slots=config.image_concurrency, image_token=128001,
-                                   features=FEATURES, hidden=weights.config.hidden // shard.world_size)
+        feature_pool = core_storage.scratch_pool()
+        # Uploads and published image features are unused by tuning fixtures.
+        # Keep addresses while releasing their physical backing during tuning.
+        with feature_pool:
+            vision_inputs = VisionInputs.allocate(device)
+            vision_state = VisionState(inputs, vision_prefill, requests, image_slots=config.image_concurrency,
+                                       image_token=128001, features=FEATURES,
+                                       hidden=weights.config.hidden // shard.world_size)
         buffers = dict(inputs.buffers(), **vision_inputs.buffers(), **vision_prefill.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity, request_pending_token=requests.pending_token,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame, submission_sequence=sequence, **completion.buffers())
         collectives = {"runtime": collective, "embedding_runtime": embedding_collective,
                            "vocabulary_runtime": vocabulary_collective, "coordinator": coordinator}
-        speculation = None
+        spec_rng = spec_offset = spec_generation = None
         if config.mtp:
-            speculation = SimpleNamespace(weights=weights, pool=pool, inputs=inputs, requests=requests, scratch=decode_storage,
-                draft_scratch=draft_storage,
-                session=session, workspace=arena, collectives=collectives, overlap=config.stream_overlap,
-                completion=completion, frame=frame, sequence=sequence, rng=SpeculativeRngState.allocate(device, capacity=slots),
-                offset=torch.zeros(slots, dtype=torch.int64, device=device),
-                generation=torch.zeros(slots, dtype=torch.int64, device=device),
-                sampling_scratch=None)
+            spec_rng = SpeculativeRngState.allocate(device, capacity=slots)
+            spec_offset = torch.zeros(slots, dtype=torch.int64, device=device)
+            spec_generation = torch.zeros(slots, dtype=torch.int64, device=device)
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+    # Keep disposable declaration storage separate from persistent serving buffers
+    # so transient pool segments return cleanly to CUDA before tuning and capture.
+    transient = contextlib.ExitStack()
+    transient.enter_context(core_storage.transient())
+    # Preparation examples share one byte-aliased role pool (disjoint per operator)
+    # and are fully released before capture once every forward has entered functional mode.
+    examples = {}
+    a0 = weights.config.attention(0)
+    _, groups0 = a0.local(shard)
+    vision_chunk = min(PATCH_CAPACITIES[-1], VISION_CHUNK)
+    max_a = max(
+        min(PATCH_CAPACITIES[-1] // 4, 4096) * 1536 * 9 * 2,
+        vision_chunk * 1536 * 2,
+        config.prefill_chunk_size * groups0 * (weights.config.sparse["topk"] + 1) * 8 * 4,
+    )
+    max_b = max(vision_chunk * 1536 * 2, config.prefill_chunk_size * weights.config.hidden * 4)
+    max_c = max(config.prefill_chunk_size * weights.config.hidden * 4, PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2)
+    max_d = max(config.prefill_chunk_size * weights.config.hidden * 2, PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2)
+    max_e = config.prefill_chunk_size * weights.config.hidden * 2
+    max_f = max(PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2, config.prefill_chunk_size * a0.local(shard)[0] * a0.dimension * 2)
+    for role, nbytes in (("a", max_a), ("b", max_b), ("c", max_c), ("d", max_d), ("e", max_e), ("f", max_f)):
+        examples[("bytes", role, device)] = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+    vision_storage = VisionScratch.allocate(PATCH_CAPACITIES[-1], shard, device, examples=examples)
+    prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, config.context,
+                                       device, examples=examples)
+    decode_storage = Scratch.allocate(weights.config, shard, decode_tokens, decode_tokens, config.context,
+                                      device, examples=examples)
+    draft_storage = (Scratch.allocate(weights.config, shard, draft_tokens, draft_tokens, config.context,
+                                     device, examples=examples) if config.mtp else None)
+    joined_nbytes = max(tokens, draft_tokens) * 2 * weights.config.hidden * 2
+    joined_pool = (examples[("bytes", "a", device)][:joined_nbytes].view(torch.bfloat16)
+                   .view(max(tokens, draft_tokens), 2 * weights.config.hidden) if config.mtp else None)
+    speculation = None
+    if config.mtp:
+        speculation = SimpleNamespace(weights=weights, pool=pool, inputs=inputs, requests=requests, scratch=decode_storage,
+            draft_scratch=draft_storage,
+            session=session, workspace=arena, collectives=collectives, overlap=config.stream_overlap,
+            completion=completion, frame=frame, sequence=sequence, rng=spec_rng,
+            offset=spec_offset, generation=spec_generation)
     forwards, signatures, metadata = {}, {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
     modes = serving_modes(config.mtp, config.mtp_only)
@@ -237,33 +291,32 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
+                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
                     scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                     execution_collectives = dict(collectives, runtime=prefill_collective if mode == "prefill" else collective)
                     decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                         scoring=scoring if kind == "scored_prefill" else None, vision=vision_state,
-                        session=session, name=name, workspace=arena, overlap=config.stream_overlap, buffers=private, **execution_collectives)
+                        session=session, name=name, workspace=arena, overlap=config.stream_overlap, **execution_collectives)
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
-                        validate_prefill=vision_state.validate_prefill if mode == "prefill" else None, buffers=private)
-                    context = partial(PreparedFeedback, scratch=scratch, vision=vision_state, buffers=private, **execution_collectives)
+                        validate_prefill=vision_state.validate_prefill if mode == "prefill" else None)
+                    context = partial(PreparedFeedback, scratch=scratch, vision=vision_state,
+                                      joined_pool=joined_pool, flush_runtime=collective, **execution_collectives)
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
                         coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=context if enabled else None, buffers=private)
+                        context_factory=context if enabled else None)
                     add(name, forward, kind, rows, capacity if mode == "prefill" else 1,
                         (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" else ())), enabled)
         if speculation is not None:
             for batch, width in shapes:
                 name = f"speculative{batch}x{width}"
-                forward = PreparedRound(speculation, batch, width, name, buffers=private_buffers.cursor())
+                forward = PreparedRound(speculation, batch, width, name, joined_pool=joined_pool)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, True)
         for capacity in reversed(PATCH_CAPACITIES):
-            private = private_buffers.cursor()
             name = f"vision{capacity}"
             encoder = PreparedVision(weights.vision, vision_storage.rows(capacity), vision_inputs, runtime=vision_collective,
-                coordinator=coordinator, session=session, workspace=arena, name=name, buffers=private)
-            add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence, buffers=private),
+                coordinator=coordinator, session=session, workspace=arena, name=name)
+            add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                 "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
@@ -273,35 +326,64 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 name = f"resume{capacity}" + suffix
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                    session=session, name=name, buffers=private_buffers.cursor())
+                    session=session, name=name)
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name, capacity=capacity,
-                        admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
+                        admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
-        tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
-    stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
-    if config.compile_decoder:
-        scratch_pool.release_backing()
+    feature_pool_materialized = True
+
+    def _materialize_feature_pool():
+        nonlocal feature_pool_materialized
+        if not feature_pool_materialized:
+            feature_pool.materialize()
+            vision_inputs.vision_slot.fill_(-1)
+            vision_state.generation.zero_()
+            vision_state.count.zero_()
+            feature_pool_materialized = True
 
     def materialize():
-        scratch_pool.materialize()
-        vision_inputs.vision_slot.fill_(-1)
+        _materialize_feature_pool()
         pool.clear_for_preparation()
 
-    vision_names = tuple(f"vision{capacity}" for capacity in reversed(PATCH_CAPACITIES))
-    catalog = {name: forwards[name] for name in (*vision_names, *(name for name in forwards if name not in vision_names))}
+    transient.close()
+    feature_pool.release_backing()
+    feature_pool_materialized = False
+    release_unused()
+    gc.collect()
+    torch.cuda.empty_cache()
+    if progress is not None and rank == 0:
+        ex_mib = sum(t.nbytes for t in examples.values()) >> 20
+        progress(f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB torch_alloc, "
+                 f"{torch.cuda.memory_reserved(device) >> 20} MiB torch_reserved, "
+                 f"{ex_mib} MiB examples, "
+                 f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
     try:
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+            tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+        stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
+        if speculation is not None:
+            speculation.scratch = speculation.draft_scratch = None
+        metadata.clear()
+        vision_storage = prefill_storage = decode_storage = draft_storage = joined_pool = scratch = m = None
+        examples.clear()
+        arena.release_preparation()
+        release_unused()
+        gc.collect()
+        torch.cuda.empty_cache()
+        vision_names = tuple(f"vision{capacity}" for capacity in reversed(PATCH_CAPACITIES))
+        catalog = {name: forwards[name] for name in (*vision_names, *(name for name in forwards if name not in vision_names))}
         graphs, compiled = capture_forwards(catalog, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs, materialize=materialize,
             warmup_storage=core_storage, compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+        _apply_graph_instantiation_flags(graphs, stream_overlap=config.stream_overlap)
     finally:
-        scratch_pool.materialize()
+        _materialize_feature_pool()
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
@@ -327,7 +409,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * layout.row_bytes,
         "pages": pages, "page_bytes": page_bytes(weights.config, shard), "page_tokens": PAGE_TOKENS,
         "kv_bytes": pages * page_bytes(weights.config, shard), "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes, "graphs": len(graphs),
-        "graph_buffer_bytes": graph_buffers.nbytes, "private_buffer_bytes": private_buffers.nbytes,
+        "graph_buffer_bytes": 0, "private_buffer_bytes": 0,
         "kv_dtype": "float8_e4m3fn",
         "prefill_capacities": prefills, "free_device_bytes": free, "total_device_bytes": total,
         "headroom_bytes": config.headroom_bytes, "tuning": tuning, "compiled_decoder": config.compile_decoder,
@@ -335,29 +417,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         "speculative_token_capacity": server_config.get("speculative_token_capacity", 0)}
     if scoring is not None:
         memory.update(scoring.memory_report())
-    channels = (collective, prefill_collective, vision_collective, vocabulary_collective, embedding_collective)
-    disposable = [prefill_storage, decode_storage, vision_storage, arena.tensor, metadata, vision_state.arena,
-                  weights.scale_scratch, graph_buffers.chunks, private_buffers.chunks]
-    if speculation is not None:
-        disposable.append(speculation.sampling_scratch)
-    for forward in forwards.values():
-        if isinstance(forward, PreparedScoredPrefill):
-            forward = forward.forward
-        if hasattr(forward, "scratch_tensors"):
-            disposable.append(forward.scratch_tensors())
-        if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
-            disposable.append(forward.completion.scratch_tensors)
-        if hasattr(forward, "decoder"):
-            disposable.append(forward.decoder.scratch_tensors())
-        if getattr(forward, "context", None) is not None:
-            disposable.append(forward.context.scratch_tensors())
-        if hasattr(forward, "encoder"):
-            disposable.extend((forward.errors, forward.encoder.scratch_tensors()))
+    channels = (collective, prefill_collective, vocabulary_collective, embedding_collective)
+    disposable = [arena.tensor, vision_state.arena, weights.scale_scratch]
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'draft', 'vision')), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges()),
-        resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage,
-                   decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, *channels,
-                   vision_inputs, vision_prefill, vision_state, vision_storage, scratch_pool, graph_buffers, private_buffers, speculation),
+        resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards,
+                   compiled, stream, graph_pool, session, coordinator, *channels,
+                   vision_inputs, vision_prefill, vision_state, feature_pool, speculation),
         close_resources=(*channels, *((scoring,) if scoring is not None else ())))
