@@ -59,7 +59,11 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .config import PAGE_TOKENS
-from .contract import prepare as prepare_contract
+from .contract import (
+    elastic_expert_cache_contract,
+    prepare as prepare_contract,
+    register_elastic_expert_buffers,
+)
 from .decoder import PreparedDecoder, Scratch
 from .frontend import prepare_frontend
 from .mtp import PreparedFeedback
@@ -75,14 +79,19 @@ from .vision import (
     VisionScratch,
 )
 from .vision_state import PreparedVisionGeneration
-from .weights import ModelWeights, normalize_expert_cache_slots, prefer_online_mxfp8
+from .weights import (
+    ModelWeights,
+    normalize_elastic_min_slots,
+    normalize_expert_cache_slots,
+    prefer_online_mxfp8,
+)
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 
 def preparation_identity(*, text_config, vision_config, quantization, headers, world_size,
                          online_mxfp8, dcp_size, shard_index, expert_cache_slots=None,
-                         dma_pieces=None) -> str:
-    """Compute the Step-5 preparation identity hash (v4 when uncached, v5 with LRU cache)."""
+                         elastic_min_slots=None, dma_pieces=None) -> str:
+    """Compute the Step-5 preparation identity hash (v4 uncached, v5 static LRU, v6 elastic LRU)."""
     payload = {
         "config": text_config,
         "vision": vision_config,
@@ -101,6 +110,9 @@ def preparation_identity(*, text_config, vision_config, quantization, headers, w
     if expert_cache_slots is not None:
         payload["expert_cache_slots"] = expert_cache_slots
         payload["contract"] = "step5.graph-inputs.v5"
+    if elastic_min_slots is not None:
+        payload["elastic_min_slots"] = elastic_min_slots
+        payload["contract"] = "step5.graph-inputs.v6"
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -124,6 +136,7 @@ class PreparationConfig(BasePreparationConfig):
     stream_overlap: bool = True
     expert_scale_compression: str | None = None
     expert_cache_slots: int | None = None
+    elastic_min_slots: int | None = None
     dcp_size: int = 1
     context_parallel: bool = False
     context_parallel_size: int | None = None
@@ -138,9 +151,13 @@ class PreparationConfig(BasePreparationConfig):
         object.__setattr__(self, "image_concurrency", image_capacity(self.max_active, self.image_concurrency))
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("Step-5 expert scale compression must be None or 'csf'")
-        resolved_cache_slots = normalize_expert_cache_slots(self.expert_cache_slots)
+        resolved_elastic_min = normalize_elastic_min_slots(self.elastic_min_slots)
+        resolved_cache_slots = normalize_expert_cache_slots(
+            self.expert_cache_slots, elastic_min_slots=resolved_elastic_min
+        )
         if resolved_cache_slots is not None and self.expert_scale_compression != "csf":
             raise ValueError("Step-5 GPU LRU expert cache requires expert_scale_compression='csf'")
+        object.__setattr__(self, "elastic_min_slots", resolved_elastic_min)
         object.__setattr__(self, "expert_cache_slots", resolved_cache_slots)
         if len(self.devices) not in (4, 8, 16) or len(set(self.devices)) != len(self.devices) or any(d < 0 for d in self.devices):
             raise ValueError("Step-5 preparation requires four, eight, or sixteen distinct GPUs")
@@ -201,7 +218,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         headers = [s.header_sha256 for s in manifest.shards]
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
         expert_scale_compression=config.expert_scale_compression,
-        expert_cache_slots=config.expert_cache_slots, core_storage=core_storage)
+        expert_cache_slots=config.expert_cache_slots,
+        elastic_min_slots=config.elastic_min_slots, core_storage=core_storage)
     del manifest
     release_unused()
     torch.cuda.empty_cache()
@@ -292,6 +310,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             dcp_size=dcp_size,
             shard_index=config.shard_index,
             expert_cache_slots=config.expert_cache_slots,
+            elastic_min_slots=config.elastic_min_slots,
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -497,11 +516,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     assets = runtime_assets(snapshot)
     frontend = prepare_frontend(snapshot, eos_token_ids=weights.config.text["eos_token_id"])
     frontend["image"] = {"step": {}}
+    elastic_expert_cache = None
+    if weights.elastic_min_slots is not None:
+        register_elastic_expert_buffers(buffers, weights)
+        elastic_expert_cache = elastic_expert_cache_contract(weights)
     server_config = {"identity": identity, "model_id": snapshot.name, "max_sequence_tokens": config.context,
         "prefill_chunk_size": config.prefill_chunk_size, "pages": pages, "state_rows": state_rows, "snapshots": snapshots,
         "page_tokens": page_tokens, "frontend": frontend, "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
-                                           vocabulary=vocabulary, mtp=config.mtp, page_tokens=page_tokens)}
+                                           vocabulary=vocabulary, mtp=config.mtp, page_tokens=page_tokens,
+                                           elastic_expert_cache=elastic_expert_cache)}
     if config.mtp:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_fixed_width=config.speculative_fixed_width,
@@ -511,6 +535,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank], "weights_bytes": weights.allocated_bytes,
         "expert_scale_compression": config.expert_scale_compression,
         "expert_cache_slots": config.expert_cache_slots,
+        "elastic_min_slots": config.elastic_min_slots,
         "mapped_host_bytes": weights.mapped_host_bytes, "offloaded_bytes": 0, "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * layout.row_bytes,

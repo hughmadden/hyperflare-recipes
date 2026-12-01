@@ -460,3 +460,318 @@ def test_expert_cache_zero_ranges_reset_and_rebuild_manifest():
         state.step_counter, state.vram_w13_gscale, state.vram_w2_gscale,
     ):
         assert mutable.data_ptr() not in layer_ptrs
+
+
+def test_elastic_expert_bands_and_2mib_alignment():
+    from hyperflare_recipes.recipes.step5.contract import elastic_expert_bands
+    from hyperflare_recipes.recipes.step5.weights import CUDA_VMM_GRANULARITY_BYTES
+
+    w13_bytes_per_slot = 256 * 768 * 4  # 786,432 B = 0.750 MiB (NVFP4-CSF TP8 SM89)
+    w2_bytes_per_slot = 12 * 8192 * 4   # 393,216 B = 0.375 MiB (NVFP4-CSF TP8 SM89)
+    assert w13_bytes_per_slot == 786_432
+    assert w2_bytes_per_slot == 393_216
+
+    expected_default = [
+        {"band_id": 10, "slot_start": 336, "slot_end": 352},
+        {"band_id": 9, "slot_start": 320, "slot_end": 336},
+        {"band_id": 8, "slot_start": 304, "slot_end": 320},
+        {"band_id": 7, "slot_start": 288, "slot_end": 304},
+        {"band_id": 6, "slot_start": 272, "slot_end": 288},
+        {"band_id": 5, "slot_start": 256, "slot_end": 272},
+        {"band_id": 4, "slot_start": 240, "slot_end": 256},
+        {"band_id": 3, "slot_start": 224, "slot_end": 240},
+        {"band_id": 2, "slot_start": 208, "slot_end": 224},
+        {"band_id": 1, "slot_start": 192, "slot_end": 208},
+        {"band_id": 0, "slot_start": 176, "slot_end": 192},
+    ]
+    assert elastic_expert_bands() == expected_default
+    assert elastic_expert_bands(352, 176) == expected_default
+    assert len(expected_default) == 11
+    for band in expected_default:
+        width = band["slot_end"] - band["slot_start"]
+        assert width == 16
+        assert width * w13_bytes_per_slot == 12 << 20
+        assert width * w2_bytes_per_slot == 6 << 20
+
+    for min_slots in (176, 192, 240, 256, 320, 336):
+        schedule = elastic_expert_bands(352, min_slots)
+        assert len(schedule) == (352 - min_slots) // 16
+        assert (min_slots * w13_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+        assert (min_slots * w2_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+        assert [b["band_id"] for b in schedule] == list(range(len(schedule) - 1, -1, -1))
+        assert schedule[0]["slot_end"] == 352
+        assert schedule[-1]["slot_start"] == min_slots
+        for upper, lower in zip(schedule, schedule[1:]):
+            assert upper["slot_start"] == lower["slot_end"]
+        for band in schedule:
+            width = band["slot_end"] - band["slot_start"]
+            assert width == 16
+            assert (width * w13_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+            assert (width * w2_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+            assert (band["slot_start"] * w13_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+            assert (band["slot_start"] * w2_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+
+    bands_32 = elastic_expert_bands(352, 176, band_slots=32)
+    assert bands_32 == [
+        {"band_id": 5, "slot_start": 320, "slot_end": 352},
+        {"band_id": 4, "slot_start": 288, "slot_end": 320},
+        {"band_id": 3, "slot_start": 256, "slot_end": 288},
+        {"band_id": 2, "slot_start": 224, "slot_end": 256},
+        {"band_id": 1, "slot_start": 192, "slot_end": 224},
+        {"band_id": 0, "slot_start": 176, "slot_end": 192},
+    ]
+    assert elastic_expert_bands(352, 240, band_slots=32) == [
+        {"band_id": 3, "slot_start": 320, "slot_end": 352},
+        {"band_id": 2, "slot_start": 288, "slot_end": 320},
+        {"band_id": 1, "slot_start": 256, "slot_end": 288},
+        {"band_id": 0, "slot_start": 240, "slot_end": 256},
+    ]
+    assert elastic_expert_bands(352, 256, band_slots=32) == [
+        {"band_id": 2, "slot_start": 320, "slot_end": 352},
+        {"band_id": 1, "slot_start": 288, "slot_end": 320},
+        {"band_id": 0, "slot_start": 256, "slot_end": 288},
+    ]
+    for band in bands_32:
+        width = band["slot_end"] - band["slot_start"]
+        assert width in (16, 32)
+        assert (width * w13_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+        assert (width * w2_bytes_per_slot) % CUDA_VMM_GRANULARITY_BYTES == 0
+
+    for invalid_min in (160, 175, 180, 200, 352, True, None):
+        with pytest.raises(ValueError, match="elastic_min_slots"):
+            elastic_expert_bands(352, invalid_min)
+    for invalid_band in (0, -16, 8, 24, 30, True, 16.0):
+        with pytest.raises(ValueError, match="band_slots"):
+            elastic_expert_bands(352, 176, band_slots=invalid_band)
+    for invalid_experts in (0, -352, True):
+        with pytest.raises(ValueError, match="num_experts"):
+            elastic_expert_bands(invalid_experts, 176)
+
+
+def test_prefer_elastic_expert_cache_and_config(monkeypatch):
+    from hyperflare_recipes.recipes.step5.bootstrap import (
+        PreparationConfig,
+        preparation_identity,
+    )
+    from hyperflare_recipes.recipes.step5.weights import prefer_elastic_expert_cache
+
+    monkeypatch.delenv("FLARE_STEP5_ELASTIC_LRU", raising=False)
+    monkeypatch.delenv("FLARE_ELASTIC_MIN_SLOTS", raising=False)
+    assert prefer_elastic_expert_cache() is None
+
+    monkeypatch.setenv("FLARE_STEP5_ELASTIC_LRU", "0")
+    assert prefer_elastic_expert_cache() is None
+
+    monkeypatch.setenv("FLARE_STEP5_ELASTIC_LRU", "1")
+    assert prefer_elastic_expert_cache() == 176
+
+    monkeypatch.setenv("FLARE_ELASTIC_MIN_SLOTS", "256")
+    assert prefer_elastic_expert_cache() == 256
+
+    for bad_min in ("160", "175", "180", "352"):
+        monkeypatch.setenv("FLARE_ELASTIC_MIN_SLOTS", bad_min)
+        with pytest.raises(ValueError, match="elastic_min_slots"):
+            prefer_elastic_expert_cache()
+
+    monkeypatch.setenv("FLARE_STEP5_ELASTIC_LRU", "maybe")
+    with pytest.raises(ValueError, match="FLARE_STEP5_ELASTIC_LRU"):
+        prefer_elastic_expert_cache()
+
+    cfg = PreparationConfig(expert_scale_compression="csf", elastic_min_slots=176)
+    assert cfg.elastic_min_slots == 176
+    assert cfg.expert_cache_slots == 352
+
+    cfg_explicit = PreparationConfig(
+        expert_scale_compression="csf", expert_cache_slots=352, elastic_min_slots=176
+    )
+    assert cfg_explicit.elastic_min_slots == 176
+    assert cfg_explicit.expert_cache_slots == 352
+
+    static_cfg = PreparationConfig(expert_scale_compression="csf", expert_cache_slots=264)
+    assert static_cfg.elastic_min_slots is None
+    assert static_cfg.expert_cache_slots == 264
+
+    with pytest.raises(ValueError, match="elastic LRU requires expert_cache_slots=352"):
+        PreparationConfig(
+            expert_scale_compression="csf", expert_cache_slots=264, elastic_min_slots=176
+        )
+    with pytest.raises(ValueError, match="expert_scale_compression='csf'"):
+        PreparationConfig(expert_scale_compression=None, elastic_min_slots=176)
+
+    common = dict(
+        text_config={"num_hidden_layers": 91},
+        vision_config={"hidden_size": 1536},
+        quantization={"quant_algo": "NVFP4"},
+        headers=["h0"],
+        world_size=8,
+        online_mxfp8=True,
+        dcp_size=2,
+        shard_index=False,
+        dma_pieces="1",
+    )
+    id_static = preparation_identity(**common, expert_cache_slots=264)
+    id_elastic_176 = preparation_identity(**common, expert_cache_slots=352, elastic_min_slots=176)
+    id_elastic_256 = preparation_identity(**common, expert_cache_slots=352, elastic_min_slots=256)
+    assert len({id_static, id_elastic_176, id_elastic_256}) == 3
+
+
+def test_elastic_model_contract_buffers_and_reset():
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation.execution import GraphSignature
+
+    from hyperflare_recipes.components.moe import CachedRoutedExpertWeights
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.step5.contract import (
+        ELASTIC_LAYER_BUFFER_FIELDS,
+        elastic_expert_bands,
+        elastic_expert_cache_contract,
+        prepare as prepare_contract,
+        register_elastic_expert_buffers,
+    )
+    from hyperflare_recipes.recipes.step5.weights import LayerWeights, ModelWeights
+
+    dummy = torch.zeros((2, 2), dtype=torch.bfloat16)
+
+    def dense_layer():
+        return LayerWeights(
+            qkvg=dummy, output=dummy, q_norm=dummy, k_norm=dummy,
+            input_norm=dummy, post_attention_norm=dummy,
+            mlp=MLPWeights(dummy, dummy), router=None, correction=None,
+            experts=None, indexer=None,
+        )
+
+    def elastic_layer():
+        vram_w13 = torch.empty((352, 256, 768), dtype=torch.int32, device="meta")
+        vram_w2 = torch.empty((352, 12, 8192), dtype=torch.int32, device="meta")
+        host_w13 = torch.empty((352, 256, 768), dtype=torch.int32, device="meta")
+        host_w2 = torch.empty((352, 12, 8192), dtype=torch.int32, device="meta")
+        all_g13 = torch.ones((352,), dtype=torch.float32)
+        all_g2 = torch.ones((352,), dtype=torch.float32)
+        vram_g13 = torch.ones((352,), dtype=torch.float32)
+        vram_g2 = torch.ones((352,), dtype=torch.float32)
+        expert_to_slot = torch.arange(352, dtype=torch.int32)
+        slot_to_expert = torch.arange(352, dtype=torch.int32)
+        slot_last_used = torch.full((352,), 5, dtype=torch.int64)
+        active_slots = torch.tensor([176], dtype=torch.int32)
+        state = SimpleNamespace(
+            num_experts=352,
+            num_slots=352,
+            min_active_slots=176,
+            vram_w13=vram_w13,
+            vram_w2=vram_w2,
+            host_w13=host_w13,
+            host_w2=host_w2,
+            all_w13_gscale=all_g13,
+            all_w2_gscale=all_g2,
+            vram_w13_gscale=vram_g13,
+            vram_w2_gscale=vram_g2,
+            expert_to_slot=expert_to_slot,
+            slot_to_expert=slot_to_expert,
+            slot_last_used=slot_last_used,
+            active_slots=active_slots,
+            reset=lambda *, zero_weights=False: (
+                expert_to_slot.fill_(-1),
+                slot_to_expert.fill_(-1),
+                slot_last_used.zero_(),
+                vram_g13.zero_(),
+                vram_g2.zero_(),
+            ),
+        )
+        cached = CachedRoutedExpertWeights(
+            host_w13=host_w13,
+            host_w2=host_w2,
+            all_w13_gscale=all_g13,
+            all_w2_gscale=all_g2,
+            csf_scales=(dummy, dummy),
+            vram_experts=SimpleNamespace(),
+            bounce_experts=SimpleNamespace(),
+            cache_state=state,
+        )
+        return LayerWeights(
+            qkvg=dummy, output=dummy, q_norm=dummy, k_norm=dummy,
+            input_norm=dummy, post_attention_norm=dummy,
+            mlp=MLPWeights(dummy, dummy), router=dummy, correction=dummy,
+            experts=cached, indexer=None,
+        )
+
+    bounce_has_work = torch.tensor([1], dtype=torch.int32)
+    fake_ws = SimpleNamespace(
+        bounce_has_work=bounce_has_work,
+        reset=lambda: None,
+    )
+    layers = (dense_layer(), dense_layer(), dense_layer(), elastic_layer(), elastic_layer())
+    weights = ModelWeights(
+        config=SimpleNamespace(), shard=SimpleNamespace(),
+        embedding=dummy, norm=dummy, head=dummy, layers=layers,
+        allocated_bytes=0, expert_cache_slots=352,
+        bounce_workspace=fake_ws, elastic_min_slots=176,
+    )
+
+    weights.reset_expert_caches_for_export()
+    for idx in (3, 4):
+        state = weights.layers[idx].experts.cache_state
+        assert int(state.active_slots.item()) == 352
+        assert bool((state.expert_to_slot == -1).all())
+        assert bool((state.slot_to_expert == -1).all())
+        assert bool((state.slot_last_used == 0).all())
+    assert int(bounce_has_work.item()) == 0
+
+    meta = elastic_expert_cache_contract(weights)
+    assert meta == {
+        "num_experts": 352,
+        "min_slots": 176,
+        "max_slots": 352,
+        "w13_bytes_per_slot": 786_432,
+        "w2_bytes_per_slot": 393_216,
+        "bands": elastic_expert_bands(352, 176),
+        "layers": [3, 4],
+    }
+    assert len(meta["bands"]) == 11
+    assert meta["bands"][0] == {"band_id": 10, "slot_start": 336, "slot_end": 352}
+    assert meta["bands"][-1] == {"band_id": 0, "slot_start": 176, "slot_end": 192}
+
+    buffers = {}
+    register_elastic_expert_buffers(buffers, weights)
+    expected_names = {
+        f"elastic.L{idx}.{field}"
+        for idx in (3, 4)
+        for field in ELASTIC_LAYER_BUFFER_FIELDS
+    }
+    assert set(buffers) == expected_names
+    assert len(ELASTIC_LAYER_BUFFER_FIELDS) == 12
+
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(
+            row_bytes=64,
+            region=lambda name: SimpleNamespace(offset=0, nbytes=8),
+        ),
+        pages={"kv_packed": torch.empty((2, 1_318_912), dtype=torch.uint8, device="meta")},
+    )
+    signatures = {
+        "decode1": GraphSignature("decode", 1, 1, ("request_state_rows",), speculation_enabled=False),
+    }
+    static_contract = prepare_contract(
+        signatures, {}, pool, image_slots=4, vocabulary=151936, mtp=True, page_tokens=256
+    )
+    assert "elastic_expert_cache" not in static_contract
+    assert static_contract["vision"]["max_images"] == 4
+
+    elastic_contract = prepare_contract(
+        signatures, buffers, pool, image_slots=4, vocabulary=151936, mtp=True, page_tokens=256,
+        elastic_expert_cache=meta,
+    )
+    assert elastic_contract["elastic_expert_cache"] == meta
+    assert elastic_contract["vision"]["max_images"] == 4
+    round_tripped = json.loads(json.dumps(elastic_contract))
+    assert round_tripped["elastic_expert_cache"] == meta
+
+    static_weights = ModelWeights(
+        config=SimpleNamespace(), shard=SimpleNamespace(),
+        embedding=dummy, norm=dummy, head=dummy, layers=layers,
+        allocated_bytes=0, expert_cache_slots=264, elastic_min_slots=None,
+    )
+    assert elastic_expert_cache_contract(static_weights) is None
+    untouched = {}
+    register_elastic_expert_buffers(untouched, static_weights)
+    assert untouched == {}

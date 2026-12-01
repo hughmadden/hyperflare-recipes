@@ -30,6 +30,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
 
     from .bootstrap import PreparationConfig, prepare_rank
+    from .weights import prefer_elastic_expert_cache
 
     if ranks is not None:
         raise ValueError("Step-5 preparation requires GPUs on one host")
@@ -46,8 +47,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         dcp_size = plan.costs.page_tokens // plan.recipe.page_tokens
     else:
         dcp_size = 1
+    elastic_min_slots = prefer_elastic_expert_cache()
     env_cache_slots = os.environ.get("FLARE_STEP5_EXPERT_CACHE_SLOTS", "").strip()
-    expert_cache_slots = int(env_cache_slots) if env_cache_slots else None
+    if elastic_min_slots is not None:
+        if env_cache_slots and int(env_cache_slots) != 352:
+            raise ValueError(
+                "FLARE_STEP5_ELASTIC_LRU=1 cannot be combined with static "
+                f"FLARE_STEP5_EXPERT_CACHE_SLOTS={env_cache_slots}"
+            )
+        expert_cache_slots = 352
+    else:
+        expert_cache_slots = int(env_cache_slots) if env_cache_slots else None
     speculation = plan.speculation
     row_bytes = (
         max(plan.costs.state_row_bytes, DCP2_RANK_COSTS[speculation is not None].state_row_bytes)
@@ -67,7 +77,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         speculative_fixed_width=None if speculation is None else speculation.fixed_width,
         speculative_token_capacity=None if speculation is None else plan.speculative_token_capacity,
         stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression,
-        expert_cache_slots=expert_cache_slots,
+        expert_cache_slots=expert_cache_slots, elastic_min_slots=elastic_min_slots,
         dcp_size=dcp_size, context_parallel=dcp_size > 1, context_parallel_size=dcp_size)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          checkpoint=plan.checkpoint)

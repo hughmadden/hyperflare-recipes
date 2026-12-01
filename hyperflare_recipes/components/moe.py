@@ -486,10 +486,10 @@ class PreparedCachedRoutedExperts:
     Executes one of three regimes over per-layer VRAM slots (``vram_experts``)
     and a single shared overflow/bounce buffer (``bounce_experts``):
       - Regime 1 (pure 1-pass decode: ``mode != 'prefill'`` and
-        ``max_tokens * top_k <= E_slots``): ``run_lru_admit_and_gather(..., allow_overflow=False)``
+        ``max_tokens * top_k <= min_active_slots``): ``run_lru_admit_and_gather(..., allow_overflow=False)``
         followed by Pass 1 on ``vram_experts``.
       - Regime 2 (overflow-safe decode/verify: ``mode != 'prefill'`` and
-        ``max_tokens * top_k > E_slots``): ``run_lru_admit_and_gather(..., allow_overflow=True)``
+        ``max_tokens * top_k > min_active_slots``): ``run_lru_admit_and_gather(..., allow_overflow=True)``
         followed by Pass 1 on ``vram_experts`` + Pass 2 on ``bounce_experts``.
       - Regime 3 (zero-thrash 2-pass prefill: ``mode == 'prefill'``):
         ``run_lru_prefill_split_and_gather`` followed by Pass 1 + Pass 2.
@@ -515,14 +515,23 @@ class PreparedCachedRoutedExperts:
             ws.bounce_expert_map, ws.bounce_slot_to_expert,
         ):
             record_numeric_tensor(tensor)
+        for optional in (
+            getattr(state, "active_slots", None),
+            getattr(ws, "bounce_has_work", None),
+        ):
+            if optional is not None:
+                record_numeric_tensor(optional)
 
         num_experts = state.num_experts
-        e_slots = state.num_slots
+        min_active_slots = getattr(state, "min_active_slots", state.num_slots)
+        if min_active_slots is None:
+            min_active_slots = state.num_slots
+        min_active_slots = int(min_active_slots)
         max_tokens, top_k = int(source.shape[0]), int(ids.shape[1])
         self.cache_state = state
         self.workspace = ws
         self.is_prefill = mode == "prefill"
-        self.use_pass2 = bool(self.is_prefill or (max_tokens * top_k > e_slots))
+        self.use_pass2 = bool(self.is_prefill or (max_tokens * top_k > min_active_slots))
         self.gather_ctas = DEFAULT_GATHER_CTAS if gather_ctas is None else int(gather_ctas)
         self.ids = ids
         self.output = output

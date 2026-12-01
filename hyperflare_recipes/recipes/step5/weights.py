@@ -27,13 +27,70 @@ from .config import ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
 
 
-def normalize_expert_cache_slots(slots: int | None, *, num_experts: int = 352) -> int | None:
+ELASTIC_BAND_QUANTUM = 16
+CUDA_VMM_GRANULARITY_BYTES = 2 << 20
+
+
+def normalize_elastic_min_slots(min_slots: int | None, *, num_experts: int = 352) -> int | None:
+    """Validate ``elastic_min_slots`` for Step-5's VMM-aliased elastic GPU LRU expert cache.
+
+    Active elastic floors must satisfy ``num_experts // 2 <= min_slots < num_experts`` and
+    ``(num_experts - min_slots) % 16 == 0`` so every yielded band (and pinned base) is an
+    exact 2 MiB CUDA VMM multiple on Step-5 TP8 NVFP4-CSF (16 experts = 12 MiB W13 + 6 MiB W2).
+    """
+    if min_slots is None:
+        return None
+    if type(min_slots) is not int:
+        raise ValueError("Step-5 elastic_min_slots must be an integer or None")
+    lower = num_experts // 2
+    if not lower <= min_slots < num_experts or (num_experts - min_slots) % ELASTIC_BAND_QUANTUM != 0:
+        raise ValueError(
+            f"Step-5 elastic_min_slots must be in [{lower}, {num_experts}) with "
+            f"({num_experts} - min_slots) % {ELASTIC_BAND_QUANTUM} == 0, got {min_slots}"
+        )
+    return min_slots
+
+
+def prefer_elastic_expert_cache(*, num_experts: int = 352) -> int | None:
+    """Opt-in Step-5 VMM-aliased elastic GPU LRU expert cache (``FLARE_STEP5_ELASTIC_LRU=1``).
+
+    Returns validated ``min_slots`` (default ``176`` via ``FLARE_ELASTIC_MIN_SLOTS``) when
+    enabled, or ``None`` when disabled (default ``0``).
+    """
+    raw = os.environ.get("FLARE_STEP5_ELASTIC_LRU", "").strip().lower()
+    if raw in ("", "0", "false", "off", "no"):
+        return None
+    if raw not in ("1", "true", "on", "yes"):
+        raise ValueError(f"FLARE_STEP5_ELASTIC_LRU must be 0 or 1, got {raw!r}")
+    raw_min = os.environ.get("FLARE_ELASTIC_MIN_SLOTS", "").strip()
+    min_slots = int(raw_min) if raw_min else num_experts // 2
+    return normalize_elastic_min_slots(min_slots, num_experts=num_experts)
+
+
+def normalize_expert_cache_slots(
+    slots: int | None,
+    *,
+    num_experts: int = 352,
+    elastic_min_slots: int | None = None,
+) -> int | None:
     """Validate and normalize ``expert_cache_slots`` for Step-5's GPU LRU expert cache.
 
-    ``None`` and ``num_experts`` (352) both disable caching (all experts resident in VRAM).
-    Active cache sizes must satisfy ``num_experts // 2 <= slots < num_experts`` so the
-    bounce overflow pool (``num_experts - slots``) fits within the primary slot count.
+    When ``elastic_min_slots`` is ``None`` (static mode), ``None`` and ``num_experts`` (352)
+    both disable caching (all experts resident in VRAM), and active cache sizes must satisfy
+    ``num_experts // 2 <= slots < num_experts`` so the bounce overflow pool
+    (``num_experts - slots``) fits within the primary slot count.
+
+    When ``elastic_min_slots`` is set (elastic VMM mode), the LRU cache is enabled with
+    ``num_slots = num_experts`` (352) and ``min_active_slots = elastic_min_slots``; ``slots``
+    must be ``None`` or ``num_experts``.
     """
+    resolved_min = normalize_elastic_min_slots(elastic_min_slots, num_experts=num_experts)
+    if resolved_min is not None:
+        if slots is None or (type(slots) is int and slots == num_experts):
+            return num_experts
+        raise ValueError(
+            f"Step-5 elastic LRU requires expert_cache_slots={num_experts} or None, got {slots}"
+        )
     if slots is None:
         return None
     if type(slots) is not int:
@@ -98,6 +155,7 @@ class ModelWeights:
     host_weights: object | None = None
     bounce_workspace: object | None = None
     mapped_host_bytes: int = 0
+    elastic_min_slots: int | None = None
 
     def reset_expert_caches_for_export(self) -> None:
         """Reset all GPU LRU metadata tables to cold-boot ``-1 / 0`` state before export."""
@@ -105,9 +163,16 @@ class ModelWeights:
 
         for layer in self.layers:
             if isinstance(layer.experts, CachedRoutedExpertWeights):
-                layer.experts.cache_state.reset(zero_weights=False)
+                state = layer.experts.cache_state
+                state.reset(zero_weights=False)
+                active_slots = getattr(state, "active_slots", None)
+                if active_slots is not None:
+                    active_slots.fill_(state.num_slots)
         if self.bounce_workspace is not None:
             self.bounce_workspace.reset()
+            bounce_has_work = getattr(self.bounce_workspace, "bounce_has_work", None)
+            if bounce_has_work is not None:
+                bounce_has_work.zero_()
 
     def expert_cache_zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` zero-elision ranges for mutable cache slots and host tails."""
@@ -132,7 +197,7 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=True,
              expert_scale_compression=None, online_mxfp8=None, core_storage=None,
-             expert_cache_slots=None):
+             expert_cache_slots=None, elastic_min_slots=None):
         before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
         if online_mxfp8 is None:
@@ -142,6 +207,7 @@ class ModelWeights:
                                          expert_scale_compression=expert_scale_compression,
                                          online_mxfp8=online_mxfp8,
                                          expert_cache_slots=expert_cache_slots,
+                                         elastic_min_slots=elastic_min_slots,
                                          core_storage=core_storage) as loader:
             config = loader.config
             scale_scratch = loader.scale_scratch
@@ -157,17 +223,19 @@ class ModelWeights:
                 loader.host_weights.freeze()
             loader._full_load_scale_scratch = None
             resolved_slots = loader.expert_cache_slots
+            resolved_elastic_min = loader.elastic_min_slots
             host_weights = loader.host_weights
             bounce_workspace = loader.bounce_workspace
             mapped_host_bytes = 0 if host_weights is None else host_weights.used_bytes
         return cls(config, shard, embedding, norm, head, layers, allocated_tensor_bytes(device) - before,
-                   draft, vision, scale_scratch, resolved_slots, host_weights, bounce_workspace, mapped_host_bytes)
+                   draft, vision, scale_scratch, resolved_slots, host_weights, bounce_workspace, mapped_host_bytes,
+                   resolved_elastic_min)
 
 
 class Step5WeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, mtp=True,
                  expert_scale_compression=None, online_mxfp8=False,
-                 expert_cache_slots=None, core_storage=None):
+                 expert_cache_slots=None, elastic_min_slots=None, core_storage=None):
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         self.mtp = mtp
@@ -176,8 +244,14 @@ class Step5WeightLoader(DirectWeightLoader):
             raise ValueError("Step-5 expert scale compression must be None or 'csf'")
         self.expert_scale_compression = expert_scale_compression
         self.config.validate_shard(shard)
+        num_experts = self.config.text["moe_num_experts"]
+        self.elastic_min_slots = normalize_elastic_min_slots(
+            elastic_min_slots, num_experts=num_experts
+        )
         self.expert_cache_slots = normalize_expert_cache_slots(
-            expert_cache_slots, num_experts=self.config.text["moe_num_experts"]
+            expert_cache_slots,
+            num_experts=num_experts,
+            elastic_min_slots=self.elastic_min_slots,
         )
         if self.expert_cache_slots is not None:
             if self.expert_scale_compression != "csf":
@@ -390,13 +464,13 @@ class Step5WeightLoader(DirectWeightLoader):
         if routed:
             router = self.load_linear(prefix + ".moe.gate")
             correction = self.norm(prefix + ".moe.router_bias", c["moe_num_experts"])
-            experts = self.load_experts(prefix + ".moe", c["swiglu_limits"][layer])
+            experts = self.load_experts(prefix + ".moe", c["swiglu_limits"][layer], layer=layer)
         return LayerWeights(qkvg, output, self.norm(attention + ".q_norm.weight", a.dimension),
             self.norm(attention + ".k_norm.weight", a.dimension), self.norm(prefix + ".input_layernorm.weight", c["hidden_size"]),
             self.norm(prefix + ".post_attention_layernorm.weight", c["hidden_size"]),
             mlp, router, correction, experts, indexer)
 
-    def _build_cached_experts(self, full_experts, *, num_experts: int, e_slots: int):
+    def _build_cached_experts(self, full_experts, *, num_experts: int, e_slots: int, layer: int | None = None):
         from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
         from b12x.moe import fused_moe as moe
         from b12x.moe._shared.kernels.w4a16.lru_cache import (
@@ -432,7 +506,8 @@ class Step5WeightLoader(DirectWeightLoader):
             host_w13 = full_w4a16.w13.clone()
             host_w2 = full_w4a16.w2.clone()
 
-        b_slots = max(num_experts - e_slots, 1)
+        min_active_slots = e_slots if self.elastic_min_slots is None else self.elastic_min_slots
+        b_slots = max(num_experts - min_active_slots, 1)
         if self.bounce_workspace is None:
             ws = GpuLruBounceWorkspace.allocate(
                 num_experts=num_experts,
@@ -452,13 +527,50 @@ class Step5WeightLoader(DirectWeightLoader):
             ws.bounce_expert_map.fill_(-1)
             ws.bounce_expert_map[:b_slots].copy_(arange_b)
             ws.bounce_slot_to_expert.copy_(arange_b)
+            bounce_has_work = getattr(ws, "bounce_has_work", None)
+            if bounce_has_work is not None:
+                bounce_has_work.fill_(1)
             for tensor in (
                 ws.miss_expert_ids, ws.miss_slot_ids, ws.miss_count, ws.miss_is_bounce,
                 ws.bounce_w13, ws.bounce_w2, ws.bounce_w13_gscale, ws.bounce_w2_gscale,
                 ws.bounce_expert_map, ws.bounce_slot_to_expert,
             ):
                 record_numeric_tensor(tensor)
+            if bounce_has_work is not None:
+                record_numeric_tensor(bounce_has_work)
             self.bounce_workspace = ws
+
+        vram_w13 = vram_w2 = None
+        if self.elastic_min_slots is not None and self.core_storage is not None:
+            if layer is None:
+                raise ValueError("Elastic GPU LRU expert cache requires an integer layer index")
+            w13_slot_bytes = host_w13[0].nbytes
+            w2_slot_bytes = host_w2[0].nbytes
+            for label, slot_bytes in (("w13", w13_slot_bytes), ("w2", w2_slot_bytes)):
+                quantum_bytes = ELASTIC_BAND_QUANTUM * slot_bytes
+                base_bytes = self.elastic_min_slots * slot_bytes
+                if (
+                    quantum_bytes % CUDA_VMM_GRANULARITY_BYTES != 0
+                    or base_bytes % CUDA_VMM_GRANULARITY_BYTES != 0
+                ):
+                    raise ValueError(
+                        f"Elastic layer {layer} {label} requires 2 MiB-aligned {ELASTIC_BAND_QUANTUM}-expert "
+                        f"bands and base (slot_bytes={slot_bytes}, min_slots={self.elastic_min_slots})"
+                    )
+            vram_w13 = self.core_storage.device_allocate_named(
+                f"elastic-L{layer}-w13", (e_slots, *host_w13.shape[1:]), host_w13.dtype
+            )
+            vram_w2 = self.core_storage.device_allocate_named(
+                f"elastic-L{layer}-w2", (e_slots, *host_w2.shape[1:]), host_w2.dtype
+            )
+
+        allocate_kwargs = {}
+        if self.elastic_min_slots is not None:
+            allocate_kwargs["min_active_slots"] = self.elastic_min_slots
+            if vram_w13 is not None:
+                allocate_kwargs["vram_w13"] = vram_w13
+            if vram_w2 is not None:
+                allocate_kwargs["vram_w2"] = vram_w2
 
         cache_state = GpuLruExpertCacheState.allocate(
             host_w13=host_w13,
@@ -470,6 +582,7 @@ class Step5WeightLoader(DirectWeightLoader):
             allocate_workspace=False,
             allocate_weights=persistent_empty,
             allocate_meta=persistent_empty,
+            **allocate_kwargs,
         )
         # Seed VRAM slots [0..e_slots-1] via fast D2D copy from full_w4a16 before freeing it;
         # reset to cold -1/0 state after session.freeze() via reset_expert_caches_for_export().
@@ -483,6 +596,9 @@ class Step5WeightLoader(DirectWeightLoader):
         cache_state.slot_to_expert.copy_(arange_e)
         cache_state.slot_last_used.zero_()
         cache_state.step_counter.zero_()
+        active_slots = getattr(cache_state, "active_slots", None)
+        if active_slots is not None:
+            active_slots.fill_(e_slots)
         for tensor in (
             host_w13, host_w2, all_w13_gscale, all_w2_gscale,
             cache_state.vram_w13, cache_state.vram_w2,
@@ -491,6 +607,8 @@ class Step5WeightLoader(DirectWeightLoader):
             cache_state.slot_last_used, cache_state.step_counter,
         ):
             record_numeric_tensor(tensor)
+        if active_slots is not None:
+            record_numeric_tensor(active_slots)
 
         def make_slot_experts(num_slots, slot_w13, slot_w2, slot_w13_gscale, slot_w2_gscale):
             slot_geometry = replace(full_experts.plan.geometry, num_experts=num_slots)
@@ -592,7 +710,11 @@ class Step5WeightLoader(DirectWeightLoader):
             cache_state=cache_state,
         )
 
-    def load_experts(self, prefix, limit):
+    def load_experts(self, prefix, limit, *, layer: int | None = None):
+        if layer is None:
+            parts = prefix.split(".")
+            if len(parts) >= 3 and parts[:2] == ["model", "layers"] and parts[2].isdigit():
+                layer = int(parts[2])
         c = self.config.text
         count = c["moe_num_experts"]
         interval = self.shard.partition(c["moe_intermediate_size"], alignment=32)
@@ -615,7 +737,9 @@ class Step5WeightLoader(DirectWeightLoader):
                 temporary_weights=cached)
             if not cached:
                 return prepared
-            result = self._build_cached_experts(prepared, num_experts=count, e_slots=self.expert_cache_slots)
+            result = self._build_cached_experts(
+                prepared, num_experts=count, e_slots=self.expert_cache_slots, layer=layer
+            )
             del prepared
             return result
         projections = ("up_proj", "gate_proj", "down_proj")
@@ -657,7 +781,9 @@ class Step5WeightLoader(DirectWeightLoader):
                 temporary_weights=cached)
             if not cached:
                 return prepared
-            result = self._build_cached_experts(prepared, num_experts=count, e_slots=self.expert_cache_slots)
+            result = self._build_cached_experts(
+                prepared, num_experts=count, e_slots=self.expert_cache_slots, layer=layer
+            )
             del prepared
             return result
         finally:
