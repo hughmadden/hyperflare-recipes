@@ -18,7 +18,7 @@ FRONTEND = c.frontend(tools=p.QWEN_CODER, terminal_markers=["<tool_call>"],
 FRONTEND["tools"]["wrapping_newlines"] = 1
 
 
-def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, mtp):
+def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, mtp, page_tokens=PAGE_TOKENS):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
@@ -26,9 +26,8 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, mtp):
     cursor = {"state": c.state_view("state_pool", pool.layout.row_bytes, offset=consumed.offset,
                                     nbytes=consumed.nbytes), "lag_tokens": 0} if mtp else None
     regions = [c.history_region(buffers, f"cache.{name}", tensor,
-        p.PAGED_LATENT if name.endswith(".index") else p.PAGED_KEY_VALUE,
-        tokens_per_record=8 if name.endswith(".index") else 1) for name, tensor in pool.pages.items()]
-    return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
+        p.PAGED_KEY_VALUE, tokens_per_record=1) for name, tensor in pool.pages.items()]
+    return c.model_contract(vocabulary=vocabulary, page_tokens=page_tokens,
         page_tables=[{"buffer": "page_tables", "page_offset": 0}],
         regions=[{"kind": p.CONTINUATION_STATE, "storage": continuation, "tokens_per_record": 1, "window_tokens": 0}, *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation,

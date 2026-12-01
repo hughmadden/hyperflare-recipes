@@ -8,8 +8,10 @@ import math
 
 import torch
 
-from ignition.components.collectives import PreparedAllReduce
+from ignition.components.collectives import PreparedAllGather, PreparedAllReduce
 from hyperflare_recipes.components.gated_compression import commit_gated
+from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
+from hyperflare_recipes.components.head_gate import PreparedHeadGate
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.qk_norm_rope import PreparedQKNormRoPE
 from hyperflare_recipes.components.region_selection import PreparedRegionSelection
@@ -19,6 +21,7 @@ from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.weights import GroupedLinearWeights
 
 from .compression import compress
+from .dcp import SLICE_ROWS, write_dcp_kv
 from .model import rotary_inverse
 
 
@@ -38,13 +41,18 @@ class AttentionScratch:
     index_weight: torch.Tensor
     selected: torch.Tensor
     selected_tokens: torch.Tensor
+    dcp_query: torch.Tensor | None = None
+    dcp_partial: torch.Tensor | None = None
+    dcp_lse: torch.Tensor | None = None
 
     @classmethod
-    def allocate(cls, config, shard, tokens, context, device, *, requests=1, buffers=None, examples=None):
+    def allocate(cls, config, shard, tokens, context, device, *, requests=1, buffers=None, examples=None, dcp_size=1):
         a = config.attention(0)
         heads, groups = a.local(shard)
         ih = config.sparse["sparse_indexer_num_heads"] // config.sparse["num_provider_groups"]
         index_width = (groups * ih + 2) * 256 + groups * ih
+        slice_rows = min(tokens, SLICE_ROWS) if dcp_size > 1 else 0
+        gathered_heads = heads * dcp_size if dcp_size > 1 else 0
         if examples is not None:
             def decl(role, *shape, dtype=torch.bfloat16):
                 nbytes = math.prod(shape) * dtype.itemsize
@@ -68,13 +76,22 @@ class AttentionScratch:
             index_gate = decl("e", tokens, 256)
             attended = decl("f", tokens, heads, a.dimension)
             index_weight = decl("f", tokens, groups, ih, dtype=torch.float32)
+            # Disjoint role assignments across all 4 DCP2 ops:
+            # gather_q (e -> c), attention (c, a -> d, e), combine (d, e -> f), head_gate (f, b -> f).
+            dcp_query = decl("c", slice_rows, gathered_heads, a.dimension) if dcp_size > 1 else None
+            dcp_partial = decl("d", slice_rows, gathered_heads, a.dimension) if dcp_size > 1 else None
+            dcp_lse = decl("e", slice_rows, gathered_heads, dtype=torch.float32) if dcp_size > 1 else None
             return cls(projected, query, key, value, attended, partial, output, projected_output,
-                index_query, index_key, index_gate, index_weight, selected, selected_tokens)
+                index_query, index_key, index_gate, index_weight, selected, selected_tokens,
+                dcp_query, dcp_partial, dcp_lse)
 
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device) if buffers is None else buffers.zeros(shape, dtype)
         partial = zeros(tokens, config.hidden, dtype=torch.float32)
         output = partial if is_sm89(device) else zeros(tokens, config.hidden, dtype=torch.float32)
+        dcp_query = zeros(slice_rows, gathered_heads, a.dimension) if dcp_size > 1 else None
+        dcp_partial = zeros(slice_rows, gathered_heads, a.dimension) if dcp_size > 1 else None
+        dcp_lse = zeros(slice_rows, gathered_heads, dtype=torch.float32) if dcp_size > 1 else None
         return cls(zeros(tokens, (heads + 2 * groups) * a.dimension + heads + index_width),
             zeros(tokens, heads, a.dimension), zeros(tokens, groups, a.dimension), zeros(tokens, groups, a.dimension),
             zeros(tokens, heads, a.dimension), partial,
@@ -82,22 +99,30 @@ class AttentionScratch:
             zeros(tokens, groups, ih, 256, dtype=torch.float8_e4m3fn), zeros(tokens, 256), zeros(tokens, 256),
             zeros(tokens, groups, ih, dtype=torch.float32),
             zeros(tokens, groups, config.sparse["topk"], dtype=torch.int32),
-            zeros(tokens, groups, (config.sparse["topk"] + 1) * 8, dtype=torch.int32))
+            zeros(tokens, groups, (config.sparse["topk"] + 1) * 8, dtype=torch.int32),
+            dcp_query, dcp_partial, dcp_lse)
 
     def rows(self, tokens):
-        return type(self)(*(getattr(self, field)[:tokens]
-                           for field in self.__dataclass_fields__))
+        return type(self)(*(
+            None if getattr(self, field) is None
+            else getattr(self, field)[:min(tokens, getattr(self, field).shape[0])]
+            for field in self.__dataclass_fields__
+        ))
 
 
 class PreparedAttention(torch.nn.Module):
     def __init__(self, layer, weights, config, shard, source, scratch, metadata, pool, *, mode,
-                 runtime, coordinator, session, name, workspace, first_position=0, proposal=None, reduce_output=True, buffers=None):
+                 runtime, coordinator, session, name, workspace, first_position=0, proposal=None,
+                 reduce_output=True, buffers=None, dcp=None):
         super().__init__()
         self.scratch, self.metadata, self.mode = scratch, metadata, mode
         self.geometry = a = config.attention(layer)
         self.first_position, self.proposal = first_position, proposal
         self.heads, self.groups = scratch.query.shape[1], scratch.key.shape[1]
         self.index_heads = scratch.index_weight.shape[2]
+        self.dcp = dcp if (a.window < 0 and dcp is not None and dcp.shards.world > 1) else None
+        self.gather_q = self.combine = self.head_gate = None
+        self.slice_rows = 0
         self.is_functional = False
         self.retained = None
         if mode == "verify":
@@ -138,7 +163,8 @@ class PreparedAttention(torch.nn.Module):
         self.key, self.value = pool.cache(layer, "key"), pool.cache(layer, "value")
         self.prepare_qkv = PreparedQKNormRoPE(self.projected, weights.q_norm, weights.k_norm,
             self.inverse, metadata, scratch.query, scratch.key, value=scratch.value,
-            key_cache=self.key if a.window < 0 else None, value_cache=self.value if a.window < 0 else None,
+            key_cache=self.key if a.window < 0 and self.dcp is None else None,
+            value_cache=self.value if a.window < 0 and self.dcp is None else None,
             epsilon=config.text["rms_norm_eps"], session=session, name=name + ".qk_norm_rope")
         self.indexer = a.window < 0
         if a.window < 0:
@@ -151,13 +177,57 @@ class PreparedAttention(torch.nn.Module):
             self.pending_key, self.pending_gate = pool.cache(layer, "pending_key"), pool.cache(layer, "pending_gate")
             self.selection = PreparedRegionSelection(scratch.index_query, scratch.index_weight, self.summaries,
                 metadata, scratch.selected, ratio=8, session=session, workspace=workspace, name=name + ".selection", buffers=buffers)
-            self.attention = PreparedSelectedAttention(scratch.query, self.key, self.value, metadata.page_table,
-                metadata.requests, metadata.positions, scratch.selected_tokens, scratch.attended, output_gate=self.gate,
-                session=session, workspace=workspace, name=name + ".attention")
+            if self.dcp is not None:
+                if scratch.dcp_query is None or scratch.dcp_partial is None or scratch.dcp_lse is None:
+                    raise ValueError("DCP2 attention requires AttentionScratch allocated with dcp_size > 1")
+                rows = source.shape[0]
+                self.slice_rows = rows if rows <= SLICE_ROWS else math.gcd(rows, SLICE_ROWS)
+                gathered_heads = heads * self.dcp.shards.world
+                dcp_query = scratch.dcp_query[:self.slice_rows]
+                dcp_partial = scratch.dcp_partial[:self.slice_rows]
+                dcp_lse = scratch.dcp_lse[:self.slice_rows]
+                self.gather_q = PreparedAllGather(
+                    scratch.query[:self.slice_rows].reshape(self.slice_rows, heads * a.dimension),
+                    dcp_query.reshape(self.slice_rows, gathered_heads * a.dimension),
+                    runtime=self.dcp.heads, session=session, coordinator=self.dcp.coordinator,
+                    name=name + ".gather_q")
+                self.attention = PreparedSelectedAttention(
+                    dcp_query, self.key, self.value, metadata.page_table,
+                    metadata.requests[:self.slice_rows], metadata.positions[:self.slice_rows],
+                    scratch.selected_tokens[:self.slice_rows], dcp_partial,
+                    output_lse=dcp_lse, output_gate=None,
+                    session=session, workspace=workspace, name=name + ".attention")
+                self.combine = PreparedLseReduceScatter(
+                    dcp_partial, dcp_lse, scratch.attended[:self.slice_rows],
+                    runtime=self.dcp.heads, session=session, coordinator=self.dcp.coordinator,
+                    name=name + ".combine")
+                self.head_gate = PreparedHeadGate(
+                    scratch.attended[:self.slice_rows], self.gate[:self.slice_rows],
+                    session=session, name=name + ".head_gate")
+            else:
+                self.attention = PreparedSelectedAttention(scratch.query, self.key, self.value, metadata.page_table,
+                    metadata.requests, metadata.positions, scratch.selected_tokens, scratch.attended, output_gate=self.gate,
+                    session=session, workspace=workspace, name=name + ".attention")
         else:
             self.attention = PreparedWindowAttention(scratch.query, scratch.key, scratch.value, self.key, self.value,
                 metadata, scratch.attended, first_position=first_position,
                 proposal=proposal, output_gate=self.gate, session=session, workspace=workspace, name=name + ".attention")
+
+    def _dcp_selection(self, selected_regions, positions):
+        owner = self.dcp.shards.index.to(torch.int32)
+        world = self.dcp.shards.world
+        current = torch.where(positions >= 0, positions // 8, -1).to(torch.int32)
+        regions = torch.cat((selected_regions, current[:, None, None].expand(-1, self.groups, 1)), -1)
+        if world == 2:
+            owned = (regions >= 0) & ((regions & 1) == owner)
+            local_regions = torch.where(owned, regions >> 1, -1)
+        else:
+            owned = (regions >= 0) & ((regions % world) == owner)
+            local_regions = torch.where(owned, regions // world, -1)
+        selected = local_regions[..., None] * 8 + torch.arange(8, dtype=torch.int32, device=regions.device)
+        selected_tokens = torch.where(local_regions[..., None] >= 0, selected, -1).to(torch.int32).flatten(2)
+        local_positions = self.dcp.shards.local_tokens(positions + 1) - 1
+        return selected_tokens, local_positions
 
     def functional(self, *, session):
         if not self.is_functional:
@@ -169,6 +239,10 @@ class PreparedAttention(torch.nn.Module):
             if self.indexer:
                 self.prepare_index.functional(session=session)
                 self.selection.functional(session=session)
+            if self.dcp is not None:
+                self.gather_q.functional(session=session)
+                self.combine.functional(session=session)
+                self.head_gate.functional(session=session)
             self.attention.functional(session=session)
             self.scratch = self.metadata = self.projected = self.gate = self.retained = None
             self.is_functional = True
@@ -201,12 +275,38 @@ class PreparedAttention(torch.nn.Module):
                 index_key = index_key_3d[:, 0]
                 index_gate = iz.contiguous()
                 index_weight = iw.reshape(-1, self.groups, self.index_heads).float() * (self.index_heads ** -.5)
-                compress(index_key, index_gate, self.pending_key, self.pending_gate, m, self.summaries)
-                selected_regions = self.selection(index_query, index_weight, m)
-                regions = torch.cat((selected_regions, (m.positions // 8).to(torch.int32)[:, None, None].expand(-1, self.groups, 1)), -1)
-                selected = regions[..., None] * 8 + torch.arange(8, dtype=torch.int32, device=regions.device)
-                selected_tokens = torch.where(regions[..., None] >= 0, selected, -1).to(torch.int32).flatten(2)
-                attended = self.attention(query, m.page_table, m.requests, m.positions, selected_tokens, output_gate=gate)
+                if self.dcp is not None:
+                    write_dcp_kv(key, value, self.key, self.value, m.requests, m.positions, m.page_table,
+                                 self.dcp.shards.index, world=self.dcp.shards.world)
+                    compress(index_key, index_gate, self.pending_key, self.pending_gate, m, self.summaries,
+                             logical_page_tokens=self.dcp.shards.page_tokens,
+                             dcp_rank=self.dcp.shards.index if self.dcp.shard_index else None,
+                             dcp_world=self.dcp.shards.world if self.dcp.shard_index else 1)
+                    selected_regions = self.selection(index_query, index_weight, m)
+                    selected_tokens, local_positions = self._dcp_selection(selected_regions, m.positions)
+                    rows = query.shape[0]
+                    gathered_heads = self.heads * self.dcp.shards.world
+                    chunks = []
+                    for start in range(0, rows, self.slice_rows):
+                        end = start + self.slice_rows
+                        deps = (chunks[-1],) if chunks else ()
+                        q_all = self.gather_q(
+                            query[start:end].reshape(self.slice_rows, -1), dependencies=deps
+                        ).view(self.slice_rows, gathered_heads, a.dimension)
+                        partial, lse = self.attention(
+                            q_all, m.page_table, m.requests[start:end],
+                            local_positions[start:end], selected_tokens[start:end])
+                        combined = self.combine(partial, lse)
+                        combined = self.head_gate(combined, gate[start:end])
+                        chunks.append(combined)
+                    attended = chunks[0] if len(chunks) == 1 else torch.cat(chunks, 0)
+                else:
+                    compress(index_key, index_gate, self.pending_key, self.pending_gate, m, self.summaries)
+                    selected_regions = self.selection(index_query, index_weight, m)
+                    regions = torch.cat((selected_regions, (m.positions // 8).to(torch.int32)[:, None, None].expand(-1, self.groups, 1)), -1)
+                    selected = regions[..., None] * 8 + torch.arange(8, dtype=torch.int32, device=regions.device)
+                    selected_tokens = torch.where(regions[..., None] >= 0, selected, -1).to(torch.int32).flatten(2)
+                    attended = self.attention(query, m.page_table, m.requests, m.positions, selected_tokens, output_gate=gate)
                 record = (index_key, index_gate)
             else:
                 attended = self.attention(query, key, value, m, output_gate=gate, proposal=proposal)
@@ -242,12 +342,41 @@ class PreparedAttention(torch.nn.Module):
             self.prepare_index()
             s.index_gate.copy_(iz)
             s.index_weight.copy_(iw.reshape(s.index_weight.shape).float() * (s.index_weight.shape[2] ** -.5))
-            compress(s.index_key, s.index_gate, self.pending_key, self.pending_gate, m, self.summaries)
-            self.selection()
-            regions = torch.cat((s.selected, (m.positions // 8)[:, None, None].expand(-1, s.selected.shape[1], 1)), -1)
-            selected = regions[..., None] * 8 + torch.arange(8, device=regions.device)
-            s.selected_tokens.copy_(torch.where(regions[..., None] >= 0, selected, -1).flatten(2))
-        self.attention()
+            if self.dcp is not None:
+                write_dcp_kv(s.key, s.value, self.key, self.value, m.requests, m.positions, m.page_table,
+                             self.dcp.shards.index, world=self.dcp.shards.world)
+                compress(s.index_key, s.index_gate, self.pending_key, self.pending_gate, m, self.summaries,
+                         logical_page_tokens=self.dcp.shards.page_tokens,
+                         dcp_rank=self.dcp.shards.index if self.dcp.shard_index else None,
+                         dcp_world=self.dcp.shards.world if self.dcp.shard_index else 1)
+                self.selection()
+                selected_tokens, local_positions = self._dcp_selection(s.selected, m.positions)
+                rows = s.query.shape[0]
+                gathered_heads = self.heads * self.dcp.shards.world
+                chunks = []
+                for start in range(0, rows, self.slice_rows):
+                    end = start + self.slice_rows
+                    deps = (chunks[-1],) if chunks else ()
+                    q_all = self.gather_q(
+                        s.query[start:end].reshape(self.slice_rows, -1), dependencies=deps
+                    ).view(self.slice_rows, gathered_heads, a.dimension)
+                    partial, lse = self.attention(
+                        q_all, m.page_table, m.requests[start:end],
+                        local_positions[start:end], selected_tokens[start:end])
+                    combined = self.combine(partial, lse)
+                    combined = self.head_gate(combined, self.gate[start:end])
+                    chunks.append(combined if rows == self.slice_rows else combined.clone())
+                if rows > self.slice_rows:
+                    s.attended.copy_(torch.cat(chunks, 0))
+            else:
+                compress(s.index_key, s.index_gate, self.pending_key, self.pending_gate, m, self.summaries)
+                self.selection()
+                regions = torch.cat((s.selected, (m.positions // 8)[:, None, None].expand(-1, s.selected.shape[1], 1)), -1)
+                selected = regions[..., None] * 8 + torch.arange(8, device=regions.device)
+                s.selected_tokens.copy_(torch.where(regions[..., None] >= 0, selected, -1).flatten(2))
+                self.attention()
+        else:
+            self.attention()
         if self.retained is not None:
             values = (s.key, s.value) if a.window > 0 else (s.index_key, s.index_gate)
             for destination, value in zip(self.retained, values, strict=True):

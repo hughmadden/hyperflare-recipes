@@ -89,20 +89,28 @@ class ExpertBenchmarkInputs:
 
 def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
-                   a_scales=None):
+                   a_scales=None, route_num_experts=None, route_expert_map=None, slot_to_expert=None):
+    num_route_experts = experts.num_experts if route_num_experts is None else route_num_experts
     operands = benchmark_resource(session, ("moe_inputs", name),
-        lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
+        lambda: ExpertBenchmarkInputs(source, experts=num_route_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
             integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
+    map_kwargs = {}
+    if route_expert_map is not None:
+        map_kwargs["route_expert_map"] = route_expert_map
+    if slot_to_expert is not None:
+        map_kwargs["slot_to_expert"] = slot_to_expert
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,
         topk_weights=operands.router.weights, output=operands.output,
-        scratch=scratch, input_scales_static=True, **(precision or {}), **operands.route_inputs, **scale_kwargs)
+        scratch=scratch, input_scales_static=True, **(precision or {}), **operands.route_inputs,
+        **scale_kwargs, **map_kwargs)
     producers = operands.producers
+    extra_owners = tuple(t for t in (route_expert_map, slot_to_expert) if t is not None)
     call = PreparedCall(run=lambda: state.run(binding), output=operands.output,
         produce=producers[0], benchmark_producers=producers,
-        owners=(operands, scratch, binding, experts))
+        owners=(operands, scratch, binding, experts, *extra_owners))
     if experts.has_csf_blocks:
         from b12x.preparation._measurement import capture_benchmark_call
 
@@ -110,24 +118,37 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
     return call
 
 
-def scale_expansion_call(state, *, ids, experts):
-    active = torch.empty(experts.num_experts, dtype=torch.int32, device=ids.device)
+def scale_expansion_call(state, *, ids, experts, route_expert_map=None, slot_to_expert=None):
+    num_active = max(
+        experts.num_experts,
+        getattr(getattr(state, "first", None), "num_experts", experts.num_experts),
+    )
+    active = torch.empty(num_active, dtype=torch.int32, device=ids.device)
+    map_kwargs = {}
+    if route_expert_map is not None:
+        map_kwargs["expert_map"] = route_expert_map
+    if slot_to_expert is not None:
+        map_kwargs["slot_to_expert"] = slot_to_expert
     binding = state.bind(ids=ids, out13=experts._impl.w1_blockscale,
-        out2=experts._impl.w2_blockscale, scratch=active)
-    return PreparedCall(run=binding.run, owners=(binding, active, experts))
+        out2=experts._impl.w2_blockscale, scratch=active, **map_kwargs)
+    extra_owners = tuple(t for t in (route_expert_map, slot_to_expert) if t is not None)
+    return PreparedCall(run=binding.run, owners=(binding, active, experts, *extra_owners))
 
 
 def scale_expansion_benchmark_call(state, *, source, experts, top_k, session, name,
                                  allocate_router, router_plan, integrated_query=None, output_template=None,
-                                 a_scales=None):
+                                 a_scales=None, route_num_experts=None, route_expert_map=None,
+                                 slot_to_expert=None):
     from dataclasses import replace
     from b12x.preparation._measurement import capture_benchmark_call
 
+    num_route_experts = experts.num_experts if route_num_experts is None else route_num_experts
     operands = benchmark_resource(session, ("moe_inputs", name),
-        lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
+        lambda: ExpertBenchmarkInputs(source, experts=num_route_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
             integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
-    call = scale_expansion_call(state, ids=operands.router.ids, experts=experts)
+    call = scale_expansion_call(state, ids=operands.router.ids, experts=experts,
+        route_expert_map=route_expert_map, slot_to_expert=slot_to_expert)
     producers = operands.producers
     return capture_benchmark_call(replace(call,
         produce=producers[0], benchmark_producers=producers,

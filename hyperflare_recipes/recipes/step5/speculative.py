@@ -8,6 +8,7 @@ from functools import partial
 
 from hyperflare_recipes.components.causal_draft import PreparedCausalDraftRound
 
+from .config import PAGE_TOKENS
 from .decoder import PreparedDecoder
 from .mtp import PreparedAcceptedContext, PreparedProposals
 
@@ -18,6 +19,7 @@ class PreparedRound(PreparedCausalDraftRound):
             return PreparedAcceptedContext(weights, metadata, pool)
 
         super().__init__(owner, batch, width, name,
-            decoder_factory=partial(PreparedDecoder, return_embedded=True),
+            decoder_factory=partial(PreparedDecoder, return_embedded=True, dcp=getattr(owner, "dcp", None)),
             context_factory=context,
-            proposal_factory=partial(PreparedProposals, joined_pool=joined_pool))
+            proposal_factory=partial(PreparedProposals, joined_pool=joined_pool),
+            page_tokens=getattr(owner, "page_tokens", PAGE_TOKENS))

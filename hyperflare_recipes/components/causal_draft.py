@@ -7,7 +7,7 @@ import torch
 
 from ignition.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
-from hyperflare_recipes.components.paged_batch import Metadata, PreparedBatch
+from hyperflare_recipes.components.paged_batch import Metadata, PAGE_TOKENS, PreparedBatch
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
     PreparedSpeculativeCommit,
@@ -18,7 +18,7 @@ from ignition.components.state import save_hidden
 
 class PreparedCausalDraftRound:
     def __init__(self, owner, batch, width, name, *, decoder_factory, context_factory,
-                 proposal_factory, draft_context_lag=0):
+                 proposal_factory, draft_context_lag=0, page_tokens=PAGE_TOKENS):
         o, b, w = owner, batch, width
         self.batch, self.width = b, w
         self.blocks = o.inputs.page_tables.shape[1]
@@ -32,7 +32,7 @@ class PreparedCausalDraftRound:
         self.rows = torch.arange(b, device=device)
         self.metadata = Metadata.allocate(b * w, b, blocks, device, samples=b * w)
         self.validator = PreparedBatch(o.inputs, o.requests, Metadata.allocate(b, b, blocks, device),
-            mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w)
+            mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w, page_tokens=page_tokens)
         self.validation = PreparedAllReduce(self.validator.validation_input, self.validator.validation_sum,
             runtime=o.collectives["runtime"], coordinator=o.collectives["coordinator"],
             session=o.session, name=name + ".validation").functional(session=o.session)

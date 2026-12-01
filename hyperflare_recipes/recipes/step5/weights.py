@@ -4,7 +4,7 @@
 """Direct Step-5 transfers, packed projections, and load-time weight conversion."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 import os
 
@@ -19,10 +19,33 @@ from hyperflare_recipes.components.weights import (
     _aligned_range,
     quantize_bf16_linear_as_mxfp8,
 )
+from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.packed_host_weights import PackedHostWeights
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy, persistent_empty
 
 from .config import ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
+
+
+def normalize_expert_cache_slots(slots: int | None, *, num_experts: int = 352) -> int | None:
+    """Validate and normalize ``expert_cache_slots`` for Step-5's GPU LRU expert cache.
+
+    ``None`` and ``num_experts`` (352) both disable caching (all experts resident in VRAM).
+    Active cache sizes must satisfy ``num_experts // 2 <= slots < num_experts`` so the
+    bounce overflow pool (``num_experts - slots``) fits within the primary slot count.
+    """
+    if slots is None:
+        return None
+    if type(slots) is not int:
+        raise ValueError("Step-5 expert_cache_slots must be an integer or None")
+    if slots == num_experts:
+        return None
+    min_slots = num_experts // 2
+    if not min_slots <= slots < num_experts:
+        raise ValueError(
+            f"Step-5 expert_cache_slots must be in [{min_slots}, {num_experts}] or None, got {slots}"
+        )
+    return slots
 
 
 def prefer_online_mxfp8(device, world_size: int) -> bool:
@@ -71,10 +94,45 @@ class ModelWeights:
     draft: object | None = None
     vision: object | None = None
     scale_scratch: tuple[torch.Tensor, ...] = ()
+    expert_cache_slots: int | None = None
+    host_weights: object | None = None
+    bounce_workspace: object | None = None
+    mapped_host_bytes: int = 0
+
+    def reset_expert_caches_for_export(self) -> None:
+        """Reset all GPU LRU metadata tables to cold-boot ``-1 / 0`` state before export."""
+        from hyperflare_recipes.components.moe import CachedRoutedExpertWeights
+
+        for layer in self.layers:
+            if isinstance(layer.experts, CachedRoutedExpertWeights):
+                layer.experts.cache_state.reset(zero_weights=False)
+        if self.bounce_workspace is not None:
+            self.bounce_workspace.reset()
+
+    def expert_cache_zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return ``(address, nbytes)`` zero-elision ranges for mutable cache slots and host tails."""
+        from hyperflare_recipes.components.moe import CachedRoutedExpertWeights
+
+        vram_buffers = []
+        for layer in self.layers:
+            if isinstance(layer.experts, CachedRoutedExpertWeights):
+                state = layer.experts.cache_state
+                vram_buffers.extend((state.vram_w13, state.vram_w2))
+        if self.bounce_workspace is not None:
+            vram_buffers.extend((self.bounce_workspace.bounce_w13, self.bounce_workspace.bounce_w2))
+        ranges = list(storage_ranges(vram_buffers))
+        if self.host_weights is not None:
+            ranges.extend(
+                (start, end - start)
+                for start, end in self.host_weights.inactive_ranges()
+                if end > start
+            )
+        return tuple(ranges)
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=True,
-             expert_scale_compression=None, online_mxfp8=None, core_storage=None):
+             expert_scale_compression=None, online_mxfp8=None, core_storage=None,
+             expert_cache_slots=None):
         before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
         if online_mxfp8 is None:
@@ -82,7 +140,9 @@ class ModelWeights:
         # Reuse conversion buffers across layers before retiring the loading pool.
         with loading(), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
                                          expert_scale_compression=expert_scale_compression,
-                                         online_mxfp8=online_mxfp8) as loader:
+                                         online_mxfp8=online_mxfp8,
+                                         expert_cache_slots=expert_cache_slots,
+                                         core_storage=core_storage) as loader:
             config = loader.config
             scale_scratch = loader.scale_scratch
             first, last = shard.partition(config.hidden)
@@ -93,13 +153,21 @@ class ModelWeights:
             draft = tuple(loader.load_predictor(i) for i in range(config.text["num_nextn_predict_layers"])) if mtp else None
             from .vision_weights import VisionWeights
             vision = VisionWeights.load(loader)
+            if loader.host_weights is not None:
+                loader.host_weights.freeze()
+            loader._full_load_scale_scratch = None
+            resolved_slots = loader.expert_cache_slots
+            host_weights = loader.host_weights
+            bounce_workspace = loader.bounce_workspace
+            mapped_host_bytes = 0 if host_weights is None else host_weights.used_bytes
         return cls(config, shard, embedding, norm, head, layers, allocated_tensor_bytes(device) - before,
-                   draft, vision, scale_scratch)
+                   draft, vision, scale_scratch, resolved_slots, host_weights, bounce_workspace, mapped_host_bytes)
 
 
 class Step5WeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, mtp=True,
-                 expert_scale_compression=None, online_mxfp8=False):
+                 expert_scale_compression=None, online_mxfp8=False,
+                 expert_cache_slots=None, core_storage=None):
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         self.mtp = mtp
@@ -108,6 +176,22 @@ class Step5WeightLoader(DirectWeightLoader):
             raise ValueError("Step-5 expert scale compression must be None or 'csf'")
         self.expert_scale_compression = expert_scale_compression
         self.config.validate_shard(shard)
+        self.expert_cache_slots = normalize_expert_cache_slots(
+            expert_cache_slots, num_experts=self.config.text["moe_num_experts"]
+        )
+        if self.expert_cache_slots is not None:
+            if self.expert_scale_compression != "csf":
+                raise ValueError("Step-5 GPU LRU expert cache requires expert_scale_compression='csf'")
+            if prefer_sm89_w4a8_moe(device):
+                raise ValueError("Step-5 GPU LRU expert cache requires W4A16 (incompatible with FLARE_SM89_STEP5_W4A8_MOE=1)")
+        self.core_storage = core_storage
+        self.host_weights = (
+            PackedHostWeights(core_storage, alignment=4096, name_prefix="step5-experts")
+            if self.expert_cache_slots is not None and core_storage is not None
+            else None
+        )
+        self.bounce_workspace = None
+        self._full_load_scale_scratch = None
 
     @cached_property
     def scale_scratch(self):
@@ -117,19 +201,42 @@ class Step5WeightLoader(DirectWeightLoader):
         first, last = self.shard.partition(c["moe_intermediate_size"], alignment=32)
         local = last - first
         padded = local if (is_sm89(self.device) and local % 64 == 0) else (local + 127) // 128 * 128
+        count = getattr(self, "expert_cache_slots", None) or c["moe_num_experts"]
         # Routed layers run serially; A4, A8 and padded A16 layouts share these allocations.
         return tuple(persistent_empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
-            for shape in ((c["moe_num_experts"], 2 * padded, c["hidden_size"] // 16),
-                          (c["moe_num_experts"], c["hidden_size"], padded // 16)))
+            for shape in ((count, 2 * padded, c["hidden_size"] // 16),
+                          (count, c["hidden_size"], padded // 16)))
 
     def expert_scale_scratch(self, intermediate):
         if not self.scale_scratch:
             return None
         c = self.config.text
-        shapes = ((c["moe_num_experts"], (2 * intermediate + 127) // 128 * 128, c["hidden_size"] // 16),
-                  (c["moe_num_experts"], c["hidden_size"], (intermediate // 16 + 3) // 4 * 4))
-        return tuple(buffer.flatten()[:count * rows * columns].view(count, rows, columns)
-                     for buffer, (count, rows, columns) in zip(self.scale_scratch, shapes, strict=True))
+        count = getattr(self, "expert_cache_slots", None) or c["moe_num_experts"]
+        shapes = ((count, (2 * intermediate + 127) // 128 * 128, c["hidden_size"] // 16),
+                  (count, c["hidden_size"], (intermediate // 16 + 3) // 4 * 4))
+        return tuple(buffer.flatten()[:slots * rows * columns].view(slots, rows, columns)
+                     for buffer, (slots, rows, columns) in zip(self.scale_scratch, shapes, strict=True))
+
+    def _load_scale_scratch(self, intermediate):
+        if getattr(self, "expert_cache_slots", None) is None:
+            return self.expert_scale_scratch(intermediate)
+        if self.expert_scale_compression is None:
+            return None
+        c = self.config.text
+        count = c["moe_num_experts"]
+        shapes = ((count, (2 * intermediate + 127) // 128 * 128, c["hidden_size"] // 16),
+                  (count, c["hidden_size"], (intermediate // 16 + 3) // 4 * 4))
+        if self._full_load_scale_scratch is None:
+            first, last = self.shard.partition(c["moe_intermediate_size"], alignment=32)
+            local = last - first
+            padded = local if (is_sm89(self.device) and local % 64 == 0) else (local + 127) // 128 * 128
+            self._full_load_scale_scratch = tuple(
+                torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
+                for shape in ((count, 2 * padded, c["hidden_size"] // 16),
+                              (count, c["hidden_size"], padded // 16))
+            )
+        return tuple(buffer.flatten()[:slots * rows * columns].view(slots, rows, columns)
+                     for buffer, (slots, rows, columns) in zip(self._full_load_scale_scratch, shapes, strict=True))
 
     def _selected_names(self):
         def selected(name):
@@ -289,24 +396,228 @@ class Step5WeightLoader(DirectWeightLoader):
             self.norm(prefix + ".post_attention_layernorm.weight", c["hidden_size"]),
             mlp, router, correction, experts, indexer)
 
+    def _build_cached_experts(self, full_experts, *, num_experts: int, e_slots: int):
+        from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
+        from b12x.moe import fused_moe as moe
+        from b12x.moe._shared.kernels.w4a16.lru_cache import (
+            GpuLruBounceWorkspace,
+            GpuLruExpertCacheState,
+        )
+        from b12x.moe.fused_moe._impl import (
+            B12XFP4ExpertWeights,
+            _PreparedWeightRepresentation,
+        )
+        from b12x.moe.fused_moe.planning import PreparedExperts
+        from hyperflare_recipes.components.moe import CachedRoutedExpertWeights
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        full_impl = full_experts._impl
+        full_rep = full_impl.representation
+        if full_rep is None or full_rep.quant_mode != "w4a16":
+            raise ValueError("GPU LRU expert cache requires prepared W4A16 expert weights")
+        full_w4a16 = full_rep.value
+        full_csf = full_impl.nvfp4_csf
+        if full_csf is None:
+            raise ValueError("GPU LRU expert cache requires NVFP4-CSF compressed scales")
+        csf_first, csf_second = full_csf.first, full_csf.second
+        all_w13_gscale = full_w4a16.w13_global_scale
+        all_w2_gscale = full_w4a16.w2_global_scale
+        if all_w13_gscale.shape != (num_experts,) or all_w2_gscale.shape != (num_experts,):
+            raise ValueError("GPU LRU expert cache requires per-expert FP32 global scales")
+
+        if self.host_weights is not None:
+            _, host_w13 = self.host_weights.tensor(full_w4a16.w13, alignment=4096)
+            _, host_w2 = self.host_weights.tensor(full_w4a16.w2, alignment=4096)
+        else:
+            host_w13 = full_w4a16.w13.clone()
+            host_w2 = full_w4a16.w2.clone()
+
+        b_slots = max(num_experts - e_slots, 1)
+        if self.bounce_workspace is None:
+            ws = GpuLruBounceWorkspace.allocate(
+                num_experts=num_experts,
+                num_bounce_slots=b_slots,
+                w13_expert_shape=tuple(int(d) for d in full_w4a16.w13.shape[1:]),
+                w2_expert_shape=tuple(int(d) for d in full_w4a16.w2.shape[1:]),
+                device=self.device,
+                allocate=persistent_empty,
+            )
+            # Seed bounce slots with experts [0..b_slots-1] so session.tune() runs valid GEMMs
+            # and CSF decodes; ModelWeights.reset_expert_caches_for_export() resets to -1/0 after freeze.
+            ws.bounce_w13.copy_(full_w4a16.w13[:b_slots])
+            ws.bounce_w2.copy_(full_w4a16.w2[:b_slots])
+            ws.bounce_w13_gscale.copy_(all_w13_gscale[:b_slots])
+            ws.bounce_w2_gscale.copy_(all_w2_gscale[:b_slots])
+            arange_b = torch.arange(b_slots, dtype=torch.int32, device=self.device)
+            ws.bounce_expert_map.fill_(-1)
+            ws.bounce_expert_map[:b_slots].copy_(arange_b)
+            ws.bounce_slot_to_expert.copy_(arange_b)
+            for tensor in (
+                ws.miss_expert_ids, ws.miss_slot_ids, ws.miss_count, ws.miss_is_bounce,
+                ws.bounce_w13, ws.bounce_w2, ws.bounce_w13_gscale, ws.bounce_w2_gscale,
+                ws.bounce_expert_map, ws.bounce_slot_to_expert,
+            ):
+                record_numeric_tensor(tensor)
+            self.bounce_workspace = ws
+
+        cache_state = GpuLruExpertCacheState.allocate(
+            host_w13=host_w13,
+            host_w2=host_w2,
+            all_w13_gscale=all_w13_gscale,
+            all_w2_gscale=all_w2_gscale,
+            num_slots=e_slots,
+            workspace=self.bounce_workspace,
+            allocate_workspace=False,
+            allocate_weights=persistent_empty,
+            allocate_meta=persistent_empty,
+        )
+        # Seed VRAM slots [0..e_slots-1] via fast D2D copy from full_w4a16 before freeing it;
+        # reset to cold -1/0 state after session.freeze() via reset_expert_caches_for_export().
+        cache_state.vram_w13.copy_(full_w4a16.w13[:e_slots])
+        cache_state.vram_w2.copy_(full_w4a16.w2[:e_slots])
+        cache_state.vram_w13_gscale.copy_(all_w13_gscale[:e_slots])
+        cache_state.vram_w2_gscale.copy_(all_w2_gscale[:e_slots])
+        arange_e = torch.arange(e_slots, dtype=torch.int32, device=self.device)
+        cache_state.expert_to_slot.fill_(-1)
+        cache_state.expert_to_slot[:e_slots].copy_(arange_e)
+        cache_state.slot_to_expert.copy_(arange_e)
+        cache_state.slot_last_used.zero_()
+        cache_state.step_counter.zero_()
+        for tensor in (
+            host_w13, host_w2, all_w13_gscale, all_w2_gscale,
+            cache_state.vram_w13, cache_state.vram_w2,
+            cache_state.vram_w13_gscale, cache_state.vram_w2_gscale,
+            cache_state.expert_to_slot, cache_state.slot_to_expert,
+            cache_state.slot_last_used, cache_state.step_counter,
+        ):
+            record_numeric_tensor(tensor)
+
+        def make_slot_experts(num_slots, slot_w13, slot_w2, slot_w13_gscale, slot_w2_gscale):
+            slot_geometry = replace(full_experts.plan.geometry, num_experts=num_slots)
+            slot_plan = moe.plan_weights(
+                source=full_experts.plan.source,
+                activation=full_experts.plan.activation,
+                geometry=slot_geometry,
+                constraints=moe.WeightPlanConstraints(scale_compression=full_experts.plan.scale_compression),
+            )
+            # Inline CSF reads by slot_id directly without slot_to_expert indirection.
+            slot_impl_plan = replace(slot_plan._impl, csf_inline_scales=False)
+            slot_plan = replace(slot_plan, _impl=slot_impl_plan)
+
+            s13_shape = (num_slots, *full_w4a16.w13_scale.shape[1:])
+            s2_shape = (num_slots, *full_w4a16.w2_scale.shape[1:])
+            s13_bytes = torch.Size(s13_shape).numel() * full_w4a16.w13_scale.element_size()
+            s2_bytes = torch.Size(s2_shape).numel() * full_w4a16.w2_scale.element_size()
+            if s13_bytes > self.scale_scratch[0].nbytes or s2_bytes > self.scale_scratch[1].nbytes:
+                raise ValueError("Cached expert scale_scratch cannot cover prepared slot scale layout")
+            slot_s13 = (
+                self.scale_scratch[0].view(torch.uint8).reshape(-1)[:s13_bytes]
+                .view(full_w4a16.w13_scale.dtype).view(s13_shape)
+            )
+            slot_s2 = (
+                self.scale_scratch[1].view(torch.uint8).reshape(-1)[:s2_bytes]
+                .view(full_w4a16.w2_scale.dtype).view(s2_shape)
+            )
+            slot_s13.copy_(full_w4a16.w13_scale[:num_slots])
+            slot_s2.copy_(full_w4a16.w2_scale[:num_slots])
+
+            slot_w4a16 = replace(
+                full_w4a16,
+                w13=slot_w13,
+                w13_scale=slot_s13,
+                w13_global_scale=slot_w13_gscale,
+                w2=slot_w2,
+                w2_scale=slot_s2,
+                w2_global_scale=slot_w2_gscale,
+                num_experts=num_slots,
+            )
+            slot_decoder = Nvfp4CsfDecoder.prepare(
+                csf_first, csf_second, slot_s13, slot_s2,
+                allocate=persistent_empty,
+                slot_to_expert=True,
+            )
+            a1_gs = (
+                full_impl.a1_gscale[:num_slots]
+                if full_impl.a1_gscale.ndim > 0 and full_impl.a1_gscale.shape[0] >= num_slots
+                else full_impl.a1_gscale
+            )
+            a2_gs = (
+                full_impl.a2_gscale[:num_slots]
+                if full_impl.a2_gscale.ndim > 0 and full_impl.a2_gscale.shape[0] >= num_slots
+                else full_impl.a2_gscale
+            )
+            slot_impl = B12XFP4ExpertWeights(
+                plan=slot_impl_plan,
+                a1_gscale=a1_gs,
+                w1_fp4=slot_w13,
+                w1_blockscale=slot_s13,
+                w1_alphas=slot_w13_gscale,
+                a2_gscale=a2_gs,
+                w2_fp4=slot_w2,
+                w2_blockscale=slot_s2,
+                w2_alphas=slot_w2_gscale,
+                representation=_PreparedWeightRepresentation(
+                    quant_mode=full_rep.quant_mode,
+                    layout=full_rep.layout,
+                    value=slot_w4a16,
+                ),
+                immutable_input_scales=full_impl.immutable_input_scales,
+                nvfp4_csf=slot_decoder,
+                a4_prefill_scales=False,
+            )
+            return PreparedExperts(plan=slot_plan, _impl=slot_impl)
+
+        vram_experts = make_slot_experts(
+            e_slots,
+            cache_state.vram_w13,
+            cache_state.vram_w2,
+            cache_state.vram_w13_gscale,
+            cache_state.vram_w2_gscale,
+        )
+        bounce_experts = make_slot_experts(
+            b_slots,
+            self.bounce_workspace.bounce_w13,
+            self.bounce_workspace.bounce_w2,
+            self.bounce_workspace.bounce_w13_gscale,
+            self.bounce_workspace.bounce_w2_gscale,
+        )
+        return CachedRoutedExpertWeights(
+            host_w13=host_w13,
+            host_w2=host_w2,
+            all_w13_gscale=all_w13_gscale,
+            all_w2_gscale=all_w2_gscale,
+            csf_scales=(csf_first.fixed, csf_second.fixed),
+            vram_experts=vram_experts,
+            bounce_experts=bounce_experts,
+            cache_state=cache_state,
+        )
+
     def load_experts(self, prefix, limit):
         c = self.config.text
         count = c["moe_num_experts"]
         interval = self.shard.partition(c["moe_intermediate_size"], alignment=32)
         local = interval[1] - interval[0]
+        cached = self.expert_cache_slots is not None
         use_sm89_w4a8 = (
-            prefer_sm89_w4a8_moe(self.device)
+            not cached
+            and prefer_sm89_w4a8_moe(self.device)
             and c["hidden_size"] % 64 == 0
             and local % 64 == 0
         )
         if self.config.expert_format(prefix) == "bf16":
             padded = local if (is_sm89(self.device) and local % 64 == 0) else (local + 127) // 128 * 128
-            return self.load_bf16_experts_as_nvfp4(prefix, num_experts=count,
+            prepared = self.load_bf16_experts_as_nvfp4(prefix, num_experts=count,
                 hidden_size=c["hidden_size"], intermediate_size=c["moe_intermediate_size"],
                 intermediate_range=interval, swiglu_limit=limit, swiglu_clamp_after_silu=True,
                 scale_compression=self.expert_scale_compression,
-                scale_scratch=self.expert_scale_scratch(padded),
-                activation_mode="a8" if use_sm89_w4a8 else "a16")
+                scale_scratch=self._load_scale_scratch(padded),
+                activation_mode="a8" if use_sm89_w4a8 else "a16",
+                temporary_weights=cached)
+            if not cached:
+                return prepared
+            result = self._build_cached_experts(prepared, num_experts=count, e_slots=self.expert_cache_slots)
+            del prepared
+            return result
         projections = ("up_proj", "gate_proj", "down_proj")
         vectors = {}
         for p in projections:
@@ -331,17 +642,24 @@ class Step5WeightLoader(DirectWeightLoader):
                         name = f"{target}.{p}.{suffix}"
                         self._sources[name] = value[i]
                         aliases.append(name)
-            expert_mode = ("a8" if use_sm89_w4a8 else "a16") if is_sm89(self.device) else "a4"
-            return self.load_fp4_experts(prefixes, hidden_size=c["hidden_size"],
+            expert_mode = "a16" if cached else (("a8" if use_sm89_w4a8 else "a16") if is_sm89(self.device) else "a4")
+            prepared = self.load_fp4_experts(prefixes, hidden_size=c["hidden_size"],
                 intermediate_size=c["moe_intermediate_size"],
                 intermediate_range=interval,
                 format="nvfp4", activation_mode=expert_mode,
                 swiglu_limit=limit, swiglu_clamp_after_silu=True,
-                scale_compression=self.expert_scale_compression, scale_scratch=self.expert_scale_scratch(local),
+                scale_compression=self.expert_scale_compression,
+                scale_scratch=self._load_scale_scratch(local),
                 scale_vectors=(
                     (vectors["up_proj", "weight_scale_2"], vectors["down_proj", "weight_scale_2"],
                      vectors["up_proj", "input_scale"].reciprocal(), vectors["down_proj", "input_scale"].reciprocal())
-                    if expert_mode == "a4" else None))
+                    if expert_mode == "a4" else None),
+                temporary_weights=cached)
+            if not cached:
+                return prepared
+            result = self._build_cached_experts(prepared, num_experts=count, e_slots=self.expert_cache_slots)
+            del prepared
+            return result
         finally:
             for name in aliases:
                 del self._sources[name]

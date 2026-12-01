@@ -17,6 +17,14 @@ from ignition.declaration import (
 )
 
 
+# Phase 1 intra-socket DCP2 (K/V-only, replicated 32-group index per 256-token logical page)
+# costs at TP8: 1.857x lossless KV dedup in one 4096-byte-aligned packed plane (1,318,912 B).
+DCP2_RANK_COSTS = MappingProxyType({
+    True: RankCosts(15_762_176, 1_318_912, 1_536 << 20, page_tokens=256),
+    False: RankCosts(15_081_728, 1_318_912, 1_536 << 20, page_tokens=256),
+})
+
+
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
     from ignition.preparation.rank_group import prepare_group
@@ -29,7 +37,22 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         # Prevent RTX 4090 D 4-stream copy-engine parking deadlocks before worker processes
         # initialize CUDA.
         os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
+    env_dcp = os.environ.get("FLARE_STEP5_DCP_SIZE", "").strip()
+    if plan.context_parallel_size is not None:
+        dcp_size = plan.context_parallel_size
+    elif env_dcp:
+        dcp_size = int(env_dcp)
+    elif plan.context_parallel and plan.costs.page_tokens is not None and plan.world_size == 8:
+        dcp_size = plan.costs.page_tokens // plan.recipe.page_tokens
+    else:
+        dcp_size = 1
+    env_cache_slots = os.environ.get("FLARE_STEP5_EXPERT_CACHE_SLOTS", "").strip()
+    expert_cache_slots = int(env_cache_slots) if env_cache_slots else None
     speculation = plan.speculation
+    row_bytes = (
+        max(plan.costs.state_row_bytes, DCP2_RANK_COSTS[speculation is not None].state_row_bytes)
+        if dcp_size == 2 else plan.costs.state_row_bytes
+    )
     config = PreparationConfig(mtp_only=plan.speculation is not None and plan.speculation.mtp_only,
         prompt_logprobs=plan.prompt_logprobs,
         compile_workers=plan.compile_workers, autotune_effort=plan.autotune_effort, tuning_replica=plan.tuning_replica,
@@ -37,13 +60,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         lock_gpu_clocks=plan.lock_gpu_clocks and plan.autotune_effort != "off",
         devices=tuple(range(plan.world_size)), context=plan.recipe.context,
         max_active=plan.concurrency, image_concurrency=plan.image_concurrency, prefill_chunk_size=plan.prefill_chunk,
-        snapshot_budget_bytes=plan.snapshots * plan.costs.state_row_bytes,
+        snapshot_budget_bytes=plan.snapshots * row_bytes,
         headroom_bytes=plan.headroom_bytes + plan.reserve_bytes, compile_decoder=compile_forwards,
         retain_graphs=retain_graphs, kernel_cache=kernel_cache, mtp=speculation is not None,
         speculative_widths=(1,) if speculation is None else speculation.widths,
         speculative_fixed_width=None if speculation is None else speculation.fixed_width,
         speculative_token_capacity=None if speculation is None else plan.speculative_token_capacity,
-        stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression)
+        stream_overlap=plan.stream_overlap, expert_scale_compression=plan.expert_scale_compression,
+        expert_cache_slots=expert_cache_slots,
+        dcp_size=dcp_size, context_parallel=dcp_size > 1, context_parallel_size=dcp_size)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          checkpoint=plan.checkpoint)
 
@@ -68,6 +93,7 @@ RECIPE = Recipe(name="step5", served_model_name="Step-5-Preview", prepare=prepar
     context=1048576, page_tokens=128, concurrency=32, max_concurrency=64, prefill_chunk=4096,
     speculation=Speculation(draft_tokens=3, token_capacity=128), max_draft_tokens=3, max_images=4, image_bytes=32 << 20,
     verification_rows=0, stream_overlap=True,
+    hybrid_context_parallel=((8, 2),),
     ranks=MappingProxyType({
         **{world: RankCosts(15_667_968, 1_224_704, 8 << 30) for world in (4, 16)},
         # TP8 targets 48 GB cards (44.47 GiB usable) with CSF + online-MXFP8 (~39.7 GiB weights)

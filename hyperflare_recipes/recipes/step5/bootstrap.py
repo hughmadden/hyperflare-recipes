@@ -75,8 +75,33 @@ from .vision import (
     VisionScratch,
 )
 from .vision_state import PreparedVisionGeneration
-from .weights import ModelWeights, prefer_online_mxfp8
+from .weights import ModelWeights, normalize_expert_cache_slots, prefer_online_mxfp8
 from ignition.preparation.bootstrap import BasePreparationConfig
+
+
+def preparation_identity(*, text_config, vision_config, quantization, headers, world_size,
+                         online_mxfp8, dcp_size, shard_index, expert_cache_slots=None,
+                         dma_pieces=None) -> str:
+    """Compute the Step-5 preparation identity hash (v4 when uncached, v5 with LRU cache)."""
+    payload = {
+        "config": text_config,
+        "vision": vision_config,
+        "quantization": quantization,
+        "headers": headers,
+        "world_size": world_size,
+        "online_mxfp8": online_mxfp8,
+        "vision_chunk": VISION_CHUNK,
+        "second_chunk": SECOND_CHUNK,
+        "dma_pieces": os.environ.get("B12X_PCIE_DMA_PIECES", "1") if dma_pieces is None else dma_pieces,
+        "dcp_size": dcp_size,
+        "shard_index": shard_index,
+        "kv_packed": True,
+        "contract": "step5.graph-inputs.v4",
+    }
+    if expert_cache_slots is not None:
+        payload["expert_cache_slots"] = expert_cache_slots
+        payload["contract"] = "step5.graph-inputs.v5"
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _apply_graph_instantiation_flags(graphs, *, stream_overlap: bool) -> None:
@@ -98,6 +123,11 @@ class PreparationConfig(BasePreparationConfig):
     speculative_widths: tuple[int, ...] = (1, 2, 3, 4)
     stream_overlap: bool = True
     expert_scale_compression: str | None = None
+    expert_cache_slots: int | None = None
+    dcp_size: int = 1
+    context_parallel: bool = False
+    context_parallel_size: int | None = None
+    shard_index: bool = False
 
     def __post_init__(self):
         if self.mtp_only and (not self.mtp
@@ -108,11 +138,31 @@ class PreparationConfig(BasePreparationConfig):
         object.__setattr__(self, "image_concurrency", image_capacity(self.max_active, self.image_concurrency))
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("Step-5 expert scale compression must be None or 'csf'")
+        resolved_cache_slots = normalize_expert_cache_slots(self.expert_cache_slots)
+        if resolved_cache_slots is not None and self.expert_scale_compression != "csf":
+            raise ValueError("Step-5 GPU LRU expert cache requires expert_scale_compression='csf'")
+        object.__setattr__(self, "expert_cache_slots", resolved_cache_slots)
         if len(self.devices) not in (4, 8, 16) or len(set(self.devices)) != len(self.devices) or any(d < 0 for d in self.devices):
             raise ValueError("Step-5 preparation requires four, eight, or sixteen distinct GPUs")
+        resolved_dcp = self.dcp_size
+        if self.context_parallel_size is not None:
+            if resolved_dcp != 1 and resolved_dcp != self.context_parallel_size:
+                raise ValueError("dcp_size and context_parallel_size must agree")
+            resolved_dcp = self.context_parallel_size
+        elif self.context_parallel and resolved_dcp == 1:
+            resolved_dcp = 2
+        if type(resolved_dcp) is not int or resolved_dcp not in (1, 2):
+            raise ValueError("Step-5 context parallel size must be 1 or 2")
+        if resolved_dcp > 1 and len(self.devices) != 8:
+            raise ValueError("Step-5 intra-socket DCP2 requires eight GPUs")
+        if self.shard_index:
+            raise ValueError("Step-5 sharded index (Phase 2) is not enabled in this build")
+        object.__setattr__(self, "dcp_size", resolved_dcp)
+        object.__setattr__(self, "context_parallel", resolved_dcp > 1)
+        object.__setattr__(self, "context_parallel_size", resolved_dcp)
         request_capacity(self.max_active)
-        if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
-            raise ValueError("Step-5 context must be 128-aligned in [128,1048576]")
+        if not self.page_tokens <= self.context <= 1048576 or self.context % self.page_tokens:
+            raise ValueError(f"Step-5 context must be {self.page_tokens}-aligned in [{self.page_tokens},1048576]")
         if not 128 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 128:
             raise ValueError("Step-5 prefill chunk must be 128-aligned and fit the context")
         speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
@@ -123,6 +173,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
 
+    @property
+    def page_tokens(self):
+        return PAGE_TOKENS * self.dcp_size
 
     @property
     def speculative_shapes(self):
@@ -147,29 +200,36 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [s.header_sha256 for s in manifest.shards]
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
-        expert_scale_compression=config.expert_scale_compression, core_storage=core_storage)
+        expert_scale_compression=config.expert_scale_compression,
+        expert_cache_slots=config.expert_cache_slots, core_storage=core_storage)
     del manifest
     release_unused()
     torch.cuda.empty_cache()
     if progress is not None and rank == 0:
+        host_note = f", {weights.mapped_host_bytes >> 20} MiB mapped_host" if weights.mapped_host_bytes else ""
         progress(f"after weights: {torch.cuda.memory_allocated(device) >> 20} MiB torch_alloc, "
                  f"{torch.cuda.memory_reserved(device) >> 20} MiB torch_reserved, "
-                 f"{weights.allocated_bytes >> 20} MiB weights, "
+                 f"{weights.allocated_bytes >> 20} MiB weights{host_note}, "
                  f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
-    layout = continuation_layout(weights.config, shard, mtp=config.mtp)
+    dcp_size = config.dcp_size
+    page_tokens = config.page_tokens
+    layout = continuation_layout(weights.config, shard, mtp=config.mtp,
+                                 dcp_size=dcp_size, shard_index=config.shard_index)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold one complete Step-5 continuation")
-    slots, blocks = request_capacity(config.max_active), config.context // PAGE_TOKENS
+    slots, blocks = request_capacity(config.max_active), config.context // page_tokens
     shapes = config.speculative_shapes
     decode_tokens = max((b * w for b, w in shapes), default=slots)
     draft_tokens = max((b * (weights.config.text["num_nextn_predict_layers"] + w) for b, w in shapes), default=slots)
     tokens = max(config.prefill_chunk_size, decode_tokens)
-    state_rows, pages = slots + snapshots, config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
+    state_rows, pages = slots + snapshots, -(-config.prefill_chunk_size // page_tokens) + 2 * slots
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
+    page_size_bytes = page_bytes(weights.config, shard, dcp_size=dcp_size, shard_index=config.shard_index)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, shard, state_rows + 1, pages, device, mtp=config.mtp,
-            storage=core_storage, maximum_pages=total_memory // page_bytes(weights.config, shard),
+            dcp_size=dcp_size, shard_index=config.shard_index,
+            storage=core_storage, maximum_pages=total_memory // page_size_bytes,
             maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + slots))
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -194,12 +254,45 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             columns=weights.config.vocabulary_partition(shard)[2] * shard.world_size, ipc=core_storage.peer_storage)
         embedding_collective = create_all_gather_runtime(group, device, max_rows=tokens,
             columns=weights.config.hidden, ipc=core_storage.peer_storage)
-        identity = hashlib.sha256(json.dumps({"config": weights.config.text, "vision": weights.config.vision,
-            "quantization": weights.config.quantization, "headers": headers, "world_size": shard.world_size,
-            "online_mxfp8": prefer_online_mxfp8(device, shard.world_size),
-            "vision_chunk": VISION_CHUNK, "second_chunk": SECOND_CHUNK,
-            "dma_pieces": os.environ.get("B12X_PCIE_DMA_PIECES", "1"),
-            "contract": "step5.graph-inputs.v3"}, sort_keys=True).encode()).hexdigest()
+        dcp_context = None
+        if dcp_size > 1:
+            import torch.distributed as dist
+            from hyperflare_recipes.components.head_exchange import create_head_exchange
+            from .dcp import SLICE_ROWS, ContextParallel, ContextShards
+
+            # Every rank creates all intra-socket pairs (0,1), (2,3), (4,5), (6,7) in identical order.
+            dcp_groups = tuple(
+                dist.new_group(ranks=list(range(start, start + dcp_size)), backend=dist.get_backend(group))
+                for start in range(0, shard.world_size, dcp_size)
+            )
+            for start, subgroup in zip(range(0, shard.world_size, dcp_size), dcp_groups, strict=True):
+                coordinator.register_group(tuple(range(start, start + dcp_size)), subgroup)
+            dcp_group = dcp_groups[rank // dcp_size]
+            dcp_rank = rank % dcp_size
+            dcp_ipc = core_storage.peer_storage.for_group(dcp_group)
+            exchange_rows = min(SLICE_ROWS, tokens)
+            head_runtime = create_head_exchange(
+                dcp_group, device, max_rows=exchange_rows,
+                heads=weights.config.attention(0).heads * dcp_size // shard.world_size,
+                head_dim=weights.config.attention(0).dimension,
+                ipc=dcp_ipc,
+            )
+            dcp_context = ContextParallel(
+                shards=ContextShards.on(dcp_rank, dcp_size, device),
+                heads=head_runtime, coordinator=coordinator, groups=dcp_groups,
+                shard_index=config.shard_index,
+            )
+        identity = preparation_identity(
+            text_config=weights.config.text,
+            vision_config=weights.config.vision,
+            quantization=weights.config.quantization,
+            headers=headers,
+            world_size=shard.world_size,
+            online_mxfp8=prefer_online_mxfp8(device, shard.world_size),
+            dcp_size=dcp_size,
+            shard_index=config.shard_index,
+            expert_cache_slots=config.expert_cache_slots,
+        )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -241,25 +334,33 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     # and are fully released before capture once every forward has entered functional mode.
     examples = {}
     a0 = weights.config.attention(0)
-    _, groups0 = a0.local(shard)
+    heads0, groups0 = a0.local(shard)
     vision_chunk = min(PATCH_CAPACITIES[-1], VISION_CHUNK)
+    dcp_slice_bytes = 0
+    dcp_lse_bytes = 0
+    if dcp_size > 1:
+        from .dcp import SLICE_ROWS
+
+        dcp_rows = min(tokens, SLICE_ROWS)
+        dcp_slice_bytes = dcp_rows * heads0 * dcp_size * a0.dimension * 2
+        dcp_lse_bytes = dcp_rows * heads0 * dcp_size * 4
     max_a = max(
         min(PATCH_CAPACITIES[-1] // 4, 4096) * 1536 * 9 * 2,
         vision_chunk * 1536 * 2,
         config.prefill_chunk_size * groups0 * (weights.config.sparse["topk"] + 1) * 8 * 4,
     )
     max_b = max(vision_chunk * 1536 * 2, config.prefill_chunk_size * weights.config.hidden * 4)
-    max_c = max(config.prefill_chunk_size * weights.config.hidden * 4, PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2)
-    max_d = max(config.prefill_chunk_size * weights.config.hidden * 2, PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2)
-    max_e = config.prefill_chunk_size * weights.config.hidden * 2
-    max_f = max(PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2, config.prefill_chunk_size * a0.local(shard)[0] * a0.dimension * 2)
+    max_c = max(config.prefill_chunk_size * weights.config.hidden * 4, PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2, dcp_slice_bytes)
+    max_d = max(config.prefill_chunk_size * weights.config.hidden * 2, PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2, dcp_slice_bytes)
+    max_e = max(config.prefill_chunk_size * weights.config.hidden * 2, dcp_lse_bytes)
+    max_f = max(PATCH_CAPACITIES[-1] * (16 // shard.world_size) * 96 * 2, config.prefill_chunk_size * heads0 * a0.dimension * 2)
     for role, nbytes in (("a", max_a), ("b", max_b), ("c", max_c), ("d", max_d), ("e", max_e), ("f", max_f)):
         examples[("bytes", role, device)] = torch.zeros(nbytes, dtype=torch.uint8, device=device)
     vision_storage = VisionScratch.allocate(PATCH_CAPACITIES[-1], shard, device, examples=examples)
     prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, config.context,
-                                       device, examples=examples)
+                                       device, examples=examples, dcp_size=dcp_size)
     decode_storage = Scratch.allocate(weights.config, shard, decode_tokens, decode_tokens, config.context,
-                                      device, examples=examples)
+                                      device, examples=examples, dcp_size=dcp_size)
     draft_storage = (Scratch.allocate(weights.config, shard, draft_tokens, draft_tokens, config.context,
                                      device, examples=examples) if config.mtp else None)
     joined_nbytes = max(tokens, draft_tokens) * 2 * weights.config.hidden * 2
@@ -269,7 +370,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     if config.mtp:
         speculation = SimpleNamespace(weights=weights, pool=pool, inputs=inputs, requests=requests, scratch=decode_storage,
             draft_scratch=draft_storage,
-            session=session, workspace=arena, collectives=collectives, overlap=config.stream_overlap,
+            session=session, workspace=arena, collectives=collectives, dcp=dcp_context, page_tokens=page_tokens,
+            overlap=config.stream_overlap,
             completion=completion, frame=frame, sequence=sequence, rng=spec_rng,
             offset=spec_offset, generation=spec_generation)
     forwards, signatures, metadata = {}, {}, {}
@@ -296,8 +398,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     execution_collectives = dict(collectives, runtime=prefill_collective if mode == "prefill" else collective)
                     decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                         scoring=scoring if kind == "scored_prefill" else None, vision=vision_state,
-                        session=session, name=name, workspace=arena, overlap=config.stream_overlap, **execution_collectives)
+                        session=session, name=name, workspace=arena, overlap=config.stream_overlap,
+                        dcp=dcp_context, **execution_collectives)
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
+                        page_tokens=page_tokens,
                         validate_prefill=vision_state.validate_prefill if mode == "prefill" else None)
                     context = partial(PreparedFeedback, scratch=scratch, vision=vision_state,
                                       joined_pool=joined_pool, flush_runtime=collective, **execution_collectives)
@@ -332,7 +436,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name, capacity=capacity,
-                        admission_buffers=admission, draft_state=enabled)
+                        admission_buffers=admission, draft_state=enabled, page_tokens=page_tokens)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
     feature_pool_materialized = True
@@ -386,6 +490,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         _materialize_feature_pool()
     session.freeze()
     pool.clear_for_preparation()
+    weights.reset_expert_caches_for_export()
     torch.cuda.synchronize(device)
     release_unused()
     from .frontend import runtime_assets
@@ -394,8 +499,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     frontend["image"] = {"step": {}}
     server_config = {"identity": identity, "model_id": snapshot.name, "max_sequence_tokens": config.context,
         "prefill_chunk_size": config.prefill_chunk_size, "pages": pages, "state_rows": state_rows, "snapshots": snapshots,
-        "page_tokens": PAGE_TOKENS, "frontend": frontend, "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
-        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency, vocabulary=vocabulary, mtp=config.mtp)}
+        "page_tokens": page_tokens, "frontend": frontend, "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
+        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
+                                           vocabulary=vocabulary, mtp=config.mtp, page_tokens=page_tokens)}
     if config.mtp:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_fixed_width=config.speculative_fixed_width,
@@ -404,11 +510,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     free, total = torch.cuda.mem_get_info(device)
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank], "weights_bytes": weights.allocated_bytes,
         "expert_scale_compression": config.expert_scale_compression,
-        "mapped_host_bytes": 0, "offloaded_bytes": 0, "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
+        "expert_cache_slots": config.expert_cache_slots,
+        "mapped_host_bytes": weights.mapped_host_bytes, "offloaded_bytes": 0, "continuation_bytes": pool.backing.nbytes, "state_rows": state_rows,
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * layout.row_bytes,
-        "pages": pages, "page_bytes": page_bytes(weights.config, shard), "page_tokens": PAGE_TOKENS,
-        "kv_bytes": pages * page_bytes(weights.config, shard), "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes, "graphs": len(graphs),
+        "pages": pages, "page_bytes": page_size_bytes, "page_tokens": page_tokens, "dcp_size": dcp_size,
+        "kv_bytes": pages * page_size_bytes, "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes, "graphs": len(graphs),
         "graph_buffer_bytes": 0, "private_buffer_bytes": 0,
         "kv_dtype": "float8_e4m3fn",
         "prefill_capacities": prefills, "free_device_bytes": free, "total_device_bytes": total,
@@ -417,13 +524,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         "speculative_token_capacity": server_config.get("speculative_token_capacity", 0)}
     if scoring is not None:
         memory.update(scoring.memory_report())
-    channels = (collective, prefill_collective, vocabulary_collective, embedding_collective)
+    channels = (collective, prefill_collective, vocabulary_collective, embedding_collective,
+                *((dcp_context.heads,) if dcp_context is not None else ()))
     disposable = [arena.tensor, vision_state.arena, weights.scale_scratch]
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'draft', 'vision')), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges(disposable), *completion.zero_ranges()),
-        resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards,
+                           *storage_ranges(disposable), *completion.zero_ranges(),
+                           *weights.expert_cache_zero_ranges()),
+        resources=(scoring, weights, weights.host_weights, pool, requests, inputs, admission, commands, arena, forwards,
                    compiled, stream, graph_pool, session, coordinator, *channels,
-                   vision_inputs, vision_prefill, vision_state, feature_pool, speculation),
+                   vision_inputs, vision_prefill, vision_state, feature_pool, speculation, dcp_context),
         close_resources=(*channels, *((scoring,) if scoring is not None else ())))

@@ -15,7 +15,13 @@ from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.moe import (
+    CachedRoutedExpertWeights,
+    PreparedCachedRoutedExperts,
+    PreparedRoutedExperts,
+    PreparedRouter,
+    RouterScratch,
+)
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.sm89 import is_sm89
@@ -53,7 +59,7 @@ class Scratch:
     logits: torch.Tensor
 
     @classmethod
-    def allocate(cls, config, shard, tokens, samples, context, device, *, buffers=None, examples=None):
+    def allocate(cls, config, shard, tokens, samples, context, device, *, buffers=None, examples=None, dcp_size=1):
         from ignition.preparation.scratch import GraphBufferPool
 
         c = config.text
@@ -68,7 +74,8 @@ class Scratch:
                 return backing[:nbytes].view(dtype).view(shape)
 
             # Allocate attention first so selected_tokens/partial establish max role sizes.
-            attention = AttentionScratch.allocate(config, shard, tokens, context, device, requests=samples, examples=examples)
+            attention = AttentionScratch.allocate(config, shard, tokens, context, device, requests=samples,
+                                                  examples=examples, dcp_size=dcp_size)
             normalized = decl("a", tokens, config.hidden)
             hidden = decl("a", samples, config.hidden)
             residual = decl("b", tokens, config.hidden, dtype=torch.float32)
@@ -102,7 +109,8 @@ class Scratch:
         normalized, residual = zeros(tokens, config.hidden), zeros(tokens, config.hidden, torch.float32)
         reduced = zeros(tokens, config.hidden, torch.float32)
         attn, dense_stage, routed_stage = (buffers.fork() for _ in range(3))
-        attention = AttentionScratch.allocate(config, shard, tokens, context, device, requests=samples, buffers=attn)
+        attention = AttentionScratch.allocate(config, shard, tokens, context, device, requests=samples,
+                                              buffers=attn, dcp_size=dcp_size)
         dense = MLPScratch.allocate(tokens, config.hidden, c["intermediate_size"] // shard.world_size, device, buffers=dense_stage)
         shared = MLPScratch.allocate(tokens, config.hidden, c["share_expert_dim"] // shard.world_size, device, buffers=routed_stage)
         router_logits = zeros(tokens, c["moe_num_experts"], torch.float32, cursor=routed_stage)
@@ -122,7 +130,7 @@ class Scratch:
 
 class PreparedFeedForward(torch.nn.Module):
     def __init__(self, layer, weights, config, scratch, *, runtime, coordinator, session, name, workspace, overlap,
-                 reduce_output=True, activation_mode="auto"):
+                 reduce_output=True, activation_mode="auto", mode="decode"):
         super().__init__()
         self.scratch = scratch
         self.is_functional = False
@@ -143,12 +151,19 @@ class PreparedFeedForward(torch.nn.Module):
             self.router = PreparedRouter(scratch.router_logits, scratch.router, session=session, name=name + ".route",
                 score_func="sigmoid", renormalize=True, routed_scaling_factor=c["moe_router_scaling_factor"],
                 correction_bias=weights.correction)
-            self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids, scratch.router.weights,
-                scratch.experts, session=session, name=name + ".experts", workspace=workspace,
-                router_plan=self.router.plan)
+            if isinstance(weights.experts, CachedRoutedExpertWeights):
+                self.experts = PreparedCachedRoutedExperts(
+                    source, weights.experts, scratch.router.ids, scratch.router.weights,
+                    scratch.experts, session=session, name=name + ".experts", workspace=workspace,
+                    router_plan=self.router.plan, mode=mode)
+            else:
+                self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids, scratch.router.weights,
+                    scratch.experts, session=session, name=name + ".experts", workspace=workspace,
+                    router_plan=self.router.plan)
             if overlap and source_rows <= 256:
                 self.concurrent = ConcurrentSharedExpert(self.mlp, parallel_plans=(self.router_projection.plan,
-                    self.router.plan, self.experts.plan), session=session, workspace=workspace)
+                    self.router.plan, *getattr(self.experts, "parallel_plans", (self.experts.plan,))),
+                    session=session, workspace=workspace)
                 def finalize_overlap():
                     binding = getattr(self.experts, "binding", None)
                     self.concurrent.defer_launch = (
@@ -284,7 +299,8 @@ class PreparedDecoderLayer(torch.nn.Module):
 
 class PreparedDecoder:
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime, vocabulary_runtime,
-                 coordinator, session, name, workspace, overlap=True, vision=None, scoring=None, return_embedded=False):
+                 coordinator, session, name, workspace, overlap=True, vision=None, scoring=None, return_embedded=False,
+                 dcp=None):
         self.weights, self.scratch, self.pool = weights, scratch, pool
         self.vision = vision if mode == "prefill" else None
         self.return_embedded = bool(return_embedded)
@@ -302,10 +318,11 @@ class PreparedDecoder:
             prefix = f"{name}.layer{index}"
             common = {"runtime": runtime, "coordinator": coordinator, "session": session, "workspace": workspace}
             attention = PreparedAttention(index, w, weights.config, weights.shard, scratch.normalized,
-                scratch.attention, metadata, pool, mode=mode, name=prefix + ".attention", reduce_output=not fused, **common)
+                scratch.attention, metadata, pool, mode=mode, name=prefix + ".attention", reduce_output=not fused,
+                dcp=dcp, **common)
             next_norm = weights.layers[index + 1].input_norm if fused and index + 1 < len(weights.layers) else None
             feed_forward = PreparedFeedForward(index, w, weights.config, scratch, name=prefix + ".mlp",
-                                               overlap=overlap, reduce_output=next_norm is None, **common)
+                                               overlap=overlap, reduce_output=next_norm is None, mode=mode, **common)
             self.layers.append(PreparedDecoderLayer(w, attention, feed_forward, scratch,
                 weights.config.text["rms_norm_eps"], session=session, name=prefix, accumulate=index > 0,
                 runtime=runtime, coordinator=coordinator, input_normalized=fused and index > 0,

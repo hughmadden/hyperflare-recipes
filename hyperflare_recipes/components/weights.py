@@ -1201,6 +1201,7 @@ class DirectWeightLoader:
         self, prefix, *, num_experts, hidden_size, intermediate_size,
         intermediate_range=None, swiglu_limit=None, swiglu_clamp_after_silu=False,
         scale_compression=None, scale_scratch=None, activation_mode="a16",
+        temporary_weights=False,
     ):
         """Quantize stacked BF16 expert shards once for NVFP4 W4A16 execution.
 
@@ -1268,8 +1269,9 @@ class DirectWeightLoader:
             geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
                                      intermediate_size=padded),
             constraints=moe.WeightPlanConstraints(scale_compression=scale_compression))
-        w13 = persistent_empty((num_experts, 2 * padded, hidden_size // 2), dtype=torch.uint8, device=self.device)
-        w2 = persistent_empty((num_experts, hidden_size, padded // 2), dtype=torch.uint8, device=self.device)
+        weight_empty = torch.empty if temporary_weights else persistent_empty
+        w13 = weight_empty((num_experts, 2 * padded, hidden_size // 2), dtype=torch.uint8, device=self.device)
+        w2 = weight_empty((num_experts, hidden_size, padded // 2), dtype=torch.uint8, device=self.device)
         scale_empty = persistent_empty if scale_compression is None and plan.prepared_format.packing.value == "source_native" else torch.empty
         s13 = scale_empty((num_experts, 2 * padded, hidden_size // 16), dtype=torch.float8_e4m3fn, device=self.device)
         s2 = scale_empty((num_experts, hidden_size, padded // 16), dtype=torch.float8_e4m3fn, device=self.device)
@@ -1358,7 +1360,8 @@ class DirectWeightLoader:
                          weight_name="weight", activation="silu", w13_layout="w13", shared_columns=None,
                          global_scale_name="weight_scale_2", global_scale_kind="multiplier",
                          input_scale_name=None, activation_outer_scale="expert",
-                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0):
+                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0,
+                         temporary_weights=False):
         """Prepare NVFP4 or MXFP4 experts, optionally compressing their block scales.
 
         The first two projection names fill the first and second w13 halves in that
@@ -1441,10 +1444,10 @@ class DirectWeightLoader:
                                          packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
             reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
                                         packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
-        alloc13 = (persistent_zeros if padded_local != local else persistent_empty) if reuse13[0] else (
-            torch.zeros if padded_local != local else torch.empty)
-        alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if reuse2[0] else (
-            torch.zeros if padded_local != local else torch.empty)
+        alloc13 = (persistent_zeros if padded_local != local else persistent_empty) if (
+            reuse13[0] and not temporary_weights) else (torch.zeros if padded_local != local else torch.empty)
+        alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if (
+            reuse2[0] and not temporary_weights) else (torch.zeros if padded_local != local else torch.empty)
         alloc_s13 = (persistent_zeros if padded_local != local else persistent_empty) if (
             reuse13[1] and scale_compression is None) else (torch.zeros if padded_local != local else torch.empty)
         alloc_s2 = (persistent_zeros if padded_local != local else persistent_empty) if (
@@ -1578,7 +1581,8 @@ class DirectWeightLoader:
             local=local, group=group, format=format,
             scale_compression=scale_compression, w13_layout=w13_layout)
         recorder(prepared)
-        _defer_fp4_expert_provenance(prepared, recorder)
+        if not temporary_weights:
+            _defer_fp4_expert_provenance(prepared, recorder)
         return prepared
 
     def load_mxfp4_experts(
