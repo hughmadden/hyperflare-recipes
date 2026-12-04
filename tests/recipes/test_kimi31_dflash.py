@@ -192,3 +192,114 @@ def test_checkpoint_context_regions_survive_zero_draft_depth():
         assert region.dtype == torch.float8_e4m3fn
         with pytest.raises(KeyError):
             target_layout.region(region.name)
+
+
+def _synthetic_kimi_dflash_pair():
+    target = dict(hidden_size=7168, num_attention_heads=96, vocab_size=163840,
+                  max_position_embeddings=1048576, num_hidden_layers=93)
+    raw = dict(
+        architectures=["DFlash2DraftModel"], model_type="qwen3", dtype="bfloat16", hidden_act="silu",
+        attention_bias=False, attention_dropout=0., is_causal=True, use_sliding_window=True,
+        tie_word_embeddings=False, mla_use_nope=False, rope_interleave=True, q_lora_rank=1536,
+        kv_lora_rank=512, qk_nope_head_dim=128, qk_rope_head_dim=64, qk_head_dim=192, v_head_dim=128,
+        hidden_size=7168, num_attention_heads=96, vocab_size=163840, draft_vocab_size=163840,
+        max_position_embeddings=1048576, num_hidden_layers=5, intermediate_size=14336, num_target_layers=93,
+        sliding_window=1024, layer_types=["sliding_attention"] * 5, rms_norm_eps=1e-5,
+        dflash_config=dict(attention_mode="mla", aux_hidden_stream="attn_res", block_size=5,
+                           conv_kernel_size=2, conv_group_size=16, selector_rank=256, selector_top_k=32,
+                           mask_token_id=163824, target_layer_ids=[7, 23, 51, 67, 83, 91]),
+        rope_parameters=dict(rope_type="yarn", factor=32., rope_theta=50000.,
+                             original_max_position_embeddings=32768, mscale=1., mscale_all_dim=1.,
+                             beta_fast=32, beta_slow=1),
+    )
+    return target, raw
+
+
+@pytest.mark.parametrize("location", ["root", "dflash_config"])
+@pytest.mark.parametrize("key,value", [
+    ("input_embedding_scale", 2.0),
+    ("input_embedding_scale", True),
+    ("output_multiplier", 0.5),
+    ("final_logit_softcapping", 20.0),
+])
+def test_kimi_dflash_rejects_unsupported_transforms(location, key, value):
+    target, raw = _synthetic_kimi_dflash_pair()
+    (raw if location == "root" else raw["dflash_config"])[key] = value
+    with pytest.raises(ValueError, match=key):
+        DFlash2Config.from_dict(raw, target)
+
+
+def test_kimi_dflash_rejects_float_integer_fields():
+    for mutate in (
+        lambda d: d.__setitem__("max_position_embeddings", 1048576.0),
+        lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 2.0),
+        lambda d: d["dflash_config"].__setitem__("conv_group_size", 16.0),
+        lambda d: d.__setitem__("q_lora_rank", 1536.0),
+    ):
+        target, raw = _synthetic_kimi_dflash_pair()
+        mutate(raw)
+        with pytest.raises(ValueError):
+            DFlash2Config.from_dict(raw, target)
+
+
+def test_kimi_dflash_validates_context_and_conv_geometry():
+    from hyperflare_recipes.recipes.kimi31.dflash import DraftScratch
+    from hyperflare_recipes.recipes.kimi31.dflash_weights import validate_metadata
+
+    target, raw = _synthetic_kimi_dflash_pair()
+    draft = DFlash2Config.from_dict(raw, target)
+    assert (draft.conv_kernel_size, draft.conv_group_size) == (2, 16)
+    draft.validate_shard(TensorParallelShard(0, 16))
+    draft.validate_context(1048576)
+    with pytest.raises(ValueError, match="max_position_embeddings 1,048,576"):
+        draft.validate_context(1048577)
+
+    # Misaligned convolution channels fail validate_shard; non-divisible world sizes fail DraftScratch.
+    misaligned = copy.deepcopy(raw)
+    misaligned["dflash_config"]["conv_kernel_size"] = 3
+    misaligned["dflash_config"]["conv_group_size"] = 32
+    with pytest.raises(ValueError):
+        DFlash2Config(misaligned).validate_shard(TensorParallelShard(0, 16))
+    with pytest.raises(ValueError, match="divisible by tensor-parallel world size"):
+        DraftScratch.allocate(SimpleNamespace(hidden=7168, vocabulary=163840, draft=DFlash2Config(misaligned)),
+                              SimpleNamespace(world_size=5), 5, 5, "meta")
+
+    # Aligned non-default convolution geometry passes validate_shard and drives DraftScratch / validate_metadata.
+    custom_raw = copy.deepcopy(raw)
+    custom_raw["num_hidden_layers"] = 1
+    custom_raw["layer_types"] = ["sliding_attention"]
+    custom_raw["dflash_config"]["conv_kernel_size"] = 4
+    custom_raw["dflash_config"]["conv_group_size"] = 32
+    custom = DFlash2Config(custom_raw)
+    custom.validate_shard(TensorParallelShard(0, 16))
+    expected_channels = 2 * 4 * 7168 // 32
+    facade = SimpleNamespace(hidden=7168, vocabulary=163840, draft=custom)
+    scratch = DraftScratch.allocate(facade, TensorParallelShard(0, 16), 5, 5, "meta")
+    assert scratch.convolution["coefficients"].shape == (5, expected_channels)
+    assert scratch.convolution["local_coefficients"].shape == (5, expected_channels // 16)
+
+    tensors = {
+        "fc.weight": SimpleNamespace(shape=(7168, 7168 * 6), dtype="BF16"),
+        "hidden_norm.weight": SimpleNamespace(shape=(7168,), dtype="BF16"),
+        "norm.weight": SimpleNamespace(shape=(7168,), dtype="BF16"),
+        "candidate_selector.hidden_projection.weight": SimpleNamespace(shape=(256, 7168), dtype="BF16"),
+        "candidate_selector.predecessor_codebook": SimpleNamespace(shape=(163840, 256), dtype="BF16"),
+        "candidate_selector.successor_codebook": SimpleNamespace(shape=(163840, 256), dtype="BF16"),
+        "layers.0.self_attn.q_a_proj.weight": SimpleNamespace(shape=(1536, 7168), dtype="BF16"),
+        "layers.0.self_attn.kv_a_proj_with_mqa.weight": SimpleNamespace(shape=(576, 7168), dtype="BF16"),
+        "layers.0.self_attn.q_b_proj.weight": SimpleNamespace(shape=(96 * 192, 1536), dtype="BF16"),
+        "layers.0.self_attn.kv_b_proj.weight": SimpleNamespace(shape=(96 * 256, 512), dtype="BF16"),
+        "layers.0.self_attn.q_a_layernorm.weight": SimpleNamespace(shape=(1536,), dtype="BF16"),
+        "layers.0.self_attn.kv_a_layernorm.weight": SimpleNamespace(shape=(512,), dtype="BF16"),
+        "layers.0.self_attn.o_proj.weight": SimpleNamespace(shape=(7168, 96 * 128), dtype="BF16"),
+        "layers.0.input_layernorm.weight": SimpleNamespace(shape=(7168,), dtype="BF16"),
+        "layers.0.post_attention_layernorm.weight": SimpleNamespace(shape=(7168,), dtype="BF16"),
+        "layers.0.mlp.gate_proj.weight": SimpleNamespace(shape=(14336, 7168), dtype="BF16"),
+        "layers.0.mlp.up_proj.weight": SimpleNamespace(shape=(14336, 7168), dtype="BF16"),
+        "layers.0.mlp.down_proj.weight": SimpleNamespace(shape=(7168, 14336), dtype="BF16"),
+        "layers.0.attention_conv.base_kernel": SimpleNamespace(shape=(2, 4, 7168), dtype="BF16"),
+        "layers.0.attention_conv.kernel_projection.weight": SimpleNamespace(shape=(expected_channels, 7168), dtype="BF16"),
+        "layers.0.mlp_conv.base_kernel": SimpleNamespace(shape=(2, 4, 7168), dtype="BF16"),
+        "layers.0.mlp_conv.kernel_projection.weight": SimpleNamespace(shape=(expected_channels, 7168), dtype="BF16"),
+    }
+    validate_metadata(SimpleNamespace(tensors=tensors), custom)

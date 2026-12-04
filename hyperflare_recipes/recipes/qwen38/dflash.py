@@ -36,6 +36,7 @@ class CaptureMetadata:
     requests: torch.Tensor
     state_rows: torch.Tensor
     query_start_loc: torch.Tensor
+    rotary_positions: torch.Tensor | None = None
 
 
 def draft_embedding(embedding, shard):
@@ -107,8 +108,11 @@ class PreparedTargetState:
         slots = self.owner.inputs.row_slot_ids[:self.rows].long()
         active = m.lengths > 0
         valid = m.positions >= 0
-        delta = self.owner.pool.rope_delta[m.state_rows[m.requests], 0]
-        rope = torch.where(valid, m.positions + delta, -1)
+        if getattr(m, "rotary_positions", None) is not None:
+            rope = torch.where(valid, m.rotary_positions[:, 0], -1)
+        else:
+            delta = self.owner.pool.reserved_region("rope_delta")[m.state_rows[m.requests], 0]
+            rope = torch.where(valid, m.positions + delta, -1)
         page = m.page_table[m.requests, (m.positions // 64).clamp(0, m.page_table.shape[1] - 1)]
         q = QSAMetadata(m.page_table, m.page_table, torch.where(active, slots + 1, -1),
             torch.where(valid, m.requests, -1), m.positions, rope[:, None].expand(-1, 3).contiguous(),
@@ -200,11 +204,12 @@ class PreparedQwenContextAbsorption:
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
         runtime = decoder.state.begin_runtime()
         runtime.injection_errors = errors
-        state = decoder.state
+        lengths = runtime.gdn.query_start_loc[1:] - runtime.gdn.query_start_loc[:-1]
         metadata = CaptureMetadata(positions=runtime.qsa.query_positions,
-            starts=runtime.values["positions"], lengths=state.inputs.query_lengths[:state.rows],
+            starts=runtime.values["positions"], lengths=lengths,
             requests=runtime.qsa.request_ids, state_rows=runtime.gdn.convolution_slots,
-            query_start_loc=runtime.gdn.query_start_loc)
+            query_start_loc=runtime.gdn.query_start_loc,
+            rotary_positions=runtime.qsa.rope_positions)
         runtime.capture_metadata = metadata
         _, _, auxiliary, _ = decoder(runtime)
         self.context(auxiliary.draft_features, metadata.lengths, metadata)
@@ -250,10 +255,12 @@ class SpeculativePreparation(DFlash2Preparation):
 
     def prefill(self, decoder, name):
         s = decoder.state
-        metadata = SimpleNamespace(positions=s.qsa.query_positions,
-            starts=s.token_state.positions, lengths=s.inputs.query_lengths[:s.rows],
+        metadata = CaptureMetadata(positions=s.qsa.query_positions,
+            starts=s.token_state.positions,
+            lengths=s.gdn.query_start_loc[1:] - s.gdn.query_start_loc[:-1],
             requests=s.qsa.request_ids, state_rows=s.gdn.convolution_slots,
-            query_start_loc=s.gdn.query_start_loc)
+            query_start_loc=s.gdn.query_start_loc,
+            rotary_positions=s.qsa.rope_positions)
         decoder.capture_context(metadata, self.weights.config.draft,
             compact_prefill=True)
         context = PreparedContext(self.weights, decoder.auxiliary, metadata, self.pool,

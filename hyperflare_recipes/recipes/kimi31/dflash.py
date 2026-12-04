@@ -99,13 +99,16 @@ class DraftScratch:
         if tokens <= 0 or tokens % block:
             raise ValueError("MLA DFlash2 requires complete proposal blocks")
         h, vocab = config.hidden, config.vocabulary
+        conv_channels = 2 * config.draft.conv_kernel_size * h // config.draft.conv_group_size
+        if conv_channels % shard.world_size:
+            raise ValueError("MLA DFlash2 convolution channels must be divisible by tensor-parallel world size")
         def zeros(columns, dtype=torch.bfloat16):
             return torch.zeros((tokens, columns), dtype=dtype, device=device)
         return cls(zeros(h//shard.world_size), zeros(h), zeros(h), zeros(h),
             MLPScratch.allocate(tokens, h, config.draft.text["intermediate_size"]//shard.world_size, device),
             zeros(h), zeros(vocab//shard.world_size), zeros(vocab), zeros(vocab, torch.float32),
-            dict(coefficients=zeros(4*h//16), before=zeros(h), after=zeros(h),
-                 local_coefficients=zeros(4*h//16//shard.world_size)), block)
+            dict(coefficients=zeros(conv_channels), before=zeros(h), after=zeros(h),
+                 local_coefficients=zeros(conv_channels//shard.world_size)), block)
 
     @property
     def tokens(self):

@@ -331,6 +331,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     model_config = ModelConfig.load(snapshot)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(snapshot, config.context, recipe="Kimi")
+    if config.draft_checkpoint is not None and config.speculative_method != "dspark":
+        draft_raw = json.loads((Path(config.draft_checkpoint) / "config.json").read_text())
+        if config.speculative_method == "dflash2" or draft_raw.get("architectures") == ["DFlash2DraftModel"]:
+            validate_max_position_embeddings(config.draft_checkpoint, config.context, recipe="Kimi DFlash2")
     if model_config.dsa is not None:
         if not config.context_parallel:
             raise ValueError("Kimi K3.1 preparation requires context parallelism")
@@ -351,6 +355,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method)
+        if isinstance(weights.config.draft, DFlash2Config):
+            weights.config.draft.validate_context(config.context)
         del manifest
         release_unused()
     transient = contextlib.ExitStack()
@@ -416,9 +422,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 draft_context_collective = create_head_exchange(group, device, max_rows=channel_rows,
                     heads=shard.world_size, head_dim=(weights.config.draft.layers*576//shard.world_size+7)//8*8,
                     ipc=core_storage.peer_storage, **dcp_kwargs)
+                conv_channels = (
+                    2 * weights.config.draft.conv_kernel_size * weights.config.hidden
+                    // weights.config.draft.conv_group_size
+                )
                 convolution_collective = create_head_exchange(group, device,
                     max_rows=slots*(config.draft_tokens+1), heads=shard.world_size,
-                    head_dim=4*weights.config.hidden//16//shard.world_size, ipc=core_storage.peer_storage,
+                    head_dim=conv_channels//shard.world_size, ipc=core_storage.peer_storage,
                     **dcp_kwargs)
             elif config.markov_head_quantization is None:
                 markov_collective = create_all_gather_runtime(group, device, max_rows=slots,

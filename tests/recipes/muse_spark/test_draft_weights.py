@@ -111,3 +111,55 @@ def test_checkpoint_shards_and_replicated_weights(config):
         for key, name in (('projection', 'hidden_projection.weight'), ('predecessor', 'predecessor_codebook'),
                           ('successor', 'successor_codebook')):
             check(weights.selector[key], 'candidate_selector.' + name)
+
+
+def test_muse_spark_draft_config_validates_scale_and_context():
+    from types import SimpleNamespace
+
+    target = SimpleNamespace(
+        hidden=8192, vocabulary=202048, layers=64,
+        text=dict(output_multiplier=0.5, final_logit_softcapping=30.0),
+    )
+    raw = dict(
+        model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_size=8192,
+        num_hidden_layers=5, num_attention_heads=128, num_key_value_heads=16, head_dim=64,
+        intermediate_size=24576, hidden_act="silu", torch_dtype="bfloat16", rms_norm_eps=1e-6,
+        attention_bias=False, attention_dropout=0., tie_word_embeddings=False, rope_scaling=None,
+        rope_theta=500000., sliding_window=2048, use_sliding_window=True, is_causal=False,
+        layer_types=["sliding_attention"] * 5, block_size=8, vocab_size=202048,
+        num_target_layers=64, max_position_embeddings=262144,
+        dflash_config=dict(
+            projector_type="dflash2", conv_kernel_size=2, conv_group_size=16,
+            selector_rank=256, selector_top_k=16, block_size=8, use_swa=True,
+            swa_window_size=2048, causal=False, target_layer_ids=[3, 19, 31, 47, 59],
+            mask_token_id=201817, output_multiplier=0.5, final_logit_softcapping=30.0,
+        ),
+    )
+    draft = DraftConfig.from_dict(copy.deepcopy(raw), target)
+    assert (draft.conv_kernel_size, draft.conv_group_size) == (2, 16)
+    assert draft.max_position_embeddings == 262144
+    draft.validate_context(262144)
+    with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
+        draft.validate_context(262145)
+
+    for location in ("root", "dflash_config"):
+        bad = copy.deepcopy(raw)
+        (bad if location == "root" else bad["dflash_config"])["input_embedding_scale"] = 2.0
+        with pytest.raises(ValueError, match="input embedding scale"):
+            DraftConfig.from_dict(bad, target)
+
+    bad_ctx = copy.deepcopy(raw)
+    bad_ctx["max_position_embeddings"] = 0
+    with pytest.raises(ValueError, match="positive max_position_embeddings"):
+        DraftConfig.from_dict(bad_ctx, target)
+
+    for mutate in (
+        lambda d: d.__setitem__("block_size", 8.0),
+        lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 2.0),
+        lambda d: d.__setitem__("output_multiplier", 1.0),
+        lambda d: d.__setitem__("final_logit_softcapping", 10.0),
+    ):
+        bad = copy.deepcopy(raw)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            DraftConfig.from_dict(bad, target)

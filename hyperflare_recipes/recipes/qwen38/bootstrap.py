@@ -161,6 +161,8 @@ class PreparationConfig(BasePreparationConfig):
         if self.speculative_method not in ("mtp", "dflash2"):
             raise ValueError("speculative method must be mtp or dflash2")
         if self.mtp and self.speculative_method == "dflash2":
+            if self.geometry is not QWEN38_GEOMETRY:
+                raise ValueError(f"DFlash2 preparation is not supported for {self.geometry.name}")
             if self.draft_snapshot is None:
                 raise ValueError("DFlash2 preparation requires its pinned draft checkpoint")
             if self.mixed_prefill:
@@ -193,6 +195,14 @@ class PreparationConfig(BasePreparationConfig):
         max_context = max(MAX_SCALED_CONTEXT, self.geometry.max_position_embeddings)
         if self.device < 0 or not 64 <= self.context <= max_context or self.context % 64:
             raise ValueError(f"device must be nonnegative and context must be 64-aligned in [64,{max_context}]")
+        if self.mtp and self.speculative_method == "dflash2":
+            from .draft_config import EXPECTED as DRAFT_EXPECTED
+
+            if self.context > DRAFT_EXPECTED["max_position_embeddings"]:
+                raise ValueError(
+                    f"context {self.context:,} exceeds DFlash2 draft "
+                    f"max_position_embeddings {DRAFT_EXPECTED['max_position_embeddings']:,}"
+                )
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if self.pages is not None and (type(self.pages) is not int or self.pages <= 0):
@@ -302,6 +312,26 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, tiered_fields=None) -> dict:
+    namespace = {
+        "config": manifest.metadata_sha256["config.json"],
+        "headers": manifest.headers_sha256,
+        "world_size": world_size,
+        "shard_hyperconnections": config.shard_hyperconnections,
+        "force_moe_decode_a16": config.force_moe_decode_a16,
+        "speculative_method": config.speculative_method,
+        "online_mxfp8": config.online_mxfp8,
+        "draft_head_quantization": config.draft_head_quantization,
+    }
+    if draft_config is not None:
+        namespace["draft_config"] = hashlib.sha256(
+            json.dumps(draft_config.text, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    if tiered_fields:
+        namespace.update(tiered_fields)
+    return namespace
+
+
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     return prepare_model(snapshot, config, progress=progress, compile_decoder=config.compile_decoder,
                          rank=rank, group=group, core_storage=core_storage)
@@ -327,7 +357,7 @@ def prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, pr
 
 
 def _validate_rotary_context(text_config, context: int, device: torch.device,
-                             geometry: QwenGeometry = QWEN38_GEOMETRY) -> None:
+                             geometry: QwenGeometry = QWEN38_GEOMETRY, draft_config=None) -> None:
     ceiling = serving_context({"rope_parameters": dict(text_config.rope_parameters)}, geometry=geometry)
     if context > ceiling:
         raise ValueError(
@@ -336,6 +366,8 @@ def _validate_rotary_context(text_config, context: int, device: torch.device,
     native = geometry.max_position_embeddings
     if (context > native or ceiling > native) and sm103.is_sm103(device):
         raise ValueError("a rope-scaled context is not measured on SM103")
+    if draft_config is not None:
+        draft_config.validate_context(context)
 
 
 def _qwen4_template_asset(source: bytes) -> dict[str, str]:
@@ -391,6 +423,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
     g = manifest.geometry
+    has_mtp = config.mtp and config.speculative_method == "mtp"
+    has_dflash = config.mtp and config.speculative_method == "dflash2"
+    if has_dflash and g is not QWEN38_GEOMETRY:
+        raise ValueError(f"DFlash2 preparation is not supported for {g.name}")
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
@@ -416,8 +452,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
         release_page_cache(manifest.shard_paths)
     mtp_weights = None
-    has_mtp = config.mtp and config.speculative_method == "mtp"
-    has_dflash = config.mtp and config.speculative_method == "dflash2"
     draft_config = draft_weights = draft_head = draft_embedding = None
     if has_mtp:
         from .mtp_weights import MTPWeights
@@ -431,6 +465,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
         draft_config = load_draft_config(config.draft_snapshot)
+        draft_config.validate_context(config.context)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding
@@ -521,12 +556,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
         device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
-        namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
-                   "shard_hyperconnections": config.shard_hyperconnections,
-                   "force_moe_decode_a16": config.force_moe_decode_a16,
-                   "speculative_method": config.speculative_method,
-                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
-                   **tiered.identity_fields()},
+        namespace=_tuning_namespace(manifest, config, shard.world_size,
+                                    draft_config=draft_config, tiered_fields=tiered.identity_fields()),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
@@ -558,7 +589,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 geometry=g)
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
-            _validate_rotary_context(text_config, config.context, device, geometry=g)
+            _validate_rotary_context(text_config, config.context, device, geometry=g, draft_config=draft_config)
             rotary = RotaryTables.allocate(text_config, config.context, device)
             cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size))
                      for index in (*g.qsa_layers, *((g.mtp_layer_idx,) if has_mtp else ()))}

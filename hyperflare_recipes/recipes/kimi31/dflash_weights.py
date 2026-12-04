@@ -45,7 +45,8 @@ class DraftWeights:
         h0, h1 = shard.partition(d.heads)
         q_range, kv_range = shard.partition(1536), shard.partition(576)
         intermediate = shard.partition(d.text["intermediate_size"], alignment=32)
-        conv_range = shard.partition(4 * h // 16, alignment=8)
+        conv_channels = 2 * d.conv_kernel_size * h // d.conv_group_size
+        conv_range = shard.partition(conv_channels, alignment=8)
         pack = (partial(quantize_bf16_linear_as_mxfp8, retain_scale_rows=False)
                 if online_mxfp8 else lambda weight: weight)
         cat = torch.cat if online_mxfp8 else persistent_cat
@@ -104,9 +105,10 @@ def validate_metadata(manifest, config):
                 "self_attn.o_proj": (h, heads*128), "input_layernorm": (h,), "post_attention_layernorm": (h,),
                 "mlp.gate_proj": (i, h), "mlp.up_proj": (i, h), "mlp.down_proj": (h, i)}.items():
             expected[p + name + ".weight"] = shape
+        taps, group = d["conv_kernel_size"], d["conv_group_size"]
         for kind in ("attention_conv", "mlp_conv"):
-            expected[p + kind + ".base_kernel"] = (2, 2, h)
-            expected[p + kind + ".kernel_projection.weight"] = (4 * h // 16, h)
+            expected[p + kind + ".base_kernel"] = (2, taps, h)
+            expected[p + kind + ".kernel_projection.weight"] = (2 * taps * (h // group), h)
     if set(manifest.tensors) != set(expected):
         raise ValueError("MLA DFlash2 checkpoint tensor names disagree with its architecture")
     for name, shape in expected.items():

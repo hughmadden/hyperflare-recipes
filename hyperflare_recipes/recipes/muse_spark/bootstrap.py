@@ -120,11 +120,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         manifest = inspect_indexed_checkpoint(snapshot)
         from hyperflare_recipes.components.model import validate_max_position_embeddings
         validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="Muse Spark")
+        if config.dflash:
+            validate_max_position_embeddings(config.draft_snapshot, config.context, recipe="Muse Spark DFlash2")
         headers = [s.header_sha256 for s in manifest.shards]
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
                          if config.dflash else [])
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
         core_storage=core_storage, draft_snapshot=config.draft_snapshot if config.dflash else None)
+    if weights.config.draft is not None:
+        weights.config.draft.validate_context(config.context)
     del manifest
     release_unused()
     transient = contextlib.ExitStack()

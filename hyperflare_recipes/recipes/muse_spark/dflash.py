@@ -9,8 +9,8 @@ from functools import partial
 import torch
 
 from hyperflare_recipes.components.dflash2 import (
-    DraftAttention, PooledDraftScratch as DraftScratch, PooledPreparedContext as PreparedContext,
-    PooledPreparedDraft as _PreparedDraft,
+    PooledDraftAttention as DraftAttention, PooledDraftScratch as DraftScratch,
+    PooledPreparedContext as PreparedContext, PooledPreparedDraft as _PreparedDraft,
 )
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 

@@ -9,6 +9,8 @@ from .linear import UnquantizedProjection
 
 
 class PreparedCandidateSelector:
+    functional_mode = False
+
     def __init__(self, hidden, weights, *, top_k, session, name):
         self.weights, self.top_k = weights, top_k
         self.projected = torch.zeros((*hidden.shape[:-1], weights["projection"].shape[0]),
@@ -52,12 +54,32 @@ class PreparedCandidateSelector:
         unary, ids = logits.topk(self.top_k, dim=-1, sorted=False)
         self._correct(logits, predecessor, position, unary, ids)
 
-    def _correct(self, logits, predecessor, position, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * self.projected[:, position]
-        successors = self.weights["successor"][ids]
+    def _score_and_scatter(self, logits, predecessor, selector_features, unary, ids, *, in_place):
+        pred_vocab = self.weights["predecessor"].shape[0]
+        pred_valid = (predecessor >= 0) & (predecessor < pred_vocab)
+        coded = self.weights["predecessor"][predecessor.clamp(0, pred_vocab - 1)] * selector_features
+        vocab = self.weights["successor"].shape[0]
+        valid = pred_valid[:, None] & (ids >= 0) & (ids < vocab)
+        safe_ids = ids.clamp(0, vocab - 1)
+        successors = self.weights["successor"][safe_ids]
         correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
-        logits.fill_(-torch.inf)
-        logits.scatter_(1, ids, unary + correction.float())
+        scores = torch.where(valid, unary + correction.float(), -torch.inf)
+        # Route out-of-range entries to column 0 so they never collide with valid tokens in
+        # columns 1..vocab-1, then restore column 0 deterministically from any valid entry for 0.
+        target_ids = torch.where(valid, safe_ids, 0)
+        if in_place:
+            logits.fill_(-torch.inf)
+            out = logits
+        else:
+            out = torch.full_like(logits, -torch.inf)
+        out.scatter_(1, target_ids, scores)
+        valid_zero = valid & (safe_ids == 0)
+        zero_idx = valid_zero.int().argmax(dim=1, keepdim=True)
+        out[:, 0] = torch.where(valid_zero.any(dim=1), scores.gather(1, zero_idx).squeeze(1), -torch.inf)
+        return out
+
+    def _correct(self, logits, predecessor, position, unary, ids):
+        self._score_and_scatter(logits, predecessor, self.projected[:, position], unary, ids, in_place=True)
 
     def apply_shortlist(self, logits, predecessor, position, selector_features=None, unary=None, ids=None):
         if not self.functional_mode:
@@ -76,16 +98,15 @@ class PreparedCandidateSelector:
         return self._functional_correct(logits, predecessor, position, selector_features[:, position], unary, ids)
 
     def score_shortlist(self, predecessor, position, selector_features, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * selector_features[:, position]
+        pred_vocab = self.weights["predecessor"].shape[0]
+        pred_valid = (predecessor >= 0) & (predecessor < pred_vocab)
+        coded = self.weights["predecessor"][predecessor.clamp(0, pred_vocab - 1)] * selector_features[:, position]
         row_ids = ids[:, position]
         vocab = self.weights["successor"].shape[0]
-        valid = (row_ids >= 0) & (row_ids < vocab)
+        valid = pred_valid[:, None] & (row_ids >= 0) & (row_ids < vocab)
         successors = self.weights["successor"][row_ids.clamp(0, vocab - 1)]
         correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
         return torch.where(valid, unary[:, position] + correction.float(), -torch.inf)
 
     def _functional_correct(self, logits, predecessor, position, selector_features, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * selector_features
-        successors = self.weights["successor"][ids]
-        correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
-        return torch.full_like(logits, -torch.inf).scatter_(1, ids, unary + correction.float())
+        return self._score_and_scatter(logits, predecessor, selector_features, unary, ids, in_place=False)

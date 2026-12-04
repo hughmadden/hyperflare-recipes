@@ -42,7 +42,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, REVISION, TEXT_GEOMETRY
-from .draft_config import WEIGHT_BYTES
+from .draft_config import EXPECTED as DRAFT_EXPECTED, WEIGHT_BYTES
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
@@ -115,6 +115,13 @@ class Qwen38Parameters(RecipeParameters):
                 and context.checkpoint.context > geometry.max_position_embeddings
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):
             raise UsageError("a rope-scaled context is not measured on SM103")
+        if (self.speculation is not None and self.speculation.method == "dflash2"
+                and context.checkpoint is not None and context.checkpoint.context is not None
+                and context.checkpoint.context > DRAFT_EXPECTED["max_position_embeddings"]):
+            raise UsageError(
+                f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
+                f"max_position_embeddings {DRAFT_EXPECTED['max_position_embeddings']:,}"
+            )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
