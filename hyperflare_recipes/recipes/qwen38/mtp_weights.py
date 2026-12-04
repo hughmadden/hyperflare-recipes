@@ -63,8 +63,18 @@ class MTPWeightLoader(QwenWeightLoader):
 
         self._require_open()
         g = self.geometry
-        ids = _expert_ids(0, expert_ids, geometry=g)
         prefix = "mtp.layers.0.mlp.experts"
+        if prefix not in self.quantization:
+            if expert_ids is not None:
+                raise ValueError("BF16 MTP draft expert quantization requires all checkpoint experts")
+            return self.load_bf16_experts_as_nvfp4(
+                prefix,
+                num_experts=g.num_experts,
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=16),
+            )
+        ids = _expert_ids(0, expert_ids, geometry=g)
         fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")

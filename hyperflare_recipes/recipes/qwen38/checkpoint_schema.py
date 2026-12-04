@@ -120,11 +120,29 @@ def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
     return entries
 
 
-def _linear(prefix, rows, columns, quant=None, *, quantization=None):
-    if quantization is not None and prefix in quantization:
-        from ignition.preparation.quantization import linear_format
+def ple_quant_mode(quantization=None) -> str:
+    """Resolve the b12x PLE storage mode from checkpoint quantization metadata."""
+    if quantization is None:
+        return "nvfp4_group16"
+    entry = quantization.get(f"{PLE_PREFIX}.ngram_embedding")
+    if entry is None:
+        return "bf16"
+    algo = entry.get("quant_algo")
+    if algo == "NVFP4" and entry.get("group_size") == 16 and entry.get("weight_scale_encoding") is None:
+        return "nvfp4_group16"
+    if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
+        return "fp8_e4m3_per_tensor"
+    raise ValueError(f"quantized_layers.{PLE_PREFIX}.ngram_embedding: unsupported PLE quantization {entry!r}")
 
-        quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+
+def _linear(prefix, rows, columns, quant=None, *, quantization=None):
+    if quantization is not None:
+        if prefix in quantization:
+            from ignition.preparation.quantization import linear_format
+
+            quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+        else:
+            quant = None
     if quant == "MXFP4":
         yield f"{prefix}.weight", "U8", (rows, columns // 2)
         yield f"{prefix}.weight_scale", "U8", (rows, columns // 32)
@@ -192,12 +210,6 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     shared_intermediate = geometry.shared_expert_intermediate_size
     yield from _linear(f"{prefix}.gate", geometry.num_experts, hidden)
     yield from _linear(f"{prefix}.shared_expert_gate", 1, hidden)
-    expert_quant = "W4A16_NVFP4" if mtp else "CSF"
-    if quantization is not None:
-        from ignition.preparation.quantization import expert_format
-
-        fmt, mode = expert_format(quantization, f"{prefix}.experts")
-        expert_quant = ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF") if fmt == "nvfp4_csf" else "MXFP4" if fmt == "mxfp4" else "W4A16_NVFP4" if mode == "a16" else "NVFP4"
     for proj, rows, columns in (
         ("gate_proj", shared_intermediate, hidden),
         ("up_proj", shared_intermediate, hidden),
@@ -205,6 +217,23 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     ):
         yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
                            quantization=quantization)
+    if quantization is not None and f"{prefix}.experts" not in quantization:
+        yield f"{prefix}.experts.gate_up_proj", "BF16", (geometry.num_experts, 2 * intermediate, hidden)
+        yield f"{prefix}.experts.down_proj", "BF16", (geometry.num_experts, hidden, intermediate)
+        return
+    expert_quant = "W4A16_NVFP4" if mtp else "CSF"
+    if quantization is not None:
+        from ignition.preparation.quantization import expert_format
+
+        fmt, mode = expert_format(quantization, f"{prefix}.experts")
+        expert_quant = (
+            ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF")
+            if fmt == "nvfp4_csf"
+            else "MXFP8" if fmt == "mxfp8"
+            else "MXFP4" if fmt == "mxfp4"
+            else "W4A16_NVFP4" if mode == "a16"
+            else "NVFP4"
+        )
     for proj, rows, columns in (
         ("gate_proj", intermediate, hidden),
         ("up_proj", intermediate, hidden),
@@ -252,11 +281,22 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
         yield f"{ple}.{norm}.weight", ple_norm, (residual,)
     for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
         yield f"{PLE_PREFIX}.{name}", "I64", shape
-    yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
-    for i in range(geometry.ple_table_planes):
-        prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
-        yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
-        yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
+    ple_mode = ple_quant_mode(quantization)
+    if ple_mode == "nvfp4_group16":
+        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
+        for i in range(geometry.ple_table_planes):
+            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+            yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
+            yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
+    elif ple_mode == "fp8_e4m3_per_tensor":
+        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", ("BF16", "F32"), (1,)
+        for i in range(geometry.ple_table_planes):
+            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+            yield f"{prefix}.weight", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)
+    else:
+        for i in range(geometry.ple_table_planes):
+            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+            yield f"{prefix}.weight", "BF16", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)
 
     for i in range(27):
         prefix = f"model.visual.blocks.{i}"
