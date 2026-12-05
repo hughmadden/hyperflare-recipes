@@ -9,9 +9,11 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -20,12 +22,16 @@ import torch
 
 from hyperflare_recipes.components.dflash2 import PreparedContextCapture
 from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry
+from hyperflare_recipes.components.recurrent import DeltaMetadata
+from hyperflare_recipes.recipes.qwen38 import bootstrap as qwen_bootstrap
 from hyperflare_recipes.recipes.qwen38 import contract as qwen_contract
+from hyperflare_recipes.recipes.qwen38.attention import QSAMetadata
 from hyperflare_recipes.recipes.qwen38.bootstrap import (
     PreparationConfig,
     _identity,
     _tuning_namespace,
 )
+from hyperflare_recipes.recipes.qwen38.checkpoint import inspect_qwen38_checkpoint
 from hyperflare_recipes.recipes.qwen38.decoder import DecoderAuxiliary, PreparedDecoder
 from hyperflare_recipes.recipes.qwen38.dflash import PreparedTargetState
 from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY
@@ -49,6 +55,7 @@ from hyperflare_recipes.recipes.qwen38.loop_sidecar import (
     hc_workspace_entry,
     kv_storage_prefix,
     loop_cd_hidden,
+    manifest_decode_weight_bytes,
     parse_loop_depths,
     pass_indices,
     qsa_region_prefix,
@@ -895,3 +902,978 @@ def test_multi_variant_contract_and_rebuild_manifest_compatibility(tmp_path):
     assert proto_graphs["decode4-t2"].variant == "t2"
     assert proto_graphs["decode4-t3"].variant == "t3"
     assert serving_proto.model_contract.vision.feature_slots == 4
+
+
+# ---------------------------------------------------------------------------
+# 6. `decode_weight_bytes` manifest accounting & multi-variant propagation (P1-8)
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_decode_weight_bytes_and_variant_propagation():
+    from google.protobuf import json_format
+    from ignition.preparation.checkpoint import TensorMetadata
+
+    g = QWEN4_35B_GEOMETRY
+    tensors: dict[str, TensorMetadata] = {
+        # Embedding table: only 1 row (4,096 B) is read per decode token, NOT the full 1.017 GB table.
+        "model.language_model.embed_tokens.weight": TensorMetadata(
+            "model.language_model.embed_tokens.weight", "s0", 0, g.vocab_size * g.hidden_size * 2,
+            (g.vocab_size, g.hidden_size), "BF16",
+        ),
+        # lm_head: read in full once per decode step (not repeated per core loop pass).
+        "lm_head.weight": TensorMetadata(
+            "lm_head.weight", "s0", 0, g.vocab_size * g.hidden_size * 2,
+            (g.vocab_size, g.hidden_size), "BF16",
+        ),
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight": TensorMetadata(
+            "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", "s0", 0, 8_404_992,
+            (8192, 256), "BF16",
+        ),
+        # Excluded components: vision, MTP, and host-resident PLE tables.
+        "model.visual.blocks.0.attn.qkv.weight": TensorMetadata(
+            "model.visual.blocks.0.attn.qkv.weight", "s0", 0, 893_142_496, (1,), "U8",
+        ),
+        "mtp.layers.0.mlp.experts.0.gate_proj.weight": TensorMetadata(
+            "mtp.layers.0.mlp.experts.0.gate_proj.weight", "s0", 0, 1_717_249_536, (1,), "U8",
+        ),
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight": TensorMetadata(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight", "s0", 0, 20_480_458_754,
+            (1,), "U8",
+        ),
+        "model.language_model.layers.1.ple.key_proj.weight": TensorMetadata(
+            "model.language_model.layers.1.ple.key_proj.weight", "s0", 0, 42_058_008, (1,), "BF16",
+        ),
+    }
+    for lid in range(g.num_hidden_layers):
+        dense_sz = 90_000_000 if lid < 4 else 55_000_000
+        tname = f"model.language_model.layers.{lid}.self_attn.q_proj.weight"
+        tensors[tname] = TensorMetadata(tname, "s0", 0, dense_sz, (1,), "F8_E4M3")
+        ename = f"model.language_model.layers.{lid}.mlp.experts.0.gate_proj.weight"
+        # Store total per-layer expert bytes across all 256 experts in one representative tensor.
+        tensors[ename] = TensorMetadata(ename, "s0", 0, 256 * 3_200_000, (256,), "F8_E4M3")
+
+    syn_manifest = SimpleNamespace(geometry=g, tensors=tensors)
+    base_dwb, core_dwb = manifest_decode_weight_bytes(syn_manifest)
+
+    expected_embed_row = g.hidden_size * 2
+    expected_lm_head = g.vocab_size * g.hidden_size * 2
+    expected_layers_dense = 4 * 90_000_000 + 36 * 55_000_000
+    expected_experts_active = 40 * 8 * 3_200_000
+    expected_base = expected_embed_row + expected_lm_head + 8_404_992 + 42_058_008 + expected_layers_dense + expected_experts_active
+    expected_core = 16 * 55_000_000 + 16 * 8 * 3_200_000
+    assert base_dwb == expected_base
+    assert core_dwb == expected_core
+
+    variants = build_loop_model_variants(
+        "Qwen4-35B-A3B",
+        (1, 2, 3),
+        loop_cd_enabled=True,
+        base_decode_weight_bytes=base_dwb,
+        core_pass_decode_weight_bytes=core_dwb,
+        sidecar_bytes=LOOP_SIDECAR_WEIGHT_BYTES,
+    )
+    assert len(variants) == 5
+    by_name = {v["model_name"]: v for v in variants}
+    assert by_name["Qwen4-35B-A3B"]["decode_weight_bytes"] == base_dwb
+    assert by_name["Qwen4-35B-A3B-Looped-T2"]["decode_weight_bytes"] == base_dwb + core_dwb + LOOP_SIDECAR_WEIGHT_BYTES
+    assert by_name["Qwen4-35B-A3B-Looped-T2-CD"]["decode_weight_bytes"] == by_name["Qwen4-35B-A3B-Looped-T2"]["decode_weight_bytes"]
+    assert by_name["Qwen4-35B-A3B-Looped-T3"]["decode_weight_bytes"] == base_dwb + 2 * (core_dwb + LOOP_SIDECAR_WEIGHT_BYTES)
+    assert by_name["Qwen4-35B-A3B-Looped-T3-CD"]["decode_weight_bytes"] == by_name["Qwen4-35B-A3B-Looped-T3"]["decode_weight_bytes"]
+    assert (
+        0
+        < by_name["Qwen4-35B-A3B"]["decode_weight_bytes"]
+        < by_name["Qwen4-35B-A3B-Looped-T2"]["decode_weight_bytes"]
+        < by_name["Qwen4-35B-A3B-Looped-T3"]["decode_weight_bytes"]
+    )
+
+    # Fallback mode (only base_decode_weight_bytes supplied) stays strictly positive and monotonic.
+    variants_fb = build_loop_model_variants(
+        "Qwen4-35B-A3B", (1, 2, 3), loop_cd_enabled=True, base_decode_weight_bytes=base_dwb
+    )
+    fb_by_name = {v["model_name"]: v for v in variants_fb}
+    assert (
+        0
+        < fb_by_name["Qwen4-35B-A3B"]["decode_weight_bytes"]
+        < fb_by_name["Qwen4-35B-A3B-Looped-T2"]["decode_weight_bytes"]
+        < fb_by_name["Qwen4-35B-A3B-Looped-T3"]["decode_weight_bytes"]
+    )
+    with pytest.raises(ValueError, match="core_pass_decode_weight_bytes"):
+        build_loop_model_variants(
+            "Qwen4-35B-A3B", (1, 2), base_decode_weight_bytes=base_dwb, core_pass_decode_weight_bytes=0
+        )
+
+    # Wire protobuf roundtrip for both top-level ServingContract.decode_weight_bytes and all 5 ModelVariants.
+    serving_proto = json_format.ParseDict(
+        {
+            "model_id": "Qwen4-35B-A3B",
+            "decode_weight_bytes": base_dwb,
+            "model_variants": variants,
+        },
+        p.ServingContract(),
+    )
+    assert serving_proto.decode_weight_bytes == base_dwb
+    assert [mv.decode_weight_bytes for mv in serving_proto.model_variants] == [
+        base_dwb,
+        base_dwb + core_dwb + LOOP_SIDECAR_WEIGHT_BYTES,
+        base_dwb + core_dwb + LOOP_SIDECAR_WEIGHT_BYTES,
+        base_dwb + 2 * (core_dwb + LOOP_SIDECAR_WEIGHT_BYTES),
+        base_dwb + 2 * (core_dwb + LOOP_SIDECAR_WEIGHT_BYTES),
+    ]
+
+    # Verify bootstrap.py wires manifest_decode_weight_bytes into both server_config and build_loop_model_variants.
+    boot_src = inspect.getsource(qwen_bootstrap._prepare_model)
+    assert "manifest_decode_weight_bytes(manifest)" in boot_src
+    assert 'server_config["decode_weight_bytes"] = base_decode_weight_bytes' in boot_src
+    assert "base_decode_weight_bytes=base_decode_weight_bytes" in boot_src
+
+    # When the staged Qwen4-35B MXFP8 checkpoint is present locally, verify its exact byte totals too.
+    staged_mxfp8 = Path("/mnt/sata-stripe/models/eidonix/Qwen4-35B-A3B-MXFP8")
+    if (staged_mxfp8 / "model.safetensors.index.json").is_file():
+        real_manifest = inspect_qwen38_checkpoint(staged_mxfp8)
+        real_base, real_core = manifest_decode_weight_bytes(real_manifest)
+        assert real_base == 4_443_187_816
+        assert real_core == 1_295_641_120
+        real_variants = build_loop_model_variants(
+            "Qwen4-35B-A3B",
+            (1, 2, 3),
+            loop_cd_enabled=True,
+            base_decode_weight_bytes=real_base,
+            core_pass_decode_weight_bytes=real_core,
+            sidecar_bytes=LOOP_SIDECAR_WEIGHT_BYTES,
+        )
+        assert [v["decode_weight_bytes"] for v in real_variants] == [
+            4_443_187_816,
+            5_763_077_256,
+            5_763_077_256,
+            7_082_966_696,
+            7_082_966_696,
+        ]
+
+
+# ---------------------------------------------------------------------------
+# 7. Pipelined prefill & TP2 row-sharded DMA parity for T=1, 2, 3 + LoopCD + DFlash2 (P1-5)
+# ---------------------------------------------------------------------------
+
+
+class _SimCollectiveChannel:
+    """In-process multi-rank synchronous collective channel for exact TP2 CPU verification."""
+
+    def __init__(self, world_size: int):
+        self.world_size = world_size
+        self._barrier = threading.Barrier(world_size)
+        self._slots: list[torch.Tensor | None] = [None] * world_size
+
+    def _exchange(self, rank: int, tensor: torch.Tensor) -> list[torch.Tensor]:
+        self._slots[rank] = tensor.clone()
+        self._barrier.wait()
+        gathered = [slot.clone() for slot in self._slots]
+        self._barrier.wait()
+        return gathered
+
+    def all_reduce(self, rank: int, tensor: torch.Tensor) -> torch.Tensor:
+        parts = self._exchange(rank, tensor)
+        acc = parts[0].float()
+        for part in parts[1:]:
+            acc = acc + part.float()
+        return acc.to(tensor.dtype)
+
+    def reduce_scatter(self, rank: int, tensor: torch.Tensor) -> torch.Tensor:
+        reduced = self.all_reduce(rank, tensor)
+        st = reduced.shape[0] // self.world_size
+        return reduced[rank * st : (rank + 1) * st].contiguous()
+
+    def gather_shards(self, rank: int, tensor: torch.Tensor) -> torch.Tensor:
+        parts = self._exchange(rank, tensor)
+        return torch.cat(parts, dim=0).contiguous()
+
+
+class _MockConcurrentOp:
+    """Emulates ConcurrentAllReduce / ConcurrentReduceScatter / ConcurrentGatherShards on CPU."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def start(self, source: torch.Tensor, *, dependencies=()):
+        return source.clone()
+
+    def finish(self, pending: torch.Tensor, dependency):
+        return self._fn(pending)
+
+    def __call__(self, source: torch.Tensor, *, dependencies=(), addend=None):
+        out = self._fn(source)
+        if addend is not None:
+            out = (out.float() + addend.float()).to(out.dtype)
+        return out
+
+
+@pytest.fixture(scope="module")
+def _loaded_sidecar(tmp_path_factory):
+    sidecar_path = (
+        STAGED_SIDECAR_DIR / "ckpt_best.safetensors"
+        if HAS_STAGED_SIDECAR
+        else _make_synthetic_canonical_sidecar(tmp_path_factory.mktemp("sidecar") / "syn.safetensors")
+    )
+    return LoopSidecarWeights.load(sidecar_path, depths=(1, 2, 3), device="cpu")
+
+
+class _StatefulMockAttention:
+    """Deterministic attention mock supporting full, GDN-split, QSA-row-gather, and cache-only paths.
+
+    Maintains a per-virtual-layer running scalar state so half-A -> half-B sequential execution
+    must preserve exact state handoff to match full-chunk unpipelined execution.
+    """
+
+    def __init__(self, layer_id: int, trace: list, *, is_qsa: bool, rank_weight: float = 1.0,
+                 row_gather: bool = False, cache_only: bool = False):
+        self.layer_id = layer_id
+        self.trace = trace
+        self.is_qsa = is_qsa
+        self.rank_weight = rank_weight
+        self.cache_only = cache_only
+        self.sharded = SimpleNamespace(mode="row") if row_gather else None
+        self.state = SimpleNamespace(compressed_k_cache=torch.zeros((1,), dtype=torch.bfloat16))
+        self.gdn_carry = 0.0
+        self.cache_writes: list[torch.Tensor] = []
+
+    def _transform(self, mixed: torch.Tensor, live: int) -> torch.Tensor:
+        factor = 0.04 + 0.0005 * ((self.layer_id % 100) + 1) + 0.015 * (self.layer_id // 100)
+        out = torch.zeros_like(mixed)
+        if live <= 0:
+            return out
+        x = mixed[:live].float()
+        if not self.is_qsa:
+            # Causal running prefix sum across live rows: depends strictly on prior tokens (and carry from half-A!).
+            row_scalar = x.mean(dim=-1)
+            prefix_mean = torch.cumsum(row_scalar, dim=0) + self.gdn_carry
+            self.gdn_carry = float(prefix_mean[-1].item())
+            y = x * factor + 0.005 * prefix_mean[:, None]
+        else:
+            y = x * factor
+        out[:live] = (y * self.rank_weight).to(mixed.dtype)
+        return out
+
+    def __call__(self, mixed: torch.Tensor, *args, **kwargs):
+        meta = kwargs.get("metadata") if not args else args[0]
+        live = int(meta.num_tokens.item()) if hasattr(meta, "num_tokens") else int(meta.query_start_loc[1].item())
+        self.trace.append((self.layer_id, "qsa" if self.is_qsa else "gdn", live))
+        if self.cache_only:
+            if live > 0:
+                self.cache_writes.append(mixed[:live].clone())
+            return None
+        return self._transform(mixed, live)
+
+    def project_input_runtime(self, mixed: torch.Tensor):
+        # Return a 6-tuple matching PreparedGDN.project_input_runtime consumed by finish_sequence_runtime.
+        return (mixed, None, None, None, None, None)
+
+    def finish_sequence_runtime(self, mixed, _1, _2, _3, *, qkvz, ba, metadata):
+        return self(mixed, metadata=metadata)
+
+    def pre_gather_runtime(self, mixed: torch.Tensor, qsa_meta):
+        return SimpleNamespace(send=mixed, mixed=mixed, meta=qsa_meta)
+
+    def gather_row_runtime(self, stage, *, gather_dependencies=()):
+        return stage.mixed
+
+    def attend_project_runtime(self, stage, gathered):
+        return self(stage.mixed, stage.meta)
+
+    def post_gather_runtime(self, stage, *, gather_dependencies=()):
+        return self(stage.mixed, stage.meta)
+
+
+class _ShardedMockMoE:
+    """Deterministic MoE mock supporting both full calls and row-sharded RouteRecord gather."""
+
+    def __init__(self, layer_id: int, *, rank_weight: float = 1.0):
+        self.layer_id = layer_id
+        self.rank_weight = rank_weight
+        self.hidden_size = LOOP_HIDDEN_SIZE
+        self.top_k = QWEN4_35B_GEOMETRY.num_experts_per_tok
+        self.experts = SimpleNamespace(reduces_into_shared=False)
+
+    def _compute(self, mixed: torch.Tensor) -> torch.Tensor:
+        return (mixed.float() * (0.03 + 0.0004 * self.layer_id) * self.rank_weight).to(mixed.dtype)
+
+    def __call__(self, mixed: torch.Tensor, num_valid_tokens=None):
+        return self._compute(mixed)
+
+    def route_shard_runtime(self, mixed_shard: torch.Tensor):
+        rows = mixed_shard.shape[0]
+        route_ids = torch.arange(self.top_k, dtype=torch.int32).unsqueeze(0).expand(rows, -1).contiguous()
+        route_weights = torch.full((rows, self.top_k), 1.0 / self.top_k, dtype=torch.float32)
+        gate = torch.full((rows, 1), 0.25, dtype=torch.bfloat16)
+        return route_ids, route_weights, gate
+
+    def run_gathered_runtime(self, mixed_full: torch.Tensor, route_ids, route_weights, gate_full):
+        # Use unpacked route_weights & gate_full so any RouteRecord pack/unpack corruption fails parity!
+        scale = route_weights.sum(dim=-1, keepdim=True)  # == 1.0 when unpacked intact
+        return (self._compute(mixed_full).float() * scale + (gate_full.float() - 0.25)).to(mixed_full.dtype)
+
+
+def _make_prefill_runtime(tokens: int, live_tokens: int, *, req_id: int = 0):
+    gdn = DeltaMetadata.allocate(1, torch.device("cpu"))
+    qsa = QSAMetadata.allocate(tokens=tokens, batch=1, context=1024, device=torch.device("cpu"))
+    has_live = live_tokens > 0
+    gdn.query_start_loc[0] = 0
+    gdn.query_start_loc[1] = live_tokens
+    gdn.convolution_slots[0] = 1 if has_live else -1
+    gdn.fresh[0] = has_live
+    gdn.accepted_tokens[0] = 1
+    gdn.initial_state_indices[0] = 0
+    gdn.final_state_indices[0] = 1 if has_live else 0
+    gdn.num_seqs[0] = 1 if has_live else 0
+    gdn.num_tokens[0] = live_tokens
+
+    qsa.raw_state_slot_ids[0] = 1 if has_live else -1
+    qsa.sequence_lengths[0] = live_tokens
+    qsa.query_start_loc[0] = 0
+    qsa.query_start_loc[1] = live_tokens
+    qsa.num_accepted_tokens[0] = 1
+    qsa.is_prefilling[0] = has_live
+    qsa.request_ids.fill_(-1)
+    qsa.query_positions.fill_(-1)
+    qsa.rope_positions.fill_(-1)
+    qsa.slot_mapping.fill_(-1)
+    if has_live:
+        pos = torch.arange(live_tokens, dtype=torch.int64)
+        qsa.request_ids[:live_tokens] = req_id
+        qsa.query_positions[:live_tokens] = pos
+        qsa.rope_positions[:live_tokens] = pos[:, None].expand(-1, 3)
+        qsa.slot_mapping[:live_tokens] = pos
+
+    token_ids = torch.full((tokens,), 248044, dtype=torch.int64)
+    if has_live:
+        token_ids[:live_tokens] = torch.arange(live_tokens, dtype=torch.int64) % 32
+    return SimpleNamespace(
+        ple=SimpleNamespace(token_ids=token_ids),
+        gdn=gdn,
+        qsa=qsa,
+        injection_errors=None,
+        capture_metadata=SimpleNamespace(
+            positions=qsa.query_positions,
+            starts=torch.tensor([0], dtype=torch.int64),
+            lengths=torch.tensor([live_tokens], dtype=torch.int32),
+            requests=qsa.request_ids,
+            state_rows=gdn.convolution_slots,
+            query_start_loc=gdn.query_start_loc,
+        ),
+    )
+
+
+def _build_prefill_parity_decoder(
+    sidecar: LoopSidecarWeights | None,
+    *,
+    loop_passes: int,
+    tokens: int,
+    mode: str,  # "unpipelined", "pipelined", "row_shard_dma"
+    loop_cd_omega: torch.Tensor | None = None,
+    capture_mixed_input: bool = True,
+    context_layers: tuple[int, ...] = (19, 23, 27, 31, 35),
+    compact_prefill: bool = True,
+    sample: bool = True,
+    last_layer_single_row_tail: bool = False,
+    last_layer_cache_only: bool = False,
+    record_layer_outputs: bool = False,
+    channel: _SimCollectiveChannel | None = None,
+    rank: int = 0,
+    world_size: int = 1,
+    rank_weight: float = 1.0,
+    row_gather_qsa: bool = False,
+):
+    trace: list[tuple[int, str, int]] = []
+    decoder = object.__new__(PreparedDecoder)
+    decoder.geometry = QWEN4_35B_GEOMETRY
+    decoder.loop_passes = loop_passes
+    decoder.loop_sidecar = sidecar if loop_passes > 1 else None
+    decoder.loop_cd_omega = loop_cd_omega if loop_passes > 1 else None
+    decoder.tokens = tokens
+    decoder.half_tokens = tokens // 2 if mode in ("pipelined", "row_shard_dma") else 0
+    decoder.sample = sample
+    decoder.pipelined_prefill = mode in ("pipelined", "row_shard_dma")
+    decoder.row_shard_dma = mode == "row_shard_dma"
+    decoder.world_size = world_size
+    decoder.shard_tokens = (tokens // (2 * world_size)) if decoder.row_shard_dma else 0
+    decoder._tiered_moe = None
+    decoder.record_layout = None
+    decoder.reductions = []
+    decoder.pipelined_reductions = []
+    decoder._tail_reductions = ()
+    decoder.last_layer_cache_only = last_layer_cache_only
+    decoder.last_layer_single_row_tail = last_layer_single_row_tail
+    decoder._single_row_final_mixer = last_layer_single_row_tail
+    decoder._single_row_residual = False
+    decoder._needs_full_residual = sample and not last_layer_single_row_tail
+    decoder.layer_outputs = (
+        torch.zeros((QWEN4_35B_GEOMETRY.num_hidden_layers, tokens, LOOP_STREAM_DIM), dtype=torch.bfloat16)
+        if record_layer_outputs else None
+    )
+    decoder.scoring = None
+    decoder.sampler = None
+    decoder.completion_recorder = None
+    decoder.final_res_gather_a = decoder.final_res_gather_b = None
+    decoder.final_hidden_gather_a = decoder.final_hidden_gather_b = None
+    decoder.final_row_reduce = None
+    decoder.context_capture_reduce = None
+    decoder.sharded_context_layers = ()
+    decoder._tail_pack_cols = 0
+
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    embed_table = (torch.randn((32, LOOP_HIDDEN_SIZE), generator=gen) * 4.0).to(torch.bfloat16)
+    decoder.embedding = lambda token_ids, num_rows: embed_table[token_ids.clamp(0, 31)]
+    decoder.embedding_injection = None
+    decoder.ple = SimpleNamespace(
+        publish_lookahead=lambda ple: None,
+        embedding_lookup=SimpleNamespace(publish=lambda ple: None),
+        add_to_residual=lambda res, ple, parts: (res + torch.full_like(res, 0.125), None),
+    )
+
+    last_index = QWEN4_35B_GEOMETRY.num_hidden_layers - 1
+    if decoder.row_shard_dma:
+        assert channel is not None
+        st = decoder.shard_tokens
+        h = decoder.half_tokens
+        s0 = rank * st
+        decoder.shard_rows_a = torch.arange(s0, s0 + st, dtype=torch.int64)
+        decoder.shard_rows_b = torch.arange(h + s0, h + s0 + st, dtype=torch.int64)
+        decoder.shard_offset_a = torch.tensor([s0], dtype=torch.int64)
+        decoder.shard_offset_b = torch.tensor([h + s0], dtype=torch.int64)
+        ar = lambda t: channel.all_reduce(rank, t)
+        rs = lambda t: channel.reduce_scatter(rank, t)
+        gs = lambda t: channel.gather_shards(rank, t)
+    else:
+        ar = lambda t: t
+        rs = lambda t: t
+        gs = lambda t: t
+
+    decoder.layers = []
+    decoder.extra_pass_attention = {}
+    for idx in range(QWEN4_35B_GEOMETRY.num_hidden_layers):
+        attn_hc = _MockHC(scale=0.9 + 0.001 * idx)
+        is_qsa = idx % 4 == 3
+        is_cache_only = last_layer_cache_only and idx == last_index
+        is_tail = last_layer_single_row_tail and idx == last_index
+        if is_cache_only:
+            attn = _StatefulMockAttention(
+                idx, trace, is_qsa=True, rank_weight=rank_weight, cache_only=True
+            )
+            decoder.layers.append((attn_hc, attn, None, None))
+            if decoder.row_shard_dma:
+                decoder.pipelined_reductions.append((
+                    _MockConcurrentOp(gs), _MockConcurrentOp(gs),
+                    None, None, None, None, None, None,
+                ))
+            elif decoder.pipelined_prefill:
+                decoder.pipelined_reductions.append((None, None, None, None))
+            continue
+
+        mlp_hc = _MockHC(scale=0.8 + 0.001 * idx)
+        # Guard against accidentally calling combine_norm on loop boundaries!
+        if loop_passes > 1 and idx in (LOOP_CORE_START - 1, LOOP_CORE_END - 1):
+            def _forbidden_cn(*args, _lid=idx, **kwargs):
+                raise AssertionError(f"combine_norm_runtime must not be called on loop boundary layer {_lid}")
+            mlp_hc.combine_norm_runtime = _forbidden_cn
+        attn = _StatefulMockAttention(
+            idx, trace, is_qsa=is_qsa, rank_weight=rank_weight, row_gather=(is_qsa and row_gather_qsa)
+        )
+        moe = _ShardedMockMoE(idx, rank_weight=rank_weight)
+        decoder.layers.append((attn_hc, attn, mlp_hc, moe))
+        if loop_passes > 1 and LOOP_CORE_START <= idx < LOOP_CORE_END:
+            for p_idx in range(1, loop_passes):
+                v_lid = virtual_layer_id(idx, p_idx)
+                decoder.extra_pass_attention[(p_idx, idx)] = _StatefulMockAttention(
+                    v_lid, trace, is_qsa=is_qsa, rank_weight=rank_weight, row_gather=(is_qsa and row_gather_qsa)
+                )
+
+        if is_tail:
+            if decoder.row_shard_dma:
+                align = 64 * world_size
+                decoder._tail_pack_cols = (
+                    (LOOP_HIDDEN_SIZE + LOOP_STREAM_DIM + LOOP_HC_COUNT + align - 1) // align * align
+                )
+                decoder.pipelined_reductions.append((
+                    _MockConcurrentOp(gs), _MockConcurrentOp(gs),
+                    None, None, None, None, None, None,
+                ))
+                decoder._tail_reductions = (_MockConcurrentOp(ar), _MockConcurrentOp(ar))
+            elif decoder.pipelined_prefill:
+                decoder.pipelined_reductions.append((None, None, None, None))
+                decoder._tail_reductions = (_MockConcurrentOp(ar), _MockConcurrentOp(ar))
+        elif decoder.row_shard_dma and idx >= 1:
+            decoder.pipelined_reductions.append((
+                _MockConcurrentOp(gs), _MockConcurrentOp(gs),
+                _MockConcurrentOp(rs), _MockConcurrentOp(rs),
+                _MockConcurrentOp(gs), _MockConcurrentOp(gs),
+                _MockConcurrentOp(rs), _MockConcurrentOp(rs),
+            ))
+        elif decoder.pipelined_prefill:
+            decoder.pipelined_reductions.append((
+                _MockConcurrentOp(ar), _MockConcurrentOp(ar),
+                _MockConcurrentOp(ar), _MockConcurrentOp(ar),
+            ))
+
+    if decoder.row_shard_dma:
+        if sample and not last_layer_single_row_tail:
+            decoder.final_hidden_gather_a = _MockConcurrentOp(gs)
+            decoder.final_hidden_gather_b = _MockConcurrentOp(gs)
+            decoder.final_res_gather_a = _MockConcurrentOp(gs)
+            decoder.final_res_gather_b = _MockConcurrentOp(gs)
+
+    decoder.final_mixer = _MockHC(scale=1.0) if sample else None
+    decoder.state = SimpleNamespace(finish_runtime=lambda rt, hid, res: hid)
+    decoder.lm_head = (lambda sample_hid: sample_hid[:, :16]) if sample else None
+
+    if context_layers:
+        decoder.capture_mixed_input = capture_mixed_input
+        decoder.context_layers = context_layers
+        meta = SimpleNamespace(
+            positions=torch.arange(tokens, dtype=torch.int64),
+            starts=torch.tensor([0], dtype=torch.int64),
+            lengths=torch.tensor([tokens], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        )
+        decoder.context_capture = PreparedContextCapture(
+            meta, LOOP_HIDDEN_SIZE * len(context_layers), 64, compact_prefill=compact_prefill
+        )
+        if decoder.row_shard_dma:
+            decoder.sharded_context_layers = tuple(
+                l for l in context_layers if capture_mixed_input or l >= 1
+            )
+            if decoder.sharded_context_layers:
+                decoder.context_capture_reduce = _MockConcurrentOp(ar)
+    else:
+        decoder.capture_mixed_input = False
+        decoder.context_layers = ()
+        decoder.context_capture = None
+
+    return decoder, trace
+
+
+def test_pipelined_prefill_gating_and_execution_schedule():
+    # Confirm PreparedDecoder.__init__ no longer gates pipelined_prefill on loop_passes == 1.
+    init_src = inspect.getsource(PreparedDecoder.__init__)
+    pipelined_block = init_src.split("self.pipelined_prefill = (")[1].split(")")[0]
+    assert "loop_passes" not in pipelined_block
+
+    # Verify exact schedule across T=1, 2, 3.
+    for depth, expected_len in ((1, 40), (2, 56), (3, 72)):
+        dec = object.__new__(PreparedDecoder)
+        dec.layers = [None] * 40
+        dec.loop_passes = depth
+        sched = dec._execution_schedule()
+        assert len(sched) == expected_len
+        if depth == 1:
+            assert [s.index for s in sched] == list(range(40))
+            assert all(s.pass_idx == 0 and s.capture_active and s.pre_action is None for s in sched)
+        else:
+            # Prelude L0..11 once, Core L12..27 * depth, Coda L28..39 once.
+            assert [s.index for s in sched[:12]] == list(range(12))
+            assert all(s.capture_active and s.pre_action is None for s in sched[:12])
+            for p_idx in range(depth):
+                block = sched[12 + p_idx * 16 : 12 + (p_idx + 1) * 16]
+                assert [s.index for s in block] == list(range(12, 28))
+                assert all(s.pass_idx == p_idx for s in block)
+                assert all(s.capture_active == (p_idx == depth - 1) for s in block)
+                assert block[0].pre_action == ("anchor" if p_idx == 0 else "workspace_entry")
+                for s in block[1:]:
+                    expected_act = "cross_pass_mixer" if (p_idx >= 1 and s.index in LOOP_MIXER_LAYERS) else None
+                    assert s.pre_action == expected_act
+            coda = sched[12 + depth * 16 :]
+            assert [s.index for s in coda] == list(range(28, 40))
+            assert coda[0].pre_action == "core_exit"
+            assert all(s.pre_action is None for s in coda[1:])
+            assert all(s.capture_active for s in coda)
+
+
+@pytest.mark.parametrize("depth,omega", [(1, None), (2, None), (2, 0.20), (3, None), (3, 0.15)])
+@pytest.mark.parametrize("live_tokens", [16, 9, 7, 1])
+def test_pipelined_prefill_unsharded_parity_t1_t2_t3_loopcd(_loaded_sidecar, depth, omega, live_tokens):
+    """Unsharded 2-microbatch DMA pipelined prefill matches unpipelined reference for T=1/2/3 + LoopCD + taps."""
+    sidecar = _loaded_sidecar
+    tokens = 16
+    cd_tensor = None if omega is None else torch.tensor([omega, 0.0], dtype=torch.float32)
+
+    ref_dec, ref_trace = _build_prefill_parity_decoder(
+        sidecar, loop_passes=depth, tokens=tokens, mode="unpipelined",
+        loop_cd_omega=cd_tensor, capture_mixed_input=True,
+        context_layers=(19, 23, 27, 31, 35), compact_prefill=True,
+        record_layer_outputs=True,
+    )
+    pipe_dec, pipe_trace = _build_prefill_parity_decoder(
+        sidecar, loop_passes=depth, tokens=tokens, mode="pipelined",
+        loop_cd_omega=cd_tensor, capture_mixed_input=True,
+        context_layers=(19, 23, 27, 31, 35), compact_prefill=True,
+        record_layer_outputs=True, row_gather_qsa=True,
+    )
+
+    ref_rt = _make_prefill_runtime(tokens, live_tokens, req_id=0)
+    pipe_rt = _make_prefill_runtime(tokens, live_tokens, req_id=0)
+    ref_sample, ref_logits, ref_aux, _ = ref_dec(ref_rt)
+    pipe_sample, pipe_logits, pipe_aux, _ = pipe_dec(pipe_rt)
+
+    # Exact virtual layer order (each step executes half-A then half-B).
+    assert [lid for lid, _, _ in pipe_trace] == [lid for lid, _, _ in ref_trace for _ in range(2)]
+    assert (pipe_sample[:live_tokens].float() - ref_sample[:live_tokens].float()).abs().max().item() < 1e-4
+    assert (pipe_logits[:live_tokens].float() - ref_logits[:live_tokens].float()).abs().max().item() < 1e-4
+    assert (pipe_aux.residual[:live_tokens].float() - ref_aux.residual[:live_tokens].float()).abs().max().item() < 1e-4
+    assert (pipe_aux.draft_features.float() - ref_aux.draft_features.float()).abs().max().item() < 1e-4
+    assert (pipe_dec.layer_outputs[:, :live_tokens].float() - ref_dec.layer_outputs[:, :live_tokens].float()).abs().max().item() < 1e-4
+
+
+@pytest.mark.parametrize("depth,omega", [(1, None), (2, None), (2, 0.20), (3, None), (3, 0.15)])
+@pytest.mark.parametrize("live_tokens", [16, 9, 7, 1])
+def test_row_shard_dma_tp2_parity_t1_t2_t3_loopcd_and_dflash_taps(_loaded_sidecar, depth, omega, live_tokens):
+    """True 2-rank TP2 row-sharded DMA pipelined prefill matches unpipelined reference for T=1/2/3 + LoopCD + DFlash2."""
+    sidecar = _loaded_sidecar
+    tokens = 16
+    cd_tensor = None if omega is None else torch.tensor([omega, 0.0], dtype=torch.float32)
+
+    ref_dec, ref_trace = _build_prefill_parity_decoder(
+        sidecar, loop_passes=depth, tokens=tokens, mode="unpipelined",
+        loop_cd_omega=cd_tensor, capture_mixed_input=True,
+        context_layers=(19, 23, 27, 31, 35), compact_prefill=True,
+    )
+    ref_sample, ref_logits, ref_aux, _ = ref_dec(_make_prefill_runtime(tokens, live_tokens, req_id=0))
+
+    channel = _SimCollectiveChannel(world_size=2)
+    # Exact binary halves (0.5 + 0.5 = 1.0 with 0-ULP BF16 rounding) so every collective must fire accurately.
+    rank_weights = (0.5, 0.5)
+    results: list[tuple | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def _run_rank(r: int):
+        try:
+            dec, trace = _build_prefill_parity_decoder(
+                sidecar, loop_passes=depth, tokens=tokens, mode="row_shard_dma",
+                loop_cd_omega=cd_tensor, capture_mixed_input=True,
+                context_layers=(19, 23, 27, 31, 35), compact_prefill=True,
+                channel=channel, rank=r, world_size=2, rank_weight=rank_weights[r],
+                row_gather_qsa=True,
+            )
+            sample, logits, aux, _ = dec(_make_prefill_runtime(tokens, live_tokens, req_id=0))
+            results[r] = (sample, logits, aux, trace)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive(), "TP2 row_shard_dma simulation timed out (possible collective ordering mismatch)"
+    assert not errors, repr(errors[0])
+
+    for r in range(2):
+        sample_r, logits_r, aux_r, trace_r = results[r]
+        assert [lid for lid, _, _ in trace_r] == [lid for lid, _, _ in ref_trace for _ in range(2)]
+        assert (sample_r[:live_tokens].float() - ref_sample[:live_tokens].float()).abs().max().item() < 1e-4
+        assert (logits_r[:live_tokens].float() - ref_logits[:live_tokens].float()).abs().max().item() < 1e-4
+        assert (aux_r.residual[:live_tokens].float() - ref_aux.residual[:live_tokens].float()).abs().max().item() < 1e-4
+        assert (aux_r.draft_features.float() - ref_aux.draft_features.float()).abs().max().item() < 1e-4
+    # Both TP ranks produce bit-identical outputs!
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][2].residual, results[1][2].residual)
+    assert torch.equal(results[0][2].draft_features, results[1][2].draft_features)
+
+
+@pytest.mark.parametrize("tail_mode", ["single_row_tail", "cache_only", "post_mlp_taps", "asymmetric_tp2"])
+def test_row_shard_dma_and_pipelined_looped_edge_modes(_loaded_sidecar, tail_mode):
+    """Verify T=3-CD parity across terminal single-row tail, non-terminal cache-only, post-MLP taps, and asymmetric TP2."""
+    sidecar = _loaded_sidecar
+    tokens, live_tokens = 16, 11
+    cd_tensor = torch.tensor([0.15, 0.0], dtype=torch.float32)
+
+    is_tail = tail_mode == "single_row_tail"
+    is_cache_only = tail_mode == "cache_only"
+    is_asym = tail_mode == "asymmetric_tp2"
+    capture_mixed = tail_mode != "post_mlp_taps"
+    ctx_layers = (19, 23, 27, 31, 35) if capture_mixed else (0, 11, 14, 19, 27, 35)
+    sample = not is_cache_only
+
+    ref_dec, _ = _build_prefill_parity_decoder(
+        sidecar, loop_passes=3, tokens=tokens, mode="unpipelined",
+        loop_cd_omega=cd_tensor, capture_mixed_input=capture_mixed,
+        context_layers=ctx_layers, compact_prefill=True,
+        sample=sample, last_layer_single_row_tail=is_tail, last_layer_cache_only=is_cache_only,
+    )
+    ref_sample, ref_logits, ref_aux, _ = ref_dec(_make_prefill_runtime(tokens, live_tokens, req_id=0))
+
+    # 1. Unsharded pipelined prefill.
+    pipe_dec, _ = _build_prefill_parity_decoder(
+        sidecar, loop_passes=3, tokens=tokens, mode="pipelined",
+        loop_cd_omega=cd_tensor, capture_mixed_input=capture_mixed,
+        context_layers=ctx_layers, compact_prefill=True,
+        sample=sample, last_layer_single_row_tail=is_tail, last_layer_cache_only=is_cache_only,
+        row_gather_qsa=True,
+    )
+    pipe_sample, pipe_logits, pipe_aux, _ = pipe_dec(_make_prefill_runtime(tokens, live_tokens, req_id=0))
+    assert (pipe_aux.draft_features.float() - ref_aux.draft_features.float()).abs().max().item() < 1e-4
+    if sample:
+        check_rows = 1 if is_tail else live_tokens
+        assert (pipe_sample[:check_rows].float() - ref_sample[:check_rows].float()).abs().max().item() < 1e-4
+        assert (pipe_logits[:check_rows].float() - ref_logits[:check_rows].float()).abs().max().item() < 1e-4
+    else:
+        # Non-terminal cache-only: final QSA layer received exact live tokens across halves A + B.
+        pipe_writes = torch.cat(pipe_dec.layers[-1][1].cache_writes, dim=0)
+        ref_writes = torch.cat(ref_dec.layers[-1][1].cache_writes, dim=0)
+        assert (pipe_writes.float() - ref_writes.float()).abs().max().item() < 1e-4
+
+    # 2. TP2 row-sharded DMA pipelined prefill.
+    channel = _SimCollectiveChannel(world_size=2)
+    rank_weights = (0.25, 0.75) if is_asym else (0.5, 0.5)
+    results: list[tuple | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def _run_rank(r: int):
+        try:
+            dec, _ = _build_prefill_parity_decoder(
+                sidecar, loop_passes=3, tokens=tokens, mode="row_shard_dma",
+                loop_cd_omega=cd_tensor, capture_mixed_input=capture_mixed,
+                context_layers=ctx_layers, compact_prefill=True,
+                sample=sample, last_layer_single_row_tail=is_tail, last_layer_cache_only=is_cache_only,
+                channel=channel, rank=r, world_size=2, rank_weight=rank_weights[r],
+                row_gather_qsa=True,
+            )
+            s_out, l_out, a_out, _ = dec(_make_prefill_runtime(tokens, live_tokens, req_id=0))
+            results[r] = (s_out, l_out, a_out, dec)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive()
+    assert not errors, repr(errors[0])
+
+    def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+        return (
+            (actual.float() - expected.float()).norm()
+            / expected.float().norm().clamp_min(1e-6)
+        ).item()
+
+    def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
+        if is_asym:
+            # Asymmetric (0.25, 0.75) partial sums accumulate ~1-ULP BF16 rounding over 72 layers.
+            assert _rel_l2(actual, expected) < 5e-3
+        else:
+            assert (actual.float() - expected.float()).abs().max().item() < 1e-4
+
+    for r in range(2):
+        s_r, l_r, a_r, dec_r = results[r]
+        _assert_close(a_r.draft_features, ref_aux.draft_features)
+        if sample:
+            check_rows = 1 if is_tail else live_tokens
+            _assert_close(s_r[:check_rows], ref_sample[:check_rows])
+            _assert_close(l_r[:check_rows], ref_logits[:check_rows])
+        else:
+            writes_r = torch.cat(dec_r.layers[-1][1].cache_writes, dim=0)
+            ref_writes = torch.cat(ref_dec.layers[-1][1].cache_writes, dim=0)
+            _assert_close(writes_r, ref_writes)
+    if sample:
+        assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][2].draft_features, results[1][2].draft_features)
+
+    # Verify LoopCD-Hidden actually shifted tap 27 on capture_mixed=True, and did NOT shift tap 27 on post_mlp_taps!
+    ref_no_cd, _ = _build_prefill_parity_decoder(
+        sidecar, loop_passes=3, tokens=tokens, mode="unpipelined",
+        loop_cd_omega=None, capture_mixed_input=capture_mixed,
+        context_layers=ctx_layers, compact_prefill=True,
+        sample=sample, last_layer_single_row_tail=is_tail, last_layer_cache_only=is_cache_only,
+    )
+    _, _, aux_no_cd, _ = ref_no_cd(_make_prefill_runtime(tokens, live_tokens, req_id=0))
+    tap27_col = ctx_layers.index(27) * LOOP_HIDDEN_SIZE
+    tap27_cd = results[0][2].draft_features[:, tap27_col : tap27_col + LOOP_HIDDEN_SIZE]
+    tap27_plain = aux_no_cd.draft_features[:, tap27_col : tap27_col + LOOP_HIDDEN_SIZE]
+    if capture_mixed:
+        assert not torch.equal(tap27_cd, tap27_plain)
+    else:
+        _assert_close(tap27_cd, tap27_plain)
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_prepared_decoder_pipelined_prefill_looped_init_and_parallel_plans(monkeypatch, _loaded_sidecar, depth):
+    """PreparedDecoder.__init__ enables pipelined_prefill for T=1/2/3 and registers extra-pass & L27->L12 parallel plans."""
+    from dataclasses import dataclass
+
+    import hyperflare_recipes.components.collectives as collectives_mod
+    import hyperflare_recipes.components.embedding as embedding_mod
+    import hyperflare_recipes.components.gated_delta as gdn_mod
+    import hyperflare_recipes.components.linear as linear_mod
+    import hyperflare_recipes.components.vocabulary as vocab_mod
+    import hyperflare_recipes.recipes.qwen38.attention as attention_mod
+    import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
+    import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
+    import hyperflare_recipes.recipes.qwen38.moe as moe_mod
+    import hyperflare_recipes.recipes.qwen38.ple as ple_mod
+    import ignition.components.sampling as sampling_mod
+    from ignition.preparation.scratch import ScratchArena
+
+    g = QWEN4_35B_GEOMETRY
+    tokens = 4096
+
+    class FakeArena(ScratchArena):
+        def __init__(self):
+            self.overlap = True
+            self.parallel_pairs: list[tuple[str, str]] = []
+
+        def register_parallel(self, a, b):
+            self.parallel_pairs.append((getattr(a, "name", str(a)), getattr(b, "name", str(b))))
+
+    class FakeDMA:
+        def should_allreduce(self, tensor):
+            return True
+
+    concurrent_parallel: dict[str, set[str]] = {}
+    combine_norm_names: list[str] = []
+
+    class DummyOp:
+        def __init__(self, *args, **kwargs):
+            op_name = kwargs.get("name", "op")
+            self.name = op_name
+            self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
+            self.output = torch.zeros((1, 1))
+            self.plan = SimpleNamespace(name=op_name)
+            self.plans = {"combine": SimpleNamespace(name=f"{op_name}.combine")}
+            self.down = SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.down"))
+            self.gate = SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.gate"))
+            self.projections = {}
+            self.writer = SimpleNamespace(name=f"{op_name}.writer")
+            self.conv_plan = SimpleNamespace(name=f"{op_name}.conv")
+            self.sharded = None
+            self.router_projection = SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.router"))
+            self.routing = SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.routing"))
+            self.experts = SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.experts"))
+            self.shared = SimpleNamespace(
+                up_projection=SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.up")),
+                activation_plan=SimpleNamespace(name=f"{op_name}.act"),
+                down_projection=SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.down_s")),
+                gate_projection=SimpleNamespace(plan=SimpleNamespace(name=f"{op_name}.gate_s")),
+            )
+
+        def prepare_combine_norm(self, *args, **kwargs):
+            cn_name = kwargs.get("name", "")
+            combine_norm_names.append(cn_name)
+            self.plans["combine_norm"] = SimpleNamespace(name=cn_name)
+
+    class DummyConcurrentAllReduce:
+        def __init__(self, reduce_op, *, workspace, session, parallel_plans, send_buffer=None):
+            self.reduce = reduce_op
+            concurrent_parallel[reduce_op.name] = {getattr(p, "name", str(p)) for p in parallel_plans}
+
+    class DummyCompletion:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare(self):
+            pass
+
+    monkeypatch.setattr(embedding_mod, "PreparedEmbedding", DummyOp)
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", DummyOp)
+    monkeypatch.setattr(attention_mod, "PreparedAttention", DummyOp)
+    monkeypatch.setattr(gdn_mod, "PreparedGDN", DummyOp)
+    monkeypatch.setattr(moe_mod, "PreparedQwenMoe", DummyOp)
+    monkeypatch.setattr(ple_mod, "PreparedPLE", DummyOp)
+    monkeypatch.setattr(collectives_mod, "PreparedAllReduce", DummyOp)
+    monkeypatch.setattr(collectives_mod, "ConcurrentAllReduce", DummyConcurrentAllReduce)
+    monkeypatch.setattr(vocab_mod, "PreparedVocabularyProjection", DummyOp)
+    monkeypatch.setattr(linear_mod, "UnquantizedProjection", DummyOp)
+    monkeypatch.setattr(sampling_mod, "PreparedCompletion", DummyCompletion)
+    monkeypatch.setattr(decoder_mod, "_is_dma_runtime", lambda rt: isinstance(rt, FakeDMA))
+
+    def make_layer():
+        ple = SimpleNamespace(key_proj=SimpleNamespace(weight=None), value_proj=SimpleNamespace(weight=None))
+        return SimpleNamespace(
+            attn_hyper_connection=SimpleNamespace(
+                input_mix_weight_down=SimpleNamespace(weight=torch.empty((g.hc_lowrank, g.residual_width)))
+            ),
+            mlp_hyper_connection=object(),
+            self_attn=object(),
+            linear_attn=object(),
+            ple=ple,
+        )
+
+    layers = [make_layer() for _ in range(g.num_hidden_layers)]
+    language = SimpleNamespace(
+        embed_tokens=SimpleNamespace(weight=None),
+        layers=layers,
+        hyper_connection_mixer=object(),
+    )
+    weights = SimpleNamespace(
+        geometry=g,
+        tree=SimpleNamespace(model=SimpleNamespace(language_model=language), lm_head=SimpleNamespace(weight=None)),
+        layers=[SimpleNamespace(attention={}, moe=None) for _ in range(g.num_hidden_layers)],
+        shard=SimpleNamespace(rank=0, world_size=2),
+    )
+
+    @dataclass(frozen=True)
+    class DummyHCScratch:
+        block_input: torch.Tensor
+
+    class DummyScratch:
+        def __init__(self, n):
+            self.embedding = torch.zeros((n, g.hidden_size))
+            self.residual = torch.zeros((n, g.residual_width))
+            self.hidden = torch.zeros((n, g.hidden_size))
+            self.sample_hidden = torch.zeros((1, g.hidden_size))
+            self.logits = torch.zeros((1, 16))
+            self.local_logits = torch.zeros((1, 8))
+            self.hyperconnection = DummyHCScratch(block_input=torch.zeros((n, g.hidden_size)))
+            self.gdn = object()
+            self.qsa = object()
+            self.ple = object()
+            self.moe = object()
+
+        def rows(self, n, seqs):
+            return DummyScratch(n)
+
+    all_gdn = {lid: None for lid in active_gdn_layers(g, depth)}
+    all_qsa = {lid: None for lid in active_qsa_layers(g, depth)}
+    state = SimpleNamespace(
+        tokens=tokens,
+        rows=1,
+        mode="prefill",
+        ple=SimpleNamespace(token_ids=None),
+        gdn=SimpleNamespace(num_tokens=None),
+        qsa=SimpleNamespace(main_block_table=torch.full((1, 2), -1, dtype=torch.int32)),
+        gdn_partitions=None,
+        pool=SimpleNamespace(
+            layout=SimpleNamespace(speculative_tokens=0),
+            gdn=all_gdn,
+            ple_convolution=None,
+        ),
+        prepare_hidden=lambda *args, **kwargs: None,
+        prepare_rope_delta=lambda *args, **kwargs: None,
+        prepare_residual=lambda *args, **kwargs: None,
+    )
+    arena = FakeArena()
+    dec = decoder_mod.PreparedDecoder(
+        weights, DummyScratch(tokens), state, all_qsa, None, None, arena,
+        None, None, None, session=None, name=f"prefill{tokens}_t{depth}",
+        verification=True, runtime=FakeDMA(), qsa_shard_mode="row",
+        loop_passes=depth, loop_sidecar=_loaded_sidecar if depth > 1 else None,
+    )
+    assert dec.pipelined_prefill is True
+    assert dec.half_tokens == tokens // 2
+    assert len(dec.pipelined_reductions) == g.num_hidden_layers
+    assert len(dec.extra_pass_attention) == (depth - 1) * (LOOP_CORE_END - LOOP_CORE_START)
+
+    pair_set = set(arena.parallel_pairs)
+    pfx = f"prefill{tokens}_t{depth}"
+    if depth == 1:
+        assert f"{pfx}.layer11.mlp_combine_norm" in combine_norm_names
+        assert f"{pfx}.layer27.mlp_combine_norm" in combine_norm_names
+    else:
+        # Boundary layers L11 and L27 intentionally omit combine_norm; inner core layers keep it.
+        assert f"{pfx}.layer11.mlp_combine_norm" not in combine_norm_names
+        assert f"{pfx}.layer27.mlp_combine_norm" not in combine_norm_names
+        assert f"{pfx}.layer12.mlp_combine_norm" in combine_norm_names
+        # Wrap-around L27 -> L12 parallel plans must be registered for overlap safety.
+        assert (f"{pfx}.layer27.moe_reduce.1", f"{pfx}.layer12.gdn.conv") in pair_set
+        assert (f"{pfx}.layer12.attention_reduce.0", f"{pfx}.layer27.mlp_hc.combine") in pair_set
+        for p_idx in range(1, depth):
+            assert (f"{pfx}.layer27.moe_reduce.1", f"{pfx}.pass{p_idx}.layer12.gdn.conv") in pair_set
+            assert f"{pfx}.pass{p_idx}.layer12.gdn.conv" in concurrent_parallel[f"{pfx}.layer12.attention_reduce.0"]
+            assert f"{pfx}.pass{p_idx}.layer15.qsa" in concurrent_parallel[f"{pfx}.layer15.attention_reduce.0"]
+            assert (f"{pfx}.layer14.moe_reduce.1", f"{pfx}.pass{p_idx}.layer15.qsa") in pair_set

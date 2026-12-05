@@ -73,6 +73,7 @@ from .loop_sidecar import (
     cache_buffer_prefix,
     graph_variant_for_depth,
     kv_storage_prefix,
+    manifest_decode_weight_bytes,
     parse_loop_depths,
     virtual_layer_id,
 )
@@ -482,7 +483,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
-    g = manifest.geometry
+    g = getattr(manifest, "geometry", QWEN38_GEOMETRY)
     has_mtp = config.mtp and config.speculative_method == "mtp"
     has_dflash = config.mtp and config.speculative_method == "dflash2"
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
@@ -1027,6 +1028,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             (contract_core_parameter(LOOP_CD_OMEGA_PARAM, 0.0, minimum=0.0, maximum=1.0),)
             if config.loop_cd else ()
         )
+        base_decode_weight_bytes, core_pass_decode_weight_bytes = manifest_decode_weight_bytes(manifest)
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
             "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config,
                                   loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256),
@@ -1036,11 +1038,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
             "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, core_parameters=core_parameters),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
+        if base_decode_weight_bytes > 0:
+            server_config["decode_weight_bytes"] = base_decode_weight_bytes
         if loop_sidecar is not None:
             server_config["model_variants"] = build_loop_model_variants(
                 active_recipe.served_model_name,
                 config.loop_depths,
                 loop_cd_enabled=config.loop_cd,
+                base_decode_weight_bytes=base_decode_weight_bytes,
+                core_pass_decode_weight_bytes=(
+                    core_pass_decode_weight_bytes if core_pass_decode_weight_bytes > 0 else None
+                ),
                 sidecar_bytes=loop_sidecar.allocated_bytes,
             )
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()

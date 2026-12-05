@@ -29,6 +29,8 @@ import torch
 from ignition.preparation import contract as _contract
 from ignition.preparation.rebuild_manifest import weight_container
 
+from .checkpoint_schema import TEXT_PREFIX
+
 # Macro architecture constants for Looped-Qwen4-35B-A3B.
 LOOP_CORE_START: int = 12
 LOOP_CORE_END: int = 28
@@ -697,22 +699,78 @@ def loop_cd_hidden(
     return torch.where(zero_mask, s_final, out)
 
 
+def _layer_index_from_tensor_name(name: str) -> int | None:
+    prefix = f"{TEXT_PREFIX}.layers."
+    if not name.startswith(prefix):
+        return None
+    rest = name[len(prefix):]
+    head, sep, _ = rest.partition(".")
+    if not sep or not head.isdigit():
+        return None
+    return int(head)
+
+
+def manifest_decode_weight_bytes(manifest) -> tuple[int, int]:
+    """Return ``(base_decode_weight_bytes, core_pass_decode_weight_bytes)`` for one T=1 decode step.
+
+    Follows Ignition's ``decode_weight_bytes`` definition: dense text-decoder weights plus
+    the active routed experts (``num_experts_per_tok / num_experts``) read for one token across
+    every TP rank at their stored precision (excluding vision, MTP, host-resident PLE tables,
+    and counting one embedding row rather than the full ``embed_tokens`` table).
+
+    ``core_pass_decode_weight_bytes`` is the exact active weight footprint of the repeated
+    core layers ``[LOOP_CORE_START, LOOP_CORE_END)`` so looped variants scale by true repeated
+    core bytes rather than over-counting once-per-step ``lm_head`` or non-uniform prelude layers.
+    """
+    geometry = manifest.geometry
+    dense_bytes = 0
+    core_dense_bytes = 0
+    expert_bytes = 0
+    core_expert_bytes = 0
+    embed_name = f"{TEXT_PREFIX}.embed_tokens.weight"
+    for name, tensor in manifest.tensors.items():
+        component = tensor.component
+        if component == "decoder_other":
+            if name == embed_name:
+                dense_bytes += tensor.nbytes // max(1, geometry.vocab_size)
+                continue
+            dense_bytes += tensor.nbytes
+            lid = _layer_index_from_tensor_name(name)
+            if lid is not None and LOOP_CORE_START <= lid < LOOP_CORE_END:
+                core_dense_bytes += tensor.nbytes
+        elif component == "decoder_experts":
+            expert_bytes += tensor.nbytes
+            lid = _layer_index_from_tensor_name(name)
+            if lid is not None and LOOP_CORE_START <= lid < LOOP_CORE_END:
+                core_expert_bytes += tensor.nbytes
+    active_expert_bytes = (expert_bytes * geometry.num_experts_per_tok) // max(1, geometry.num_experts)
+    core_active_expert_bytes = (core_expert_bytes * geometry.num_experts_per_tok) // max(1, geometry.num_experts)
+    return dense_bytes + active_expert_bytes, core_dense_bytes + core_active_expert_bytes
+
+
 def build_loop_model_variants(
     base_model_name: str,
     depths: tuple[int, ...],
     *,
     loop_cd_enabled: bool = True,
     base_decode_weight_bytes: int = 0,
+    core_pass_decode_weight_bytes: int | None = None,
     sidecar_bytes: int = LOOP_SIDECAR_WEIGHT_BYTES,
 ) -> list[dict]:
     """Build ``server_config['model_variants']`` entries matching Ignition/Helios contract."""
     parsed = parse_loop_depths(depths)
+    if core_pass_decode_weight_bytes is not None and core_pass_decode_weight_bytes <= 0:
+        raise ValueError("core_pass_decode_weight_bytes must be a positive integer when provided")
     variants: list[dict] = []
     for depth in parsed:
         graph_variant = graph_variant_for_depth(depth)
         if base_decode_weight_bytes > 0:
-            # 40 base layers + (depth - 1) * 16 repeated core layers + sidecar per extra pass.
-            dwb = (base_decode_weight_bytes * (40 + (depth - 1) * 16)) // 40 + (depth - 1) * sidecar_bytes
+            if core_pass_decode_weight_bytes is not None:
+                dwb = base_decode_weight_bytes + (depth - 1) * (core_pass_decode_weight_bytes + sidecar_bytes)
+            else:
+                # Proportional fallback when exact per-core bytes are not supplied:
+                # 40 base layers + (depth - 1) * 16 repeated core layers + sidecar per extra pass.
+                dwb = (base_decode_weight_bytes * (40 + (depth - 1) * 16)) // 40 + (depth - 1) * sidecar_bytes
         else:
             dwb = None
         if depth == 1:
@@ -761,6 +819,7 @@ __all__ = [
     "hc_workspace_entry",
     "kv_storage_prefix",
     "loop_cd_hidden",
+    "manifest_decode_weight_bytes",
     "parse_loop_depths",
     "pass_gate_key",
     "pass_indices",

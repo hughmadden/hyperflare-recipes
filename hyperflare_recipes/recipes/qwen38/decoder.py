@@ -50,6 +50,40 @@ class DecoderAuxiliary:
     draft_features: torch.Tensor | None
 
 
+@dataclass(frozen=True)
+class _LayerStep:
+    index: int
+    pass_idx: int
+    capture_active: bool
+    pre_action: str | None
+
+
+@dataclass(frozen=True)
+class _PendingRowShardB:
+    cr_mlp_1: object
+    mlp_hc: object
+    p_mlp_b: object
+    res_b: torch.Tensor
+    inj_b: torch.Tensor
+    prev_index: int
+    prev_capture_active: bool
+    post_mlp_res_a: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _PendingPipelined:
+    cr_mlp_1: object
+    mlp_hc: object
+    p_mlp_b: object
+    res_a: torch.Tensor
+    mlp_a: torch.Tensor
+    inj_a: torch.Tensor
+    res_b: torch.Tensor
+    inj_b: torch.Tensor
+    prev_index: int
+    prev_capture_active: bool
+
+
 torch.utils._pytree.register_dataclass(DecoderAuxiliary)
 
 
@@ -504,8 +538,7 @@ class PreparedDecoder:
             or (qsa_shard_mode == "row" and shard is not None and half % (32 * shard.world_size) == 0)
         )
         self.pipelined_prefill = (
-            self.loop_passes == 1
-            and state.mode == "prefill"
+            state.mode == "prefill"
             and state.rows == 1
             and getattr(state, "gdn_partitions", None) is None
             and gdn_records is None
@@ -817,7 +850,7 @@ class PreparedDecoder:
                         PreparedAllReduce(moe.output, tail_scratch.hidden,
                             runtime=tail_runtime, session=session, coordinator=coordinator,
                             name=f"{prefix}.moe_reduce",
-                            has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                            has_addend=not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)),
                     )
                 elif self.pipelined_prefill:
                     from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -830,7 +863,7 @@ class PreparedDecoder:
                         PreparedAllReduce(moe.output, tail_scratch.hidden,
                             runtime=tail_runtime, session=session, coordinator=coordinator,
                             name=f"{prefix}.moe_reduce",
-                            has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                            has_addend=not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)),
                     )
                 elif runtime is not None:
                     from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -842,7 +875,7 @@ class PreparedDecoder:
                         PreparedAllReduce(moe.output, tail_scratch.hidden,
                             runtime=tail_runtime, session=session, coordinator=coordinator,
                             name=f"{prefix}.moe_reduce",
-                            has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                            has_addend=not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)),
                     ))
             elif layer_sharded:
                 from hyperflare_recipes.components.collectives import (
@@ -872,6 +905,11 @@ class PreparedDecoder:
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_rs.1")
                 attn_hc_plans = _hc_plans(attn_hc)
                 attn_plans = _attention_plans(attention, is_qsa=index % 4 == 3)
+                if self.loop_passes > 1 and LOOP_CORE_START <= index < LOOP_CORE_END:
+                    for pass_idx in range(1, self.loop_passes):
+                        attn_plans += _attention_plans(
+                            self.extra_pass_attention[(pass_idx, index)], is_qsa=index % 4 == 3
+                        )
                 shard_prep_plans = _hc_plans(mlp_hc) + _moe_shard_plans(moe)
                 moe_compute_plans = _moe_compute_plans(moe)
                 self.pipelined_reductions.append((
@@ -904,6 +942,11 @@ class PreparedDecoder:
                 mlp_reduce_1 = PreparedAllReduce(moe.output, layer_scratch.hidden,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce.1")
                 attn_plans = _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3)
+                if self.loop_passes > 1 and LOOP_CORE_START <= index < LOOP_CORE_END:
+                    for pass_idx in range(1, self.loop_passes):
+                        attn_plans += _attention_plans(
+                            self.extra_pass_attention[(pass_idx, index)], is_qsa=index % 4 == 3
+                        )
                 moe_plans = _hc_plans(mlp_hc) + _moe_plans(moe)
                 self.pipelined_reductions.append((
                     ConcurrentAllReduce(att_reduce_0, workspace=workspaces, session=session,
@@ -923,7 +966,7 @@ class PreparedDecoder:
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce"),
                     PreparedAllReduce(moe.output, scratch.hidden,
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce",
-                        has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                        has_addend=not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)),
                 ))
             if progress is not None:
                 progress(f"prepared {name} layer {index + 1}/{g.num_hidden_layers}")
@@ -1032,8 +1075,33 @@ class PreparedDecoder:
                         workspaces.register_parallel(prev_cr_ffn_1.gather.plan, plan)
                     for plan in _moe_compute_plans(prev_moe):
                         workspaces.register_parallel(cr_ag_0.gather.plan, plan)
-                    for plan in _attention_plans(attention, is_qsa=index % 4 == 3):
+                    next_attn_plans = _attention_plans(attention, is_qsa=index % 4 == 3)
+                    if self.loop_passes > 1 and LOOP_CORE_START <= index < LOOP_CORE_END:
+                        for pass_idx in range(1, self.loop_passes):
+                            next_attn_plans += _attention_plans(
+                                self.extra_pass_attention[(pass_idx, index)], is_qsa=index % 4 == 3
+                            )
+                    for plan in next_attn_plans:
                         workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
+            if self.loop_passes > 1:
+                wrap_prev = LOOP_CORE_END - 1
+                wrap_next = LOOP_CORE_START
+                wrap_cr_ffn_1 = self.pipelined_reductions[wrap_prev][5]
+                wrap_cr_mlp_1 = self.pipelined_reductions[wrap_prev][7]
+                wrap_prev_moe = self.layers[wrap_prev][3]
+                wrap_next_attn_hc, wrap_next_attn, _, _ = self.layers[wrap_next]
+                wrap_next_cr_ag_0 = self.pipelined_reductions[wrap_next][0]
+                for plan in _hc_plans(wrap_next_attn_hc):
+                    workspaces.register_parallel(wrap_cr_ffn_1.gather.plan, plan)
+                for plan in _moe_compute_plans(wrap_prev_moe):
+                    workspaces.register_parallel(wrap_next_cr_ag_0.gather.plan, plan)
+                wrap_attn_plans = _attention_plans(wrap_next_attn, is_qsa=wrap_next % 4 == 3)
+                for pass_idx in range(1, self.loop_passes):
+                    wrap_attn_plans += _attention_plans(
+                        self.extra_pass_attention[(pass_idx, wrap_next)], is_qsa=wrap_next % 4 == 3
+                    )
+                for plan in wrap_attn_plans:
+                    workspaces.register_parallel(wrap_cr_mlp_1.reduce.plan, plan)
         elif self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
@@ -1046,11 +1114,42 @@ class PreparedDecoder:
                         workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
                 if index >= 2:
                     prev_cr_mlp_1 = self.pipelined_reductions[index - 1][3]
-                    prev_mlp_cn = self.layers[index - 1][2].plans.get("combine_norm")
+                    prev_mlp_hc = self.layers[index - 1][2]
+                    prev_mlp_cn = prev_mlp_hc.plans.get("combine_norm")
                     if cr_att_0 is not None and prev_mlp_cn is not None:
                         workspaces.register_parallel(cr_att_0.reduce.plan, prev_mlp_cn)
-                    for plan in _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3):
+                    if self.loop_passes > 1 and cr_att_0 is not None:
+                        prev_mlp_combine = prev_mlp_hc.plans.get("combine")
+                        if prev_mlp_combine is not None:
+                            workspaces.register_parallel(cr_att_0.reduce.plan, prev_mlp_combine)
+                    next_attn_plans = _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3)
+                    if self.loop_passes > 1 and LOOP_CORE_START <= index < LOOP_CORE_END:
+                        for pass_idx in range(1, self.loop_passes):
+                            next_attn_plans += _attention_plans(
+                                self.extra_pass_attention[(pass_idx, index)], is_qsa=index % 4 == 3
+                            )
+                    for plan in next_attn_plans:
                         workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
+            if self.loop_passes > 1:
+                wrap_prev = LOOP_CORE_END - 1
+                wrap_next = LOOP_CORE_START
+                wrap_cr_mlp_1 = self.pipelined_reductions[wrap_prev][3]
+                wrap_prev_mlp_hc = self.layers[wrap_prev][2]
+                wrap_next_cr_att_0 = self.pipelined_reductions[wrap_next][0]
+                wrap_next_attn_hc, wrap_next_attn, _, _ = self.layers[wrap_next]
+                if wrap_next_cr_att_0 is not None:
+                    wrap_prev_combine = wrap_prev_mlp_hc.plans.get("combine")
+                    if wrap_prev_combine is not None:
+                        workspaces.register_parallel(wrap_next_cr_att_0.reduce.plan, wrap_prev_combine)
+                wrap_attn_plans = _hc_plans(wrap_next_attn_hc) + _attention_plans(
+                    wrap_next_attn, is_qsa=wrap_next % 4 == 3
+                )
+                for pass_idx in range(1, self.loop_passes):
+                    wrap_attn_plans += _attention_plans(
+                        self.extra_pass_attention[(pass_idx, wrap_next)], is_qsa=wrap_next % 4 == 3
+                    )
+                for plan in wrap_attn_plans:
+                    workspaces.register_parallel(wrap_cr_mlp_1.reduce.plan, plan)
         if self.sample:
             if self._single_row_final_mixer:
                 state.prepare_hidden(scratch.hidden[:1], scratch.sample_hidden, single_row=True)
@@ -1277,7 +1376,9 @@ class PreparedDecoder:
                 if gather is not None:
                     gather.functional(session=session)
             if self.context_capture is not None:
-                self.sharded_context_layers = tuple(l for l in self.context_layers if self.capture_mixed_input or l >= 1)
+                self.sharded_context_layers = tuple(
+                    l for l in self.context_layers if getattr(self, "capture_mixed_input", False) or l >= 1
+                )
                 if self.sharded_context_layers:
                     from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 
@@ -1341,6 +1442,33 @@ class PreparedDecoder:
         gate_full = packed_full[:, route_end:route_end + 1]
         return moe.run_gathered_runtime(mixed_full, route_ids, route_weights, gate_full)
 
+    def _execution_schedule(self) -> tuple[_LayerStep, ...]:
+        num_layers = len(self.layers)
+        if getattr(self, "loop_passes", 1) == 1:
+            return tuple(
+                _LayerStep(index=index, pass_idx=0, capture_active=True, pre_action=None)
+                for index in range(num_layers)
+            )
+        steps: list[_LayerStep] = []
+        for index in range(LOOP_CORE_START):
+            steps.append(_LayerStep(index=index, pass_idx=0, capture_active=True, pre_action=None))
+        for pass_idx in range(self.loop_passes):
+            is_final = pass_idx == self.loop_passes - 1
+            for index in range(LOOP_CORE_START, LOOP_CORE_END):
+                if index == LOOP_CORE_START:
+                    pre_action = "anchor" if pass_idx == 0 else "workspace_entry"
+                elif pass_idx >= 1 and index in LOOP_MIXER_LAYERS:
+                    pre_action = "cross_pass_mixer"
+                else:
+                    pre_action = None
+                steps.append(
+                    _LayerStep(index=index, pass_idx=pass_idx, capture_active=is_final, pre_action=pre_action)
+                )
+        for index in range(LOOP_CORE_END, num_layers):
+            pre_action = "core_exit" if index == LOOP_CORE_END else None
+            steps.append(_LayerStep(index=index, pass_idx=0, capture_active=True, pre_action=pre_action))
+        return tuple(steps)
+
     def _run_row_shard_dma(self, runtime, residual, capture):
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
@@ -1379,7 +1507,94 @@ class PreparedDecoder:
         res_a = torch.index_select(residual, 0, self.shard_rows_a)
         res_b = torch.index_select(residual, 0, self.shard_rows_b)
         sharded_ctx_slots: dict[int, torch.Tensor] = {}
-        last_layer = len(self.layers) - 1
+        schedule = self._execution_schedule()
+        last_step_pos = len(schedule) - 1
+        req_ids_a = req_ids_b = None
+        if getattr(self, "loop_passes", 1) > 1 and self.loop_cd_omega is not None:
+            req_ids_a = torch.index_select(runtime.qsa.request_ids, 0, self.shard_rows_a)
+            req_ids_b = torch.index_select(runtime.qsa.request_ids, 0, self.shard_rows_b)
+        anchor_a = anchor_b = None
+        s_first_a = s_first_b = None
+        s_prev_a = s_prev_b = None
+
+        def _apply_pre_action_a(tensor: torch.Tensor, next_step: _LayerStep) -> torch.Tensor:
+            nonlocal anchor_a, s_first_a, s_prev_a
+            action = next_step.pre_action
+            if action == "anchor":
+                anchor_a = tensor
+                return tensor
+            if action == "workspace_entry":
+                if next_step.pass_idx == 1:
+                    s_first_a = tensor
+                s_prev_a = tensor
+                return hc_workspace_entry(
+                    anchor_a, s_prev_a, self.loop_sidecar, self.loop_passes, next_step.pass_idx
+                )
+            if action == "cross_pass_mixer":
+                return hc_cross_pass_mixer(
+                    tensor, s_prev_a, self.loop_sidecar, next_step.index, self.loop_passes, next_step.pass_idx
+                )
+            if action == "core_exit":
+                if self.loop_cd_omega is not None:
+                    return loop_cd_hidden(tensor, s_first_a, self.loop_cd_omega, request_ids=req_ids_a)
+                return tensor
+            raise ValueError(f"unknown loop pre_action {action!r}")
+
+        def _finish_prev_b(
+            pending: _PendingRowShardB, prev_mlp_b: torch.Tensor, curr_step: _LayerStep,
+            attn_hc, curr_mixed_a_sh: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            nonlocal anchor_b, s_first_b, s_prev_b
+            action = curr_step.pre_action
+            if action is None:
+                next_res_b, norm_b = pending.mlp_hc.combine_norm_runtime(pending.res_b, prev_mlp_b, pending.inj_b)
+                if (
+                    not self.capture_mixed_input
+                    and pending.prev_capture_active
+                    and pending.prev_index in self.context_layers
+                ):
+                    self._capture_context_layer_sharded(
+                        capture, sharded_ctx_slots, pending.prev_index, pending.post_mlp_res_a, next_res_b
+                    )
+                next_mixed_b_sh, next_attn_inj_b = attn_hc.mix_runtime(next_res_b, norm_b)
+            else:
+                next_res_b = pending.mlp_hc.combine_runtime(pending.res_b, prev_mlp_b, pending.inj_b)
+                if (
+                    not self.capture_mixed_input
+                    and pending.prev_capture_active
+                    and pending.prev_index in self.context_layers
+                ):
+                    self._capture_context_layer_sharded(
+                        capture, sharded_ctx_slots, pending.prev_index, pending.post_mlp_res_a, next_res_b
+                    )
+                if action == "anchor":
+                    anchor_b = next_res_b
+                elif action == "workspace_entry":
+                    if curr_step.pass_idx == 1:
+                        s_first_b = next_res_b
+                    s_prev_b = next_res_b
+                    next_res_b = hc_workspace_entry(
+                        anchor_b, s_prev_b, self.loop_sidecar, self.loop_passes, curr_step.pass_idx
+                    )
+                elif action == "cross_pass_mixer":
+                    next_res_b = hc_cross_pass_mixer(
+                        next_res_b, s_prev_b, self.loop_sidecar, curr_step.index, self.loop_passes, curr_step.pass_idx
+                    )
+                elif action == "core_exit":
+                    if self.loop_cd_omega is not None:
+                        next_res_b = loop_cd_hidden(next_res_b, s_first_b, self.loop_cd_omega, request_ids=req_ids_b)
+                else:
+                    raise ValueError(f"unknown loop pre_action {action!r}")
+                next_mixed_b_sh, next_attn_inj_b = attn_hc.mix_runtime(next_res_b, None)
+            if (
+                self.capture_mixed_input
+                and curr_step.capture_active
+                and (curr_step.index - 1) in self.context_layers
+            ):
+                self._capture_context_layer_sharded(
+                    capture, sharded_ctx_slots, curr_step.index - 1, curr_mixed_a_sh, next_mixed_b_sh
+                )
+            return next_res_b, next_mixed_b_sh, next_attn_inj_b
 
         # Prologue for Layer 1: gather half-A attention input while preparing half-B so the
         # wavefront loop enters every layer with attn_a_full ready.
@@ -1391,10 +1606,13 @@ class PreparedDecoder:
         if self.capture_mixed_input and 0 in self.context_layers:
             self._capture_context_layer_sharded(capture, sharded_ctx_slots, 0, mixed_a_sh, mixed_b_sh)
         attn_a_full = cr_ag_0_1.finish(p_ag_a, mixed_b_sh)
-        pending_prev_b = None
+        pending_prev_b: _PendingRowShardB | None = None
 
-        for index in range(1, len(self.layers)):
-            attn_hc, attention, mlp_hc, moe = self.layers[index]
+        for step_pos in range(1, len(schedule)):
+            step = schedule[step_pos]
+            index = step.index
+            attn_hc, base_attention, mlp_hc, moe = self.layers[index]
+            attention = base_attention if step.pass_idx == 0 else self.extra_pass_attention[(step.pass_idx, index)]
             (_, cr_ag_1, cr_att_0, cr_att_1,
              cr_ffn_0, cr_ffn_1, cr_mlp_0, cr_mlp_1) = self.pipelined_reductions[index]
             is_qsa = index % 4 == 3
@@ -1403,14 +1621,10 @@ class PreparedDecoder:
             if mlp_hc is None:
                 attention(attn_a_full, qsa_a)
                 if pending_prev_b is not None:
-                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b = pending_prev_b
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
-                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, _ = attn_hc.mix_runtime(res_b, norm_b)
-                    if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
+                    prev_mlp_b = pending_prev_b.cr_mlp_1.finish(
+                        pending_prev_b.p_mlp_b, attention.state.compressed_k_cache
+                    )
+                    res_b, mixed_b_sh, _ = _finish_prev_b(pending_prev_b, prev_mlp_b, step, attn_hc, mixed_a_sh)
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                 else:
                     ag_b_deps = (attn_a_full, mixed_b_sh)
@@ -1422,19 +1636,15 @@ class PreparedDecoder:
                 )
                 return residual, None
 
-            if self.last_layer_single_row_tail and index == last_layer:
+            if self.last_layer_single_row_tail and step_pos == last_step_pos:
                 if has_row_gather:
                     stage_a = attention.pre_gather_runtime(attn_a_full, qsa_a)
                     if pending_prev_b is not None:
-                        prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b = pending_prev_b
-                        prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
+                        prev_mlp_b = pending_prev_b.cr_mlp_1.finish(pending_prev_b.p_mlp_b, stage_a.send)
                         gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(prev_mlp_b,))
-                        res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                        if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                        mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-                        if self.capture_mixed_input and (index - 1) in self.context_layers:
-                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
+                        res_b, mixed_b_sh, attn_inj_b = _finish_prev_b(
+                            pending_prev_b, prev_mlp_b, step, attn_hc, mixed_a_sh
+                        )
                         ag_b_deps = (gathered_a, mixed_b_sh)
                         pending_prev_b = None
                     else:
@@ -1449,14 +1659,10 @@ class PreparedDecoder:
                 else:
                     out_a = attention(attn_a_full, qsa_a)
                     if pending_prev_b is not None:
-                        prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b = pending_prev_b
-                        prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
-                        res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                        if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                        mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-                        if self.capture_mixed_input and (index - 1) in self.context_layers:
-                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
+                        prev_mlp_b = pending_prev_b.cr_mlp_1.finish(pending_prev_b.p_mlp_b, out_a)
+                        res_b, mixed_b_sh, attn_inj_b = _finish_prev_b(
+                            pending_prev_b, prev_mlp_b, step, attn_hc, mixed_a_sh
+                        )
                         ag_b_deps = (prev_mlp_b, mixed_b_sh)
                         pending_prev_b = None
                     else:
@@ -1524,14 +1730,10 @@ class PreparedDecoder:
                 # Step 1: overlap half-A input projections with previous layer's half-B MoE RS.
                 proj_a = attention.project_input_runtime(attn_a_full)
                 if pending_prev_b is not None:
-                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b = pending_prev_b
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, proj_a[0])
-                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-                    if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
+                    prev_mlp_b = pending_prev_b.cr_mlp_1.finish(pending_prev_b.p_mlp_b, proj_a[0])
+                    res_b, mixed_b_sh, attn_inj_b = _finish_prev_b(
+                        pending_prev_b, prev_mlp_b, step, attn_hc, mixed_a_sh
+                    )
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1560,15 +1762,11 @@ class PreparedDecoder:
                 # QSA group IDs with zero DMA in flight to avoid PCIe contention.
                 stage_a = attention.pre_gather_runtime(attn_a_full, qsa_a)
                 if pending_prev_b is not None:
-                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b = pending_prev_b
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
+                    prev_mlp_b = pending_prev_b.cr_mlp_1.finish(pending_prev_b.p_mlp_b, stage_a.send)
                     gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(prev_mlp_b,))
-                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-                    if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
+                    res_b, mixed_b_sh, attn_inj_b = _finish_prev_b(
+                        pending_prev_b, prev_mlp_b, step, attn_hc, mixed_a_sh
+                    )
                     ag_b_deps = (gathered_a, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1593,14 +1791,10 @@ class PreparedDecoder:
             else:
                 out_a = attention(attn_a_full, qsa_a)
                 if pending_prev_b is not None:
-                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_b, prev_inj_b = pending_prev_b
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
-                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-                    if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
+                    prev_mlp_b = pending_prev_b.cr_mlp_1.finish(pending_prev_b.p_mlp_b, out_a)
+                    res_b, mixed_b_sh, attn_inj_b = _finish_prev_b(
+                        pending_prev_b, prev_mlp_b, step, attn_hc, mixed_a_sh
+                    )
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1627,23 +1821,40 @@ class PreparedDecoder:
             ffn_b_send = self._prepare_ffn_shard(moe, mixed_b_sh)
             mlp_a = cr_mlp_0.finish(p_mlp_a, ffn_b_send)
 
-            if index < last_layer:
-                next_attn_hc = self.layers[index + 1][0]
-                next_cr_ag_0 = self.pipelined_reductions[index + 1][0]
-                # Step 7: overlap half-B FFN gather with next layer's half-A attention shard prep.
+            if step_pos < last_step_pos:
+                next_step = schedule[step_pos + 1]
+                next_attn_hc = self.layers[next_step.index][0]
+                next_cr_ag_0 = self.pipelined_reductions[next_step.index][0]
+                # Step 7: overlap half-B FFN gather with next step's half-A attention shard prep.
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
-                res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
-                next_mixed_a_sh, next_attn_inj_a = next_attn_hc.mix_runtime(res_a, norm_a)
+                if next_step.pre_action is None:
+                    res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
+                    post_mlp_res_a = res_a
+                    next_mixed_a_sh, next_attn_inj_a = next_attn_hc.mix_runtime(res_a, norm_a)
+                else:
+                    res_a = mlp_hc.combine_runtime(res_a, mlp_a, mlp_inj_a)
+                    post_mlp_res_a = res_a
+                    res_a = _apply_pre_action_a(res_a, next_step)
+                    next_mixed_a_sh, next_attn_inj_a = next_attn_hc.mix_runtime(res_a, None)
                 ffn_b_full = cr_ffn_1.finish(p_ffn_b, next_mixed_a_sh)
 
-                # Step 8: overlap next layer's half-A attention gather with current half-B MoE.
+                # Step 8: overlap next step's half-A attention gather with current half-B MoE.
                 p_next_ag_a = next_cr_ag_0.start(next_mixed_a_sh, dependencies=(ffn_b_full,))
                 moe_b = self._run_ffn_gathered(moe, ffn_b_full)
                 attn_a_full = next_cr_ag_0.finish(p_next_ag_a, moe_b)
 
                 p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(attn_a_full,))
                 mixed_a_sh, attn_inj_a = next_mixed_a_sh, next_attn_inj_a
-                pending_prev_b = (cr_mlp_1, mlp_hc, p_mlp_b, res_b, mlp_inj_b)
+                pending_prev_b = _PendingRowShardB(
+                    cr_mlp_1=cr_mlp_1,
+                    mlp_hc=mlp_hc,
+                    p_mlp_b=p_mlp_b,
+                    res_b=res_b,
+                    inj_b=mlp_inj_b,
+                    prev_index=index,
+                    prev_capture_active=step.capture_active,
+                    post_mlp_res_a=post_mlp_res_a,
+                )
             else:
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
                 if self.sample and not self._single_row_final_mixer:
@@ -1658,7 +1869,7 @@ class PreparedDecoder:
                     res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b, mlp_inj_b)
                 else:
                     res_b = mlp_hc.combine_runtime(res_b, mlp_b, mlp_inj_b)
-                if not self.capture_mixed_input and index in self.context_layers:
+                if not self.capture_mixed_input and step.capture_active and index in self.context_layers:
                     self._capture_context_layer_sharded(capture, sharded_ctx_slots, index, res_a, res_b)
 
         ctx_reduced = self._finish_sharded_context_capture(
@@ -1705,45 +1916,129 @@ class PreparedDecoder:
         res_a, res_b = residual[:h], residual[h:]
         norm_a = norm_b = None
         normalized = None
-        pending_prev = None
-        last_layer = len(self.layers) - 1
-        for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
+        pending_prev: _PendingPipelined | None = None
+        schedule = self._execution_schedule()
+        last_step_pos = len(schedule) - 1
+        anchor_a = anchor_b = None
+        s_first_a = s_first_b = None
+        s_prev_a = s_prev_b = None
+
+        def _finish_prev_a(pending: _PendingPipelined, curr_step: _LayerStep):
+            nonlocal anchor_a, s_first_a, s_prev_a
+            action = curr_step.pre_action
+            if action is None:
+                next_res_a, next_norm_a = pending.mlp_hc.combine_norm_runtime(
+                    pending.res_a, pending.mlp_a, pending.inj_a
+                )
+                post_mlp_res_a = next_res_a
+            else:
+                next_res_a = pending.mlp_hc.combine_runtime(pending.res_a, pending.mlp_a, pending.inj_a)
+                post_mlp_res_a = next_res_a
+                next_norm_a = None
+                if action == "anchor":
+                    anchor_a = next_res_a
+                elif action == "workspace_entry":
+                    if curr_step.pass_idx == 1:
+                        s_first_a = next_res_a
+                    s_prev_a = next_res_a
+                    next_res_a = hc_workspace_entry(
+                        anchor_a, s_prev_a, self.loop_sidecar, self.loop_passes, curr_step.pass_idx
+                    )
+                elif action == "cross_pass_mixer":
+                    next_res_a = hc_cross_pass_mixer(
+                        next_res_a, s_prev_a, self.loop_sidecar, curr_step.index, self.loop_passes, curr_step.pass_idx
+                    )
+                elif action == "core_exit":
+                    if self.loop_cd_omega is not None:
+                        next_res_a = loop_cd_hidden(
+                            next_res_a, s_first_a, self.loop_cd_omega, request_ids=qsa_a.request_ids
+                        )
+                else:
+                    raise ValueError(f"unknown loop pre_action {action!r}")
+            if pending.prev_capture_active and self.layer_outputs is not None:
+                self.layer_outputs[pending.prev_index][:h].copy_(post_mlp_res_a)
+            return next_res_a, next_norm_a, post_mlp_res_a
+
+        def _finish_prev_b(
+            pending: _PendingPipelined, prev_mlp_b: torch.Tensor, curr_step: _LayerStep, post_mlp_res_a: torch.Tensor
+        ):
+            nonlocal anchor_b, s_first_b, s_prev_b
+            action = curr_step.pre_action
+            if action is None:
+                next_res_b, next_norm_b = pending.mlp_hc.combine_norm_runtime(
+                    pending.res_b, prev_mlp_b, pending.inj_b
+                )
+                post_mlp_res_b = next_res_b
+            else:
+                next_res_b = pending.mlp_hc.combine_runtime(pending.res_b, prev_mlp_b, pending.inj_b)
+                post_mlp_res_b = next_res_b
+                next_norm_b = None
+                if action == "anchor":
+                    anchor_b = next_res_b
+                elif action == "workspace_entry":
+                    if curr_step.pass_idx == 1:
+                        s_first_b = next_res_b
+                    s_prev_b = next_res_b
+                    next_res_b = hc_workspace_entry(
+                        anchor_b, s_prev_b, self.loop_sidecar, self.loop_passes, curr_step.pass_idx
+                    )
+                elif action == "cross_pass_mixer":
+                    next_res_b = hc_cross_pass_mixer(
+                        next_res_b, s_prev_b, self.loop_sidecar, curr_step.index, self.loop_passes, curr_step.pass_idx
+                    )
+                elif action == "core_exit":
+                    if self.loop_cd_omega is not None:
+                        next_res_b = loop_cd_hidden(
+                            next_res_b, s_first_b, self.loop_cd_omega, request_ids=qsa_b.request_ids
+                        )
+                else:
+                    raise ValueError(f"unknown loop pre_action {action!r}")
+            if pending.prev_capture_active:
+                if self.layer_outputs is not None:
+                    self.layer_outputs[pending.prev_index][h:].copy_(post_mlp_res_b)
+                if not self.capture_mixed_input and pending.prev_index in self.context_layers:
+                    self._capture_context_layer(capture, pending.prev_index, post_mlp_res_a, post_mlp_res_b)
+            return next_res_b, next_norm_b
+
+        for step_pos, step in enumerate(schedule):
+            index = step.index
+            attn_hc, base_attention, mlp_hc, moe = self.layers[index]
+            attention = base_attention if step.pass_idx == 0 else self.extra_pass_attention[(step.pass_idx, index)]
             cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
             is_qsa = index % 4 == 3
             has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
-            if index == 1:
+            if step_pos == 1:
                 if hasattr(self.ple, "add_to_residual"):
                     residual, _ = self.ple.add_to_residual(residual, runtime.ple, getattr(runtime, "ple_partitions", None))
                 else:
                     residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
                 res_a, res_b = residual[:h], residual[h:]
                 norm_a = norm_b = None
+            post_mlp_res_a = res_a
             if mlp_hc is None:
                 if pending_prev is not None:
-                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_a, prev_mlp_a, prev_inj_a, prev_res_b, prev_inj_b = pending_prev
-                    res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
+                    res_a, norm_a, post_mlp_res_a = _finish_prev_a(pending_prev, step)
                 mixed_a, _ = attn_hc.mix_runtime(res_a, norm_a)
                 attention(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
-                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer(capture, index - 1, res_a, res_b)
+                    prev_mlp_b = pending_prev.cr_mlp_1.finish(
+                        pending_prev.p_mlp_b, attention.state.compressed_k_cache
+                    )
+                    res_b, norm_b = _finish_prev_b(pending_prev, prev_mlp_b, step, post_mlp_res_a)
                     pending_prev = None
                 mixed_b, _ = attn_hc.mix_runtime(res_b, norm_b)
-                if self.capture_mixed_input and (index - 1) in self.context_layers:
+                if step.capture_active and self.capture_mixed_input and (index - 1) in self.context_layers:
                     self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 attention(mixed_b, qsa_b)
                 return residual, None
-            if self.last_layer_single_row_tail and index == last_layer:
+            if self.last_layer_single_row_tail and step_pos == last_step_pos:
                 if pending_prev is not None:
-                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_a, prev_mlp_a, prev_inj_a, prev_res_b, prev_inj_b = pending_prev
-                    res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
+                    res_a, norm_a, post_mlp_res_a = _finish_prev_a(pending_prev, step)
                 mixed_a, attn_inj_a = attn_hc.mix_runtime(res_a, norm_a)
                 if has_row_gather:
                     stage_a = attention.pre_gather_runtime(mixed_a, qsa_a)
                     if pending_prev is not None:
-                        prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
+                        prev_mlp_b = pending_prev.cr_mlp_1.finish(pending_prev.p_mlp_b, stage_a.send)
                         gather_deps_a = (prev_mlp_b,)
                     else:
                         gather_deps_a = ()
@@ -1751,14 +2046,12 @@ class PreparedDecoder:
                 else:
                     out_a = attention(mixed_a, qsa_a)
                     if pending_prev is not None:
-                        prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
+                        prev_mlp_b = pending_prev.cr_mlp_1.finish(pending_prev.p_mlp_b, out_a)
                 if pending_prev is not None:
-                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer(capture, index - 1, res_a, res_b)
+                    res_b, norm_b = _finish_prev_b(pending_prev, prev_mlp_b, step, post_mlp_res_a)
                     pending_prev = None
                 mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-                if self.capture_mixed_input and (index - 1) in self.context_layers:
+                if step.capture_active and self.capture_mixed_input and (index - 1) in self.context_layers:
                     self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 if has_row_gather:
                     stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
@@ -1784,22 +2077,19 @@ class PreparedDecoder:
                 last_res = mlp_hc.combine_runtime(last_res, last_block, last_mlp_inj)
                 return last_res, None
             if pending_prev is not None:
-                prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_a, prev_mlp_a, prev_inj_a, prev_res_b, prev_inj_b = pending_prev
-                res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
-                if self.layer_outputs is not None:
-                    self.layer_outputs[index - 1][:h].copy_(res_a)
+                res_a, norm_a, post_mlp_res_a = _finish_prev_a(pending_prev, step)
             mixed_a, attn_inj_a = attn_hc.mix_runtime(res_a, norm_a)
             if not is_qsa:
                 out_a = attention(mixed_a, metadata=gdn_a)
                 if pending_prev is not None:
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
+                    prev_mlp_b = pending_prev.cr_mlp_1.finish(pending_prev.p_mlp_b, out_a)
                     att0_deps = (prev_mlp_b,)
                 else:
                     att0_deps = ()
             elif has_row_gather:
                 stage_a = attention.pre_gather_runtime(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
+                    prev_mlp_b = pending_prev.cr_mlp_1.finish(pending_prev.p_mlp_b, stage_a.send)
                     gather_deps_a = (prev_mlp_b,)
                 else:
                     gather_deps_a = ()
@@ -1808,21 +2098,17 @@ class PreparedDecoder:
             else:
                 out_a = attention(mixed_a, qsa_a)
                 if pending_prev is not None:
-                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
+                    prev_mlp_b = pending_prev.cr_mlp_1.finish(pending_prev.p_mlp_b, out_a)
                     att0_deps = (prev_mlp_b,)
                 else:
                     att0_deps = ()
 
             p_att_a = cr_att_0.start(out_a, dependencies=att0_deps)
             if pending_prev is not None:
-                res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                if self.layer_outputs is not None:
-                    self.layer_outputs[index - 1][h:].copy_(res_b)
-                if not self.capture_mixed_input and (index - 1) in self.context_layers:
-                    self._capture_context_layer(capture, index - 1, res_a, res_b)
+                res_b, norm_b = _finish_prev_b(pending_prev, prev_mlp_b, step, post_mlp_res_a)
                 pending_prev = None
             mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
-            if self.capture_mixed_input and (index - 1) in self.context_layers:
+            if step.capture_active and self.capture_mixed_input and (index - 1) in self.context_layers:
                 self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
             if not is_qsa:
                 out_b = attention(mixed_b, metadata=gdn_b)
@@ -1848,7 +2134,7 @@ class PreparedDecoder:
             mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
 
             p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))
-            if index == 0:
+            if step_pos == 0:
                 res_a = mlp_hc.combine_runtime(res_a, mlp_a, mlp_inj_a)
                 mlp_b = cr_mlp_1.finish(p_mlp_b, res_a)
                 res_b = mlp_hc.combine_runtime(res_b, mlp_b, mlp_inj_b)
@@ -1857,8 +2143,19 @@ class PreparedDecoder:
                     self.layer_outputs[0].copy_(residual)
                 if not self.capture_mixed_input and 0 in self.context_layers:
                     self._capture_context_layer(capture, 0, residual)
-            elif index < last_layer:
-                pending_prev = (cr_mlp_1, mlp_hc, p_mlp_b, res_a, mlp_a, mlp_inj_a, res_b, mlp_inj_b)
+            elif step_pos < last_step_pos:
+                pending_prev = _PendingPipelined(
+                    cr_mlp_1=cr_mlp_1,
+                    mlp_hc=mlp_hc,
+                    p_mlp_b=p_mlp_b,
+                    res_a=res_a,
+                    mlp_a=mlp_a,
+                    inj_a=mlp_inj_a,
+                    res_b=res_b,
+                    inj_b=mlp_inj_b,
+                    prev_index=index,
+                    prev_capture_active=step.capture_active,
+                )
             else:
                 if self.sample and not self._single_row_final_mixer:
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
@@ -1874,7 +2171,7 @@ class PreparedDecoder:
                     normalized = None
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
-                if not self.capture_mixed_input and index in self.context_layers:
+                if not self.capture_mixed_input and step.capture_active and index in self.context_layers:
                     self._capture_context_layer(capture, index, residual)
         return residual, normalized
 
