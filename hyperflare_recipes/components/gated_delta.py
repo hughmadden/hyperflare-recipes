@@ -584,6 +584,7 @@ class PreparedGDN:
                 buffers=PrefillBuffers(scratch.prefill_query, scratch.prefill_key, scratch.prefill_value,
                                        scratch.prefill_decay, scratch.prefill_beta))
         else:
+            is_sm89 = torch.cuda.get_device_capability(self.device) == (8, 9)
             caps = gdn_prefill.Caps(
                 device=self.device,
                 max_tokens=self.tokens,
@@ -591,6 +592,7 @@ class PreparedGDN:
                 max_state_slots=state.recurrent.shape[0],
                 key_heads=self.key_heads,
                 value_heads=self.value_heads,
+                intermediate_dtype=torch.float32 if is_sm89 else torch.bfloat16,
                 checkpoint_export=checkpoint_export,
                 null_state_index=0,
                 recurrence_policy="sequential_k1",

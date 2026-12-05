@@ -573,7 +573,7 @@ class PreparedDecoder:
             dev = scratch.hidden.device
             if (
                 dev.type == "cuda"
-                and torch.cuda.get_device_capability(dev) == (12, 0)
+                and torch.cuda.get_device_capability(dev) in ((8, 9), (12, 0))
                 and row_shard_surfaces(runtime)
                 and half % shard.world_size == 0
             ):

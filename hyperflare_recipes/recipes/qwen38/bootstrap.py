@@ -645,9 +645,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 with torch.device("meta"):
                     module = Qwen4ExpVisionModel(weights.tree.config.vision_config)
                 module.eval().requires_grad_(False)
+                vision_math_mode = "torch_flash" if torch.cuda.get_device_capability(device) == (8, 9) else "flash"
                 encoder = PreparedVision(module, s, handoff.metadata, weights.vision, session=session,
                     name=f"vision{capacity}", projection_workspace=workspaces,
-                    attention_workspace=workspaces)
+                    attention_workspace=workspaces, math_mode=vision_math_mode)
                 handoff.functional()
                 encoder.functional(session=session)
                 add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
