@@ -45,6 +45,7 @@ class QwenGeometry:
     norm_weight_dtypes: tuple[str, ...] = ("F32",)
     strict_frontend_hashes: bool = True
     ple_embedding_dtype: str | None = "nvfp4"
+    dflash_capture_mixed_input: bool = False
 
     @property
     def residual_width(self) -> int:
@@ -259,6 +260,7 @@ QWEN4_35B_GEOMETRY = QwenGeometry(
     norm_weight_dtypes=("F32", "BF16"),
     strict_frontend_hashes=False,
     ple_embedding_dtype=None,
+    dflash_capture_mixed_input=True,
 )
 
 GEOMETRIES = (QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY)

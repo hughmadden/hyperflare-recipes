@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 import json
+import os
 from pathlib import Path
 from types import MappingProxyType
 
@@ -41,8 +42,8 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .checkpoint_schema import ARCHITECTURE, MODEL_ID, REVISION, TEXT_GEOMETRY
-from .draft_config import EXPECTED as DRAFT_EXPECTED, WEIGHT_BYTES
+from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY, ple_quant_mode
+from .draft_config import draft_spec
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
@@ -116,12 +117,13 @@ class Qwen38Parameters(RecipeParameters):
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):
             raise UsageError("a rope-scaled context is not measured on SM103")
         if (self.speculation is not None and self.speculation.method == "dflash2"
-                and context.checkpoint is not None and context.checkpoint.context is not None
-                and context.checkpoint.context > DRAFT_EXPECTED["max_position_embeddings"]):
-            raise UsageError(
-                f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
-                f"max_position_embeddings {DRAFT_EXPECTED['max_position_embeddings']:,}"
-            )
+                and context.checkpoint is not None and context.checkpoint.context is not None):
+            draft_max_pos = draft_spec(geometry).expected["max_position_embeddings"]
+            if context.checkpoint.context > draft_max_pos:
+                raise UsageError(
+                    f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
+                    f"max_position_embeddings {draft_max_pos:,}"
+                )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -158,21 +160,25 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     """
     from .bootstrap import PreparationConfig, prepare_model, prepare_rank
 
-    speculation = plan.speculation
-    draft_snapshot = None
-    if speculation is not None and speculation.method == "dflash2":
-        from huggingface_hub import snapshot_download
-        from .draft_config import REPOSITORY, REVISION
-
-        draft_snapshot = Path(snapshot_download(
-            REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
-        ))
     geometry = (
         QWEN4_35B_GEOMETRY
         if plan.checkpoint.architecture == QWEN4_35B_GEOMETRY.architecture
         else QWEN38_GEOMETRY
     )
+    speculation = plan.speculation
+    draft_snapshot = None
+    if speculation is not None and speculation.method == "dflash2":
+        local_draft = os.environ.get("FLARE_DFLASH_SNAPSHOT", "").strip()
+        if local_draft:
+            draft_snapshot = Path(local_draft)
+        else:
+            from huggingface_hub import snapshot_download
+
+            spec = draft_spec(geometry)
+            draft_snapshot = Path(snapshot_download(
+                spec.repository, revision=spec.revision, cache_dir=plan.hub_cache,
+                allow_patterns=("config.json", "model.safetensors"),
+            ))
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -201,7 +207,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
 
 def inspect_replacement(metadata, replacement):
-    """Serve the context the checkpoint directory's own rotary configuration declares."""
+    """Serve the context and true device weight footprint of a replacement Qwen checkpoint."""
     from .checkpoint import CheckpointError, serving_context
 
     raw = json.loads((metadata / "config.json").read_text())
@@ -213,10 +219,24 @@ def inspect_replacement(metadata, replacement):
         context = serving_context(text, geometry=geometry)
     except CheckpointError as error:
         raise UsageError(str(error)) from error
-    if context == geometry.max_position_embeddings:
+    original = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    values = dict(original)
+    if context != geometry.max_position_embeddings:
+        values["context"] = context
+    # Host-resident PLE tables inflate stored_bytes without consuming GPU VRAM,
+    # and non-CSF checkpoints need no scale expansion buffer.
+    qcfg = raw.get("quantization_config") or {}
+    qlayers = qcfg.get("quantized_layers") or {}
+    l0_exp = qlayers.get("model.language_model.layers.0.mlp.experts") or {}
+    is_csf = l0_exp.get("weight_scale_encoding") in ("csf", "csf_32x2_v1")
+    if geometry is QWEN4_35B_GEOMETRY:
+        ple_mode = ple_quant_mode(qlayers)
+        ple_bytes = geometry.ple_table_bytes_for(ple_mode)
+        values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
+        if not is_csf:
+            values["expansion_bytes"] = 0
+    if values == original:
         return None
-    values = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
-    values["context"] = context
     return Qwen38Checkpoint(**values, rope_parameters=MappingProxyType(dict(text["rope_parameters"])))
 
 
@@ -283,7 +303,7 @@ RECIPE = Recipe(
             1: _costs(142_821_120, 69_632, _GRAPH_BYTES[1] + (1 << 30), speculating=False),
             2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False),
             4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False),
-        }), draft_bytes=WEIGHT_BYTES, label="DFlash2", mixed_prefill=False),
+        }), draft_bytes=draft_spec(QWEN38_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
     image_bytes=32 << 20,
@@ -346,7 +366,7 @@ QWEN4_35B_RECIPE = Recipe(
             max_draft_tokens=7,
             token_capacity=128,
             method="mtp",
-            supported_methods=("mtp",),
+            supported_methods=("mtp", "dflash2"),
         ),
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
@@ -365,6 +385,13 @@ QWEN4_35B_RECIPE = Recipe(
         1: _costs(65_255_680, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10),
         2: _costs(32_733_440, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10),
         4: _costs(16_636_160, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10),
+    }),
+    speculative_methods=MappingProxyType({
+        "dflash2": SpeculativeMethod(MappingProxyType({
+            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10),
+            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10),
+            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10),
+        }), draft_bytes=draft_spec(QWEN4_35B_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
     image_bytes=32 << 20,

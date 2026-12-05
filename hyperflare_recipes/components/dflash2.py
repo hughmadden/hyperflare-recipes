@@ -271,7 +271,7 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
 
 
 class DraftAttention:
-    """Noncausal GQA over accepted context followed by a parallel proposal block."""
+    """GQA over accepted context followed by a parallel proposal block (causality driven by config.is_causal)."""
 
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
                  runtime, coordinator, session, name, workspace):
@@ -295,7 +295,7 @@ class DraftAttention:
         staged_value = scratch.window_value[:rows * count]
         self.attention = PreparedPagedAttention(scratch.query, staged_key,
             staged_value, self.pages, metadata.lengths, metadata.query_start_loc,
-            scratch.attended, mode="verify", width=self.block_size, window=a.window - 1, causal=False,
+            scratch.attended, mode="verify", width=self.block_size, window=a.window - 1, causal=bool(getattr(config, "is_causal", False)),
             session=session, workspace=workspace, name=name + ".attention",
             caller_owned_placeholders=True).functional(session=session,
                 k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None)
@@ -552,7 +552,7 @@ class PooledDraftScratch:
 
 
 class PooledDraftAttention:
-    """Noncausal GQA over accepted context followed by a private eight-token block."""
+    """GQA over accepted context followed by a private eight-token block (causality driven by config.is_causal)."""
 
     def __init__(self, index, weights, source, config, shard, scratch, metadata, pool, *,
                  runtime, coordinator, session, name, workspace, buffers):
@@ -574,7 +574,7 @@ class PooledDraftAttention:
         self.lengths = buffers.zeros(metadata.lengths.shape, metadata.lengths.dtype)
         self.attention = PreparedPagedAttention(scratch.query, self.staged_key, self.staged_value,
             self.pages, self.lengths, metadata.query_start_loc, scratch.attended,
-            mode="verify", width=scratch.block_size, window=a.window - 1, causal=False,
+            mode="verify", width=scratch.block_size, window=a.window - 1, causal=bool(getattr(config, "is_causal", False)),
             session=session, workspace=workspace, name=name + ".attention")
         self.output = prepare_projection(scratch.attended.flatten(1), weights.output, scratch.partial,
             session=session, name=name + ".output", workspace=workspace)

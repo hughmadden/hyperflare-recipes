@@ -168,11 +168,13 @@ class PreparedTarget:
         self.commit_counts = torch.zeros_like(metadata.lengths)
         self.replay = None
         if wide:
+            g = owner.target_weights.geometry
             heads = owner.records.delta.shape[2]
+            key_heads = g.linear_num_key_heads // owner.target_weights.shard.world_size
             self.replay = PreparedGDNCommit(owner.pool.backing,
                 {layer: state.recurrent for layer, state in owner.pool.gdn.items()},
                 owner.records, self.state.gdn, self.commit_counts,
-                key_heads=heads // 3, value_heads=heads)
+                key_heads=key_heads, value_heads=heads)
         owner.decoders.append(self.forward)
 
     def release_outputs(self):
@@ -230,11 +232,13 @@ class SpeculativePreparation(DFlash2Preparation):
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.draft_tables = None
+        g = weights.geometry
         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
+        key_heads = g.linear_num_key_heads // weights.shard.world_size
         self.records = GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
-            key_heads=heads // 3, value_heads=heads, width=verification_width)
+            key_heads=key_heads, value_heads=heads, width=verification_width)
         facade = SimpleNamespace(config=SimpleNamespace(
-            text={"hidden_size": 2560, "vocab_size": 248320}, draft=draft_config),
+            text={"hidden_size": g.hidden_size, "vocab_size": g.vocab_size}, draft=draft_config),
             draft=draft_weights, shard=weights.shard)
 
         def decoder(weights, tables, scratch, metadata, pool, **kwargs):

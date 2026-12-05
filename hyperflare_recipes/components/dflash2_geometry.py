@@ -38,7 +38,7 @@ class DFlash2Config:
     def from_dict(cls, text, *, target_hidden, target_vocabulary, target_layers, expected):
         required = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
             dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
-            use_sliding_window=True, is_causal=False)
+            use_sliding_window=True, is_causal=expected.get("is_causal", False))
         if any(text.get(name) != value for name, value in required.items()):
             raise ValueError("unsupported DFlash2 decoder arithmetic")
         options = text.get("dflash_config")
@@ -65,9 +65,11 @@ class DFlash2Config:
         if (rope.get("rope_type") != "default" or float(rope.get("rope_theta", 0)) <= 0
                 or float(text.get("rms_norm_eps", 0)) <= 0):
             raise ValueError("DFlash2 requires default rotary embeddings and positive normalization epsilon")
+        num_target_layers = text.get("num_target_layers")
         if (text["hidden_size"] != target_hidden
                 or type(text.get("vocab_size")) is not int or text["vocab_size"] != target_vocabulary
-                or type(text.get("num_target_layers")) is not int or text["num_target_layers"] != target_layers):
+                or (num_target_layers is not None
+                    and (type(num_target_layers) is not int or num_target_layers != target_layers))):
             raise ValueError("DFlash2 draft does not match the target model")
         for name in ("block_size", "conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
             if type(options.get(name)) is not int or options[name] <= 0:
@@ -95,6 +97,10 @@ class DFlash2Config:
             if type(scale) is bool or scale != 1.:
                 raise ValueError("unsupported DFlash2 input embedding scale")
         return cls(text)
+
+    @property
+    def is_causal(self) -> bool:
+        return bool(self.text.get("is_causal", False))
 
     @property
     def layers(self):
