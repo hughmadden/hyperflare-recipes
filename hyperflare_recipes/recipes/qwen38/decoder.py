@@ -21,6 +21,15 @@ from ignition.preparation.scratch import ScratchArena
 
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
 from .hyperconnection import packed_down_projection, hyperconnection_extents
+from .loop_sidecar import (
+    LOOP_CORE_END,
+    LOOP_CORE_START,
+    LOOP_MIXER_LAYERS,
+    hc_cross_pass_mixer,
+    hc_workspace_entry,
+    loop_cd_hidden,
+    virtual_layer_id,
+)
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
@@ -431,7 +440,8 @@ class PreparedDecoder:
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
-                 lookahead_inputs=None):
+                 lookahead_inputs=None, loop_passes: int = 1, loop_sidecar=None,
+                 loop_cd_omega: torch.Tensor | None = None):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -450,6 +460,19 @@ class PreparedDecoder:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
         self.geometry = g = getattr(weights, "geometry", QWEN38_GEOMETRY)
+        if type(loop_passes) is not int or not 1 <= loop_passes <= 8:
+            raise ValueError("loop_passes must be an integer in [1, 8]")
+        if loop_passes > 1:
+            if loop_sidecar is None:
+                raise ValueError("loop_passes > 1 requires loaded loop_sidecar weights")
+            if g.num_hidden_layers <= LOOP_CORE_END:
+                raise ValueError(f"loop_passes > 1 requires at least {LOOP_CORE_END + 1} layers")
+            for p in range(1, loop_passes):
+                loop_sidecar.gates(loop_passes, p)
+        self.loop_passes = loop_passes
+        self.loop_sidecar = loop_sidecar if loop_passes > 1 else None
+        self.loop_cd_omega = loop_cd_omega if loop_passes > 1 else None
+        self.extra_pass_attention: dict[tuple[int, int], object] = {}
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
         self._tiered_moe = TieredMoeRuntime.from_weights(weights)
@@ -481,7 +504,8 @@ class PreparedDecoder:
             or (qsa_shard_mode == "row" and shard is not None and half % (32 * shard.world_size) == 0)
         )
         self.pipelined_prefill = (
-            state.mode == "prefill"
+            self.loop_passes == 1
+            and state.mode == "prefill"
             and state.rows == 1
             and getattr(state, "gdn_partitions", None) is None
             and gdn_records is None
@@ -738,6 +762,25 @@ class PreparedDecoder:
                     reserve_sms=2 if self.pipelined_prefill else 0,
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
+            if self.loop_passes > 1 and LOOP_CORE_START <= index < LOOP_CORE_END:
+                for pass_idx in range(1, self.loop_passes):
+                    v_lid = virtual_layer_id(index, pass_idx)
+                    extra_prefix = f"{name}.pass{pass_idx}.layer{index}"
+                    if index % 4 == 3:
+                        extra_attn = PreparedAttention(module.self_attn, layer_weights.attention, source,
+                            layer_scratch.qsa, qsa_states[v_lid], layer_qsa_meta, rotary, session=session,
+                            name=f"{extra_prefix}.qsa", workspace=workspaces, projection_workspace=workspaces,
+                            max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
+                            shard=shard, qsa_gather_runtime=qsa_gather_runtime,
+                            qsa_shard_mode=qsa_shard_mode, coordinator=coordinator)
+                    else:
+                        extra_attn = PreparedGDN(module.linear_attn, layer_weights.attention, source,
+                            layer_scratch.gdn, state.pool.gdn[v_lid], layer_gdn_meta, mode=state.mode,
+                            session=session, name=f"{extra_prefix}.gdn", checkpoint_export=False,
+                            workspace=workspaces, projection_workspace=workspaces,
+                            records=None if gdn_records is None else gdn_records[v_lid], in_place=gdn_in_place,
+                            partitions=getattr(state, "gdn_partitions", None))
+                    self.extra_pass_attention[(pass_idx, index)] = extra_attn
             if is_single_row_tail:
                 if layer_sharded:
                     from hyperflare_recipes.components.collectives import (
@@ -947,7 +990,9 @@ class PreparedDecoder:
                 session=session, name=f"{name}.layer{index}.attn_combine_norm",
                 allow_triton_combine_norm=allow_triton_combine_norm,
                 allow_combine_mix=allow_combine_mix)
-            if index != 0 and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers)):
+            if (index != 0
+                    and not (self.loop_passes > 1 and index in (LOOP_CORE_START - 1, LOOP_CORE_END - 1))
+                    and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers))):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
                 fuse_mlp = (
                     allow_triton_combine_norm
@@ -1166,6 +1211,11 @@ class PreparedDecoder:
                 mlp_hc.functional(session=session)
             if moe is not None:
                 moe.functional(session=session)
+        for (_, index), extra_attn in getattr(self, "extra_pass_attention", {}).items():
+            if index % 4 != 3:
+                extra_attn.functional(session=session, dynamic_metadata=True)
+            else:
+                extra_attn.functional(session=session)
         for pair in self.reductions:
             for reduction in pair:
                 if reduction is not None:
@@ -1828,6 +1878,162 @@ class PreparedDecoder:
                     self._capture_context_layer(capture, index, residual)
         return residual, normalized
 
+    def _run_looped_layer(self, index: int, attention, gdn_layer_id: int, runtime, residual,
+                          normalized, prefetched_mix, capture, records, *,
+                          capture_active: bool, force_combine_only: bool):
+        attn_hc, _, mlp_hc, moe = self.layers[index]
+        if index == 1:
+            if hasattr(self.ple, "add_to_residual"):
+                residual, normalized = self.ple.add_to_residual(
+                    residual, runtime.ple, getattr(runtime, "ple_partitions", None),
+                )
+            else:
+                residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
+                normalized = None
+            prefetched_mix = None
+        if prefetched_mix is not None:
+            mixed, injection = prefetched_mix
+            prefetched_mix = None
+        else:
+            mixed, injection = attn_hc.mix_runtime(residual, normalized)
+        if capture_active and self.capture_mixed_input and (index - 1) in self.context_layers:
+            self._capture_context_layer(capture, index - 1, mixed)
+        if mlp_hc is None:
+            attention(mixed, runtime.qsa)
+            return residual, None, None, True
+        if index % 4 != 3:
+            layer_records = None if records is None or gdn_layer_id not in records.layers else records[gdn_layer_id]
+            block = attention(mixed, records=layer_records, metadata=runtime.gdn,
+                              partitions=getattr(runtime, "gdn_partitions", None))
+        else:
+            block = attention(mixed, runtime.qsa)
+        is_single_row_tail = self.last_layer_single_row_tail and index + 1 == len(self.layers)
+        if is_single_row_tail:
+            last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
+            residual = torch.index_select(residual, 0, last_idx)
+            block = torch.index_select(block, 0, last_idx)
+            injection = torch.index_select(injection, 0, last_idx)
+        if self.reductions:
+            block = self.reductions[index][0](block)
+        if attn_hc.has_combine_mix:
+            residual, mixed, injection = attn_hc.combine_mix_runtime(residual, block, injection)
+            normalized = None
+        else:
+            residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
+            mixed, injection = mlp_hc.mix_runtime(residual, normalized)
+        moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
+        mlp_uses_combine_only = (
+            force_combine_only
+            or index == 0
+            or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
+        )
+        if (not self.reductions
+                and not mlp_uses_combine_only
+                and mlp_hc.has_combine_mix_mlp):
+            routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+            residual, next_mixed, next_inj = mlp_hc.combine_mix_mlp_runtime(
+                residual, routed, shared_projected, shared_gate, injection
+            )
+            normalized = None
+            prefetched_mix = (next_mixed, next_inj)
+        elif (not self.reductions
+                and not mlp_uses_combine_only
+                and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
+            routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+            residual, normalized = mlp_hc.combine_norm_mlp_runtime(
+                residual, routed, shared_projected, shared_gate, injection
+            )
+        else:
+            if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
+                    and not getattr(moe.experts, "reduces_into_shared", False)):
+                routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
+                block = self.reductions[index][1](routed, addend=shared)
+            else:
+                block = moe(mixed, num_valid_tokens=moe_valid)
+                if self.reductions:
+                    block = self.reductions[index][1](block)
+            if mlp_uses_combine_only:
+                residual = mlp_hc.combine_runtime(residual, block, injection)
+                normalized = None
+                prefetched_mix = None
+            elif mlp_hc.has_combine_mix:
+                residual, next_mixed, next_inj = mlp_hc.combine_mix_runtime(residual, block, injection)
+                normalized = None
+                prefetched_mix = (next_mixed, next_inj)
+            else:
+                residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
+        if capture_active:
+            if self.layer_outputs is not None:
+                self.layer_outputs[index].copy_(residual)
+            if not self.capture_mixed_input and index in self.context_layers:
+                self._capture_context_layer(capture, index, residual)
+        return residual, normalized, prefetched_mix, False
+
+    def _run_looped(self, runtime, residual, capture, records):
+        normalized = None
+        prefetched_mix = None
+        # 1. Prelude L0..L11 once -> materialize anchor [N, 8192].
+        for index in range(LOOP_CORE_START):
+            residual, normalized, prefetched_mix, done = self._run_looped_layer(
+                index, self.layers[index][1], index, runtime, residual,
+                normalized, prefetched_mix, capture, records,
+                capture_active=True, force_combine_only=(index == LOOP_CORE_START - 1),
+            )
+            if done:
+                return residual, normalized, prefetched_mix
+        anchor = residual
+        s_first = None
+        s_prev = None
+        # 2. Core L12..L27 looped T times with isolated per-pass KV/GDN state.
+        for pass_idx in range(self.loop_passes):
+            is_final_pass = pass_idx == self.loop_passes - 1
+            if pass_idx >= 1:
+                residual = hc_workspace_entry(anchor, s_prev, self.loop_sidecar, self.loop_passes, pass_idx)
+                normalized = None
+                prefetched_mix = None
+            for index in range(LOOP_CORE_START, LOOP_CORE_END):
+                if pass_idx >= 1 and index in LOOP_MIXER_LAYERS:
+                    residual = hc_cross_pass_mixer(
+                        residual, s_prev, self.loop_sidecar, index, self.loop_passes, pass_idx
+                    )
+                    normalized = None
+                    prefetched_mix = None
+                attention = (
+                    self.layers[index][1] if pass_idx == 0 else self.extra_pass_attention[(pass_idx, index)]
+                )
+                gdn_layer_id = virtual_layer_id(index, pass_idx)
+                force_combine_only = (
+                    index == LOOP_CORE_END - 1
+                    or (pass_idx >= 1 and (index + 1) in LOOP_MIXER_LAYERS)
+                )
+                residual, normalized, prefetched_mix, done = self._run_looped_layer(
+                    index, attention, gdn_layer_id, runtime, residual,
+                    normalized, prefetched_mix, capture, records,
+                    capture_active=is_final_pass, force_combine_only=force_combine_only,
+                )
+                if done:
+                    return residual, normalized, prefetched_mix
+            if pass_idx == 0:
+                s_first = residual
+            s_prev = residual
+        # 3. Optional branchless LoopCD-Hidden right before Coda L28.
+        if self.loop_cd_omega is not None:
+            residual = loop_cd_hidden(
+                residual, s_first, self.loop_cd_omega, request_ids=runtime.qsa.request_ids
+            )
+            normalized = None
+            prefetched_mix = None
+        # 4. Coda L28..L39 once.
+        for index in range(LOOP_CORE_END, len(self.layers)):
+            residual, normalized, prefetched_mix, done = self._run_looped_layer(
+                index, self.layers[index][1], index, runtime, residual,
+                normalized, prefetched_mix, capture, records,
+                capture_active=True, force_combine_only=False,
+            )
+            if done:
+                return residual, normalized, prefetched_mix
+        return residual, normalized, prefetched_mix
+
     def __call__(self, runtime):
         from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
         hidden_size = self.geometry.hidden_size
@@ -1855,6 +2061,8 @@ class PreparedDecoder:
         elif self.pipelined_prefill:
             residual, normalized = self._run_pipelined(runtime, residual, capture)
             prefetched_mix = None
+        elif getattr(self, "loop_passes", 1) > 1:
+            residual, normalized, prefetched_mix = self._run_looped(runtime, residual, capture, records)
         else:
             normalized = None
             prefetched_mix = None

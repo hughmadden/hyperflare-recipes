@@ -38,7 +38,7 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
-def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=()):
+def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(), core_parameters=()):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
@@ -46,6 +46,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
     cursor = None if draft_lag is None else dict(state=c.state_view("state_pool", pool.layout.row_bytes,
         offset=consumed.offset, nbytes=consumed.nbytes), lag_tokens=draft_lag)
     pending = c.state_view("request_pending_token", 8)
+    text_forward_kinds = ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed")
     for kind, values in inputs.items():
         if kind in ("decode", "speculative"):
             values.pop("token_ids", None)
@@ -62,6 +63,10 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             values["state_qsa_slots"] = c.binding("state_qsa_slots", p.CONSTANT if kind == "snapshot" else p.REQUEST_SLOT,
                 offset=-1 if kind == "snapshot" else 1, padding=-1)
             values["state_accepted_tokens"] = c.binding("state_accepted_tokens", p.CONSTANT, offset=int(kind != "snapshot"))
+        if core_parameters and kind in text_forward_kinds:
+            for parameter in core_parameters:
+                param_name = parameter["name"]
+                values[param_name] = c.binding(param_name, p.CORE_PARAMETER, p.SUBMISSION_ROW, parameter=param_name)
     graphs = c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending,
         cursor=cursor, rows=rows, embedding_tables=embedding_tables)
     return c.model_contract(vocabulary=VOCABULARY, input_vocabulary=INPUT_VOCABULARY,
@@ -69,4 +74,5 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
-        graphs=graphs, vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND)
+        graphs=graphs, vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND,
+        core_parameters=core_parameters)

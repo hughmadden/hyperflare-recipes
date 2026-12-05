@@ -252,8 +252,15 @@ def test_dflash_rejects_context_above_draft_limit_and_qwen4_geometry(tmp_path):
     dflash_params = replace(base_params, speculation=replace(RECIPE.speculation, method="dflash2"))
     with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
         PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), context=524288)
-    with pytest.raises(ValueError, match="not supported for qwen4_35b"):
-        PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), geometry=QWEN4_35B_GEOMETRY)
+    # Qwen4-35B supports DFlash2 up to its 1M context window; exceeding it is rejected.
+    qwen4_cfg = PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), geometry=QWEN4_35B_GEOMETRY)
+    assert qwen4_cfg.speculative_method == "dflash2" and qwen4_cfg.geometry is QWEN4_35B_GEOMETRY
+    with pytest.raises(ValueError, match="not supported for custom_qwen"):
+        PreparationConfig(
+            parameters=dflash_params,
+            draft_snapshot=Path("draft"),
+            geometry=replace(QWEN4_35B_GEOMETRY, name="custom_qwen"),
+        )
 
     yarn = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25,
             "rope_theta": 10000000, "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144}

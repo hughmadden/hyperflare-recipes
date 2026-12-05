@@ -44,7 +44,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
 )
 from ignition.preparation.capture import capture_forwards
 from .contract import prepare as prepare_contract
-from ignition.preparation.contract import history_region
+from ignition.preparation.contract import core_parameter as contract_core_parameter, history_region
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.execution import GraphSignature
@@ -66,7 +66,22 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
 from .draft_config import draft_spec
-from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
+from .loop_sidecar import (
+    LOOP_CD_OMEGA_PARAM,
+    LoopSidecarWeights,
+    build_loop_model_variants,
+    cache_buffer_prefix,
+    graph_variant_for_depth,
+    kv_storage_prefix,
+    parse_loop_depths,
+    virtual_layer_id,
+)
+from .recipe import (
+    QWEN4_35B_RECIPE,
+    Qwen38Parameters,
+    RECIPE,
+    _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2,
+)
 from .attention import QSAState, RotaryTables
 from .decoder import DecoderScratch, ModelWeights, PreparedDecoder
 from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
@@ -139,6 +154,24 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def loop_sidecar(self) -> str | None:
+        return self.parameters.loop.sidecar
+
+    @property
+    def loop_depths(self) -> tuple[int, ...]:
+        if self.loop_sidecar is None:
+            return (1,)
+        return parse_loop_depths(self.parameters.loop.depths)
+
+    @property
+    def max_loop_passes(self) -> int:
+        return max(self.loop_depths)
+
+    @property
+    def loop_cd(self) -> bool:
+        return bool(self.loop_sidecar is not None and self.parameters.loop.loop_cd)
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -162,12 +195,24 @@ class PreparationConfig(BasePreparationConfig):
         if self.speculative_method not in ("mtp", "dflash2"):
             raise ValueError("speculative method must be mtp or dflash2")
         if self.mtp and self.speculative_method == "dflash2":
-            if self.geometry is not QWEN38_GEOMETRY:
+            if self.geometry not in (QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY):
                 raise ValueError(f"DFlash2 preparation is not supported for {self.geometry.name}")
             if self.draft_snapshot is None:
                 raise ValueError("DFlash2 preparation requires its pinned draft checkpoint")
             if self.mixed_prefill:
                 raise ValueError("DFlash2 requires separate prefill and verification graphs")
+        if self.loop_sidecar is not None:
+            if self.geometry is not QWEN4_35B_GEOMETRY:
+                raise ValueError(f"looped preparation is supported only for qwen4_35b, not {self.geometry.name}")
+            depths = self.loop_depths
+            if 1 not in depths or max(depths) < 2:
+                raise ValueError("loop_depths must include 1 and at least one depth >= 2")
+            if self.mixed_prefill:
+                raise ValueError("looped preparation cannot accompany mixed_prefill")
+            if self.mtp and self.speculative_method != "dflash2":
+                raise ValueError("looped preparation supports plain serving or DFlash2, not classic MTP")
+        elif self.parameters.loop.depths != "1,2,3" or not self.parameters.loop.loop_cd:
+            raise ValueError("loop_depths and --no-loop-cd require loop_sidecar")
 
         from ignition.planning import host_shape_error
 
@@ -213,12 +258,16 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("mixed_prefill must be a boolean")
         world_size = 1 if self.devices is None else len(self.devices)
         active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
-        minimum_snapshot = (active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
+        extra_loop_passes = self.max_loop_passes - 1
+        minimum_snapshot = (
+            active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
+            + extra_loop_passes * _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2[world_size]
             if self.mtp and self.speculative_method == "dflash2" else
             HybridStateLayout.build(
                 speculative_tokens=7 if self.mtp else 0,
                 world_size=world_size,
                 geometry=self.geometry,
+                loop_passes=self.max_loop_passes,
             ).row_bytes)
         if self.snapshot_budget_bytes < minimum_snapshot or self.headroom_bytes < 0:
             raise ValueError("snapshot budget requires at least one state row; headroom must be nonnegative")
@@ -284,7 +333,7 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width in self.speculative_shapes), default=1) if self.mtp else 1
 
 
-def _identity(manifest, world_size=1, *, config=None, draft_config=None):
+def _identity(manifest, world_size=1, *, config=None, draft_config=None, loop_sidecar_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
     components = Path(__file__).parents[2] / "components"
@@ -309,10 +358,17 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
             if draft_config is not None:
                 spec = draft_spec(geometry)
                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
+        if config.loop_sidecar is not None:
+            value["loop"] = dict(
+                depths=list(config.loop_depths),
+                loop_cd=config.loop_cd,
+                sidecar_sha256=loop_sidecar_sha256 or config.loop_sidecar,
+            )
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, tiered_fields=None) -> dict:
+def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, tiered_fields=None,
+                      loop_sidecar_sha256: str | None = None) -> dict:
     namespace = {
         "config": manifest.metadata_sha256["config.json"],
         "headers": manifest.headers_sha256,
@@ -329,6 +385,10 @@ def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, t
         ).hexdigest()
     if tiered_fields:
         namespace.update(tiered_fields)
+    if config.loop_sidecar is not None:
+        namespace["loop_depths"] = list(config.loop_depths)
+        namespace["loop_cd"] = config.loop_cd
+        namespace["loop_sidecar_sha256"] = loop_sidecar_sha256 or config.loop_sidecar
     return namespace
 
 
@@ -445,6 +505,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         force_moe_decode_a16=config.force_moe_decode_a16,
         tiered_packer=tiered.packer)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+    loop_sidecar = (
+        LoopSidecarWeights.load(config.loop_sidecar, depths=config.loop_depths, device=device)
+        if config.loop_sidecar is not None else None
+    )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -555,7 +619,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
         device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
         namespace=_tuning_namespace(manifest, config, shard.world_size,
-                                    draft_config=draft_config, tiered_fields=tiered.identity_fields()),
+                                    draft_config=draft_config, tiered_fields=tiered.identity_fields(),
+                                    loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
@@ -564,7 +629,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             speculative_tokens = 7 if config.mtp else 0
             layout = HybridStateLayout.build(
                 speculative_tokens=speculative_tokens, world_size=shard.world_size,
-                draft_config=draft_config, geometry=g,
+                draft_config=draft_config, geometry=g, loop_passes=config.max_loop_passes,
             )
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             slots = config.request_capacity
@@ -573,7 +638,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             state = HybridStatePool.allocate(state_rows + 1, device,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
-                draft_config=draft_config, geometry=g)
+                draft_config=draft_config, geometry=g, loop_passes=config.max_loop_passes)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
                 storage=state.backing, restore=state.reset_for_preparation,
@@ -590,7 +655,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             _validate_rotary_context(text_config, config.context, device, geometry=g, draft_config=draft_config)
             rotary = RotaryTables.allocate(text_config, config.context, device)
             cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size))
-                     for index in (*g.qsa_layers, *((g.mtp_layer_idx,) if has_mtp else ()))}
+                     for index in (*state.layout.qsa_layer_ids, *((g.mtp_layer_idx,) if has_mtp else ()))}
             page_bytes = sum(sum(getattr(value, name).nbytes for name in
                 ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())
             planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
@@ -610,8 +675,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
                 if table.prefetch_mailbox is not None else None
             )
+            loop_cd_omega = (
+                torch.zeros((slots,), dtype=torch.float32, device=device)
+                if config.loop_cd else None
+            )
             buffers = {**inputs.buffers(), **table.buffers(),
                 **(lookahead_inputs.buffers() if lookahead_inputs is not None else {}),
+                **({LOOP_CD_OMEGA_PARAM: loop_cd_omega} if loop_cd_omega is not None else {}),
                 **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
                 **{f"state_{name}": getattr(transfer, name) for name in transfer.__dataclass_fields__},
                 **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
@@ -627,7 +697,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                          draft_embedding=draft_embedding, gather_runtime=hidden_gather_collective,
                                          result_runtime=result_collective, shortlist_runtime=shortlist_gather_collective,
                                          qsa_gather_runtime=qsa_decode_gather_collective,
-                                         block_proposal_broadcast=True, shortlist_only=True)
+                                         block_proposal_broadcast=True, shortlist_only=True,
+                                         loop_sidecar=loop_sidecar, loop_cd_omega=loop_cd_omega,
+                                         loop_depths=config.loop_depths)
                 else:
                     from .speculative_model import SpeculativePreparation
                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
@@ -647,20 +719,21 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         terminal_capacities = _terminal_prefill_capacities(
             config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
         )
-        graph_count = (4 + len(graph_modes) * (prefill_graph_count(config.prefill_capacities, scoring)
-                                              + len(terminal_capacities)
-                                              + 4 * len(config.batch_capacities))
-                       + (len(config.batch_capacities) if False in graph_modes else 0)
-                       + (len(config.speculative_shapes) if config.mtp else 0)
+        n_depths = len(config.loop_depths)
+        graph_count = (4 + len(graph_modes) * (n_depths * (prefill_graph_count(config.prefill_capacities, scoring)
+                                                           + len(terminal_capacities))
+                                               + 4 * len(config.batch_capacities))
+                       + n_depths * (len(config.batch_capacities) if False in graph_modes else 0)
+                       + n_depths * (len(config.speculative_shapes) if config.mtp else 0)
                        + len(config.mixed_shapes))
         with phase(progress, "Construct graph catalog", total=graph_count) as stage:
-            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0):
+            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0, variant=""):
                 if kind == "scored_prefill":
                     function = PreparedScoredPrefill(function, requests, inputs)
                     fields = (*fields, "prompt_target_tokens")
                 functions[name] = function
                 signatures[name] = GraphSignature(kind, batch, tokens, tuple(fields), speculation_enabled=enabled,
-                                                  prefill_capacity=prefill_capacity)
+                                                  prefill_capacity=prefill_capacity, variant=variant)
                 stage.update(advance=1)
 
             vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
@@ -683,83 +756,98 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
                 owners.extend((handoff, encoder))
 
-            for enabled in graph_modes:
-                suffix = "-no-mtp" if config.mtp and not enabled else ""
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
-                                  *(("draft_page_tables",) if enabled and has_mtp else ()))
-                modes = prefill_modes(config.prefill_capacities,
-                    () if enabled else reversed(config.batch_capacities), scoring)
-                for kind, mode, capacities in modes:
-                    for capacity in capacities:
-                        variants = (
-                            (("prefill", False), ("terminal_prefill", True))
-                            if kind == "prefill" and capacity in terminal_capacities
-                            else ((kind, True),)
-                        )
-                        for graph_kind, sample in variants:
-                            rows = 1 if mode == "prefill" else capacity
-                            name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                            metadata = PreparedDecoderState(inputs, requests, state, tokens=capacity, rows=rows, mode=mode,
-                                maintain_draft_state=enabled and has_mtp)
-                            s = scratch.rows(capacity, rows)
-                            injection = None
-                            if mode == "prefill":
-                                injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices[:capacity],
-                                    inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
-                                    s.embedding, rows=rows)
-                                injection.prepare()
-                            decoder_collectives = (
-                                {**collectives, "runtime": prefill_collective, "barrier_runtime": collective}
-                                if prefill_collective is not None and mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
-                                else dict(collectives)
+            loop_extra_fields = (LOOP_CD_OMEGA_PARAM,) if config.loop_cd else ()
+            for depth in config.loop_depths:
+                variant = graph_variant_for_depth(depth)
+                variant_suffix = "" if not variant else f"-{variant}"
+                for enabled in graph_modes:
+                    suffix = "-no-mtp" if config.mtp and not enabled else ""
+                    forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                                      *(("draft_page_tables",) if enabled and has_mtp else ()),
+                                      *loop_extra_fields)
+                    modes = prefill_modes(config.prefill_capacities,
+                        () if enabled else reversed(config.batch_capacities), scoring)
+                    for kind, mode, capacities in modes:
+                        for capacity in capacities:
+                            variants = (
+                                (("prefill", False), ("terminal_prefill", True))
+                                if kind == "prefill" and capacity in terminal_capacities
+                                else ((kind, True),)
                             )
-                            if (mode == "prefill" and qsa_prefill_gather_collective is not None
-                                    and capacity >= 512 and capacity % (32 * shard.world_size) == 0):
-                                decoder_collectives.update(
-                                    qsa_gather_runtime=qsa_prefill_gather_collective, qsa_shard_mode="row"
+                            for graph_kind, sample in variants:
+                                rows = 1 if mode == "prefill" else capacity
+                                name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "") + variant_suffix
+                                metadata = PreparedDecoderState(inputs, requests, state, tokens=capacity, rows=rows, mode=mode,
+                                    maintain_draft_state=enabled and has_mtp)
+                                s = scratch.rows(capacity, rows)
+                                injection = None
+                                if mode == "prefill":
+                                    injection = PreparedEmbeddingInjection(features, requests, inputs.vision_token_indices[:capacity],
+                                        inputs.row_slot_ids, inputs.row_generations, inputs.query_lengths, inputs.live_rows,
+                                        s.embedding, rows=rows)
+                                    injection.prepare()
+                                decoder_collectives = (
+                                    {**collectives, "runtime": prefill_collective, "barrier_runtime": collective}
+                                    if prefill_collective is not None and mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
+                                    else dict(collectives)
                                 )
-                            elif mode == "decode" and qsa_decode_gather_collective is not None and capacity <= 128:
-                                decoder_collectives.update(
-                                    qsa_gather_runtime=qsa_decode_gather_collective, qsa_shard_mode="group"
-                                )
-                            decoder = PreparedDecoder(weights, s, metadata, cache, rotary, table, workspaces,
-                                completion, frame, sequence, session=session, name=name,
-                                embedding_injection=injection, max_cache_pages=planned_pages,
-                                sampling_workspace=sampling_workspace, result_runtime=result_collective,
-                                scoring=scoring if graph_kind == "scored_prefill" else None,
-                                sample=sample,
-                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
-                                **decoder_collectives)
-                            # Retain speculative prefill absorption on non-terminal chunks so
-                            # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
-                            # at any dynamically selected prefix checkpoint cut.
-                            if enabled:
-                                forward = speculation.prefill(decoder, name)
-                                if has_mtp:
-                                    forward.functional(session=session)
-                            else:
-                                from .decoder import PreparedDecoderForward
-                                decoder.functional(session=session)
-                                decoder.release_outputs()
-                                forward = PreparedDecoderForward(decoder)
-                            fields = forward_fields
-                            if graph_kind == "prefill" and lookahead_inputs is not None:
-                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
-                            add(name, forward, graph_kind, rows,
-                                capacity if mode == "prefill" else 1,
-                                fields, enabled=enabled)
-                            decoders.append(decoder)
+                                if (mode == "prefill" and qsa_prefill_gather_collective is not None
+                                        and capacity >= 512 and capacity % (32 * shard.world_size) == 0):
+                                    decoder_collectives.update(
+                                        qsa_gather_runtime=qsa_prefill_gather_collective, qsa_shard_mode="row"
+                                    )
+                                elif mode == "decode" and qsa_decode_gather_collective is not None and capacity <= 128:
+                                    decoder_collectives.update(
+                                        qsa_gather_runtime=qsa_decode_gather_collective, qsa_shard_mode="group"
+                                    )
+                                decoder = PreparedDecoder(weights, s, metadata, cache, rotary, table, workspaces,
+                                    completion, frame, sequence, session=session, name=name,
+                                    embedding_injection=injection, max_cache_pages=planned_pages,
+                                    sampling_workspace=sampling_workspace, result_runtime=result_collective,
+                                    scoring=scoring if graph_kind == "scored_prefill" else None,
+                                    sample=sample,
+                                    lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                                    loop_passes=depth,
+                                    loop_sidecar=loop_sidecar if depth > 1 else None,
+                                    loop_cd_omega=loop_cd_omega if depth > 1 else None,
+                                    **decoder_collectives)
+                                # Retain speculative prefill absorption on non-terminal chunks so
+                                # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
+                                # at any dynamically selected prefix checkpoint cut.
+                                if enabled:
+                                    forward = speculation.prefill(decoder, name)
+                                    if has_mtp:
+                                        forward.functional(session=session)
+                                else:
+                                    from .decoder import PreparedDecoderForward
+                                    decoder.functional(session=session)
+                                    decoder.release_outputs()
+                                    forward = PreparedDecoderForward(decoder)
+                                fields = forward_fields
+                                if graph_kind == "prefill" and lookahead_inputs is not None:
+                                    fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                                add(name, forward, graph_kind, rows,
+                                    capacity if mode == "prefill" else 1,
+                                    fields, enabled=enabled, variant=variant)
+                                decoders.append(decoder)
 
             if speculation is not None:
                 fields = (*inputs.buffers(), "sampling_grammar_mask",
-                          *(("draft_page_tables",) if has_mtp else ()))
-                for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                    name = f"speculative{batch}x{width}"
-                    operation = speculation.round(batch, width, name)
-                    operation.prepare()
-                    if not has_dflash:
-                        operation.functional(session=session)
-                    add(name, operation, "speculative", batch, width, fields, enabled=True)
+                          *(("draft_page_tables",) if has_mtp else ()),
+                          *loop_extra_fields)
+                for depth in config.loop_depths:
+                    variant = graph_variant_for_depth(depth)
+                    variant_suffix = "" if not variant else f"-{variant}"
+                    for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
+                        name = f"speculative{batch}x{width}{variant_suffix}"
+                        operation = (
+                            speculation.round(batch, width, name, loop_passes=depth)
+                            if has_dflash else speculation.round(batch, width, name)
+                        )
+                        operation.prepare()
+                        if not has_dflash:
+                            operation.functional(session=session)
+                        add(name, operation, "speculative", batch, width, fields, enabled=True, variant=variant)
                 decoders.extend(speculation.decoders)
                 owners.append(speculation)
 
@@ -809,7 +897,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     for mode in ("init", "restore", "snapshot"):
                         maintenance = PreparedMaintenance(mode, requests, state, transfer, completion, frame, sequence,
                             admission_buffers=admission, forward_inputs=inputs,
-                            qsa_states=tuple(value for index, value in cache.items() if index < g.mtp_layer_idx), capacity=capacity,
+                            qsa_states=tuple(cache[index] for index in state.layout.qsa_layer_ids), capacity=capacity,
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
                         fields = state_fields + (forward_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
@@ -850,6 +938,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             for decoder in decoders:
                 for index in g.qsa_layers:
                     decoder.layers[index][1].rebind_pages_for_preparation(pages[index])
+                for (pass_idx, index), extra_attn in getattr(decoder, "extra_pass_attention", {}).items():
+                    if index % 4 == 3:
+                        extra_attn.rebind_pages_for_preparation(pages[virtual_layer_id(index, pass_idx)])
                 decoder.qsa_states = pages
             if speculation is not None:
                 speculation.rebind_pages_for_preparation(pages)
@@ -871,7 +962,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     raise MemoryError("insufficient memory for preparation KV pages and configured headroom")
                 if core_storage is not None:
                     final_cache = {index: value.resize_pages_for_preparation(planned_pages, storage=core_storage,
-                        prefix=f"kv-{index}-", backed_pages=page_capacity) for index, value in cache.items()}
+                        prefix=kv_storage_prefix(index), backed_pages=page_capacity) for index, value in cache.items()}
                 else:
                     final_cache = {index: value.resize_pages_for_preparation(page_capacity)
                                    for index, value in cache.items()}
@@ -906,6 +997,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "force_moe_decode_a16": config.force_moe_decode_a16}
         if scoring is not None:
             memory.update(scoring.memory_report())
+        if loop_sidecar is not None:
+            memory.update(
+                loop_sidecar_weights_bytes=loop_sidecar.allocated_bytes,
+                loop_depths=config.loop_depths,
+                loop_cd=config.loop_cd,
+            )
         if speculation is not None:
             memory.update(mtp_weights_bytes=0 if mtp_weights is None else mtp_weights.allocated_bytes,
                 speculative_widths=config.speculative_widths,
@@ -919,21 +1016,33 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             FRONTEND_SHA256["tokenizer.json"] if g.strict_frontend_hashes
             else manifest.metadata_sha256["tokenizer.json"]
         )
-        cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
+        cache_regions = [history_region(buffers, f"{cache_buffer_prefix(layer)}{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
             tokens_per_record=4 if name == "compressed_k_cache" else 1)
             for layer, value in (final_cache or cache).items()
             for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
         buffers["request_pending_token"] = requests.pending_token
         active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
+        core_parameters = (
+            (contract_core_parameter(LOOP_CD_OMEGA_PARAM, 0.0, minimum=0.0, maximum=1.0),)
+            if config.loop_cd else ()
+        )
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
-            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
+            "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config,
+                                  loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, core_parameters=core_parameters),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
+        if loop_sidecar is not None:
+            server_config["model_variants"] = build_loop_model_variants(
+                active_recipe.served_model_name,
+                config.loop_depths,
+                loop_cd_enabled=config.loop_cd,
+                sidecar_bytes=loop_sidecar.allocated_bytes,
+            )
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
         if g.strict_frontend_hashes:
             server_config["assets"]["chat_template"] = annotated_template_asset(
@@ -945,14 +1054,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
                 speculative_fixed_width=config.speculative_fixed_width)
-        resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
+        resources = (scoring, weights, loop_sidecar, loop_cd_omega, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
             functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
         from .export import disposable_ranges
 
         export_zero_ranges = disposable_ranges(cache=final_cache)
-        return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}, components={
+        return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head, 'loop_sidecar': loop_sidecar}, components={
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
         'tree.lm_head': 'head',
@@ -960,6 +1069,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'mtp': 'mtp',
         'draft': 'draft',
         'draft_head': 'head',
+        'loop_sidecar': 'loop-sidecar',
     }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
             **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),

@@ -16,6 +16,7 @@ from hyperflare_recipes.components.token_state import PreparedTokenState
 
 from .attention import QSAMetadata
 from .decoder import PreparedDecoder
+from .loop_sidecar import active_gdn_layers
 from .ple import PLEMetadata
 
 
@@ -75,7 +76,8 @@ class PreparedTargetState:
         self.slot_ids = torch.arange(owner.requests.capacity, device=device)
 
     def prepare_hidden(self, hidden, sample):
-        if sample.shape != (self.metadata.sample_indices.numel(), 2560):
+        expected_hidden = self.owner.target_weights.geometry.hidden_size
+        if sample.shape != (self.metadata.sample_indices.numel(), expected_hidden):
             raise ValueError("Qwen DFlash2 sampling rows must match logical verification rows")
         self.hidden, self.sample = hidden, sample
 
@@ -144,10 +146,11 @@ class PreparedTarget:
     """Expose Qwen's target forward to the shared speculative round."""
 
     def __init__(self, owner, scratch, metadata, *, session, name, workspace, mode,
-                 **collectives):
+                 loop_passes: int = 1, **collectives):
         self.session = session
         self.state = PreparedTargetState(owner, metadata)
         wide = metadata.max_query_tokens > 1
+        records = owner.records_for_depth(loop_passes) if wide else None
         qsa_shard = (
             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
             if (getattr(owner, "qsa_gather_runtime", None) is not None
@@ -159,7 +162,10 @@ class PreparedTarget:
             owner.cache, owner.rotary, owner.table, workspace,
             owner.completion, owner.frame, owner.sequence, session=session, name=name,
             max_cache_pages=owner.max_cache_pages, verification=True,
-            gdn_records=owner.records if wide else None, gdn_in_place=not wide,
+            gdn_records=records, gdn_in_place=not wide,
+            loop_passes=loop_passes,
+            loop_sidecar=owner.loop_sidecar if loop_passes > 1 else None,
+            loop_cd_omega=owner.loop_cd_omega if loop_passes > 1 else None,
             **qsa_shard, **collectives)
         self.forward.capture_context(metadata, owner.weights.config.draft)
         self.auxiliary = self.forward.auxiliary
@@ -169,11 +175,12 @@ class PreparedTarget:
         self.replay = None
         if wide:
             g = owner.target_weights.geometry
-            heads = owner.records.delta.shape[2]
+            heads = records.delta.shape[2]
             key_heads = g.linear_num_key_heads // owner.target_weights.shard.world_size
+            active_states = {layer: owner.pool.gdn[layer].recurrent for layer in records.layers}
             self.replay = PreparedGDNCommit(owner.pool.backing,
-                {layer: state.recurrent for layer, state in owner.pool.gdn.items()},
-                owner.records, self.state.gdn, self.commit_counts,
+                active_states,
+                records, self.state.gdn, self.commit_counts,
                 key_heads=key_heads, value_heads=heads)
         owner.decoders.append(self.forward)
 
@@ -224,10 +231,14 @@ class SpeculativePreparation(DFlash2Preparation):
                  runtime=None, vocabulary_runtime=None, coordinator=None, verification_width=8,
                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
-                 block_proposal_broadcast=False, shortlist_only=False):
+                 block_proposal_broadcast=False, shortlist_only=False,
+                 loop_sidecar=None, loop_cd_omega=None, loop_depths=(1,)):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
+        self.loop_sidecar = loop_sidecar
+        self.loop_cd_omega = loop_cd_omega
+        self.loop_depths = tuple(loop_depths)
         device = pool.backing.device
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
@@ -235,8 +246,14 @@ class SpeculativePreparation(DFlash2Preparation):
         g = weights.geometry
         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
         key_heads = g.linear_num_key_heads // weights.shard.world_size
-        self.records = GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
-            key_heads=key_heads, value_heads=heads, width=verification_width)
+        self.records_by_depth = {
+            depth: GDNLayerRecords.allocate(
+                active_gdn_layers(g, depth), requests.capacity, device,
+                key_heads=key_heads, value_heads=heads, width=verification_width,
+            )
+            for depth in self.loop_depths
+        }
+        self.records = self.records_by_depth[1] if 1 in self.records_by_depth else next(iter(self.records_by_depth.values()))
         facade = SimpleNamespace(config=SimpleNamespace(
             text={"hidden_size": g.hidden_size, "vocab_size": g.vocab_size}, draft=draft_config),
             draft=draft_weights, shard=weights.shard)
@@ -253,6 +270,34 @@ class SpeculativePreparation(DFlash2Preparation):
             block_size=draft_config.block_size, gather_runtime=gather_runtime,
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
             block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only)
+
+    def records_for_depth(self, loop_passes: int):
+        if self.records_by_depth is not None and loop_passes in self.records_by_depth:
+            return self.records_by_depth[loop_passes]
+        return self.records
+
+    def round(self, batch, width, name, *, target_token_capacity=None, loop_passes: int = 1):
+        if loop_passes == 1:
+            return super().round(batch, width, name, target_token_capacity=target_token_capacity)
+        from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+        def depth_decoder(weights, tables, scratch, metadata, pool, **kwargs):
+            return PreparedTarget(self, scratch, metadata, loop_passes=loop_passes, **kwargs)
+
+        forwards = SimpleNamespace(
+            decoder=depth_decoder,
+            context=self.forwards.context,
+            draft=self.forwards.draft,
+            markov=self.forwards.markov,
+        )
+        operation = PreparedParallelDraftRound(
+            self, batch, width, name,
+            target_token_capacity=target_token_capacity,
+            forwards=forwards,
+        )
+        operation.prepare()
+        self.owners.append(operation)
+        return operation
 
     def buffers(self):
         return {}
@@ -284,3 +329,4 @@ class SpeculativePreparation(DFlash2Preparation):
     def release_examples(self):
         super().release_examples()
         self.records = None
+        self.records_by_depth = None

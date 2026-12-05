@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 from types import MappingProxyType
+from typing import ClassVar
 
 from ignition.declaration import (
     Checkpoint,
@@ -26,6 +27,7 @@ from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
+    ParameterGroup,
     ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
@@ -54,6 +56,155 @@ _TARGET_PAGE_LAYERS = 12
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 _GRAPH_BYTES_QWEN4_35B = {1: 5120 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
+
+# Measured per-extra-pass continuation state bytes and KV page bytes for Looped-Qwen4-35B-A3B
+# (12 core GDN + 4 core QSA layers per extra pass; verified against HybridStateLayout.build).
+_LOOP_EXTRA_PASS_STATE_BYTES_PLAIN = {1: 26_041_344, 2: 13_032_448, 4: 6_593_536}
+_LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 = {1: 27_430_912, 2: 13_733_888, 4: 6_950_912}
+_LOOP_EXTRA_PASS_PAGE_BYTES = {1: 4 * 69_632, 2: 4 * 36_864, 4: 4 * 36_864}
+_LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
+_LOOP_SIDECAR_WEIGHT_BYTES = 24_248_320
+
+
+def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise UsageError("--loop-depths must be a non-empty comma-separated list of integers in 1..8")
+    values: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as error:
+            raise UsageError(f"--loop-depths contains invalid integer {part!r}") from error
+        if not 1 <= value <= 8:
+            raise UsageError(f"--loop-depths values must lie in 1..8; got {value}")
+        values.append(value)
+    if len(set(values)) != len(values):
+        raise UsageError(f"--loop-depths must not contain duplicate depths: {raw!r}")
+    return tuple(sorted(values))
+
+
+@dataclass(frozen=True)
+class LoopParameters(ParameterGroup):
+    """Multi-depth looped core execution sharing base Qwen4-35B-A3B weights."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    sidecar: str | None = param(
+        None,
+        flag="--loop-sidecar",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="loop_sidecar",
+        dict_key="loop_sidecar",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="path to a Looped-Qwen4-35B-A3B sidecar checkpoint (.safetensors or directory) enabling "
+             "shared-weight T=1/T=2/T=3 serving variants",
+    )
+    depths: str = param(
+        "1,2,3",
+        flag="--loop-depths",
+        metavar="LIST",
+        value_type=str,
+        manifest_key="loop_depths",
+        dict_key="loop_depths",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1,2,3",
+        help="comma-separated pass depths to prepare with --loop-sidecar (must include 1 and a depth >= 2)",
+    )
+    loop_cd: bool = param(
+        True,
+        negated_flag="--no-loop-cd",
+        manifest_key="loop_cd",
+        dict_key="loop_cd",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="disable LoopCD-Hidden per-request core parameter and -CD model variants",
+    )
+
+    def parsed_depths(self) -> tuple[int, ...]:
+        if self.sidecar is None:
+            return (1,)
+        return _parse_loop_depths_pure(self.depths)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.sidecar is None:
+            if self.depths != "1,2,3" or not self.loop_cd:
+                raise UsageError("--loop-depths and --no-loop-cd require --loop-sidecar")
+            return
+        if _geometry_for_context(context) is not QWEN4_35B_GEOMETRY:
+            raise UsageError("--loop-sidecar is supported only for qwen4_35b")
+        depths = self.parsed_depths()
+        if 1 not in depths or max(depths) < 2:
+            raise UsageError("--loop-depths must include 1 (stock non-looped) and at least one depth >= 2")
+        root = context.root
+        if root is not None:
+            if root.mixed_prefill is not None and root.mixed_prefill.enabled:
+                raise UsageError("--loop-sidecar cannot accompany --mixed-prefill")
+            if root.speculation is not None and root.speculation.method != "dflash2":
+                raise UsageError("--loop-sidecar supports plain serving or --speculative-method dflash2, not classic mtp")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if self.sidecar is None:
+            return weights_bytes
+        return weights_bytes + _LOOP_SIDECAR_WEIGHT_BYTES
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        if self.sidecar is None or context.world_size is None:
+            return costs
+        depths = self.parsed_depths()
+        extra_passes = max(depths) - 1
+        extra_depths = len(depths) - 1
+        spec = None if context.root is None else context.root.speculation
+        is_dflash2 = spec is not None and spec.method == "dflash2"
+        state_table = _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 if is_dflash2 else _LOOP_EXTRA_PASS_STATE_BYTES_PLAIN
+        ws = context.world_size
+        if ws not in state_table:
+            return costs
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes + extra_passes * state_table[ws],
+            page_bytes=costs.page_bytes + extra_passes * _LOOP_EXTRA_PASS_PAGE_BYTES[ws],
+            graph_bytes=costs.graph_bytes + extra_depths * _LOOP_EXTRA_DEPTH_GRAPH_BYTES,
+        )
+
+    def manifest_parameters(self, context: ParameterContext):
+        if self.sidecar is None:
+            return []
+        depths = self.parsed_depths()
+        return [
+            ("loop_sidecar", ParameterScope.TARGET_WEIGHT, self.sidecar),
+            ("loop_depths", ParameterScope.DEPLOYMENT, ",".join(str(d) for d in depths)),
+            ("loop_cd", ParameterScope.DEPLOYMENT, bool(self.loop_cd)),
+        ]
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if self.sidecar is None:
+            return []
+        depths = self.parsed_depths()
+        args = ["--loop-sidecar", self.sidecar]
+        if depths != (1, 2, 3):
+            args.extend(["--loop-depths", ",".join(str(d) for d in depths)])
+        if not self.loop_cd:
+            args.append("--no-loop-cd")
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict:
+        if self.sidecar is None:
+            return {}
+        return {
+            "loop_sidecar": self.sidecar,
+            "loop_depths": list(self.parsed_depths()),
+            "loop_cd": bool(self.loop_cd),
+        }
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if self.sidecar is None:
+            return []
+        depths = ",".join(str(d) for d in self.parsed_depths())
+        suffix = " + LoopCD" if self.loop_cd else ""
+        return [f"looped T={depths}{suffix}"]
 
 
 def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS):
@@ -89,6 +240,7 @@ class Qwen38Parameters(RecipeParameters):
         offloaded_expert_bytes=67_947_724_800,
         default_predictor_model="qwen38",
     )
+    loop: LoopParameters = LoopParameters()
     force_moe_decode_a16: bool = param(
         False,
         flag="--force-moe-decode-a16",

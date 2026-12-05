@@ -1,0 +1,770 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Looped-Qwen4-35B-A3B sidecar weights, Open-Channel v4 loop math, and variant helpers.
+
+Implements the exact Open-Channel v4 looped architecture (`sliderforthewin/Looped-Qwen4-35B-A3B`)
+on top of shared Qwen4-35B-A3B base weights:
+  - Prelude: L0..11 once -> anchor [N, 4, 2048]
+  - Core: L12..27 looped T times with isolated per-pass GDN/QSA state (virtual IDs 100*p + lid)
+    - Pass p=0: runs directly on anchor -> s_0
+    - Pass p>=1: HCWorkspaceEntry(anchor, s_{p-1}; T, p) before L12,
+                 HCCrossPassMixer[lid](x, s_{p-1}; T, p) before lid in (15, 19, 23, 27)
+  - Optional branchless LoopCD-Hidden(s_{T-1}, s_0, loop_cd_omega) right before Coda L28
+  - Coda: L28..39 once -> final_mixer -> lm_head
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+from types import MappingProxyType
+
+import torch
+
+from ignition.preparation import contract as _contract
+from ignition.preparation.rebuild_manifest import weight_container
+
+# Macro architecture constants for Looped-Qwen4-35B-A3B.
+LOOP_CORE_START: int = 12
+LOOP_CORE_END: int = 28
+LOOP_MIXER_LAYERS: tuple[int, ...] = (15, 19, 23, 27)
+LOOP_HC_COUNT: int = 4
+LOOP_HIDDEN_SIZE: int = 2048
+LOOP_STREAM_DIM: int = LOOP_HC_COUNT * LOOP_HIDDEN_SIZE
+LOOP_PROJECTION_RANK: int = 128
+LOOP_RMS_EPS: float = 1e-6
+
+# Runtime core_parameter name and recommended per-variant LoopCD-Hidden defaults.
+LOOP_CD_OMEGA_PARAM: str = "loop_cd_omega"
+LOOP_CD_DEFAULT_OMEGA_BY_DEPTH: Mapping[int, float] = MappingProxyType({
+    2: 0.20,
+    3: 0.15,
+})
+LOOP_CD_FALLBACK_OMEGA: float = 0.15
+
+# Replicated BF16-proj / FP32-norm+gate sidecar weight bytes for T={2,3} (3 extra passes):
+#   Projections (BF16): entry_a_t (4 MiB) + entry_b_t (2 MiB) + 4 * (mix_a_t 2 MiB + mix_b_t 2 MiB) = 22.0 MiB
+#   Norms (FP32):       6 * [4, 2048] * 4 B = 0.1875 MiB
+#   Folded gates (FP32): 3 extra passes * 10 * [4, 2048] * 4 B = 0.9375 MiB
+#   Total = 23.125 MiB = 24,248,320 bytes.
+LOOP_SIDECAR_WEIGHT_BYTES: int = 24_248_320
+
+
+def virtual_layer_id(layer: int, pass_idx: int) -> int:
+    """Return the virtual layer ID for base layer ``layer`` on core pass ``pass_idx``."""
+    if pass_idx == 0:
+        return layer
+    if pass_idx < 0 or not (LOOP_CORE_START <= layer < LOOP_CORE_END):
+        raise ValueError(
+            f"extra-pass virtual layer requires pass_idx >= 1 and layer in [{LOOP_CORE_START}, {LOOP_CORE_END}); "
+            f"got layer={layer}, pass_idx={pass_idx}"
+        )
+    return 100 * pass_idx + layer
+
+
+def split_virtual_layer_id(layer_id: int) -> tuple[int, int]:
+    """Return ``(pass_idx, base_layer)`` for a virtual or base layer ID."""
+    if layer_id < 100:
+        return 0, layer_id
+    return divmod(layer_id, 100)
+
+
+def gdn_region_prefix(layer_id: int) -> str:
+    """Return the continuation-state region prefix for a base or extra-pass GDN layer."""
+    pass_idx, base_layer = split_virtual_layer_id(layer_id)
+    if pass_idx == 0:
+        return f"gdn.{base_layer}."
+    return f"gdn.p{pass_idx}.{base_layer}."
+
+
+def qsa_region_prefix(layer_id: int) -> str:
+    """Return the continuation-state region prefix for a base or extra-pass QSA layer."""
+    pass_idx, base_layer = split_virtual_layer_id(layer_id)
+    if pass_idx == 0:
+        return f"qsa.{base_layer}."
+    return f"qsa.p{pass_idx}.{base_layer}."
+
+
+def cache_buffer_prefix(layer_id: int) -> str:
+    """Return the KV history buffer prefix for a base or extra-pass QSA layer."""
+    pass_idx, base_layer = split_virtual_layer_id(layer_id)
+    if pass_idx == 0:
+        return f"cache.{base_layer}."
+    return f"cache.p{pass_idx}.{base_layer}."
+
+
+def kv_storage_prefix(layer_id: int) -> str:
+    """Return the core-storage allocation prefix for a base or extra-pass QSA layer."""
+    pass_idx, base_layer = split_virtual_layer_id(layer_id)
+    if pass_idx == 0:
+        return f"kv-{base_layer}-"
+    return f"kv-p{pass_idx}-{base_layer}-"
+
+
+def core_gdn_layers(geometry) -> tuple[int, ...]:
+    """Return the 12 core GDN layer indices inside ``[LOOP_CORE_START, LOOP_CORE_END)``."""
+    return tuple(layer for layer in geometry.gdn_layers if LOOP_CORE_START <= layer < LOOP_CORE_END)
+
+
+def core_qsa_layers(geometry) -> tuple[int, ...]:
+    """Return the 4 core QSA layer indices inside ``[LOOP_CORE_START, LOOP_CORE_END)``."""
+    return tuple(layer for layer in geometry.qsa_layers if LOOP_CORE_START <= layer < LOOP_CORE_END)
+
+
+def active_gdn_layers(geometry, loop_passes: int) -> tuple[int, ...]:
+    """Return base plus extra-pass virtual GDN layer IDs for ``loop_passes`` total passes."""
+    if type(loop_passes) is not int or not 1 <= loop_passes <= 8:
+        raise ValueError("loop_passes must be an integer in [1, 8]")
+    if loop_passes == 1:
+        return geometry.gdn_layers
+    core = core_gdn_layers(geometry)
+    extra = tuple(virtual_layer_id(layer, p) for p in range(1, loop_passes) for layer in core)
+    return geometry.gdn_layers + extra
+
+
+def active_qsa_layers(geometry, loop_passes: int) -> tuple[int, ...]:
+    """Return base plus extra-pass virtual QSA layer IDs for ``loop_passes`` total passes."""
+    if type(loop_passes) is not int or not 1 <= loop_passes <= 8:
+        raise ValueError("loop_passes must be an integer in [1, 8]")
+    if loop_passes == 1:
+        return geometry.qsa_layers
+    core = core_qsa_layers(geometry)
+    extra = tuple(virtual_layer_id(layer, p) for p in range(1, loop_passes) for layer in core)
+    return geometry.qsa_layers + extra
+
+
+def graph_variant_for_depth(depth: int) -> str:
+    """Return the graph variant label: ``""`` for stock T=1, ``"t2"``/``"t3"`` for T>=2."""
+    if type(depth) is not int or not 1 <= depth <= 8:
+        raise ValueError("loop depth must be an integer in [1, 8]")
+    return "" if depth == 1 else f"t{depth}"
+
+
+def pass_gate_key(total_passes: int, pass_idx: int) -> str:
+    """Return the string dictionary key for folded gates at ``(total_passes, pass_idx)``."""
+    return f"t{total_passes}_p{pass_idx}"
+
+
+def parse_loop_depths(raw: str | tuple[int, ...] | list[int]) -> tuple[int, ...]:
+    """Parse and validate a sorted tuple of distinct loop depths in ``[1, 8]``."""
+    if isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if not parts:
+            raise ValueError("loop depths must be a non-empty comma-separated list of integers")
+        values: list[int] = []
+        for part in parts:
+            try:
+                value = int(part)
+            except ValueError as exc:
+                raise ValueError(f"invalid loop depth {part!r}: expected integer in [1, 8]") from exc
+            values.append(value)
+    elif isinstance(raw, (tuple, list)):
+        values = []
+        for item in raw:
+            if type(item) is not int:
+                raise ValueError(f"loop depth must be an integer, got {type(item).__name__}")
+            values.append(item)
+        if not values:
+            raise ValueError("loop depths must be non-empty")
+    else:
+        raise TypeError(f"loop depths must be a comma-separated string or sequence of ints, got {type(raw).__name__}")
+    if any(not 1 <= v <= 8 for v in values):
+        raise ValueError(f"loop depths must lie in [1, 8]; got {values}")
+    if len(set(values)) != len(values):
+        raise ValueError(f"loop depths must not contain duplicates; got {values}")
+    return tuple(sorted(values))
+
+
+def clamp_pass_slot(idx: int, n_slots: int, max_trained_slot: int | None = None) -> int:
+    """Clamp a 0-based pass/remaining slot index to available trained slots."""
+    if n_slots <= 0:
+        return 0
+    cap = n_slots - 1
+    if max_trained_slot is not None:
+        cap = min(cap, max(0, int(max_trained_slot)))
+    return max(0, min(int(idx), cap))
+
+
+def pass_indices(
+    pass_idx: int,
+    total_passes: int,
+    *,
+    max_extra_passes: int = 7,
+    max_trained_passes: int = 3,
+) -> tuple[int, int]:
+    """Return clamped ``(p_eff, r_eff)`` for extra pass ``pass_idx in 1..total_passes-1``.
+
+    Horizon conditioning depends on BOTH ``pass_idx`` and ``total_passes``:
+      - ``T=2, p=1`` -> ``(0, 0)``
+      - ``T=3, p=1`` -> ``(0, 1)``
+      - ``T=3, p=2`` -> ``(1, 0)``
+    """
+    if not (1 <= pass_idx < total_passes):
+        raise ValueError(f"pass_idx={pass_idx} invalid for total_passes={total_passes}")
+    max_slot = max(0, int(max_trained_passes) - 2)
+    p_raw = pass_idx - 1
+    r_raw = total_passes - 1 - pass_idx
+    return (
+        clamp_pass_slot(p_raw, max_extra_passes, max_slot),
+        clamp_pass_slot(r_raw, max_extra_passes, max_slot),
+    )
+
+
+def _persist_tensor(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    moved = tensor.to(device=device).contiguous()
+    if device.type == "cuda":
+        from ignition.preparation.persistent import persistent_copy
+
+        return persistent_copy(moved)
+    return moved
+
+
+def _validate_norm_one_plus(tensor: torch.Tensor, label: str) -> None:
+    if tuple(tensor.shape) != (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE) or tensor.dtype != torch.float32:
+        raise ValueError(f"{label} must be FP32 [{LOOP_HC_COUNT}, {LOOP_HIDDEN_SIZE}]; got {tensor.dtype} {tuple(tensor.shape)}")
+    mean = float(tensor.mean().item())
+    if not (0.5 < mean < 1.5):
+        raise ValueError(
+            f"{label} effective (1 + w) mean={mean:.4f} is outside (0.5, 1.5); "
+            "check 0-centered vs 1-centered RMSNorm conversion"
+        )
+
+
+def _resolve_sidecar_files(path: Path) -> tuple[Path, Path]:
+    path = Path(path)
+    if path.is_dir():
+        mlx_st = path / "loop_adapter_mlx.safetensors"
+        if mlx_st.is_file():
+            return mlx_st, path / "loop_adapter_mlx.json"
+        canonical_st = path / "ckpt_best.safetensors"
+        if canonical_st.is_file():
+            return canonical_st, path / "ckpt_best.json"
+        raise FileNotFoundError(
+            f"loop sidecar directory {path} contains neither loop_adapter_mlx.safetensors nor ckpt_best.safetensors"
+        )
+    if not path.is_file():
+        raise FileNotFoundError(f"loop sidecar file not found: {path}")
+    return path, path.with_suffix(".json")
+
+
+def _assert_zero_loras(tensors: Mapping[str, torch.Tensor], source: Path) -> None:
+    for key, value in tensors.items():
+        if key.endswith((".lora_b", ".b_eff_t", ".pass_delta", ".rem_delta")):
+            if int(torch.count_nonzero(value).item()) != 0:
+                raise ValueError(
+                    f"loop sidecar {source} contains non-zero LoRA tensor {key!r}; "
+                    "only zero-LoRA Open-Channel v4 sidecars are supported"
+                )
+
+
+@weight_container(("gs_tanh", "gm_tanh", "mixer_gamma_tanh", "mixer_one_plus_dkappa_tanh"))
+@dataclass(frozen=True)
+class LoopPassGates:
+    """Pre-folded FP32 gates for one `(total_passes, pass_idx)` extra pass."""
+
+    gs_tanh: torch.Tensor
+    gm_tanh: torch.Tensor
+    mixer_gamma_tanh: Mapping[int, torch.Tensor]
+    mixer_one_plus_dkappa_tanh: Mapping[int, torch.Tensor]
+
+
+@weight_container((
+    "norm_s_one_plus_w",
+    "norm_a_one_plus_w",
+    "entry_a_t",
+    "entry_b_t",
+    "mixer_norm_one_plus_w",
+    "mixer_a_t",
+    "mixer_b_t",
+    "passes",
+))
+@dataclass(frozen=True)
+class LoopSidecarWeights:
+    """Replicated Open-Channel v4 loop sidecar weights (BF16 projections, FP32 norms and gates).
+
+    Note: ``passes`` uses string keys ``"t{T}_p{p}"`` (rather than tuple keys) so
+    ``ignition.preparation.rebuild_manifest`` enumerates every gate tensor into core storage.
+    """
+
+    norm_s_one_plus_w: torch.Tensor
+    norm_a_one_plus_w: torch.Tensor
+    entry_a_t: torch.Tensor
+    entry_b_t: torch.Tensor
+    mixer_norm_one_plus_w: Mapping[int, torch.Tensor]
+    mixer_a_t: Mapping[int, torch.Tensor]
+    mixer_b_t: Mapping[int, torch.Tensor]
+    passes: Mapping[str, LoopPassGates]
+    source_format: str
+    source_sha256: str
+    depths: tuple[int, ...]
+    s_hat_mode: str = "rms_match"
+    mixer_source: str = "core_exit"
+    delta_rms_match: bool = True
+    allocated_bytes: int = 0
+
+    def gates(self, total_passes: int, pass_idx: int) -> LoopPassGates:
+        """Return the pre-folded ``LoopPassGates`` for ``(total_passes, pass_idx)``."""
+        key = pass_gate_key(total_passes, pass_idx)
+        if key not in self.passes:
+            raise KeyError(
+                f"loop sidecar has no folded gates for T={total_passes}, p={pass_idx} "
+                f"(available keys: {sorted(self.passes)})"
+            )
+        return self.passes[key]
+
+    @classmethod
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        depths: tuple[int, ...] = (1, 2, 3),
+        device: str | torch.device = "cpu",
+        proj_dtype: torch.dtype = torch.bfloat16,
+    ) -> LoopSidecarWeights:
+        """Load any of the 4 published Looped-Qwen4-35B-A3B sidecar formats into canonical storage.
+
+        Supported formats:
+          - ``ckpt_best.safetensors`` (canonical v1, 0-centered norms, multi-depth T=2/3/...)
+          - ``ckpt_best_alesha_v3.safetensors`` (alesha v3, 1-centered norms, multi-depth)
+          - ``mlx/default_t{2,3}`` (pre-folded v4, 0-centered norms, single-depth)
+          - ``sushi/default_t{2,3}`` (pre-folded sushi_compat, 0-centered norms, single-depth)
+        """
+        import safetensors.torch as st_torch
+
+        parsed_depths = parse_loop_depths(depths)
+        extra_depths = tuple(d for d in parsed_depths if d >= 2)
+        if not extra_depths:
+            raise ValueError("LoopSidecarWeights.load requires at least one looped depth >= 2")
+
+        st_path, js_path = _resolve_sidecar_files(Path(path))
+        raw_bytes = st_path.read_bytes()
+        source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        meta = json.loads(js_path.read_text(encoding="utf-8")) if js_path.is_file() else {}
+        if "sha256" in meta and meta["sha256"] != source_sha256:
+            raise ValueError(
+                f"loop sidecar SHA-256 mismatch for {st_path}: expected {meta['sha256']}, got {source_sha256}"
+            )
+
+        tensors = st_torch.load_file(str(st_path), device="cpu")
+        _assert_zero_loras(tensors, st_path)
+
+        lc = meta.get("loop_config", meta)
+        is_mlx_sidecar = "workspace_entry.entry_a_t" in tensors
+        is_alesha_v3 = (not is_mlx_sidecar) and any(k.startswith("core_steps.") for k in tensors)
+        target_device = torch.device(device)
+
+        if is_mlx_sidecar:
+            if "num_passes" not in meta:
+                raise ValueError(f"pre-folded sidecar {st_path} requires companion JSON with num_passes")
+            t_file = int(meta["num_passes"])
+            if extra_depths != (t_file,):
+                raise ValueError(
+                    f"pre-folded sidecar {st_path} only supports T={t_file}, requested looped depths {extra_depths}; "
+                    "pass canonical ckpt_best.safetensors for multi-depth serving or restrict --loop-depths"
+                )
+            sushi_compat = bool(meta.get("sushi_compat", False))
+            delta_rms = bool(meta.get("delta_rms_match", True))
+            s_hat_mode = str(meta.get("s_hat_mode", "rms_match"))
+            mixer_source = str(meta.get("mixer_source", "core_exit"))
+            source_format = "sushi" if sushi_compat else "mlx_v4"
+
+            norm_s_1p = 1.0 + tensors["workspace_entry.norm_s.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+            norm_a_1p = 1.0 + tensors["workspace_entry.norm_a.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+            entry_a_t = tensors["workspace_entry.entry_a_t"].to(proj_dtype).contiguous()
+            entry_b_t = tensors["workspace_entry.entry_b_t"].to(proj_dtype).contiguous()
+
+            m_norm_1p: dict[int, torch.Tensor] = {}
+            m_a_t: dict[int, torch.Tensor] = {}
+            m_b_t: dict[int, torch.Tensor] = {}
+            for lid in LOOP_MIXER_LAYERS:
+                m_norm_1p[lid] = 1.0 + tensors[f"mixer.{lid}.norm.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                m_a_t[lid] = tensors[f"mixer.{lid}.mix_a_t"].to(proj_dtype).contiguous()
+                m_b_t[lid] = tensors[f"mixer.{lid}.mix_b_t"].to(proj_dtype).contiguous()
+
+            passes_cpu: dict[str, LoopPassGates] = {}
+            for p in range(1, t_file):
+                gs_t = tensors[f"pass.{p}.workspace_entry.gs_tanh"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                if f"pass.{p}.workspace_entry.gm_tanh" in tensors:
+                    gm_t = tensors[f"pass.{p}.workspace_entry.gm_tanh"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                else:
+                    raw_gm = tensors[f"pass.{p}.workspace_entry.gm"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                    gm_t = raw_gm if sushi_compat else (torch.tanh(raw_gm) if delta_rms else raw_gm)
+
+                mg_t: dict[int, torch.Tensor] = {}
+                mdk_t: dict[int, torch.Tensor] = {}
+                for lid in LOOP_MIXER_LAYERS:
+                    gk_tanh = f"pass.{p}.mixer.{lid}.gamma_tanh"
+                    dk_tanh = f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh"
+                    if gk_tanh in tensors:
+                        mg_t[lid] = tensors[gk_tanh].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                    else:
+                        raw_g = tensors[f"pass.{p}.mixer.{lid}.gamma"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        mg_t[lid] = raw_g if sushi_compat else (torch.tanh(raw_g) if delta_rms else raw_g)
+                    if dk_tanh in tensors:
+                        mdk_t[lid] = tensors[dk_tanh].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                    else:
+                        raw_opdk = tensors[f"pass.{p}.mixer.{lid}.one_plus_dkappa"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        mdk_t[lid] = raw_opdk if sushi_compat else (1.0 + torch.tanh(raw_opdk - 1.0) if delta_rms else raw_opdk)
+                passes_cpu[pass_gate_key(t_file, p)] = LoopPassGates(
+                    gs_tanh=gs_t,
+                    gm_tanh=gm_t,
+                    mixer_gamma_tanh=mg_t,
+                    mixer_one_plus_dkappa_tanh=mdk_t,
+                )
+        else:
+            max_trained_passes = int(lc.get("max_trained_passes", meta.get("T_max", 3)))
+            delta_rms = bool(lc.get("delta_rms_match", True))
+            s_hat_mode = str(lc.get("s_hat_mode", "rms_match"))
+            mixer_source = str(lc.get("mixer_source", "core_exit"))
+            source_format = "alesha_v3" if is_alesha_v3 else "canonical_v1"
+
+            if is_alesha_v3:
+                norm_s_1p = tensors["workspace_entry.norm_s.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                norm_a_1p = tensors["workspace_entry.norm_a.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+            else:
+                norm_s_1p = 1.0 + tensors["workspace_entry.norm_s.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                norm_a_1p = 1.0 + tensors["workspace_entry.norm_a.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+
+            entry_a_t = tensors["workspace_entry.entry_a"].to(proj_dtype).t().contiguous()
+            entry_b_t = tensors["workspace_entry.entry_b"].to(proj_dtype).t().contiguous()
+
+            m_norm_1p = {}
+            m_a_t = {}
+            m_b_t = {}
+            for lid in LOOP_MIXER_LAYERS:
+                pfx = f"core_steps.{lid - LOOP_CORE_START}.mixer" if is_alesha_v3 else f"cross_pass_mixers.{lid}"
+                raw_nw = tensors[f"{pfx}.norm.weight"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                m_norm_1p[lid] = raw_nw if is_alesha_v3 else (1.0 + raw_nw)
+                m_a_t[lid] = tensors[f"{pfx}.mix_a"].to(proj_dtype).t().contiguous()
+                m_b_t[lid] = tensors[f"{pfx}.mix_b"].to(proj_dtype).t().contiguous()
+
+            max_extra = int(tensors["workspace_entry.g_state_pass"].shape[0])
+            passes_cpu = {}
+            for total_passes in extra_depths:
+                for p in range(1, total_passes):
+                    pe, re = pass_indices(
+                        p, total_passes, max_extra_passes=max_extra, max_trained_passes=max_trained_passes
+                    )
+                    gs = (
+                        tensors["workspace_entry.g_state_base"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        + tensors["workspace_entry.g_state_pass"][pe].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        + tensors["workspace_entry.g_state_rem"][re].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                    )
+                    gm = (
+                        tensors["workspace_entry.g_mix_base"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        + tensors["workspace_entry.g_mix_pass"][pe].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        + tensors["workspace_entry.g_mix_rem"][re].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                    )
+                    gs_t = torch.tanh(gs)
+                    gm_t = torch.tanh(gm) if delta_rms else gm
+
+                    mg_t = {}
+                    mdk_t = {}
+                    for lid in LOOP_MIXER_LAYERS:
+                        pfx = f"core_steps.{lid - LOOP_CORE_START}.mixer" if is_alesha_v3 else f"cross_pass_mixers.{lid}"
+                        g_val = (
+                            tensors[f"{pfx}.gamma"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                            + tensors[f"{pfx}.gamma_pass"][pe].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                            + tensors[f"{pfx}.gamma_rem"][re].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        )
+                        dk_val = (
+                            tensors[f"{pfx}.delta_kappa"].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                            + tensors[f"{pfx}.dkappa_pass"][pe].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                            + tensors[f"{pfx}.dkappa_rem"][re].float().reshape(LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+                        )
+                        mg_t[lid] = torch.tanh(g_val) if delta_rms else g_val
+                        mdk_t[lid] = (1.0 + torch.tanh(dk_val)) if delta_rms else (1.0 + dk_val)
+                    passes_cpu[pass_gate_key(total_passes, p)] = LoopPassGates(
+                        gs_tanh=gs_t,
+                        gm_tanh=gm_t,
+                        mixer_gamma_tanh=mg_t,
+                        mixer_one_plus_dkappa_tanh=mdk_t,
+                    )
+
+        if s_hat_mode not in ("rms_match", "mul_ref_rms"):
+            raise ValueError(f"unsupported loop sidecar s_hat_mode {s_hat_mode!r}")
+        if mixer_source != "core_exit":
+            raise ValueError(f"unsupported loop sidecar mixer_source {mixer_source!r}; expected 'core_exit'")
+        if tuple(entry_a_t.shape) != (2 * LOOP_STREAM_DIM, LOOP_PROJECTION_RANK):
+            raise ValueError(f"unexpected entry_a_t shape {tuple(entry_a_t.shape)}")
+        if tuple(entry_b_t.shape) != (LOOP_PROJECTION_RANK, LOOP_STREAM_DIM):
+            raise ValueError(f"unexpected entry_b_t shape {tuple(entry_b_t.shape)}")
+
+        _validate_norm_one_plus(norm_s_1p, "workspace_entry.norm_s")
+        _validate_norm_one_plus(norm_a_1p, "workspace_entry.norm_a")
+        for lid in LOOP_MIXER_LAYERS:
+            _validate_norm_one_plus(m_norm_1p[lid], f"mixer.{lid}.norm")
+            if tuple(m_a_t[lid].shape) != (LOOP_STREAM_DIM, LOOP_PROJECTION_RANK):
+                raise ValueError(f"unexpected mixer.{lid}.mix_a_t shape {tuple(m_a_t[lid].shape)}")
+            if tuple(m_b_t[lid].shape) != (LOOP_PROJECTION_RANK, LOOP_STREAM_DIM):
+                raise ValueError(f"unexpected mixer.{lid}.mix_b_t shape {tuple(m_b_t[lid].shape)}")
+
+        # Move to persistent device storage and sum exact byte footprint.
+        total_bytes = 0
+
+        def move(t: torch.Tensor) -> torch.Tensor:
+            nonlocal total_bytes
+            out = _persist_tensor(t, target_device)
+            total_bytes += out.numel() * out.element_size()
+            return out
+
+        d_norm_s = move(norm_s_1p)
+        d_norm_a = move(norm_a_1p)
+        d_entry_a = move(entry_a_t)
+        d_entry_b = move(entry_b_t)
+        d_m_norm = MappingProxyType({lid: move(m_norm_1p[lid]) for lid in LOOP_MIXER_LAYERS})
+        d_m_a = MappingProxyType({lid: move(m_a_t[lid]) for lid in LOOP_MIXER_LAYERS})
+        d_m_b = MappingProxyType({lid: move(m_b_t[lid]) for lid in LOOP_MIXER_LAYERS})
+        d_passes: dict[str, LoopPassGates] = {}
+        for key, pg in passes_cpu.items():
+            d_passes[key] = LoopPassGates(
+                gs_tanh=move(pg.gs_tanh),
+                gm_tanh=move(pg.gm_tanh),
+                mixer_gamma_tanh=MappingProxyType({lid: move(pg.mixer_gamma_tanh[lid]) for lid in LOOP_MIXER_LAYERS}),
+                mixer_one_plus_dkappa_tanh=MappingProxyType(
+                    {lid: move(pg.mixer_one_plus_dkappa_tanh[lid]) for lid in LOOP_MIXER_LAYERS}
+                ),
+            )
+
+        return cls(
+            norm_s_one_plus_w=d_norm_s,
+            norm_a_one_plus_w=d_norm_a,
+            entry_a_t=d_entry_a,
+            entry_b_t=d_entry_b,
+            mixer_norm_one_plus_w=d_m_norm,
+            mixer_a_t=d_m_a,
+            mixer_b_t=d_m_b,
+            passes=MappingProxyType(d_passes),
+            source_format=source_format,
+            source_sha256=source_sha256,
+            depths=parsed_depths,
+            s_hat_mode=s_hat_mode,
+            mixer_source=mixer_source,
+            delta_rms_match=delta_rms,
+            allocated_bytes=total_bytes,
+        )
+
+
+def _rms_match_per_stream(src_f: torch.Tensor, ref_f: torch.Tensor, eps: float = LOOP_RMS_EPS) -> torch.Tensor:
+    src_rms = torch.sqrt(torch.mean(src_f * src_f, dim=-1, keepdim=True) + eps)
+    ref_rms = torch.sqrt(torch.mean(ref_f * ref_f, dim=-1, keepdim=True) + eps)
+    return src_f * (ref_rms / src_rms)
+
+
+def _grouped_rmsnorm(x4_f32: torch.Tensor, one_plus_w: torch.Tensor, eps: float = LOOP_RMS_EPS) -> torch.Tensor:
+    inv_rms = torch.rsqrt(torch.mean(x4_f32 * x4_f32, dim=-1, keepdim=True) + eps)
+    return x4_f32 * inv_rms * one_plus_w.float()
+
+
+def hc_workspace_entry(
+    anchor: torch.Tensor,
+    s_prev: torch.Tensor,
+    sidecar: LoopSidecarWeights,
+    total_passes: int,
+    pass_idx: int,
+    *,
+    eps: float = LOOP_RMS_EPS,
+) -> torch.Tensor:
+    """CUDA-graph-safe Open-Channel v4 ``HCWorkspaceEntry`` on ``[..., 8192]`` or ``[..., 4, 2048]``."""
+    gates = sidecar.gates(total_passes, pass_idx)
+    orig_dtype = anchor.dtype
+    orig_shape = anchor.shape
+    is_4d = orig_shape[-2:] == (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+    prefix = orig_shape[:-2] if is_4d else orig_shape[:-1]
+
+    af = anchor.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+    sf = s_prev.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+
+    ns = _grouped_rmsnorm(sf, sidecar.norm_s_one_plus_w, eps=eps)
+    na = _grouped_rmsnorm(af, sidecar.norm_a_one_plus_w, eps=eps)
+
+    if sidecar.s_hat_mode == "rms_match":
+        s_hat = _rms_match_per_stream(ns, af, eps=eps)
+    else:
+        s_hat = ns * torch.sqrt(torch.mean(af * af, dim=-1, keepdim=True) + eps)
+
+    cat_flat = torch.cat((ns.flatten(-2), na.flatten(-2)), dim=-1)
+    cat_in = cat_flat.to(sidecar.entry_a_t.dtype)
+    delta4 = ((cat_in @ sidecar.entry_a_t) @ sidecar.entry_b_t).float().reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+
+    if sidecar.delta_rms_match:
+        delta4 = _rms_match_per_stream(delta4, af, eps=eps)
+
+    out4 = af + gates.gs_tanh.float() * (s_hat - af) + gates.gm_tanh.float() * delta4
+    return out4.reshape(orig_shape).to(orig_dtype)
+
+
+def hc_cross_pass_mixer(
+    x: torch.Tensor,
+    m_prev: torch.Tensor,
+    sidecar: LoopSidecarWeights,
+    layer_id: int,
+    total_passes: int,
+    pass_idx: int,
+    *,
+    eps: float = LOOP_RMS_EPS,
+) -> torch.Tensor:
+    """CUDA-graph-safe Open-Channel v4 ``HCCrossPassMixer`` before QSA layer ``layer_id``."""
+    gates = sidecar.gates(total_passes, pass_idx)
+    orig_dtype = x.dtype
+    orig_shape = x.shape
+    is_4d = orig_shape[-2:] == (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+    prefix = orig_shape[:-2] if is_4d else orig_shape[:-1]
+
+    m4 = m_prev.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+    x4 = x.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+
+    u_flat = _grouped_rmsnorm(m4, sidecar.mixer_norm_one_plus_w[layer_id], eps=eps).flatten(-2)
+    mix_a_t = sidecar.mixer_a_t[layer_id]
+    mix_b_t = sidecar.mixer_b_t[layer_id]
+    delta4 = ((u_flat.to(mix_a_t.dtype) @ mix_a_t) @ mix_b_t).float().reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+
+    if sidecar.delta_rms_match:
+        delta4 = _rms_match_per_stream(delta4, x4, eps=eps)
+
+    out4 = gates.mixer_one_plus_dkappa_tanh[layer_id].float() * x4 + gates.mixer_gamma_tanh[layer_id].float() * delta4
+    return out4.reshape(orig_shape).to(orig_dtype)
+
+
+def loop_cd_hidden(
+    s_final: torch.Tensor,
+    s_ref: torch.Tensor,
+    omega: float | torch.Tensor,
+    *,
+    request_ids: torch.Tensor | None = None,
+    rms_match_enabled: bool = True,
+    rms_mode: str = "per_stream",
+    eps: float = LOOP_RMS_EPS,
+) -> torch.Tensor:
+    """Branchless CUDA-graph-safe ``LoopCD-Hidden`` extrapolation right before Coda ``L28``.
+
+    When ``omega`` is a 1-D FP32 per-submission-row tensor (bound via ``CoreParameter``) and
+    ``request_ids`` maps each packed token to its submission row (or ``-1`` for padding),
+    tokens with ``omega == 0.0`` (or ``request_ids < 0``) return ``s_final`` bit-identically.
+    """
+    if rms_mode not in ("per_stream", "global"):
+        raise ValueError(f"unsupported LoopCD rms_mode {rms_mode!r}")
+
+    if not isinstance(omega, torch.Tensor):
+        omega_f = float(omega)
+        if omega_f == 0.0:
+            return s_final
+        orig_dtype = s_final.dtype
+        orig_shape = s_final.shape
+        is_4d = orig_shape[-2:] == (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+        prefix = orig_shape[:-2] if is_4d else orig_shape[:-1]
+        if rms_mode == "global":
+            mf = s_final.reshape(*prefix, LOOP_STREAM_DIM).float()
+            rf = s_ref.reshape(*prefix, LOOP_STREAM_DIM).float()
+        else:
+            mf = s_final.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+            rf = s_ref.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+        ext = mf + omega_f * (mf - rf)
+        if rms_match_enabled:
+            ext = _rms_match_per_stream(ext, mf, eps=eps)
+        return ext.reshape(orig_shape).to(orig_dtype)
+
+    orig_dtype = s_final.dtype
+    orig_shape = s_final.shape
+    is_4d = orig_shape[-2:] == (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
+    prefix = orig_shape[:-2] if is_4d else orig_shape[:-1]
+
+    if request_ids is not None:
+        safe_req = request_ids.long().clamp(0, omega.shape[0] - 1)
+        omega_tok = torch.where(request_ids >= 0, omega[safe_req].float(), 0.0)
+    else:
+        omega_tok = omega.float()
+
+    if rms_mode == "global":
+        mf = s_final.reshape(*prefix, LOOP_STREAM_DIM).float()
+        rf = s_ref.reshape(*prefix, LOOP_STREAM_DIM).float()
+        w_view = omega_tok.reshape(*prefix, 1)
+    else:
+        mf = s_final.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+        rf = s_ref.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+        w_view = omega_tok.reshape(*prefix, 1, 1)
+
+    ext = mf + w_view * (mf - rf)
+    if rms_match_enabled:
+        ext = _rms_match_per_stream(ext, mf, eps=eps)
+    out = ext.reshape(orig_shape).to(orig_dtype)
+    zero_mask = (omega_tok == 0.0).reshape(*prefix, *([1] * (len(orig_shape) - len(prefix))))
+    return torch.where(zero_mask, s_final, out)
+
+
+def build_loop_model_variants(
+    base_model_name: str,
+    depths: tuple[int, ...],
+    *,
+    loop_cd_enabled: bool = True,
+    base_decode_weight_bytes: int = 0,
+    sidecar_bytes: int = LOOP_SIDECAR_WEIGHT_BYTES,
+) -> list[dict]:
+    """Build ``server_config['model_variants']`` entries matching Ignition/Helios contract."""
+    parsed = parse_loop_depths(depths)
+    variants: list[dict] = []
+    for depth in parsed:
+        graph_variant = graph_variant_for_depth(depth)
+        if base_decode_weight_bytes > 0:
+            # 40 base layers + (depth - 1) * 16 repeated core layers + sidecar per extra pass.
+            dwb = (base_decode_weight_bytes * (40 + (depth - 1) * 16)) // 40 + (depth - 1) * sidecar_bytes
+        else:
+            dwb = None
+        if depth == 1:
+            variants.append(_contract.model_variant(base_model_name, "", decode_weight_bytes=dwb))
+            continue
+        model_name = f"{base_model_name}-Looped-T{depth}"
+        variants.append(_contract.model_variant(model_name, graph_variant, decode_weight_bytes=dwb))
+        if loop_cd_enabled:
+            cd_omega = LOOP_CD_DEFAULT_OMEGA_BY_DEPTH.get(depth, LOOP_CD_FALLBACK_OMEGA)
+            variants.append(
+                _contract.model_variant(
+                    f"{model_name}-CD",
+                    graph_variant,
+                    decode_weight_bytes=dwb,
+                    default_core_parameters={LOOP_CD_OMEGA_PARAM: cd_omega},
+                )
+            )
+    return variants
+
+
+__all__ = [
+    "LOOP_CD_DEFAULT_OMEGA_BY_DEPTH",
+    "LOOP_CD_FALLBACK_OMEGA",
+    "LOOP_CD_OMEGA_PARAM",
+    "LOOP_CORE_END",
+    "LOOP_CORE_START",
+    "LOOP_HC_COUNT",
+    "LOOP_HIDDEN_SIZE",
+    "LOOP_MIXER_LAYERS",
+    "LOOP_PROJECTION_RANK",
+    "LOOP_RMS_EPS",
+    "LOOP_SIDECAR_WEIGHT_BYTES",
+    "LOOP_STREAM_DIM",
+    "LoopPassGates",
+    "LoopSidecarWeights",
+    "active_gdn_layers",
+    "active_qsa_layers",
+    "build_loop_model_variants",
+    "cache_buffer_prefix",
+    "clamp_pass_slot",
+    "core_gdn_layers",
+    "core_qsa_layers",
+    "gdn_region_prefix",
+    "graph_variant_for_depth",
+    "hc_cross_pass_mixer",
+    "hc_workspace_entry",
+    "kv_storage_prefix",
+    "loop_cd_hidden",
+    "parse_loop_depths",
+    "pass_gate_key",
+    "pass_indices",
+    "qsa_region_prefix",
+    "split_virtual_layer_id",
+    "virtual_layer_id",
+]
