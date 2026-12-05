@@ -75,7 +75,8 @@ class PreparedTargetState:
         self.slot_ids = torch.arange(owner.requests.capacity, device=device)
 
     def prepare_hidden(self, hidden, sample):
-        if sample.shape != (self.metadata.sample_indices.numel(), 2560):
+        expected_hidden = self.owner.target_weights.geometry.hidden_size
+        if sample.shape != (self.metadata.sample_indices.numel(), expected_hidden):
             raise ValueError("Qwen DFlash2 sampling rows must match logical verification rows")
         self.hidden, self.sample = hidden, sample
 

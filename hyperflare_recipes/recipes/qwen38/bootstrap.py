@@ -162,8 +162,6 @@ class PreparationConfig(BasePreparationConfig):
         if self.speculative_method not in ("mtp", "dflash2"):
             raise ValueError("speculative method must be mtp or dflash2")
         if self.mtp and self.speculative_method == "dflash2":
-            if self.geometry is not QWEN38_GEOMETRY:
-                raise ValueError(f"DFlash2 preparation is not supported for {self.geometry.name}")
             if self.draft_snapshot is None:
                 raise ValueError("DFlash2 preparation requires its pinned draft checkpoint")
             if self.mixed_prefill:
