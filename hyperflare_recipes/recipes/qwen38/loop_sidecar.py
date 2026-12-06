@@ -427,8 +427,8 @@ class LoopSidecarWeights:
             raise ValueError(f"invalid Loop4-HC v3.0 mixer_layers: {mixer_layers}")
         rms_eps = float(meta.get("rms_eps", LOOP_RMS_EPS))
 
-        q_proj_raw = tensors["workspace_entry.q_proj"].float()
-        k_proj_raw = tensors["workspace_entry.k_proj"].float()
+        q_proj_raw = tensors["workspace_entry.q_proj"].float().contiguous()
+        k_proj_raw = tensors["workspace_entry.k_proj"].float().contiguous()
         if q_proj_raw.ndim != 3 or q_proj_raw.shape[:2] != (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE):
             raise ValueError(f"unexpected workspace_entry.q_proj shape {tuple(q_proj_raw.shape)}")
         query_dim = int(q_proj_raw.shape[2])
@@ -455,8 +455,8 @@ class LoopSidecarWeights:
         m_b_t: dict[int, torch.Tensor] = {}
         for lid in mixer_layers:
             pfx = f"cross_pass_mixers.{lid}."
-            mq = tensors[f"{pfx}q_proj"].float()
-            mk = tensors[f"{pfx}k_proj"].float()
+            mq = tensors[f"{pfx}q_proj"].float().contiguous()
+            mk = tensors[f"{pfx}k_proj"].float().contiguous()
             if tuple(mq.shape) != (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE, query_dim):
                 raise ValueError(f"unexpected {pfx}q_proj shape {tuple(mq.shape)}")
             if tuple(mk.shape) != (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE, query_dim):
@@ -880,6 +880,28 @@ def _grouped_rmsnorm(x4_f32: torch.Tensor, one_plus_w: torch.Tensor, eps: float 
     return x4_f32 * inv_rms * one_plus_w.float()
 
 
+@torch.library.custom_op("hyperflare_loop4hc::fp32_mm", mutates_args=())
+def _fp32_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Direct cuBLAS/ATen FP32 GEMM bypassing Inductor max-autotune Triton search."""
+    return torch.mm(a, b)
+
+
+@_fp32_mm.register_fake
+def _fp32_mm_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a.new_empty((a.shape[0], b.shape[1]))
+
+
+@torch.library.custom_op("hyperflare_loop4hc::fp32_bmm", mutates_args=())
+def _fp32_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Direct cuBLAS/ATen FP32 strided-batched GEMM bypassing Inductor max-autotune."""
+    return torch.bmm(a, b)
+
+
+@_fp32_bmm.register_fake
+def _fp32_bmm_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a.new_empty((a.shape[0], a.shape[1], b.shape[2]))
+
+
 def hc_workspace_entry_v3(
     anchor: torch.Tensor,
     prev_states: Sequence[torch.Tensor],
@@ -896,28 +918,44 @@ def hc_workspace_entry_v3(
     orig_shape = anchor.shape
     is_4d = orig_shape[-2:] == (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
     prefix = orig_shape[:-2] if is_4d else orig_shape[:-1]
+    n_tok = math.prod(prefix) if prefix else 1
+    if n_tok == 0:
+        return anchor
 
-    af = anchor.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+    af = anchor.reshape(n_tok, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
     cands = [af]
     for s_k in prev_states:
-        sf = s_k.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+        sf = s_k.reshape(n_tok, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
         cands.append(_rms_match_per_stream(sf, af, eps=eff_eps))
-    cand_stack = torch.stack(cands, dim=-3)
+    num_cands = len(cands)
+    cand_stack = torch.stack(cands, dim=1)  # [N, K, H, D]
 
-    a_unit = _unweighted_rmsnorm_fp32(af, eps=eff_eps)
-    q = torch.einsum("...hd,hdq->...hq", a_unit, sidecar.entry_q_proj) + pw.q_horizon_emb
-    c_unit = _unweighted_rmsnorm_fp32(cand_stack, eps=eff_eps)
-    k = torch.einsum("...khd,hdq->...khq", c_unit, sidecar.entry_k_proj)
+    a_unit = _unweighted_rmsnorm_fp32(af, eps=eff_eps)  # [N, H, D]
+    q = (
+        _fp32_bmm(a_unit.transpose(0, 1).contiguous(), sidecar.entry_q_proj).transpose(0, 1)
+        + pw.q_horizon_emb
+    )  # [N, H, Q]
+    c_unit = _unweighted_rmsnorm_fp32(cand_stack, eps=eff_eps)  # [N, K, H, D]
+    k = (
+        _fp32_bmm(
+            c_unit.reshape(n_tok * num_cands, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).transpose(0, 1).contiguous(),
+            sidecar.entry_k_proj,
+        )
+        .transpose(0, 1)
+        .reshape(n_tok, num_cands, LOOP_HC_COUNT, sidecar.query_dim)
+    )
 
-    logits = torch.einsum("...hq,...khq->...kh", q, k) * (1.0 / math.sqrt(sidecar.query_dim))
-    logits = logits + pw.slot_biases[: cand_stack.shape[-3]]
-    alpha = F.softmax(logits, dim=-2)
-    s_tilde = torch.einsum("...kh,...khd->...hd", alpha, cand_stack)
+    logits = (q.unsqueeze(1) * k).sum(dim=-1) * (1.0 / math.sqrt(sidecar.query_dim))
+    logits = logits + pw.slot_biases[:num_cands]
+    alpha = F.softmax(logits, dim=1)  # [N, K, H]
+    s_tilde = (alpha.unsqueeze(-1) * cand_stack).sum(dim=1)  # [N, H, D]
 
-    ns = (_unweighted_rmsnorm_fp32(s_tilde, eps=eff_eps) * sidecar.norm_s_one_plus_w).flatten(-2)
-    na = (_unweighted_rmsnorm_fp32(af, eps=eff_eps) * sidecar.norm_a_one_plus_w).flatten(-2)
+    ns = (_unweighted_rmsnorm_fp32(s_tilde, eps=eff_eps) * sidecar.norm_s_one_plus_w).flatten(1)
+    na = (_unweighted_rmsnorm_fp32(af, eps=eff_eps) * sidecar.norm_a_one_plus_w).flatten(1)
     cat_flat = torch.cat((ns, na), dim=-1)
-    delta4 = ((cat_flat @ sidecar.entry_a_t) @ sidecar.entry_b_t).reshape_as(af)
+    delta4 = _fp32_mm(_fp32_mm(cat_flat, sidecar.entry_a_t), sidecar.entry_b_t).reshape(
+        n_tok, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE
+    )
     delta_matched = _rms_match_per_stream(delta4, af, eps=eff_eps)
 
     out4 = af + pw.g_open_eff * (s_tilde - af) + pw.g_mix_eff * delta_matched
@@ -941,26 +979,42 @@ def hc_cross_pass_mixer_v3(
     orig_shape = x.shape
     is_4d = orig_shape[-2:] == (LOOP_HC_COUNT, LOOP_HIDDEN_SIZE)
     prefix = orig_shape[:-2] if is_4d else orig_shape[:-1]
+    n_tok = math.prod(prefix) if prefix else 1
+    if n_tok == 0:
+        return x
 
-    xf = x.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+    xf = x.reshape(n_tok, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
     cands = [xf]
     for m_k in prev_taps:
-        mf = m_k.reshape(*prefix, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
+        mf = m_k.reshape(n_tok, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).float()
         cands.append(_rms_match_per_stream(mf, xf, eps=eff_eps))
-    cand_stack = torch.stack(cands, dim=-3)
+    num_cands = len(cands)
+    cand_stack = torch.stack(cands, dim=1)  # [N, K, H, D]
 
-    x_unit = _unweighted_rmsnorm_fp32(xf, eps=eff_eps)
-    q = torch.einsum("...hd,hdq->...hq", x_unit, sidecar.mixer_q_proj[layer_id]) + pw.mixer_q_horizon_emb[layer_id]
-    c_unit = _unweighted_rmsnorm_fp32(cand_stack, eps=eff_eps)
-    k = torch.einsum("...khd,hdq->...khq", c_unit, sidecar.mixer_k_proj[layer_id])
+    x_unit = _unweighted_rmsnorm_fp32(xf, eps=eff_eps)  # [N, H, D]
+    q = (
+        _fp32_bmm(x_unit.transpose(0, 1).contiguous(), sidecar.mixer_q_proj[layer_id]).transpose(0, 1)
+        + pw.mixer_q_horizon_emb[layer_id]
+    )  # [N, H, Q]
+    c_unit = _unweighted_rmsnorm_fp32(cand_stack, eps=eff_eps)  # [N, K, H, D]
+    k = (
+        _fp32_bmm(
+            c_unit.reshape(n_tok * num_cands, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE).transpose(0, 1).contiguous(),
+            sidecar.mixer_k_proj[layer_id],
+        )
+        .transpose(0, 1)
+        .reshape(n_tok, num_cands, LOOP_HC_COUNT, sidecar.query_dim)
+    )
 
-    logits = torch.einsum("...hq,...khq->...kh", q, k) * (1.0 / math.sqrt(sidecar.query_dim))
-    logits = logits + pw.mixer_slot_biases[layer_id][: cand_stack.shape[-3]]
-    alpha = F.softmax(logits, dim=-2)
-    m_tilde = torch.einsum("...kh,...khd->...hd", alpha, cand_stack)
+    logits = (q.unsqueeze(1) * k).sum(dim=-1) * (1.0 / math.sqrt(sidecar.query_dim))
+    logits = logits + pw.mixer_slot_biases[layer_id][:num_cands]
+    alpha = F.softmax(logits, dim=1)  # [N, K, H]
+    m_tilde = (alpha.unsqueeze(-1) * cand_stack).sum(dim=1)  # [N, H, D]
 
-    u_flat = (_unweighted_rmsnorm_fp32(m_tilde, eps=eff_eps) * sidecar.mixer_norm_one_plus_w[layer_id]).flatten(-2)
-    delta4 = ((u_flat @ sidecar.mixer_a_t[layer_id]) @ sidecar.mixer_b_t[layer_id]).reshape_as(xf)
+    u_flat = (_unweighted_rmsnorm_fp32(m_tilde, eps=eff_eps) * sidecar.mixer_norm_one_plus_w[layer_id]).flatten(1)
+    delta4 = _fp32_mm(_fp32_mm(u_flat, sidecar.mixer_a_t[layer_id]), sidecar.mixer_b_t[layer_id]).reshape(
+        n_tok, LOOP_HC_COUNT, LOOP_HIDDEN_SIZE
+    )
     delta_matched = _rms_match_per_stream(delta4, xf, eps=eff_eps)
 
     out4 = xf + pw.mixer_g_state_eff[layer_id] * (m_tilde - xf) + pw.mixer_gamma_eff[layer_id] * delta_matched
