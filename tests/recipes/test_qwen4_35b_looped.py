@@ -1059,9 +1059,10 @@ def test_manifest_decode_weight_bytes_and_variant_propagation():
     assert 'server_config["decode_weight_bytes"] = base_decode_weight_bytes' in boot_src
     assert "base_decode_weight_bytes=base_decode_weight_bytes" in boot_src
 
-    # When the staged Qwen4-35B MXFP8 checkpoint is present locally, verify its exact byte totals too.
-    staged_mxfp8 = Path("/mnt/sata-stripe/models/eidonix/Qwen4-35B-A3B-MXFP8")
-    if (staged_mxfp8 / "model.safetensors.index.json").is_file():
+    # When a staged Qwen4-35B MXFP8 checkpoint path is supplied via env var, verify its exact byte totals too.
+    staged_mxfp8_env = os.environ.get("FLARE_TEST_MXFP8_CHECKPOINT")
+    staged_mxfp8 = Path(staged_mxfp8_env) if staged_mxfp8_env else None
+    if staged_mxfp8 is not None and (staged_mxfp8 / "model.safetensors.index.json").is_file():
         real_manifest = inspect_qwen38_checkpoint(staged_mxfp8)
         real_base, real_core = manifest_decode_weight_bytes(real_manifest)
         assert real_base == 4_443_187_816
