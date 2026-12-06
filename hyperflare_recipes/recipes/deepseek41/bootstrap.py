@@ -54,6 +54,11 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.runtime_overlay import (
+    DEFAULT_POOL_VECTORS,
+    OVERLAY_SLOT_PARAMETER,
+    RuntimeOverlayState,
+)
 from hyperflare_recipes.components.sm89 import is_sm89
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
@@ -132,7 +137,8 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, embedding_runtime=None,
-                       examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False):
+                       examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
+                       overlay_state=None):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
@@ -143,7 +149,7 @@ def _forward_factories(mla_compute_mode, *, vision,
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, embedding_runtime=embedding_runtime,
                     examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention),
+                    row_shard_attention=row_shard_attention, overlay_state=overlay_state),
             draft_factory)
 
 
@@ -214,6 +220,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def max_overlays(self) -> int:
+        return self.parameters.max_overlays
+
+    @property
+    def overlay_pool_vectors(self) -> int:
+        return self.parameters.overlay_pool_vectors
+
+    @property
     def packed_verification(self) -> bool:
         return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
@@ -273,6 +287,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
+        if type(self.max_overlays) is not int or not 0 <= self.max_overlays <= 16:
+            raise ValueError("max_overlays must be an integer in [0, 16]")
+        if type(self.overlay_pool_vectors) is not int or not 1 <= self.overlay_pool_vectors <= 4096:
+            raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -954,7 +972,10 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (
+            (*inputs.buffers(), "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
+            if overlay_state is not None else (*inputs.buffers(), "sampling_grammar_mask")
+        )
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for kind, mode, capacities in prefill_modes(
@@ -1040,7 +1061,11 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 name = f"resume{capacity}" + suffix
                 forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_fields = (
+                    (*row_inputs, "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
+                    if overlay_state is not None else (*row_inputs, "sampling_grammar_mask")
+                )
+                add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -1464,6 +1489,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if dfly_identity is not None:
             identity_payload["speculative_method"] = "dfly2"
             identity_payload["dfly2"] = dfly_identity
+        if config.max_overlays > 0:
+            identity_payload["max_overlays"] = config.max_overlays
+            identity_payload["overlay_pool_vectors"] = config.overlay_pool_vectors
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -1498,6 +1526,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        overlay_state = (
+            RuntimeOverlayState.allocate(
+                max_overlays=config.max_overlays,
+                num_layers=len(weights.layers),
+                hidden_size=5120,
+                request_capacity=slots,
+                device=device,
+                pool_vectors=config.overlay_pool_vectors,
+            )
+            if config.max_overlays > 0 else None
+        )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -1505,12 +1544,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
-            dfly2=config.is_dfly2)
+            dfly2=config.is_dfly2,
+            overlay_state=overlay_state)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        if overlay_state is not None:
+            buffers.update(overlay_state.buffers())
         tiered.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
@@ -1584,7 +1626,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (
+            (*inputs.buffers(), "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
+            if overlay_state is not None else (*inputs.buffers(), "sampling_grammar_mask")
+        )
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -1661,7 +1706,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, logits_dtype=torch.float32,
                     workspace=arena)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_fields = (
+                    (*row_inputs, "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
+                    if overlay_state is not None else (*row_inputs, "sampling_grammar_mask")
+                )
+                add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -1733,7 +1782,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
-            embedding_tables=range(len(tables.sources)))}
+            embedding_tables=range(len(tables.sources)), overlay_state=overlay_state)}
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,
@@ -1743,6 +1792,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "row_shard_attention": config.row_shard_attention,
         "engram_full_projection": load_engram_full,
         "sharded_embedding": sharded_embedding,
+        "max_overlays": config.max_overlays,
+        "overlay_pool_vectors": config.overlay_pool_vectors if config.max_overlays > 0 else 0,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -1790,11 +1841,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
+                           *(() if overlay_state is None else overlay_state.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges()),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
-        resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
+        resources=(scoring, overlay_state, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, *tiered.resources()),

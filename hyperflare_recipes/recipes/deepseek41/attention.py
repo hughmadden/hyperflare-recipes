@@ -39,6 +39,7 @@ from hyperflare_recipes.components.projection_overlap import (
     run_mxfp8_projection_rope,
 )
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
+from hyperflare_recipes.components.runtime_overlay import PreparedOverlayProjection, SITE_WO_B
 from ignition.components.state import gather_rows, gather_rows_three, save_hidden
 from hyperflare_recipes.components.window_indices import PreparedWindowIndices, WindowIndices
 from ignition.preparation.examples import declaration_tensor
@@ -716,12 +717,13 @@ class PreparedAttention:
     index_query_fused_rope = False
     index_query_dense_rope = False
     use_request_page_table = False
+    overlay_wo_b = None
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
                  mla_compute_mode="auto", window_metadata=None, examples=None, pipelined_mode=None,
                  qkv_encoded=None, shard_tokens=None, replicated_weights=None, dfly_target_layer=None,
-                 shard_rows=None, window_target=None, runtime=None, coordinator=None):
+                 shard_rows=None, window_target=None, runtime=None, coordinator=None, overlay_state=None):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -938,6 +940,18 @@ class PreparedAttention:
                 heads_per_group=attended_buf.shape[1] // getattr(output_weight, "groups", 1),
                 nope_dim=448, rope_dim=64, positions=self.token_offsets[:mla_tokens],
                 cos_sin_cache=None if self.angles is None else self.angles.values[:mla_tokens])
+        self.overlay_wo_b = (
+            None if overlay_state is None else PreparedOverlayProjection(
+                scratch.output[:mla_tokens],
+                metadata.requests[:mla_tokens],
+                overlay_state,
+                site=SITE_WO_B,
+                layer=layer,
+                session=session,
+                name=name + ".overlay_wo_b",
+                single_request=(metadata.starts.numel() == 1),
+            )
+        )
         if sharded:
             if window_target is None or window_target.shape != (total, 512):
                 raise ValueError("row-sharded attention gathers its KV latent into a full-row buffer")
@@ -1082,6 +1096,8 @@ class PreparedAttention:
             self.query_norm = self.query_norm.functional()
             self.window_norm = self.window_norm.functional()
         self.output_projection.functional(session=session)
+        if self.overlay_wo_b is not None:
+            self.overlay_wo_b.functional()
         self.cr_window_gather = None
         if self.window_gather is not None:
             q_b_plans = tuple(
@@ -1326,8 +1342,18 @@ class PreparedAttention:
             page_table=pt_sh,
             window=window_cache,
         )
-        return self.output_projection(
+        output = self.output_projection(
             attended, positions=self.token_offsets[:self.shard_tokens], cos_sin_cache=layer_angles)
+        if self.overlay_wo_b is not None:
+            req = (metadata.requests[:self.shard_tokens] if self.overlay_wo_b.single_request
+                   else metadata.requests[shard_rows])
+            output = self._apply_wo_b_overlay(output, req)
+        return output
+
+    def _apply_wo_b_overlay(self, output, requests):
+        if self.overlay_wo_b is not None:
+            output = self.overlay_wo_b(output, requests)
+        return output
 
     def run_shard_mla_wo_source(self, query_shard, kv_pack_full, iq_sh, iw_sh, metadata, selection, *,
                                 indices, window_cache, half_idx, shard_rows, layer_angles,
@@ -1423,7 +1449,8 @@ class PreparedAttention:
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
             page_table=m.token_page_table[sl] if self.ratio else None, window=window_cache)
-        return self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles)
+        output = self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles)
+        return self._apply_wo_b_overlay(output, metadata.requests[sl])
 
     def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
@@ -1495,7 +1522,8 @@ class PreparedAttention:
             indexed_indices=selected[sl] if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
             page_table=metadata.token_page_table[sl] if self.ratio else None, window=window_cache)
-        return self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl])
+        output = self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl])
+        return self._apply_wo_b_overlay(output, metadata.requests[sl])
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  shard_inputs=None, qkv_encoded_bases=None):
@@ -1676,6 +1704,7 @@ class PreparedAttention:
                 indexed_lengths=index_lengths if self.ratio else None,
                 page_table=page_table if self.ratio else None, window=window_cache)
         output = self.output_projection(attended, positions=self.token_offsets, cos_sin_cache=layer_angles)
+        output = self._apply_wo_b_overlay(output, rank_rows(m.requests))
         record = window_cache, records
         if self.mode == "prefill":
             self.commit(m.lengths, record, m)

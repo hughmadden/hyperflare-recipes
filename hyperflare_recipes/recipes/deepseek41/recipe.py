@@ -27,6 +27,7 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.components.runtime_overlay import DEFAULT_POOL_VECTORS, overlay_state_bytes
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
@@ -35,6 +36,40 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+
+
+def parse_max_overlays(value) -> int:
+    """Parse and validate runtime overlay slot count (0 disables; 1..16 enables)."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() in ("off", "none"):
+            return 0
+        try:
+            value = int(text)
+        except ValueError as error:
+            raise ValueError("max_overlays must be an integer in [0, 16]") from error
+    if type(value) is not int or not 0 <= value <= 16:
+        raise ValueError("max_overlays must be an integer in [0, 16]")
+    return value
+
+
+def parse_overlay_pool_vectors(value) -> int:
+    """Parse and validate shared 5120-d FP32 direction vector pool capacity (1..4096)."""
+    if value is None:
+        return DEFAULT_POOL_VECTORS
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return DEFAULT_POOL_VECTORS
+        try:
+            value = int(text)
+        except ValueError as error:
+            raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]") from error
+    if type(value) is not int or not 1 <= value <= 4096:
+        raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]")
+    return value
 
 
 def _resolve_dfly2_checkpoint(snapshot, plan):
@@ -108,6 +143,25 @@ class DeepSeek41Parameters(RecipeParameters):
              " replicated attention projections and KV gathers; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    max_overlays: int = param(
+        0,
+        flag="--max-overlays",
+        group="advanced options",
+        value_type=int,
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="0 (disabled)",
+        help="reserve zero-copy runtime overlay slots for serve-time loading via --overlay (0..16)",
+        status_label=lambda v: f"{v} runtime overlay slots" if v else None,
+    )
+    overlay_pool_vectors: int = param(
+        DEFAULT_POOL_VECTORS,
+        flag="--overlay-pool-vectors",
+        group="advanced options",
+        value_type=int,
+        scope=ParameterScope.DEPLOYMENT,
+        default_label=str(DEFAULT_POOL_VECTORS),
+        help="shared 5120-d FP32 direction vector pool capacity for runtime overlays (1..4096)",
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6, 8)
     row_shard_prefill_world_sizes: tuple[int, ...] = (4, 8)
@@ -117,6 +171,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        parse_max_overlays(self.max_overlays)
+        parse_overlay_pool_vectors(self.overlay_pool_vectors)
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -207,8 +263,12 @@ class DeepSeek41Parameters(RecipeParameters):
             )
             if type(replicated) is not int or replicated < 0:
                 raise ValueError("replicated_attention_bytes must return a non-negative integer")
-            return weights_bytes + replicated
-        return weights_bytes
+            return weights_bytes + replicated + overlay_state_bytes(
+                self.max_overlays, 40, 5120, pool_vectors=self.overlay_pool_vectors
+            )
+        return weights_bytes + overlay_state_bytes(
+            self.max_overlays, 40, 5120, pool_vectors=self.overlay_pool_vectors
+        )
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
@@ -251,6 +311,31 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             plan.parameters.tiered_moe_offload, model_tag="deepseek41", hub_cache=plan.hub_cache,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
+    params = prep_kwargs["parameters"]
+    plan_max_overlays = getattr(plan, "max_overlays", None)
+    if plan_max_overlays is not None and not (type(plan_max_overlays) is int and plan_max_overlays == 0):
+        resolved_max_overlays = parse_max_overlays(plan_max_overlays)
+    elif params.max_overlays > 0:
+        resolved_max_overlays = params.max_overlays
+    else:
+        resolved_max_overlays = parse_max_overlays(os.environ.get("FLARE_MAX_OVERLAYS"))
+    plan_pool_vectors = getattr(plan, "overlay_pool_vectors", None)
+    if (
+        plan_pool_vectors is not None
+        and not (type(plan_pool_vectors) is int and plan_pool_vectors == DEFAULT_POOL_VECTORS)
+    ):
+        resolved_pool_vectors = parse_overlay_pool_vectors(plan_pool_vectors)
+    elif params.overlay_pool_vectors != DEFAULT_POOL_VECTORS:
+        resolved_pool_vectors = params.overlay_pool_vectors
+    else:
+        resolved_pool_vectors = parse_overlay_pool_vectors(os.environ.get("FLARE_OVERLAY_POOL_VECTORS"))
+    if (resolved_max_overlays != params.max_overlays
+            or resolved_pool_vectors != params.overlay_pool_vectors):
+        prep_kwargs["parameters"] = replace(
+            params,
+            max_overlays=resolved_max_overlays,
+            overlay_pool_vectors=resolved_pool_vectors,
+        )
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
