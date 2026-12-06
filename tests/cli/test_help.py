@@ -203,7 +203,7 @@ def test_deepseek41_help_reports_packed_gpu_recipe_defaults(command, capsys):
     assert "--prefill-chunk-size N" in output and "64..1,048,576; multiple of 64; default: 4096" in output
     assert "--mtp-draft-tokens N" in output and "0..7; default: 7" in output
     assert "--image-concurrency N" in output and "default: min(4, max concurrency) = 4" in output
-    assert "--mla-compute-mode {auto,bf16}" in output and "default: bf16" in output
+    assert "--mla-compute-mode {auto,bf16,fp8}" in output and "default: bf16" in output
     assert "--expert-scale-compression [MODE]" in output and "choices: csf, native; default: csf" in output
     assert "--speculative-token-capacity N" in output and "default: 128" in output
     assert "--speculative-graph-budget N" in output and "default: 64" in output

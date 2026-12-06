@@ -26,6 +26,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.rotary import _rotate_grouped
+from hyperflare_recipes.components.sm89 import is_sm89
 
 # Measured SM120 row-count cutoffs for DenseGemmKernel tail-64 Q-RoPE.
 # Beyond these thresholds the epilogue proxy-fence and shared-memory read-modify-write
@@ -72,23 +73,29 @@ def supports_wo_quantize_c_multirow() -> bool:
     return bool(getattr(wo_projection, "SUPPORTS_QUANTIZE_C_MULTIROW", False))
 
 
-def should_fuse_dense_rope(rows: int, *, head_dim: int, rope_dim: int = 64) -> bool:
+def should_fuse_dense_rope(
+    rows: int, *, head_dim: int, rope_dim: int = 64, device=None
+) -> bool:
     """Gate DenseGemmKernel tail-64 Q-RoPE strictly to measured winning regimes."""
     if type(rows) is not int or rows <= 0 or int(rope_dim) != 64:
         return False
     if int(head_dim) == 512:
-        return rows <= DENSE_ROPE_MAX_ROWS_QB
+        max_rows = 4096 if (device is not None and is_sm89(device)) else DENSE_ROPE_MAX_ROWS_QB
+        return rows <= max_rows
     if int(head_dim) == 128:
         return rows <= DENSE_ROPE_MAX_ROWS_INDEX_Q
     return False
 
 
 def should_pack_unpadded_k64(in_features: int, device) -> bool:
-    """True when a 64-aligned non-128-aligned MXFP8 weight should pack with k_alignment=64."""
+    """True when an MXFP8 weight should pack with k_alignment=64 (e.g. K=576 on SM120, K=288->320 on SM89)."""
+    k_match = (
+        (in_features % 64 == 0 and in_features % 128 != 0)
+        or (is_sm89(device) and in_features % 32 == 0 and in_features % 64 != 0)
+    )
     return (
         in_features > 0
-        and in_features % 64 == 0
-        and in_features % 128 != 0
+        and k_match
         and supports_k_alignment_64()
         and supports_swiglu_quantize_rows()
         and not sm103_projection.is_sm103(device)
@@ -105,7 +112,9 @@ def dense_rows_storage_shapes_aligned(
 
 
 def _scale_mma_physical_base(scale_mma: torch.Tensor) -> torch.Tensor:
-    """Return contiguous uint8 physical storage backing a canonical 6D MMA scale view."""
+    """Return contiguous uint8 physical storage backing a canonical 6D or SM89 3D scale view."""
+    if scale_mma.ndim == 3 and scale_mma.is_contiguous():
+        return scale_mma.view(torch.uint8)
     if scale_mma.device.type == "cuda":
         return mxfp8.dense_scale_storage(scale_mma)
     row_tiles, k_tiles = int(scale_mma.shape[2]), int(scale_mma.shape[4])
@@ -115,7 +124,9 @@ def _scale_mma_physical_base(scale_mma: torch.Tensor) -> torch.Tensor:
 
 
 def _scale_mma_view_from_physical(scale_mma_base: torch.Tensor) -> torch.Tensor:
-    """Build the canonical 6D UE8M0 MMA view over physical [1, row_tiles, k_tiles, 32, 4, 4] storage."""
+    """Build the canonical 6D UE8M0 MMA view or pass through SM89 3D linear scale storage."""
+    if scale_mma_base.ndim == 3:
+        return scale_mma_base.view(torch.float8_e8m0fnu)
     return scale_mma_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
 
 
@@ -188,7 +199,7 @@ def register_dense_gemm_rope(
         return False
     lowering = blockscaled.dense_rope_lowering(plan)
     if lowering is None or not should_fuse_dense_rope(
-        int(lowering.m), head_dim=head_dim, rope_dim=rope_dim
+        int(lowering.m), head_dim=head_dim, rope_dim=rope_dim, device=getattr(plan, "device", None)
     ):
         if key is not None:
             _DENSE_ROPE_RUNNERS.pop(key, None)
@@ -447,6 +458,7 @@ def supports_fused_swiglu_down(
         return False
     if sm103_projection.is_sm103(intermediate.device):
         return False
+    sm89 = is_sm89(intermediate.device)
     if (
         intermediate.ndim != 2
         or output.ndim != 2
@@ -468,7 +480,7 @@ def supports_fused_swiglu_down(
         or out_features % 8 != 0
     ):
         return False
-    if padded_k % 128 != 0 and not supports_k_alignment_64():
+    if not sm89 and padded_k % 128 != 0 and not supports_k_alignment_64():
         return False
     if activation_mode == "a16":
         return False
@@ -713,7 +725,12 @@ class PreparedFusedSwiGLUDown:
         self.width = int(gate_up.shape[1]) // 2
         self.padded_k = int(weight.padded_in_features)
         self.out_features = int(weight.out_features)
-        self.k_alignment = 64 if self.padded_k % 128 != 0 else 128
+        sm89 = is_sm89(gate_up.device)
+        self.k_alignment = (
+            32
+            if sm89 and self.padded_k % 64 != 0
+            else (64 if self.padded_k % 128 != 0 else 128)
+        )
         self.supports_residual = supports_dense_residual_epilogue()
         packed = weight.weight
         self.parts = (packed.values, _scale_mma_physical_base(packed.scale_mma), None)

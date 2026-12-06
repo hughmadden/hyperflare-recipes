@@ -54,10 +54,11 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.sm89 import is_sm89
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
-from .decoder import PreparedDecoder, Scratch, DraftScratch
+from .decoder import PreparedDecoder, Scratch, DraftScratch, _row_shard_min_shard_align
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
@@ -108,6 +109,19 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
         ipc=core_storage.peer_storage)
 
 
+def _apply_graph_instantiation_flags(graphs, *, stream_overlap: bool) -> None:
+    """Preserve per-node stream priority attributes when Helios instantiates exported graphs.
+
+    CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH (1)
+    | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY (8) = 9.
+    """
+    if not stream_overlap:
+        return
+    for graph in graphs.values():
+        if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
+            graph._flare_instantiation_flags = 9
+
+
 def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
                    logit_slice=None, backbone=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
@@ -117,17 +131,18 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 
 
 def _forward_factories(mla_compute_mode, *, vision,
-                       draft_vocabulary_runtime=None, kv_runtime=None, examples=None,
-                       row_shard_prefill=False, row_shard_attention=False, dfly2=False):
+                       draft_vocabulary_runtime=None, kv_runtime=None, embedding_runtime=None,
+                       examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
-                mla_compute_mode=mla_compute_mode, examples=examples)
+                embedding_runtime=embedding_runtime, mla_compute_mode=mla_compute_mode, examples=examples)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
-                    kv_runtime=kv_runtime, examples=examples, row_shard_prefill=row_shard_prefill,
+                    kv_runtime=kv_runtime, embedding_runtime=embedding_runtime,
+                    examples=examples, row_shard_prefill=row_shard_prefill,
                     row_shard_attention=row_shard_attention),
             draft_factory)
 
@@ -277,12 +292,15 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
-        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
+        worlds = (
+            (1,) if self.sm103 is not None
+            else ((2, 3, 4, 6, 8) if self.tiered_moe_offload.enabled else (3, 4, 6, 8))
+        )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
+            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, six, or eight distinct GPUs, TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -479,12 +497,12 @@ def _prefill_dma_tokens(config) -> int:
     ):
         return _full_tokens(config.prefill_chunk_size)
 
-    align = 2 * world * 128
+    align = 2 * world * _row_shard_min_shard_align()
     needed = 0
     for cap in config.prefill_capacities:
         if cap < 512:
             continue
-        if cap >= 1024 and cap % align == 0:
+        if cap >= 1024 and cap % align == 0 and (cap // 2) % 128 == 0:
             needed = max(needed, cap // 2)
         else:
             needed = max(needed, _full_tokens(cap))
@@ -529,12 +547,52 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     prefill = create_dma_all_reduce_runtime(group, device,
         max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
     _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)
-    vocabulary = create_all_gather_runtime(group, device, max_rows=sample_rows,
+    # Under vocabulary-parallel sampling, speculative verification and draft proposals stay
+    # rank-local via sampling/logprob collectives. Only resume, terminal prefill, and non-MTP
+    # decode gather full logits, requiring at most request_capacity rows, and draft_vocabulary
+    # has no callers.
+    vocab_rows = min(sample_rows, config.request_capacity) if config.vocabulary_parallel_sampling else sample_rows
+    vocabulary = create_all_gather_runtime(group, device, max_rows=vocab_rows,
         columns=local_vocab * len(config.devices) * 2, ipc=ipc)
     draft_vocabulary = (create_all_gather_runtime(group, device, max_rows=sample_rows,
-        columns=local_vocab * len(config.devices), ipc=ipc) if (config.dspark and not config.is_dfly2) else None)
+        columns=local_vocab * len(config.devices), ipc=ipc)
+        if (config.dspark and not config.is_dfly2 and not config.vocabulary_parallel_sampling) else None)
     result = create_result_broadcast_runtime(group, device, layouts=layouts, ipc=ipc) if layouts else None
     return collective, prefill, vocabulary, result, draft_vocabulary
+
+
+def _embedding_gather_runtime(config, group, device, *, coordinator, core_storage, collective, sharded_embedding):
+    """Allocate a column all-gather channel when token embeddings are sharded across ranks."""
+    if not sharded_embedding or len(config.devices) < 2:
+        return None
+    if coordinator.spans_hosts:
+        return collective
+    max_tokens = max(config.prefill_chunk_size, config.decode_tokens,
+                     config.request_capacity * config.draft_block_size)
+    embed_rows = max(min(max_tokens, 512), config.decode_tokens)
+    return create_all_gather_runtime(
+        group, device, max_rows=embed_rows, columns=5120, ipc=core_storage.peer_storage)
+
+
+def _prefill_graph_collectives(mode, capacity, *, collective, prefill_collective,
+                               world_size, sm89, spans_hosts):
+    """Select AllReduce runtimes for a prefill/decode graph and its decoder suffix.
+
+    On single-host SM89 TP8, PCIeAllReduce's hierarchical 4x2 path tops out at 640 KiB
+    while a 128-token BF16 hidden payload is 1.25 MiB (128 * 5120 * 2 B). Routing
+    128/256-token prefills or the 128-token terminal_prefill decoder suffix through
+    ``collective`` falls into slow flat TwoShotBf16 (~1.25-1.8 ms/call vs ~100 us on
+    DmaAllReduce) and causes linear C4-C32 short-prompt TTFT blowup. Route all
+    single-host SM89 TP8 prefill graphs and their decoder suffixes through
+    ``prefill_collective``.
+    """
+    if mode != "prefill":
+        return collective, None
+    if sm89 and world_size == 8 and not spans_hosts and capacity >= 128:
+        return prefill_collective, None
+    if capacity >= 512:
+        return prefill_collective, collective
+    return collective, None
 
 
 def _release_dynamic_regions(core_storage, unbacked_dynamic):
@@ -1277,11 +1335,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
     coordinator = CollectivePreparation(group)
+    sm89 = is_sm89(device)
     load_engram_full = (
         shard.world_size > 1
+        and shard.world_size < 8
         and max(config.prefill_capacities, default=0) >= 512
         and (not coordinator.spans_hosts or config.row_shard_prefill)
     )
+    sharded_embedding = shard.world_size == 8 and sm89 and not config.is_dfly2
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(
@@ -1312,7 +1373,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
-                                    tiered_packer=tiered.packer)
+                                    tiered_packer=tiered.packer,
+                                    sharded_embedding=sharded_embedding)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -1384,6 +1446,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         context_collective = _context_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             collective=collective)
+        embedding_collective = _embedding_gather_runtime(
+            config, group, device, coordinator=coordinator, core_storage=core_storage,
+            collective=collective, sharded_embedding=sharded_embedding)
         sampling_collective = logprob_collective = None
         if config.vocabulary_parallel_sampling and shard.world_size > 1:
             sampling_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
@@ -1436,7 +1501,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
-            kv_runtime=kv_collective, examples=examples,
+            kv_runtime=kv_collective, embedding_runtime=embedding_collective,
+            examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2)
@@ -1538,11 +1604,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         if graph_kind == "scored_prefill":
                             storage = scored_storage
                         scratch[name] = storage.rows(capacity, rows)
+                        graph_runtime, graph_suffix_runtime = _prefill_graph_collectives(
+                            mode,
+                            capacity,
+                            collective=collective,
+                            prefill_collective=prefill_collective,
+                            world_size=shard.world_size,
+                            sm89=sm89,
+                            spans_hosts=coordinator.spans_hosts,
+                        )
                         decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if mode == "prefill" and capacity >= 512 else collective,
-                            suffix_runtime=collective if mode == "prefill" and capacity >= 512 else None,
+                            runtime=graph_runtime,
+                            suffix_runtime=graph_suffix_runtime,
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator, session=session, name=name, workspace=arena,
                             encoder_only=encoder_only,
@@ -1628,6 +1703,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
             materialize=materialize, warmup_storage=core_storage,
             compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+        _apply_graph_instantiation_flags(graphs, stream_overlap=config.stream_overlap)
         tiered_export = tiered.export_kwargs(
             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
             serving_graph_names=tuple(graphs.keys()),
@@ -1665,6 +1741,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "mla_compute_mode": config.mla_compute_mode,
         "row_shard_prefill": config.row_shard_prefill,
         "row_shard_attention": config.row_shard_attention,
+        "engram_full_projection": load_engram_full,
+        "sharded_embedding": sharded_embedding,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -1718,10 +1796,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, coordinator, speculation, confidence,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model

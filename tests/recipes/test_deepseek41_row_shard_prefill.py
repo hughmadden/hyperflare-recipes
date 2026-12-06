@@ -47,10 +47,10 @@ def _make_plan(*, gpus: tuple[Gpu, ...], row_shard_prefill: bool) -> Plan:
     )
 
 
-def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
+def test_recipe_and_plan_gate_row_shard_prefill_to_tp4_and_tp8(monkeypatch):
     from dataclasses import replace
 
-    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (4,)
+    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (4, 8)
 
     default_cfg = PreparationConfig()
     assert default_cfg.row_shard_prefill is False
@@ -315,7 +315,7 @@ def test_prepared_decoder_row_shard_eligibility_and_embedding_partition(monkeypa
     [
         {"row_shard_prefill": False},
         {"tokens": 512},
-        {"tokens": 1536},  # >= 1024 and divisible by 8, but per-rank half-shard 192 % 128 != 0
+        {"tokens": 1152},  # >= 1024 and divisible by 8, but half-batch 576 % 128 != 0 and shard 144 % 32 != 0
         {"scoring": True},
         {"mode": "decode", "tokens": 32, "encoder_only": False},
         {"overlap": False},
@@ -513,14 +513,19 @@ def test_prepared_engram_row_shard_eligibility_and_owner_row_selection(monkeypat
     monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDmaRuntime)
 
     class FakeLookup:
-        def __init__(self, *args, **kwargs):
-            pass
+        def __init__(self, inputs, output, *args, **kwargs):
+            self.tokens = output.shape[0]
 
         def functional(self, **kwargs):
             return self
 
         def __call__(self, source, count):
-            return torch.zeros((source.shape[0], 6144), dtype=torch.bfloat16)
+            return (
+                torch.arange(self.tokens, dtype=torch.float32)[:, None]
+                .expand(self.tokens, 6144)
+                .to(torch.bfloat16)
+                .contiguous()
+            )
 
     class FakeAllGather:
         def __init__(self, source, output, **kwargs):
@@ -536,6 +541,9 @@ def test_prepared_engram_row_shard_eligibility_and_owner_row_selection(monkeypat
 
         def functional(self, **kwargs):
             return self
+
+        def __call__(self, tensor):
+            return tensor
 
     projection_shapes = []
 
@@ -672,11 +680,22 @@ def test_prepared_engram_row_shard_eligibility_and_owner_row_selection(monkeypat
     )
     assert small_engram.use_all_gather is False and small_engram.row_shard is None
 
+    # Sharded-projection Engram (omitting projection_full, as on TP8) still supports row-sharded mix.
     no_full_weights = {"projection": "proj_sharded_w", "weight": torch.ones(5120, dtype=torch.bfloat16)}
     sharded_proj_engram, _ = build_engram(
         tok=tokens, rank=0, w_size=world, runtime=dma_rt, weights=no_full_weights, row_shard=(0, half, shard_rows)
     )
-    assert sharded_proj_engram.use_all_gather is False and sharded_proj_engram.row_shard is None
+    assert sharded_proj_engram.use_all_gather is False and sharded_proj_engram.row_shard is True
+    assert sharded_proj_engram.row_shard_indices.tolist() == (
+        list(range(0, shard_rows)) + list(range(half, half + shard_rows))
+    )
+    local_src_r0 = torch.cat((full_source[:shard_rows], full_source[half : half + shard_rows]), dim=0)
+    sharded_out_r0 = sharded_proj_engram(local_src_r0, meta)
+    assert sharded_out_r0.shape == (2 * shard_rows, 4, 5120)
+    assert torch.equal(
+        sharded_out_r0,
+        torch.cat((expected_mixed[:shard_rows], expected_mixed[half : half + shard_rows]), dim=0),
+    )
 
     for bad_row_shard in ((4, half, shard_rows), (-1, half, shard_rows), (0, 256, shard_rows), (0, half, 0)):
         with pytest.raises(ValueError, match="Engram row shard must partition both microbatch halves"):
@@ -1857,8 +1876,10 @@ def test_prefill_dma_tokens_tight_row_shard_and_fallbacks():
     assert _prefill_dma_tokens(make_cfg(chunk=8192)) == 4096
     # 1024-token chunk still keeps >= 640 so non-row-sharded prefill512 Engram fits.
     assert _prefill_dma_tokens(make_cfg(chunk=1024)) == 640
-    # Non-(2*world*128)-aligned capacity falls back to 1.2x full size for that capacity.
-    assert _prefill_dma_tokens(make_cfg(chunk=1536)) == 1856
+    # 1536-token chunk is row-sharded with 32-row alignment (half=768 % 128 == 0, shard=192 % 32 == 0).
+    assert _prefill_dma_tokens(make_cfg(chunk=1536)) == 768
+    # Non-half-128-aligned capacity falls back to 1.2x full size for that capacity.
+    assert _prefill_dma_tokens(make_cfg(chunk=1152)) == 1408
     # Non-row-sharded, no-overlap, and prompt-logprobs configs retain full 1.2x sizing.
     assert _prefill_dma_tokens(make_cfg(chunk=16384, row_shard=False)) == 19712
     assert _prefill_dma_tokens(make_cfg(chunk=16384, overlap=False)) == 19712

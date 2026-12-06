@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -70,7 +71,7 @@ class DeepSeek41Parameters(RecipeParameters):
         "bf16",
         flag="--mla-compute-mode",
         group="advanced options",
-        choices=("auto", "bf16"),
+        choices=("auto", "bf16", "fp8"),
         scope=ParameterScope.COMBINE,
         repro_always=True,
         help="constrain MLA arithmetic while retaining packed KV storage and compatible kernel tuning",
@@ -108,8 +109,8 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "row-sharded attention" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
-    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
-    row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6, 8)
+    row_shard_prefill_world_sizes: tuple[int, ...] = (4, 8)
 
     def __post_init__(self):
         if type(self.row_shard_prefill) is not bool:
@@ -230,6 +231,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
+    if any(gpu.capability == (8, 9) for gpu in plan.gpus):
+        # Prevent RTX 4090 D 4-stream copy-engine parking deadlocks before worker processes
+        # initialize CUDA. Recipe.b12x_environment accepts only B12X_* variables.
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
+
     draft_checkpoint = (
         _resolve_dfly2_checkpoint(snapshot, plan)
         if plan.speculation is not None and plan.speculation.method == "dfly2"
@@ -271,10 +277,13 @@ RECIPE = Recipe(
     usage=usage,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
+            **{world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)},
+            # TP8 targets 48 GB cards (44.988 GiB usable); Lean TP8 keeps graph/runtime overhead <= 4.0 GiB.
+            8: RankCosts(3_043_840, 113_920, 4 << 30),
         }), draft_bytes=7_932_874_632),
         "dfly2": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)
+            **{world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)},
+            8: RankCosts(2_847_232, 113_920, 4 << 30),
         }), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False),
     }),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
@@ -315,6 +324,13 @@ RECIPE = Recipe(
     ),
     max_images=4,
     image_bytes=32 << 20,
-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
+    ranks=MappingProxyType({
+        **{world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)},
+        # TP8 targets 48 GB cards (44.988 GiB usable); Lean TP8 keeps graph/runtime overhead <= 4.0 GiB.
+        8: RankCosts(3_043_840, 113_920, 4 << 30),
+    }),
+    plain_ranks=MappingProxyType({
+        **{world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)},
+        8: RankCosts(2_841_088, 113_920, 7 << 29),
+    }),
 )

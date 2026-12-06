@@ -19,10 +19,10 @@ from hyperflare_recipes.fixtures.resources import candidate_inputs
 
 def validate_mla_compute_mode(mode):
     """Validate an arithmetic request before loading model weights."""
-    if mode not in ("auto", "bf16"):
-        raise ValueError("MLA compute mode must be 'auto' or 'bf16'")
+    if mode not in ("auto", "bf16", "fp8"):
+        raise ValueError("MLA compute mode must be 'auto', 'bf16', or 'fp8'")
     if mode != "auto" and "compute_mode" not in inspect.signature(mla.Caps).parameters:
-        raise ValueError("BF16 MLA arithmetic requires FlashInfer/b12x with the"
+        raise ValueError("Explicit MLA compute mode requires FlashInfer/b12x with the"
                          " compressed_sparse_mla.Caps.compute_mode preparation API;"
                          " select a preparation environment that provides this API")
 

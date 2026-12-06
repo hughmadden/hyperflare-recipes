@@ -356,14 +356,20 @@ class QuantizedProjection:
                     source, self.encoded.values, self.encoded.scale_rows, self.encoded.scale_mma,
                     min_amax=mxfp8_min_amax, release_dependents=rhs_prefetch_ready))
             else:
-                self.encoded_bases = (encoded.values, encoded.scale_rows.view(torch.uint8),
-                                      mxfp8.dense_scale_storage(encoded.scale_mma))
+                self.encoded_bases = (
+                    encoded.values,
+                    encoded.scale_rows.view(torch.uint8),
+                    mxfp8.dense_scale_storage(encoded.scale_mma)
+                    if encoded.scale_mma.ndim == 6 else encoded.scale_mma.view(torch.uint8),
+                )
                 self.encoded = mxfp8.dense_rows_from_bases(*self.encoded_bases)
                 if self.encoded.values.shape != source.shape or self.encoded.values.device != source.device:
                     raise ValueError("prepared MXFP8 activation rows must match their BF16 producer")
             encoded = self.encoded
             packed = weight.weight
-            self.parts = packed.values, mxfp8.dense_scale_storage(packed.scale_mma), None
+            weight_scale = (mxfp8.dense_scale_storage(packed.scale_mma)
+                            if packed.scale_mma.ndim == 6 else packed.scale_mma.view(torch.uint8))
+            self.parts = packed.values, weight_scale, None
             for tensor in (packed.values, packed.scale_rows, packed.scale_mma):
                 record_numeric_tensor(tensor)
             raw_source = encoded.values.view(rows, columns, 1), encoded.scale_mma
@@ -548,7 +554,9 @@ class QuantizedProjection:
                 w_values, w_scales = self.parts[0], self.parts[1]
             else:
                 packed = weight.weight
-                w_values, w_scales = packed.values, mxfp8.dense_scale_storage(packed.scale_mma)
+                w_scales = (mxfp8.dense_scale_storage(packed.scale_mma)
+                            if packed.scale_mma.ndim == 6 else packed.scale_mma.view(torch.uint8))
+                w_values = packed.values
             gemm.mxfp8_mm_bases(encoded_bases[0], encoded_bases[2],
                 w_values, w_scales, output, workspace, plan=self.plan)
             return output

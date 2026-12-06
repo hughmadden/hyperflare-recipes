@@ -320,6 +320,7 @@ class PreparedEngram:
                  min_gather_chunks: int = 1):
         self.pool = pool
         tokens, device = metadata.token_ids.numel(), source.device
+        self.tokens = tokens
         self.mask, self.gathered, self.projected = scratch.mask, scratch.gathered, scratch.projected
         self.local, self.partial = scratch.local, scratch.partial
         self.columns = tables.columns
@@ -376,7 +377,11 @@ class PreparedEngram:
             world_size=tables.shard.world_size).functional(session=session)
         self.world_size = tables.shard.world_size
         self.local_cols = 6144 // self.world_size
-        self.row_shard = True if (row_shard is not None and self.use_all_gather) else None
+        self.row_shard = (
+            True
+            if (row_shard is not None and (self.use_all_gather or (self.sharded and is_dma and tokens >= 512)))
+            else None
+        )
         self.use_all_to_all = False
         if self.row_shard is not None:
             if len(row_shard) == 3:
@@ -582,5 +587,7 @@ class PreparedEngram:
             return self.mix(source, projected, metadata)
         projected = self.project(source, metadata)
         if self.sharded:
-            projected = self.reduce(projected.view(-1, 5120)).view(source.shape[0], 25600)
+            projected = self.reduce(projected.view(-1, 5120)).view(self.tokens, 25600)
+        if self.row_shard_indices is not None:
+            projected = torch.index_select(projected, 0, self.row_shard_indices)
         return self.mix(source, projected, metadata)

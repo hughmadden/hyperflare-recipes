@@ -105,7 +105,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None):
+             row_shard_attention=False, tiered_packer=None, sharded_embedding=False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -114,7 +114,12 @@ class ModelWeights:
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if sharded_embedding and shard.world_size > 1:
+                columns = slice(*shard.partition(config.text["hidden_size"], alignment=64))
+                embedding = loader.load_tensor("embed.weight", extent=(slice(None), columns))
+                norm = loader.load_tensor("norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,

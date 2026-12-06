@@ -7,6 +7,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 import inspect
+import os
 
 import torch
 import triton
@@ -19,7 +20,7 @@ from hyperflare_recipes.components.collectives import (
     ConcurrentReduceScatter, PreparedAllGather, PreparedAllReduce, PreparedAllToAll,
     PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, row_shard_surfaces,
 )
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -46,6 +47,50 @@ from .attention import (
 from .decoder_prefill import PreparedDecoderSuffix
 from .config import DFly2Config
 from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
+
+
+def _row_shard_min_shard_align() -> int:
+    """Resolve minimum per-rank row-shard alignment for DMA row-sharded prefill.
+
+    Defaults to 32 (matching PreparedLayer's MXFP8 shard quantization and
+    PreparedGatherShards / PreparedReduceScatter alignment), unlocking TP8
+    prefill capacities >= 1024 and TP4 capacities >= 1024 while keeping
+    half-chunk ``h % 128 == 0``.
+    """
+    raw = os.environ.get("FLARE_ROW_SHARD_MIN_SHARD_ALIGN", "").strip().lower()
+    if not raw or raw == "auto":
+        return 32
+    try:
+        align = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_ROW_SHARD_MIN_SHARD_ALIGN must be a positive multiple of 32 or 'auto', got {raw!r}"
+        ) from exc
+    if align < 32 or align % 32 != 0:
+        raise ValueError(
+            f"FLARE_ROW_SHARD_MIN_SHARD_ALIGN must be a positive multiple of 32 or 'auto', got {raw!r}"
+        )
+    return align
+
+
+def _p2p_kv_gather_mode() -> str:
+    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', or '1')."""
+    raw = os.environ.get("FLARE_SM89_P2P_KV_GATHER", "").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw in ("0", "false", "off", "no"):
+        return "0"
+    if raw in ("1", "true", "on", "yes"):
+        return "1"
+    raise ValueError(
+        f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', or '1', got {raw!r}"
+    )
+
+
+def _p2p_kv_gather_enabled(mode: str | None = None) -> bool:
+    """Whether synchronous P2P DcpAllToAll KV gather is allowed over overlapped CE-DMA."""
+    resolved = _p2p_kv_gather_mode() if mode is None else mode
+    return resolved != "0"
 
 
 @dataclass(frozen=True)
@@ -874,7 +919,7 @@ class PreparedLayer:
             st = self.shard_tokens
             dev = s.attention_hc.normalized.device
             hidden = s.attention_hc.normalized.shape[1]
-            if dev.type == "cuda" and st % 128 == 0 and h % 128 == 0 and h > 28 and hidden % 128 == 0:
+            if dev.type == "cuda" and st % 32 == 0 and h % 128 == 0 and h > 28 and hidden % 128 == 0:
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from b12x.quantization import mxfp8
                 from hyperflare_recipes.components import sm103_projection
@@ -951,7 +996,8 @@ class PreparedLayer:
                 kv_cols = self.attention.kv_pack_cols
                 kv_factor = kv_cols // 512
                 self.p2p_kv_gather = bool(
-                    self.pipelined_attn in ("full", "mla_wo")
+                    _p2p_kv_gather_enabled()
+                    and self.pipelined_attn in ("full", "mla_wo")
                     and self.pipelined_attn_hc
                     and kv_runtime is not None
                     and kv_cols % 512 == 0
@@ -1031,7 +1077,7 @@ class PreparedLayer:
             ffn_experts_source = s.ffn_hc.normalized[:h]
             ffn_experts_scales = None
             ffn_shared_encoded = None
-            if (dev.type == "cuda" and st % 128 == 0 and h % 128 == 0
+            if (dev.type == "cuda" and st % 32 == 0 and h % 128 == 0
                     and ffn_hc_scratch.normalized.shape[1] % 128 == 0):
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from hyperflare_recipes.components import sm103_projection
@@ -2555,7 +2601,8 @@ class PreparedDecoder:
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
-                 suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
+                 suffix_runtime=None, kv_runtime=None, embedding_runtime=None,
+                 encoder_only=False, row_shard_prefill=False,
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
@@ -2627,8 +2674,22 @@ class PreparedDecoder:
             self.auxiliary_dtype = torch.bfloat16
             self.auxiliary = None if self.encoder_only else torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16, device=metadata.positions.device)
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
-        self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
-            num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
+        if weights.embedding.shape[1] != scratch.embedding.shape[1]:
+            if embedding_runtime is None:
+                raise ValueError("sharded token embedding requires an embedding collective runtime")
+            local_shape = (scratch.embedding.shape[0], weights.embedding.shape[1])
+            local_embedding = (
+                torch.zeros(local_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
+                if examples is None
+                else declaration_tensor(examples, "decoder.local_embedding", local_shape,
+                                        scratch.embedding.dtype, scratch.embedding.device)
+            )
+            self.embedding = PreparedShardedEmbedding(weights.embedding, self.safe_tokens, local_embedding,
+                scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
+                name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
+        else:
+            self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
+                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
         if mode == "verify":
@@ -2671,6 +2732,7 @@ class PreparedDecoder:
         encoder_tokens = scratch.attention.output.shape[0]
         world = weights.shard.world_size
         roce_overlap = _is_roce_overlap_runtime(runtime)
+        min_shard_align = _row_shard_min_shard_align()
         self.row_shard_dma = (
             bool(row_shard_prefill)
             and mode == "prefill"
@@ -2683,7 +2745,8 @@ class PreparedDecoder:
             and encoder_tokens >= 1024
             and (not roce_overlap or encoder_tokens >= _min_roce_overlap_tokens(scratch.residual.device))
             and encoder_tokens % (2 * world) == 0
-            and (encoder_tokens // (2 * world)) % 128 == 0
+            and (encoder_tokens // 2) % 128 == 0
+            and (encoder_tokens // (2 * world)) % min_shard_align == 0
             and (
                 not roce_overlap
                 or all(
@@ -2786,9 +2849,11 @@ class PreparedDecoder:
                 self.row_shard_roce_attn = True
                 roce_attn_scratch = AttentionScratch.allocate(
                     encoder_tokens, world, dev, shard_rows=roce_shard_tokens, examples=examples)
+        p2p_kv_gather_enabled = _p2p_kv_gather_enabled()
         kv_layer_runtime = (
             kv_runtime
-            if (self.row_shard_attention
+            if (p2p_kv_gather_enabled
+                and self.row_shard_attention
                 and kv_runtime is not None
                 and getattr(kv_runtime, "world_size", 0) == world
                 and 0 < self.shard_tokens <= getattr(kv_runtime, "max_batch_size", 0)
@@ -2853,8 +2918,11 @@ class PreparedDecoder:
             pipelined_attn_hc = prev_defer_mlp_b
             next_has_boundary = (self.packing is not None or self.encoder_only) and index + 1 == decoder_start
             next_engram_defer = False
-            if (layer_row_shard_dma and not defer and index + 1 < len(active_layers)
-                    and weights.layers[index + 1].engram is not None
+            next_engram = weights.layers[index + 1].engram if index + 1 < len(active_layers) else None
+            has_engram_full = next_engram is not None and (
+                not isinstance(next_engram, dict) or "projection_full" in next_engram
+            )
+            if (layer_row_shard_dma and not defer and has_engram_full
                     and index + 1 not in self.aux_layers
                     and layer_pipelined[index + 1] and not next_has_boundary
                     and _is_dma_runtime(_layer_runtime(index + 1)) and world > 1):
