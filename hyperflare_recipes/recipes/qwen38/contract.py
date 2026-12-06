@@ -6,6 +6,12 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.steering import (
+    STEERING_PARAMETER,
+    TEXT_FORWARD_GRAPH_KINDS,
+    bind_steering_contract,
+)
+
 
 VOCABULARY = 248320
 INPUT_VOCABULARY = 248320
@@ -38,15 +44,20 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
-def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(), core_parameters=()):
+def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
+            regions=(), steering=False, core_parameters=()):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    steering_parameters = bind_steering_contract(inputs, enabled=steering)
+    extra_parameters = tuple(
+        parameter for parameter in core_parameters if parameter["name"] != STEERING_PARAMETER
+    )
+    all_core_parameters = (*steering_parameters, *extra_parameters)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
     cursor = None if draft_lag is None else dict(state=c.state_view("state_pool", pool.layout.row_bytes,
         offset=consumed.offset, nbytes=consumed.nbytes), lag_tokens=draft_lag)
     pending = c.state_view("request_pending_token", 8)
-    text_forward_kinds = ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed")
     for kind, values in inputs.items():
         if kind in ("decode", "speculative"):
             values.pop("token_ids", None)
@@ -63,8 +74,8 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             values["state_qsa_slots"] = c.binding("state_qsa_slots", p.CONSTANT if kind == "snapshot" else p.REQUEST_SLOT,
                 offset=-1 if kind == "snapshot" else 1, padding=-1)
             values["state_accepted_tokens"] = c.binding("state_accepted_tokens", p.CONSTANT, offset=int(kind != "snapshot"))
-        if core_parameters and kind in text_forward_kinds:
-            for parameter in core_parameters:
+        if extra_parameters and kind in TEXT_FORWARD_GRAPH_KINDS:
+            for parameter in extra_parameters:
                 param_name = parameter["name"]
                 values[param_name] = c.binding(param_name, p.CORE_PARAMETER, p.SUBMISSION_ROW, parameter=param_name)
     graphs = c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending,
@@ -75,4 +86,4 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=graphs, vision={**VISION, "feature_slots": image_slots}, frontend=FRONTEND,
-        core_parameters=core_parameters)
+        core_parameters=all_core_parameters)

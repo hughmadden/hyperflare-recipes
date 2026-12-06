@@ -27,6 +27,7 @@ class TargetRuntime:
     ple: object
     capture_metadata: object
     metadata: object
+    inputs: object = None
 
 
 @dataclass(frozen=True)
@@ -123,7 +124,7 @@ class PreparedTargetState:
             torch.where(valid, page.long() * 64 + m.positions.remainder(64), -1))
         ple = PLEMetadata(m.token_ids, g.query_start_loc, history, g.convolution_slots, g.fresh,
                           g.accepted_tokens, g.num_seqs, g.num_tokens)
-        return TargetRuntime(g, q, ple, m, m)
+        return TargetRuntime(g, q, ple, m, m, inputs=self.owner.inputs)
 
     def finish_runtime(self, runtime, hidden, residual):
         m = runtime.metadata

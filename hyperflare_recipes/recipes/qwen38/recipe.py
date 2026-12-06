@@ -63,7 +63,7 @@ _LOOP_EXTRA_PASS_STATE_BYTES_PLAIN = {1: 26_041_344, 2: 13_032_448, 4: 6_593_536
 _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 = {1: 27_430_912, 2: 13_733_888, 4: 6_950_912}
 _LOOP_EXTRA_PASS_PAGE_BYTES = {1: 4 * 69_632, 2: 4 * 36_864, 4: 4 * 36_864}
 _LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
-_LOOP_SIDECAR_WEIGHT_BYTES = 24_248_320
+_LOOP_SIDECAR_WEIGHT_BYTES = 72 << 20
 
 
 def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
@@ -121,6 +121,15 @@ class LoopParameters(ParameterGroup):
         default_label="enabled",
         help="disable LoopCD-Hidden per-request core parameter and -CD model variants",
     )
+    loop_cd_variants: bool = param(
+        True,
+        negated_flag="--no-loop-cd-variants",
+        manifest_key="loop_cd_variants",
+        dict_key="loop_cd_variants",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="suppress separate -CD model variants while keeping the loop_cd_omega core parameter active",
+    )
 
     def parsed_depths(self) -> tuple[int, ...]:
         if self.sidecar is None:
@@ -130,8 +139,8 @@ class LoopParameters(ParameterGroup):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.sidecar is None:
-            if self.depths != "1,2,3" or not self.loop_cd:
-                raise UsageError("--loop-depths and --no-loop-cd require --loop-sidecar")
+            if self.depths != "1,2,3" or not self.loop_cd or not self.loop_cd_variants:
+                raise UsageError("--loop-depths, --no-loop-cd, and --no-loop-cd-variants require --loop-sidecar")
             return
         if _geometry_for_context(context) is not QWEN4_35B_GEOMETRY:
             raise UsageError("--loop-sidecar is supported only for qwen4_35b")
@@ -173,11 +182,14 @@ class LoopParameters(ParameterGroup):
         if self.sidecar is None:
             return []
         depths = self.parsed_depths()
-        return [
+        items = [
             ("loop_sidecar", ParameterScope.TARGET_WEIGHT, self.sidecar),
             ("loop_depths", ParameterScope.DEPLOYMENT, ",".join(str(d) for d in depths)),
             ("loop_cd", ParameterScope.DEPLOYMENT, bool(self.loop_cd)),
         ]
+        if not self.loop_cd_variants:
+            items.append(("loop_cd_variants", ParameterScope.DEPLOYMENT, False))
+        return items
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if self.sidecar is None:
@@ -188,16 +200,21 @@ class LoopParameters(ParameterGroup):
             args.extend(["--loop-depths", ",".join(str(d) for d in depths)])
         if not self.loop_cd:
             args.append("--no-loop-cd")
+        if not self.loop_cd_variants:
+            args.append("--no-loop-cd-variants")
         return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         if self.sidecar is None:
             return {}
-        return {
+        result = {
             "loop_sidecar": self.sidecar,
             "loop_depths": list(self.parsed_depths()),
             "loop_cd": bool(self.loop_cd),
         }
+        if not self.loop_cd_variants:
+            result["loop_cd_variants"] = False
+        return result
 
     def status_parts(self, context: ParameterContext) -> list[str]:
         if self.sidecar is None:
@@ -260,6 +277,16 @@ class Qwen38Parameters(RecipeParameters):
         help="shard hyperconnection bottlenecks across TP ranks with BF16 gate-logit reduction",
         status_label=lambda v: "BF16 sharded hyperconnections" if v else None,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -289,6 +316,12 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            if self.shard_hyperconnections:
+                raise UsageError("--steering-sidecar cannot accompany --shard-hyperconnections")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None

@@ -65,8 +65,10 @@ from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
+from hyperflare_recipes.components.steering import STEERING_BUFFER
 from .draft_config import draft_spec
 from .loop_sidecar import (
+    LOOP_CD_OMEGA_MAX,
     LOOP_CD_OMEGA_PARAM,
     LoopSidecarWeights,
     build_loop_model_variants,
@@ -155,6 +157,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
     def loop_sidecar(self) -> str | None:
         return self.parameters.loop.sidecar
 
@@ -171,6 +177,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def loop_cd(self) -> bool:
         return bool(self.loop_sidecar is not None and self.parameters.loop.loop_cd)
+
+    @property
+    def loop_cd_variants(self) -> bool:
+        return bool(self.parameters.loop.loop_cd_variants)
 
     @property
     def mtp(self) -> bool:
@@ -212,8 +222,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("looped preparation cannot accompany mixed_prefill")
             if self.mtp and self.speculative_method != "dflash2":
                 raise ValueError("looped preparation supports plain serving or DFlash2, not classic MTP")
-        elif self.parameters.loop.depths != "1,2,3" or not self.parameters.loop.loop_cd:
-            raise ValueError("loop_depths and --no-loop-cd require loop_sidecar")
+        elif self.parameters.loop.depths != "1,2,3" or not self.parameters.loop.loop_cd or not self.parameters.loop.loop_cd_variants:
+            raise ValueError("loop_depths, --no-loop-cd, and --no-loop-cd-variants require loop_sidecar")
 
         from ignition.planning import host_shape_error
 
@@ -235,6 +245,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
         if self.shard_hyperconnections and len(self.devices or (self.device,)) < 2:
             raise ValueError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None and self.shard_hyperconnections:
+            raise ValueError("--steering-sidecar cannot accompany --shard-hyperconnections")
         request_capacity(self.max_active)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -334,7 +346,8 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width in self.speculative_shapes), default=1) if self.mtp else 1
 
 
-def _identity(manifest, world_size=1, *, config=None, draft_config=None, loop_sidecar_sha256: str | None = None):
+def _identity(manifest, world_size=1, *, config=None, draft_config=None,
+              loop_sidecar_sha256: str | None = None, steering_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
     components = Path(__file__).parents[2] / "components"
@@ -344,6 +357,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, loop_si
     value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
              "headers": manifest.headers_sha256,
              "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
+    if steering_sha256 is not None:
+        value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -360,16 +375,19 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, loop_si
                 spec = draft_spec(geometry)
                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
         if config.loop_sidecar is not None:
-            value["loop"] = dict(
+            loop_entry = dict(
                 depths=list(config.loop_depths),
                 loop_cd=config.loop_cd,
                 sidecar_sha256=loop_sidecar_sha256 or config.loop_sidecar,
             )
+            if not config.loop_cd_variants:
+                loop_entry["loop_cd_variants"] = False
+            value["loop"] = loop_entry
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, tiered_fields=None,
-                      loop_sidecar_sha256: str | None = None) -> dict:
+                      loop_sidecar_sha256: str | None = None, steering_sha256: str | None = None) -> dict:
     namespace = {
         "config": manifest.metadata_sha256["config.json"],
         "headers": manifest.headers_sha256,
@@ -386,6 +404,8 @@ def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, t
         ).hexdigest()
     if tiered_fields:
         namespace.update(tiered_fields)
+    if steering_sha256 is not None:
+        namespace["steering_sidecar_sha256"] = steering_sha256
     if config.loop_sidecar is not None:
         namespace["loop_depths"] = list(config.loop_depths)
         namespace["loop_cd"] = config.loop_cd
@@ -504,7 +524,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
         force_moe_decode_a16=config.force_moe_decode_a16,
-        tiered_packer=tiered.packer)
+        tiered_packer=tiered.packer,
+        steering_sidecar=config.steering_sidecar)
+    has_steering = getattr(weights, "steering", None) is not None
+    steering_hex = weights.steering.sha256.hex() if has_steering else None
+    steering_bytes = weights.steering.allocated_bytes if has_steering else 0
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     loop_sidecar = (
         LoopSidecarWeights.load(config.loop_sidecar, depths=config.loop_depths, device=device)
@@ -621,7 +645,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         device=device, checkpoint=REVISION if g is QWEN38_GEOMETRY else g.name, coordinator=coordinator,
         namespace=_tuning_namespace(manifest, config, shard.world_size,
                                     draft_config=draft_config, tiered_fields=tiered.identity_fields(),
-                                    loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256),
+                                    loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256,
+                                    steering_sha256=steering_hex),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
@@ -646,7 +671,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             )
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
-            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots)
+            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity,
+                                            capacity=slots, steering=has_steering)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
@@ -757,10 +783,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
                 owners.extend((handoff, encoder))
 
-            loop_extra_fields = (LOOP_CD_OMEGA_PARAM,) if config.loop_cd else ()
             for depth in config.loop_depths:
                 variant = graph_variant_for_depth(depth)
                 variant_suffix = "" if not variant else f"-{variant}"
+                loop_extra_fields = (LOOP_CD_OMEGA_PARAM,) if (config.loop_cd and depth > 1) else ()
                 for enabled in graph_modes:
                     suffix = "-no-mtp" if config.mtp and not enabled else ""
                     forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
@@ -833,12 +859,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                 decoders.append(decoder)
 
             if speculation is not None:
-                fields = (*inputs.buffers(), "sampling_grammar_mask",
-                          *(("draft_page_tables",) if has_mtp else ()),
-                          *loop_extra_fields)
+                base_spec_fields = (*inputs.buffers(), "sampling_grammar_mask",
+                                    *(("draft_page_tables",) if has_mtp else ()))
                 for depth in config.loop_depths:
                     variant = graph_variant_for_depth(depth)
                     variant_suffix = "" if not variant else f"-{variant}"
+                    fields = (*base_spec_fields, *((LOOP_CD_OMEGA_PARAM,) if (config.loop_cd and depth > 1) else ()))
                     for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                         name = f"speculative{batch}x{width}{variant_suffix}"
                         operation = (
@@ -901,7 +927,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             qsa_states=tuple(cache[index] for index in state.layout.qsa_layer_ids), capacity=capacity,
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
-                        fields = state_fields + (forward_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
+                        snapshot_fields = tuple(f for f in forward_fields if f != STEERING_BUFFER)
+                        fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
                         if mode == "restore":
                             fields += ("page_tables", *(("draft_page_tables",) if enabled and has_mtp else ()))
                         add(f"{mode}{capacity}" + suffix, maintenance, mode, capacity, 1, fields, enabled=enabled)
@@ -1001,9 +1028,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         if loop_sidecar is not None:
             memory.update(
                 loop_sidecar_weights_bytes=loop_sidecar.allocated_bytes,
+                loop_sidecar_format=loop_sidecar.source_format,
                 loop_depths=config.loop_depths,
                 loop_cd=config.loop_cd,
             )
+        if has_steering:
+            memory.update(steering_sidecar_weights_bytes=steering_bytes)
         if speculation is not None:
             memory.update(mtp_weights_bytes=0 if mtp_weights is None else mtp_weights.allocated_bytes,
                 speculative_widths=config.speculative_widths,
@@ -1025,18 +1055,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
         core_parameters = (
-            (contract_core_parameter(LOOP_CD_OMEGA_PARAM, 0.0, minimum=0.0, maximum=1.0),)
+            (contract_core_parameter(LOOP_CD_OMEGA_PARAM, 0.0, minimum=0.0, maximum=LOOP_CD_OMEGA_MAX),)
             if config.loop_cd else ()
         )
         base_decode_weight_bytes, core_pass_decode_weight_bytes = manifest_decode_weight_bytes(manifest)
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
             "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config,
-                                  loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256),
+                                  loop_sidecar_sha256=None if loop_sidecar is None else loop_sidecar.source_sha256,
+                                  steering_sha256=steering_hex),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, core_parameters=core_parameters),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering, core_parameters=core_parameters),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
         if base_decode_weight_bytes > 0:
             server_config["decode_weight_bytes"] = base_decode_weight_bytes
@@ -1045,11 +1076,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 active_recipe.served_model_name,
                 config.loop_depths,
                 loop_cd_enabled=config.loop_cd,
+                loop_cd_variants=False if not config.loop_cd_variants else None,
+                steering_enabled=has_steering,
+                steering_sidecar_bytes=steering_bytes,
                 base_decode_weight_bytes=base_decode_weight_bytes,
                 core_pass_decode_weight_bytes=(
                     core_pass_decode_weight_bytes if core_pass_decode_weight_bytes > 0 else None
                 ),
-                sidecar_bytes=loop_sidecar.allocated_bytes,
+                sidecar_bytes=loop_sidecar.sidecar_pass_weight_bytes,
             )
         template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
         if g.strict_frontend_hashes:
@@ -1078,6 +1112,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'draft': 'draft',
         'draft_head': 'head',
         'loop_sidecar': 'loop-sidecar',
+        'steering': 'steering-sidecar',
     }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
             **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
