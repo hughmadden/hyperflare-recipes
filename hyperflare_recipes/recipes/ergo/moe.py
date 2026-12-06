@@ -237,6 +237,7 @@ class PreparedMoE(torch.nn.Module):
         from .ergo_tfq5_ep2tp4_sm89 import PreparedTfq5Ep2Tp4RoutedExperts, ep2tp4_route_cap
         from .ergo_tfq5_ep8_sm89 import PreparedTfq5Ep8RoutedExperts
         from .ergo_tfq5_sm89 import PreparedTfq5RoutedExperts
+        from .exlr8_loader import Exlr8RoutedExpertsWeights
         from .tfq5_weights import (
             Tfq5Ep2Tp4RoutedExpertsWeights,
             Tfq5Ep8RoutedExpertsWeights,
@@ -244,10 +245,13 @@ class PreparedMoE(torch.nn.Module):
         )
 
         tokens, device = source.shape[0], source.device
+        self._is_exlr8_ep8 = (
+            isinstance(weights.experts, Exlr8RoutedExpertsWeights) and weights.experts.is_ep8
+        )
         self._is_tfq5_ep2tp4 = isinstance(weights.experts, Tfq5Ep2Tp4RoutedExpertsWeights)
         self._is_tfq5_ep8 = isinstance(weights.experts, Tfq5Ep8RoutedExpertsWeights)
         self._is_tfq5 = isinstance(weights.experts, Tfq5RoutedExpertsWeights)
-        if self._is_tfq5_ep8 or self._is_tfq5_ep2tp4:
+        if self._is_exlr8_ep8 or self._is_tfq5_ep8 or self._is_tfq5_ep2tp4:
             chunk = tokens
         else:
             chunk = tokens if tokens <= MOE_MAX_CHUNK_TOKENS else math.gcd(tokens, MOE_MAX_CHUNK_TOKENS)
@@ -332,7 +336,13 @@ class PreparedMoE(torch.nn.Module):
         shared_act_ex = example("shared_act", (tokens, local_shared))
         shared_partial_ex = example("shared_partial", (tokens, hidden))
 
-        if isinstance(weights.shared_up, RowFP8Weight):
+        from .exlr8_loader import Exlr8SharedExpertWeights
+
+        if isinstance(weights.shared_up, Exlr8SharedExpertWeights):
+            from .ergo_exlr8_ep8_sm89 import PreparedExlr8SharedMLP
+
+            shared_mlp = PreparedExlr8SharedMLP(source, weights.shared_up)
+        elif isinstance(weights.shared_up, RowFP8Weight):
             shared_mlp = PreparedRowFP8Relu2MLP(
                 source,
                 weights.shared_up,
@@ -372,7 +382,74 @@ class PreparedMoE(torch.nn.Module):
                 role_prefix="ergo.moe.shared",
             )
 
-        if self._is_tfq5_ep8:
+        if self._is_exlr8_ep8:
+            try:
+                from .ergo_exlr8_ep8_sm89 import PreparedExlr8Ep8RoutedExperts
+            except ImportError as exc:
+                raise NotImplementedError(
+                    "EXLR8 EP8 CUDA runtime requires kernel module "
+                    "'hyperflare_recipes.recipes.ergo.ergo_exlr8_ep8_sm89.PreparedExlr8Ep8RoutedExperts' "
+                    "accepting (source, weights.experts: Exlr8RoutedExpertsWeights, "
+                    "expert_output_norm [32, 8192] F32, routes_ids [T, top_k] I32, eps=config.eps)"
+                ) from exc
+            self.experts = PreparedExlr8Ep8RoutedExperts(
+                source,
+                weights.experts,
+                weights.expert_output_norm,
+                routes_scratch.ids,
+                eps=config.eps,
+            )
+            self.route_reduce = None
+            self.finalize = None
+            self.shared_overlap = None
+            self.shared_mlp = shared_mlp.functional(session=session)
+            self._shared_supports_out = isinstance(weights.shared_up, (RowFP8Weight, Exlr8SharedExpertWeights))
+            self._two_mb = bool(two_mb)
+            self._overlap_shared_reduce_pass2 = bool(self._two_mb)
+            overlap_dec_min = int(os.getenv("FLARE_ERGO_EXLR8_OVERLAP_SH_AR_MIN_TOKENS", "16"))
+            is_all_vram = getattr(weights.experts, "host_w_up", None) is None
+            self._overlap_shared_reduce_decode = bool(
+                not self._two_mb
+                and overlap_dec_min > 0
+                and tokens >= overlap_dec_min
+                and is_all_vram
+            )
+            if self._two_mb or self._overlap_shared_reduce_decode:
+                self._ar_stream_handle = -1
+                shared_reduced_ex = example("shared_reduced", (tokens, hidden))
+                routed_partial_ex = example("routed_partial", (tokens, hidden))
+                routed_reduced_ex = example("routed_reduced", (tokens, hidden))
+                self.shared_reduce = PreparedChunkedAllReduce(
+                    shared_partial_ex,
+                    shared_reduced_ex,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".shared_reduce",
+                ).functional(session=session)
+                self.routed_reduce = PreparedChunkedAllReduce(
+                    routed_partial_ex,
+                    routed_reduced_ex,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".routed_reduce",
+                ).functional(session=session)
+                self.moe_shared_reduce = None
+            else:
+                self.shared_reduce = None
+                self.routed_reduce = None
+                packed_partial_ex = example("packed_partial", (2 * tokens, hidden))
+                packed_reduced_ex = example("packed_reduced", (2 * tokens, hidden))
+                self.moe_shared_reduce = PreparedChunkedAllReduce(
+                    packed_partial_ex,
+                    packed_reduced_ex,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".moe_shared_reduce",
+                ).functional(session=session)
+        elif self._is_tfq5_ep8:
             self.experts = PreparedTfq5Ep8RoutedExperts(
                 source,
                 weights.experts,
@@ -637,7 +714,7 @@ class PreparedMoE(torch.nn.Module):
         stage_buf: torch.Tensor,
         dyn_plan_buf: torch.Tensor,
     ) -> None:
-        if self._is_tfq5_ep8:
+        if self._is_tfq5_ep8 or (self._is_exlr8_ep8 and getattr(self.experts, "is_elastic_ep8", False)):
             self.experts.run_d2d_install(dep, stage_buf=stage_buf, dyn_plan_buf=dyn_plan_buf)
         elif self._is_tfq5_ep2tp4:
             self.experts.run_d2d_install(dep, stage_buf=stage_buf, plan_buf=dyn_plan_buf)
@@ -668,11 +745,13 @@ class PreparedMoE(torch.nn.Module):
         routes,
         live_m: torch.Tensor,
         *,
-        stage_buf: torch.Tensor,
-        dyn_plan_buf: torch.Tensor,
+        stage_buf: torch.Tensor | None = None,
+        dyn_plan_buf: torch.Tensor | None = None,
         accum_freq: bool = False,
     ) -> torch.Tensor:
-        """2-MB Ping-Pong single-pass 32-expert MoE on microbatch M (all cold experts already staged!)."""
+        """2-MB Ping-Pong single-pass 32-expert MoE on microbatch M."""
+        if self._is_exlr8_ep8 and not getattr(self.experts, "is_elastic_ep8", False):
+            return self.experts(hidden_m, routes.ids, routes.weights, live_m)
         return self.experts.run_single_pass_all(
             hidden_m,
             routes.ids,
@@ -739,6 +818,67 @@ class PreparedMoE(torch.nn.Module):
             )
             packed = torch.cat((routed_local, shared_partial), dim=0)
             reduced = self.moe_shared_reduce(packed)
+            routed, shared = reduced.split(self.tokens, dim=0)
+            return routed, shared
+        if self._is_exlr8_ep8:
+            routes = self._route(hidden, live)
+            if self._overlap_shared_reduce_decode:
+                shared_partial = self.shared_mlp(hidden)
+                pend_sh = self.shared_reduce.start_on_stream(
+                    shared_partial, self._ar_stream_handle, dependencies=(routes.ids,)
+                )
+                routed_local = self.experts(hidden, routes.ids, routes.weights, live)
+                shared = self.shared_reduce.join_stream(pend_sh, routed_local, self._ar_stream_handle)
+                routed = self.routed_reduce(routed_local)
+                return routed, shared
+            # M-10: Pre-allocate contiguous [2, T, H] to eliminate 63 torch.cat D2D copies/step.
+            # Keep moe_shared_reduce strictly AFTER experts (ZERO P2P || cold-expert PCIe contention!).
+            use_single_pass = bool(
+                getattr(self.experts, "is_elastic_ep8", False)
+                and stage_buf is not None
+                and dyn_plan_buf is not None
+            )
+            if self._shared_supports_out:
+                packed = torch.empty((2, self.tokens, hidden.shape[1]), dtype=hidden.dtype, device=hidden.device)
+                self.shared_mlp(hidden, out=packed[1])
+                if use_single_pass:
+                    routed_local = self.experts.run_single_pass_all(
+                        hidden,
+                        routes.ids,
+                        routes.weights,
+                        live,
+                        stage_buf=stage_buf,
+                        dyn_plan_buf=dyn_plan_buf,
+                        accum_freq=accum_freq,
+                        out=packed[0],
+                    )
+                    if run_d2d_install:
+                        self.experts.run_d2d_install(
+                            routed_local, stage_buf=stage_buf, dyn_plan_buf=dyn_plan_buf
+                        )
+                else:
+                    self.experts(hidden, routes.ids, routes.weights, live, out=packed[0])
+                reduced = self.moe_shared_reduce(packed.view(2 * self.tokens, hidden.shape[1]))
+            else:
+                shared_partial = self.shared_mlp(hidden)
+                if use_single_pass:
+                    routed_local = self.experts.run_single_pass_all(
+                        hidden,
+                        routes.ids,
+                        routes.weights,
+                        live,
+                        stage_buf=stage_buf,
+                        dyn_plan_buf=dyn_plan_buf,
+                        accum_freq=accum_freq,
+                    )
+                    if run_d2d_install:
+                        self.experts.run_d2d_install(
+                            routed_local, stage_buf=stage_buf, dyn_plan_buf=dyn_plan_buf
+                        )
+                else:
+                    routed_local = self.experts(hidden, routes.ids, routes.weights, live)
+                packed = torch.cat((routed_local, shared_partial), dim=0)
+                reduced = self.moe_shared_reduce(packed)
             routed, shared = reduced.split(self.tokens, dim=0)
             return routed, shared
         if self._is_tfq5_ep8:

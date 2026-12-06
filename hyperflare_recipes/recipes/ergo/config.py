@@ -54,10 +54,21 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot, *, draft_snapshot=None) -> ModelConfig:
+        from .exlr8_loader import is_exlr8_snapshot
         from .tfq5_weights import is_tfq5_snapshot
 
         config = cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
-        if config.expert_quantization == "bf16" and is_tfq5_snapshot(snapshot):
+        if config.expert_quantization == "bf16" and is_exlr8_snapshot(snapshot):
+            if (
+                config.hidden % 128
+                or config.moe_intermediate_size % 128
+                or config.shared_intermediate_size % 128
+            ):
+                raise ValueError(
+                    "Ergo EXLR8 requires hidden_size, moe_intermediate_size, and shared_intermediate_size divisible by 128"
+                )
+            config = replace(config, expert_quantization="exlr8")
+        elif config.expert_quantization == "bf16" and is_tfq5_snapshot(snapshot):
             if config.hidden % 128 or config.moe_intermediate_size % 128:
                 raise ValueError("Ergo TFQ5 requires hidden_size and moe_intermediate_size divisible by 128")
             config = replace(config, expert_quantization="tfq5")
@@ -140,6 +151,16 @@ class ModelConfig:
                 expert_quantization = "mxfp4"
             elif method == "tfq5":
                 expert_quantization = "tfq5"
+            elif method == "exl3":
+                cb = str(quant.get("codebook", "")).strip().lower()
+                if cb != "mcg":
+                    raise ValueError(f"Ergo EXL3 requires codebook=mcg, got {cb!r}")
+                bpp = quant.get("bits_per_projection") or {}
+                b_up = int(bpp.get("up_proj", 2))
+                b_dn = int(bpp.get("down_proj", 3))
+                if b_up not in (2, 3) or b_dn not in (2, 3):
+                    raise ValueError(f"Ergo EXL3 requires up_proj/down_proj bits in (2, 3), got {b_up}/{b_dn}")
+                expert_quantization = "exl3"
             elif method == "mxfp8":
                 if (
                     quant.get("activation_scheme") != "dynamic"
@@ -157,9 +178,11 @@ class ModelConfig:
         if expert_quantization in ("mxfp4", "mxfp8"):
             if config["hidden_size"] % 32 or config["moe_intermediate_size"] % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 require hidden_size and moe_intermediate_size divisible by 32")
-        elif expert_quantization == "tfq5":
+        elif expert_quantization in ("tfq5", "exl3"):
             if config["hidden_size"] % 128 or config["moe_intermediate_size"] % 128:
-                raise ValueError("Ergo TFQ5 requires hidden_size and moe_intermediate_size divisible by 128")
+                raise ValueError(
+                    f"Ergo {expert_quantization.upper()} requires hidden_size and moe_intermediate_size divisible by 128"
+                )
 
         return cls(
             text=dict(config),
@@ -278,6 +301,10 @@ class ModelConfig:
             local_moe = self.moe_intermediate_size // shard.world_size
             if local_moe % 128 or self.hidden % 128:
                 raise ValueError("Ergo TFQ5 requires 128-aligned hidden_size and local moe_intermediate_size")
+        elif self.expert_quantization == "exlr8":
+            local_shared = self.shared_intermediate_size // shard.world_size
+            if self.hidden % 128 or self.moe_intermediate_size % 128 or local_shared % 128:
+                raise ValueError("Ergo EXLR8 requires 128-aligned hidden_size, moe_intermediate_size, and local shared_intermediate_size")
         if self.draft is not None:
             self.draft.validate_shard(shard)
 

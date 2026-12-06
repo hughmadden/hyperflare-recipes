@@ -149,13 +149,23 @@ class PreparationConfig(BasePreparationConfig):
             fixed_width=self.speculative_fixed_width,
         )
         cap = self.max_verify_samples
-        if cap <= 0:
+        clamp_packed_w = os.getenv("FLARE_ERGO_CLAMP_PACKED_WIDTH", "1").strip().lower() not in (
+            "0", "false", "no", "off"
+        )
+        if cap <= 0 and not clamp_packed_w:
             return raw_shapes
         seen: set[tuple[int, int, int]] = set()
         decoupled: list[tuple[int, int, int]] = []
         for batch, width, packed in raw_shapes:
-            if width > 1 and batch * width > cap:
-                eff_w = min(width, max(1, cap // batch), packed - batch + 1)
+            if width > 1:
+                min_w = (packed + batch - 1) // batch
+                if clamp_packed_w:
+                    eff_w = min(width, min_w + 1, packed - batch + 1)
+                else:
+                    eff_w = width
+                if cap > 0 and batch * eff_w > cap:
+                    eff_w = min(eff_w, max(1, cap // batch), packed - batch + 1)
+                eff_w = max(eff_w, min_w)
                 eff_packed = min(packed, batch * eff_w)
             else:
                 eff_w = width
@@ -164,6 +174,29 @@ class PreparationConfig(BasePreparationConfig):
             if entry not in seen:
                 seen.add(entry)
                 decoupled.append(entry)
+        if (
+            self.speculative_fixed_width is None
+            and os.getenv("FLARE_ERGO_SPEC_CATALOG_V3", "1").strip().lower() not in ("0", "false", "no", "off")
+        ):
+            max_w = max(self.speculative_widths, default=1)
+            tok_cap = self.speculative_token_capacity
+            # Silicon Override #1 (v3b / 94-graph budget=28): preserve prose sweet spots
+            # (2,5,7)/(4,5,13)/(16,4,47) + B=1 W=9 cc1 stability; upgrade only C=8 (8,5,25)->(8,5,36).
+            upgrades = {
+                (8, 5, 25): (8, 5, 36),
+            }
+            upgraded: list[tuple[int, int, int]] = []
+            seen_u: set[tuple[int, int, int]] = set()
+            for item in decoupled:
+                cand = upgrades.get(item, item)
+                b, w, p = cand
+                if p <= tok_cap and (cap <= 0 or b * w <= cap) and w <= max_w:
+                    item = cand
+                if item not in seen_u:
+                    seen_u.add(item)
+                    upgraded.append(item)
+            upgraded.sort(key=lambda x: (x[1] > 1, x[0], x[2], x[1]))
+            return tuple(upgraded)
         return tuple(decoupled)
 
     @property
@@ -242,8 +275,24 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     torch.cuda.set_device(device)
 
     with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
-        headers = [s.header_sha256 for s in manifest.shards]
+        from .exlr8_loader import is_exl3_mcg_snapshot
+
+        if is_exl3_mcg_snapshot(snapshot):
+            import hashlib as _hashlib
+            import json as _json
+            import struct as _struct
+            from types import SimpleNamespace as _SimpleNamespace
+
+            _wm = _json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+            headers = []
+            for _sname in sorted(set(_wm.values())):
+                with open(snapshot / _sname, "rb") as _sf:
+                    _hlen = _struct.unpack("<Q", _sf.read(8))[0]
+                    headers.append(_hashlib.sha256(_sf.read(_hlen)).hexdigest())
+            manifest = _SimpleNamespace(snapshot=snapshot)
+        else:
+            manifest = inspect_indexed_checkpoint(snapshot)
+            headers = [s.header_sha256 for s in manifest.shards]
     draft_snapshot = Path(config.draft_checkpoint).resolve() if config.drafting else None
     weights = ModelWeights.load(
         manifest,
@@ -335,7 +384,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         routed_width = weights.config.top_k * weights.config.hidden
         local_vocab = weights.config.vocabulary_partition(shard)[2]
         decode_reduce_tokens = max(slots, config.decode_tokens)
-        vocabulary_rows = max(slots, config.decode_samples)
+        compact_head_ag = os.getenv("FLARE_ERGO_COMPACT_HEAD_ALLGATHER", "1").strip().lower() not in (
+            "0", "false", "no", "off"
+        )
+        vocabulary_rows = max(slots, config.decode_tokens if compact_head_ag else config.decode_samples)
         draft_block = weights.config.draft.block_size if config.drafting else 0
 
         if coordinator is not None and coordinator.spans_hosts:
@@ -548,6 +600,79 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 identity_payload["dma_max_mb"] = os.getenv("FLARE_ERGO_DMA_MAX_MB", "")
                 identity_payload["skip_l63_nonterm"] = os.getenv("FLARE_ERGO_SKIP_L63_NONTERM", "1")
                 identity_payload["prefill_chunk_size"] = int(config.prefill_chunk_size)
+        elif weights.config.expert_quantization == "exl3":
+            exl3_layers = [
+                (i, layer.feed_forward.experts)
+                for i, layer in enumerate(weights.layers)
+                if hasattr(layer.feed_forward, "experts")
+                and getattr(layer.feed_forward.experts, "codebook", None) == "mcg"
+            ]
+            identity_payload["expert_quantization"] = "exl3_mcg"
+            if exl3_layers:
+                first_ex = exl3_layers[0][1]
+                identity_payload["exl3_topology"] = first_ex.topology_mode
+                identity_payload["exl3_bits_up"] = int(first_ex.effective_bits_up)
+                identity_payload["exl3_bits_dn"] = int(first_ex.effective_bits_dn)
+                identity_payload["exl3_max_slots"] = int(first_ex.max_slots)
+                identity_payload["exl3_min_slots"] = weights.elastic_min_slots
+            from .exlr8_loader import resolve_exl3_stage_slots
+
+            identity_payload["exl3_stage_bytes"] = int(weights.ep8_stage_buf.nbytes) if weights.ep8_stage_buf is not None else 0
+            identity_payload["exl3_dynamic_stage_slots"] = resolve_exl3_stage_slots(
+                min_slots=int(weights.elastic_min_slots or 12)
+            )
+            identity_payload["exlr8_prefill_acc"] = os.getenv("FLARE_ERGO_EXLR8_PREFILL_ACC", "f32acc")
+            identity_payload["exlr8_decode_mode"] = os.getenv("FLARE_ERGO_EXLR8_DECODE_MODE", "auto")
+            identity_payload["ep8_parallax_lfu"] = os.getenv("FLARE_ERGO_EP8_PARALLAX_LFU", "1")
+            identity_payload["ep8_d2d_install"] = os.getenv("FLARE_ERGO_EP8_D2D_INSTALL", "1")
+            identity_payload["ep8_k_spare"] = os.getenv("FLARE_ERGO_EP8_K_SPARE", "0")
+            identity_payload["spec_catalog_v3"] = os.getenv("FLARE_ERGO_SPEC_CATALOG_V3", "1")
+            identity_payload["host_markov_embedding"] = os.getenv("FLARE_ERGO_HOST_MARKOV_EMBEDDING", "1")
+            identity_payload["exlr8_2mb_min"] = os.getenv("FLARE_ERGO_EXLR8_2MB_MIN_TOKENS", "4096")
+            identity_payload["clamp_packed_width"] = os.getenv("FLARE_ERGO_CLAMP_PACKED_WIDTH", "1")
+            identity_payload["compact_head_allgather"] = os.getenv("FLARE_ERGO_COMPACT_HEAD_ALLGATHER", "1")
+            identity_payload["row_fp8_dense"] = not isinstance(weights.layers[0].attention.wqkv, torch.Tensor)
+            identity_payload["dma_fp8"] = os.getenv("B12X_PCIE_DMA_FP8", "")
+            identity_payload["oneshot_hier4x2_quant"] = os.getenv("B12X_ONESHOT_HIER4X2_QUANT", "")
+            identity_payload["ergo_fused_router"] = os.getenv("FLARE_ERGO_FUSED_ROUTER", "1")
+            identity_payload["ergo_fused_router_max_tokens"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_MAX_TOKENS", "16")
+            identity_payload["ergo_fused_router_split_k"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_SPLIT_K", "4")
+            identity_payload["skip_l63_nonterm"] = os.getenv("FLARE_ERGO_SKIP_L63_NONTERM", "1")
+            identity_payload["prefill_chunk_size"] = int(config.prefill_chunk_size)
+        elif weights.config.expert_quantization == "exlr8":
+            exlr8_layers = [
+                (i, layer.feed_forward.experts)
+                for i, layer in enumerate(weights.layers)
+                if hasattr(layer.feed_forward, "experts")
+                and getattr(layer.feed_forward.experts, "topology_mode", None) is not None
+            ]
+            identity_payload["expert_quantization"] = "exlr8"
+            if exlr8_layers:
+                first_ex = exlr8_layers[0][1]
+                identity_payload["exlr8_topology"] = first_ex.topology_mode
+                identity_payload["exlr8_all_resident"] = weights.is_all_resident
+                identity_payload["exlr8_layer_bits"] = [
+                    [idx, int(ex.bits)] for idx, ex in exlr8_layers
+                ]
+            identity_payload["exlr8_shared_mode"] = os.getenv("FLARE_ERGO_EXLR8_SHARED_MODE", "row_fp8")
+            identity_payload["exlr8_native_shared"] = os.getenv("FLARE_ERGO_EXLR8_NATIVE_SHARED", "1")
+            identity_payload["exlr8_overlap_sh_ar_min"] = os.getenv("FLARE_ERGO_EXLR8_OVERLAP_SH_AR_MIN_TOKENS", "16")
+            identity_payload["exlr8_prefill_acc"] = os.getenv("FLARE_ERGO_EXLR8_PREFILL_ACC", "f32acc")
+            identity_payload["exlr8_decode_mode"] = os.getenv("FLARE_ERGO_EXLR8_DECODE_MODE", "auto")
+            identity_payload["spec_catalog_v3"] = os.getenv("FLARE_ERGO_SPEC_CATALOG_V3", "1")
+            identity_payload["host_markov_embedding"] = os.getenv("FLARE_ERGO_HOST_MARKOV_EMBEDDING", "1")
+            identity_payload["exlr8_2mb_min"] = os.getenv("FLARE_ERGO_EXLR8_2MB_MIN_TOKENS", "4096")
+            identity_payload["row_fp8_router"] = os.getenv("FLARE_ERGO_ROW_FP8_ROUTER", "0")
+            identity_payload["clamp_packed_width"] = os.getenv("FLARE_ERGO_CLAMP_PACKED_WIDTH", "1")
+            identity_payload["compact_head_allgather"] = os.getenv("FLARE_ERGO_COMPACT_HEAD_ALLGATHER", "1")
+            identity_payload["exlr8_shared_bf16_from"] = os.getenv("FLARE_ERGO_EXLR8_SHARED_BF16_FROM", "")
+            identity_payload["row_fp8_dense"] = not isinstance(weights.layers[0].attention.wqkv, torch.Tensor)
+            identity_payload["dma_fp8"] = os.getenv("B12X_PCIE_DMA_FP8", "")
+            identity_payload["oneshot_hier4x2_quant"] = os.getenv("B12X_ONESHOT_HIER4X2_QUANT", "")
+            identity_payload["ergo_fused_router"] = os.getenv("FLARE_ERGO_FUSED_ROUTER", "1")
+            identity_payload["ergo_fused_router_max_tokens"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_MAX_TOKENS", "16")
+            identity_payload["ergo_fused_router_split_k"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_SPLIT_K", "4")
+            identity_payload["prefill_chunk_size"] = int(config.prefill_chunk_size)
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,

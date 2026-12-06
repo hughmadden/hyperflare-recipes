@@ -28,6 +28,21 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.packed_host_weights import PackedHostWeights
 
 from .config import ModelConfig
+from .exlr8_loader import (
+    Exlr8RoutedExpertsWeights,
+    Exlr8SharedExpertWeights,
+    load_exl3_mcg_layer_experts,
+    load_exlr8_dense_layer_tensors,
+    load_exlr8_layer_experts,
+    load_exlr8_shared_as_bf16,
+    load_exlr8_shared_expert,
+    load_exlr8_vocab,
+    parse_exlr8_manifest,
+    resolve_exl3_elastic_slots,
+    resolve_exl3_stage_slots,
+    resolve_exlr8_elastic_min_slots,
+    resolve_exlr8_topology,
+)
 from .residual import residual_coefficients
 from .row_fp8_sm89 import (
     RowFP8Weight,
@@ -132,7 +147,13 @@ class ModelWeights:
         for layer in self.layers:
             ffn = layer.feed_forward
             if isinstance(ffn, MoEFeedForwardWeights) and isinstance(
-                ffn.experts, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)
+                ffn.experts,
+                (
+                    Tfq5RoutedExpertsWeights,
+                    Tfq5Ep8RoutedExpertsWeights,
+                    Tfq5Ep2Tp4RoutedExpertsWeights,
+                    Exlr8RoutedExpertsWeights,
+                ),
             ):
                 ffn.experts.reset_lru_for_export()
 
@@ -149,6 +170,8 @@ class ModelWeights:
                     zr = ffn.experts.decode_lru_zero_range()
                     if zr is not None:
                         sub_ranges.append(zr)
+                elif isinstance(ffn.experts, Exlr8RoutedExpertsWeights):
+                    sub_ranges.extend(ffn.experts.decode_lru_zero_ranges())
         if self.ep8_stage_buf is not None:
             vram_buffers.append(self.ep8_stage_buf)
         ranges = list(storage_ranges(vram_buffers)) if vram_buffers else []
@@ -162,10 +185,44 @@ class ModelWeights:
         return tuple(ranges)
 
     @property
+    def is_exlr8(self) -> bool:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Exlr8RoutedExpertsWeights):
+                return True
+        return False
+
+    @property
+    def is_exlr8_ep8(self) -> bool:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if (
+                isinstance(ffn, MoEFeedForwardWeights)
+                and isinstance(ffn.experts, Exlr8RoutedExpertsWeights)
+                and ffn.experts.is_ep8
+            ):
+                return True
+        return False
+
+    @property
+    def is_all_resident(self) -> bool:
+        found = False
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Exlr8RoutedExpertsWeights):
+                found = True
+                if not ffn.experts.is_all_resident:
+                    return False
+        return found
+
+    @property
     def is_ep8(self) -> bool:
         for layer in self.layers:
             ffn = layer.feed_forward
-            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Tfq5Ep8RoutedExpertsWeights):
+            if isinstance(ffn, MoEFeedForwardWeights) and (
+                isinstance(ffn.experts, Tfq5Ep8RoutedExpertsWeights)
+                or (isinstance(ffn.experts, Exlr8RoutedExpertsWeights) and ffn.experts.is_ep8)
+            ):
                 return True
         return False
 
@@ -173,7 +230,10 @@ class ModelWeights:
     def is_ep2tp4(self) -> bool:
         for layer in self.layers:
             ffn = layer.feed_forward
-            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Tfq5Ep2Tp4RoutedExpertsWeights):
+            if isinstance(ffn, MoEFeedForwardWeights) and (
+                isinstance(ffn.experts, Tfq5Ep2Tp4RoutedExpertsWeights)
+                or (isinstance(ffn.experts, Exlr8RoutedExpertsWeights) and ffn.experts.is_ep2tp4)
+            ):
                 return True
         return False
 
@@ -205,7 +265,501 @@ class ModelWeights:
         return None
 
     @classmethod
+    def _load_exlr8(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+        dev = torch.device(device)
+        before = allocated_tensor_bytes(dev) if dev.type == "cuda" else 0
+        snapshot = Path(manifest.snapshot)
+        config = ModelConfig.load(snapshot, draft_snapshot=draft_snapshot)
+        config.validate_shard(shard)
+        exlr8_manifest = parse_exlr8_manifest(snapshot)
+        mode, ep_size, _tp_size = resolve_exlr8_topology(shard.world_size, config.num_experts)
+
+        use_row_fp8_dense = (dev.type == "cuda") and (
+            os.environ.get("FLARE_ERGO_ROW_FP8_DENSE", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        use_row_fp8_head = (dev.type == "cuda") and (
+            os.environ.get("FLARE_ERGO_ROW_FP8_HEAD", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        use_host_emb = (
+            core_storage is not None
+            and os.getenv("FLARE_ERGO_HOST_EMBEDDING", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        use_row_fp8_router = (dev.type == "cuda") and (
+            os.environ.get("FLARE_ERGO_ROW_FP8_ROUTER", "0").strip().lower() not in ("0", "false", "no", "off")
+        )
+        use_native_exlr8_shared = (
+            (dev.type == "cuda")
+            and not os.environ.get("FLARE_ERGO_EXLR8_SHARED_BF16_FROM", "").strip()
+            and os.environ.get("FLARE_ERGO_EXLR8_NATIVE_SHARED", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+
+        # Optional Elastic VMM v2 (disabled by default -> 100% all-VRAM zero-offload)
+        elastic_min_slots = None
+        if exlr8_manifest.uniform_routed_bits is not None:
+            e_local = config.num_experts // ep_size
+            slot_up = (exlr8_manifest.per_gpu_routed_bytes(shard.world_size) // len(exlr8_manifest.layers)) // (2 * e_local)
+            elastic_min_slots = resolve_exlr8_elastic_min_slots(
+                num_local_experts=e_local,
+                up_slot_bytes=slot_up,
+                down_slot_bytes=slot_up,
+                topology_mode=mode,
+            )
+
+        host_arena = None
+        if core_storage is not None and (use_host_emb or elastic_min_slots is not None):
+            host_arena = PackedHostWeights(
+                core_storage,
+                chunk_bytes=(1200 << 20) if elastic_min_slots is None else (3 << 30),
+                alignment=4096,
+                name_prefix="ergo-exlr8-host",
+            )
+
+        def _pack_dense(w: torch.Tensor):
+            if use_row_fp8_dense:
+                q = maybe_row_fp8(w)
+                if isinstance(q, RowFP8Weight):
+                    return q
+            t = persistent_copy(w.contiguous()) if dev.type == "cuda" else w.contiguous()
+            if dev.type == "cuda":
+                record_numeric_tensor(t)
+            return t
+
+        def _pack_head(w: torch.Tensor):
+            if use_row_fp8_head:
+                q = maybe_row_fp8(w)
+                if isinstance(q, RowFP8Weight):
+                    return q
+            t = persistent_copy(w.contiguous()) if dev.type == "cuda" else w.contiguous()
+            if dev.type == "cuda":
+                record_numeric_tensor(t)
+            return t
+
+        loading = nullcontext if (core_storage is None or dev.type != "cuda") else core_storage.transient
+        with loading():
+            embedding, norm, head = load_exlr8_vocab(
+                snapshot,
+                config,
+                shard,
+                dev,
+                use_host_emb=use_host_emb,
+                host_arena=host_arena,
+                quantize_head_fn=_pack_head if use_row_fp8_head else None,
+            )
+            layers_list: list[LayerWeights] = []
+            ep_norm_arg = (shard.rank, ep_size) if mode in ("ep8", "ep") else None
+            for layer_idx in range(config.layers):
+                dense_t = load_exlr8_dense_layer_tensors(
+                    snapshot,
+                    layer_idx,
+                    config,
+                    shard,
+                    dev,
+                    quantize_dense_fn=_pack_dense if use_row_fp8_dense else None,
+                    quantize_router_fn=_pack_dense if use_row_fp8_router else None,
+                    ep_shard_out_norm=ep_norm_arg if config.is_moe_layer(layer_idx) else None,
+                )
+                attn = AttentionWeights(
+                    wqkv=dense_t["wqkv"],
+                    wo=dense_t["wo"],
+                    q_norm=dense_t["q_norm"],
+                    k_norm=dense_t["k_norm"],
+                )
+                if not config.is_moe_layer(layer_idx):
+                    ffn = DenseFeedForwardWeights(up=dense_t["dense_up"], down=dense_t["dense_down"])
+                else:
+                    if use_native_exlr8_shared:
+                        shared_up = load_exlr8_shared_expert(
+                            snapshot, exlr8_manifest, layer_idx, shard=shard, device=dev
+                        )
+                        shared_down = None
+                    else:
+                        sh_up_bf, sh_dn_bf = load_exlr8_shared_as_bf16(
+                            snapshot, exlr8_manifest, layer_idx, shard=shard, device=dev
+                        )
+                        shared_up = _pack_dense(sh_up_bf)
+                        shared_down = _pack_dense(sh_dn_bf)
+                        del sh_up_bf, sh_dn_bf
+                    experts = load_exlr8_layer_experts(
+                        snapshot,
+                        exlr8_manifest,
+                        layer_idx,
+                        shard=shard,
+                        device=dev,
+                        topology=mode,
+                        out_norm_full=None,
+                        core_storage=core_storage,
+                        host_arena=host_arena,
+                        elastic_min_slots=elastic_min_slots,
+                    )
+                    # Attach EP-sharded expert_output_norm directly on experts.out_norm as well as MoEFeedForwardWeights
+                    from dataclasses import replace as _dc_replace
+
+                    experts = _dc_replace(experts, out_norm=dense_t["expert_output_norm"])
+                    ffn = MoEFeedForwardWeights(
+                        router=dense_t["router"],
+                        router_bias=dense_t["router_bias"],
+                        experts=experts,
+                        expert_output_norm=dense_t["expert_output_norm"],
+                        shared_up=shared_up,
+                        shared_down=shared_down,
+                        shared_output_norm=dense_t["shared_output_norm"],
+                    )
+                layers_list.append(
+                    LayerWeights(
+                        attention=attn,
+                        feed_forward=ffn,
+                        attention_norm=dense_t["attention_norm"],
+                        post_attention_norm=dense_t["post_attention_norm"],
+                        post_attention_branch_coef=dense_t["post_attention_branch_coef"],
+                        post_attention_residual_coef=dense_t["post_attention_residual_coef"],
+                        ffn_norm=dense_t["ffn_norm"],
+                        post_ffn_norm=dense_t["post_ffn_norm"],
+                        post_ffn_branch_coef=dense_t["post_ffn_branch_coef"],
+                        post_ffn_residual_coef=dense_t["post_ffn_residual_coef"],
+                    )
+                )
+
+        mapped_host_bytes = 0
+        if use_host_emb:
+            mapped_host_bytes += int(embedding.nbytes)
+        for layer in layers_list:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Exlr8RoutedExpertsWeights):
+                if ffn.experts.host_w_up is not None:
+                    mapped_host_bytes += int(ffn.experts.host_w_up.nbytes)
+                if ffn.experts.host_w_dn is not None:
+                    mapped_host_bytes += int(ffn.experts.host_w_dn.nbytes)
+
+        draft = None
+        if draft_snapshot is not None:
+            from .dspark_weights import DraftWeights
+
+            with loading():
+                draft = DraftWeights.load(
+                    draft_snapshot, config, dev, shard, progress=progress, host_arena=host_arena
+                )
+            if (
+                host_arena is not None
+                and os.getenv("FLARE_ERGO_HOST_MARKOV_EMBEDDING", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            ):
+                mapped_host_bytes += int(draft.markov_embedding.nbytes)
+
+        if host_arena is not None:
+            host_arena.freeze()
+
+        return cls(
+            config=config,
+            shard=shard,
+            embedding=embedding,
+            norm=norm,
+            head=head,
+            layers=tuple(layers_list),
+            allocated_bytes=(allocated_tensor_bytes(dev) - before) if dev.type == "cuda" else 0,
+            draft=draft,
+            host_weights=host_arena,
+            mapped_host_bytes=mapped_host_bytes,
+            ep8_stage_buf=None,
+            vram_cache_pool=None,
+            elastic_min_slots=elastic_min_slots,
+        )
+
+    @classmethod
+    def _load_exl3_mcg(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+        import json as _json
+        from safetensors import safe_open
+
+        dev = torch.device(device)
+        before = allocated_tensor_bytes(dev) if dev.type == "cuda" else 0
+        snapshot = Path(manifest.snapshot)
+        config = ModelConfig.load(snapshot, draft_snapshot=draft_snapshot)
+        config.validate_shard(shard)
+
+        ep_size = int(shard.world_size)
+        e_local = config.num_experts // ep_size
+        quant = config.quantization or {}
+        bpp = quant.get("bits_per_projection") or {}
+        bits_up = int(bpp.get("up_proj", 2))
+        bits_dn = int(bpp.get("down_proj", 3))
+        up_slot_bytes = (config.moe_intermediate_size * config.hidden * bits_up) // 8
+        down_slot_bytes = (config.hidden * config.moe_intermediate_size * bits_dn) // 8
+        max_slots, elastic_min_slots = resolve_exl3_elastic_slots(
+            num_local_experts=e_local,
+            up_slot_bytes=up_slot_bytes,
+            down_slot_bytes=down_slot_bytes,
+        )
+        stage_slots = resolve_exl3_stage_slots(num_local_experts=e_local, max_slots=max_slots)
+
+        use_row_fp8_dense = (dev.type == "cuda") and (
+            os.environ.get("FLARE_ERGO_ROW_FP8_DENSE", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        use_row_fp8_head = (dev.type == "cuda") and (
+            os.environ.get("FLARE_ERGO_ROW_FP8_HEAD", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        use_host_emb = (
+            core_storage is not None
+            and os.getenv("FLARE_ERGO_HOST_EMBEDDING", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+
+        host_arena = None
+        if core_storage is not None:
+            host_arena = PackedHostWeights(
+                core_storage,
+                chunk_bytes=3 << 30,
+                alignment=4096,
+                name_prefix="ergo-exl3-mia-host",
+            )
+
+        def _pack_dense(w_cpu: torch.Tensor):
+            w_dev = w_cpu.contiguous().to(device=dev)
+            if use_row_fp8_dense:
+                q = maybe_row_fp8(w_dev)
+                if isinstance(q, RowFP8Weight):
+                    return q
+            t = persistent_copy(w_dev) if dev.type == "cuda" else w_dev
+            if dev.type == "cuda":
+                record_numeric_tensor(t)
+            return t
+
+        def _pack_head(w_cpu: torch.Tensor):
+            w_dev = w_cpu.contiguous().to(device=dev)
+            if use_row_fp8_head:
+                q = maybe_row_fp8(w_dev)
+                if isinstance(q, RowFP8Weight):
+                    return q
+            t = persistent_copy(w_dev) if dev.type == "cuda" else w_dev
+            if dev.type == "cuda":
+                record_numeric_tensor(t)
+            return t
+
+        def _copy_f32(w_cpu: torch.Tensor):
+            t = w_cpu.to(device=dev, dtype=torch.float32).contiguous()
+            if dev.type == "cuda":
+                t = persistent_copy(t)
+                record_numeric_tensor(t)
+            return t
+
+        wm = _json.loads((snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+        open_cache: dict[str, object] = {}
+
+        def _open_shard(key: str):
+            fname = wm[key]
+            f = open_cache.get(fname)
+            if f is None:
+                f = safe_open(str(snapshot / fname), framework="pt", device="cpu")
+                open_cache[fname] = f
+            return f
+
+        loading = nullcontext if (core_storage is None or dev.type != "cuda") else core_storage.transient
+        try:
+            with loading():
+                # 1. Vocab: tok_embeddings (FP32, MappedHost), norm (FP32), output (BF16 -> RowFP8)
+                h0, h1 = shard.partition(config.hidden)
+                v0, v1, v_width = config.vocabulary_partition(shard)
+
+                emb_s = _open_shard("tok_embeddings.weight").get_slice("tok_embeddings.weight")
+                emb_cpu = torch.empty((config.vocabulary, h1 - h0), dtype=torch.float32)
+                for r0 in range(0, config.vocabulary, 16384):
+                    r1 = min(config.vocabulary, r0 + 16384)
+                    emb_cpu[r0:r1].copy_(emb_s[r0:r1, h0:h1].to(torch.float32))
+                if use_host_emb and host_arena is not None:
+                    hv_emb, embedding = host_arena.allocate(tuple(emb_cpu.shape), torch.float32, alignment=4096)
+                    hv_emb.copy_(emb_cpu)
+                else:
+                    embedding = _copy_f32(emb_cpu)
+                del emb_cpu
+
+                norm = _copy_f32(_open_shard("norm.weight").get_tensor("norm.weight"))
+
+                head_s = _open_shard("output.weight").get_slice("output.weight")
+                head_cpu = torch.zeros((v_width, config.hidden), dtype=torch.bfloat16)
+                head_cpu[: v1 - v0].copy_(head_s[v0:v1, :].to(torch.bfloat16))
+                head = _pack_head(head_cpu)
+                del head_cpu
+
+                # 2. Layers 0..63
+                layers_list: list[LayerWeights] = []
+                for layer_idx in range(config.layers):
+                    pfx = f"layers.{layer_idx}"
+                    a = config.attention(layer_idx)
+                    dim = a.key_dim
+                    q0, q1 = shard.partition(a.heads)
+                    k0, k1 = shard.replicated_partition(a.kv_heads)
+                    q_total = a.heads * dim
+                    kv_total = a.kv_heads * dim
+
+                    wqkv_s = _open_shard(f"{pfx}.attention.wqkv.weight").get_slice(f"{pfx}.attention.wqkv.weight")
+                    wqkv_cpu = torch.cat((
+                        wqkv_s[q0 * dim : q1 * dim, :],
+                        wqkv_s[q_total + k0 * dim : q_total + k1 * dim, :],
+                        wqkv_s[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim, :],
+                    ), dim=0)
+                    wo_s = _open_shard(f"{pfx}.attention.wo.weight").get_slice(f"{pfx}.attention.wo.weight")
+                    wo_cpu = wo_s[:, q0 * dim : q1 * dim]
+
+                    attn = AttentionWeights(
+                        wqkv=_pack_dense(wqkv_cpu),
+                        wo=_pack_dense(wo_cpu),
+                        q_norm=_copy_f32(_open_shard(f"{pfx}.attention.q_norm.weight").get_tensor(f"{pfx}.attention.q_norm.weight")),
+                        k_norm=_copy_f32(_open_shard(f"{pfx}.attention.k_norm.weight").get_tensor(f"{pfx}.attention.k_norm.weight")),
+                    )
+                    del wqkv_cpu, wo_cpu
+
+                    attn_norm = _copy_f32(_open_shard(f"{pfx}.attention_norm.weight").get_tensor(f"{pfx}.attention_norm.weight"))
+                    post_attn_norm = _copy_f32(_open_shard(f"{pfx}.post_attention_norm.weight").get_tensor(f"{pfx}.post_attention_norm.weight"))
+                    ffn_norm = _copy_f32(_open_shard(f"{pfx}.ffn_norm.weight").get_tensor(f"{pfx}.ffn_norm.weight"))
+                    post_ffn_norm = _copy_f32(_open_shard(f"{pfx}.post_ffn_norm.weight").get_tensor(f"{pfx}.post_ffn_norm.weight"))
+
+                    pa_b, pa_r = residual_coefficients(
+                        _open_shard(f"{pfx}.post_attention_residual.scale").get_tensor(f"{pfx}.post_attention_residual.scale").to(device=dev)
+                    )
+                    pf_b, pf_r = residual_coefficients(
+                        _open_shard(f"{pfx}.post_ffn_residual.scale").get_tensor(f"{pfx}.post_ffn_residual.scale").to(device=dev)
+                    )
+
+                    if not config.is_moe_layer(layer_idx):
+                        d0, d1 = shard.partition(config.first_dense_intermediate_size, alignment=64)
+                        up_s = _open_shard(f"{pfx}.feed_forward.up.weight").get_slice(f"{pfx}.feed_forward.up.weight")
+                        dn_s = _open_shard(f"{pfx}.feed_forward.down.weight").get_slice(f"{pfx}.feed_forward.down.weight")
+                        ffn = DenseFeedForwardWeights(
+                            up=_pack_dense(up_s[d0:d1, :]),
+                            down=_pack_dense(dn_s[:, d0:d1]),
+                        )
+                    else:
+                        # gate_kernel, shared_up_proj, shared_down_proj are stored [in, out] in Ergo checkpoints!
+                        gate_raw = _open_shard(f"{pfx}.feed_forward.gate_kernel").get_tensor(f"{pfx}.feed_forward.gate_kernel")
+                        router_t = gate_raw.t().contiguous().to(device=dev)
+                        if dev.type == "cuda":
+                            router_t = persistent_copy(router_t)
+                            record_numeric_tensor(router_t)
+                        router_bias = _copy_f32(_open_shard(f"{pfx}.feed_forward.router_bias").get_tensor(f"{pfx}.feed_forward.router_bias"))
+
+                        s0, s1 = shard.partition(config.shared_intermediate_size, alignment=64)
+                        sh_up_s = _open_shard(f"{pfx}.feed_forward.shared_up_proj").get_slice(f"{pfx}.feed_forward.shared_up_proj")
+                        sh_dn_s = _open_shard(f"{pfx}.feed_forward.shared_down_proj").get_slice(f"{pfx}.feed_forward.shared_down_proj")
+                        shared_up = _pack_dense(sh_up_s[:, s0:s1].t())
+                        shared_down = _pack_dense(sh_dn_s[s0:s1, :].t())
+                        shared_out_norm = _copy_f32(
+                            _open_shard(f"{pfx}.feed_forward.shared_expert_output_norm.scale").get_tensor(
+                                f"{pfx}.feed_forward.shared_expert_output_norm.scale"
+                            )
+                        )
+
+                        eon_s = _open_shard(f"{pfx}.feed_forward.expert_output_norm.scale").get_slice(
+                            f"{pfx}.feed_forward.expert_output_norm.scale"
+                        )
+                        eon_local = _copy_f32(eon_s[shard.rank * e_local : (shard.rank + 1) * e_local, :])
+
+                        experts = load_exl3_mcg_layer_experts(
+                            snapshot,
+                            layer_idx,
+                            config,
+                            shard=shard,
+                            device=dev,
+                            max_slots=max_slots,
+                            elastic_min_slots=elastic_min_slots,
+                            out_norm_local=eon_local,
+                            core_storage=core_storage,
+                            host_arena=host_arena,
+                        )
+                        ffn = MoEFeedForwardWeights(
+                            router=router_t,
+                            router_bias=router_bias,
+                            experts=experts,
+                            expert_output_norm=eon_local,
+                            shared_up=shared_up,
+                            shared_down=shared_down,
+                            shared_output_norm=shared_out_norm,
+                        )
+
+                    layers_list.append(
+                        LayerWeights(
+                            attention=attn,
+                            feed_forward=ffn,
+                            attention_norm=attn_norm,
+                            post_attention_norm=post_attn_norm,
+                            post_attention_branch_coef=_copy_f32(pa_b),
+                            post_attention_residual_coef=_copy_f32(pa_r),
+                            ffn_norm=ffn_norm,
+                            post_ffn_norm=post_ffn_norm,
+                            post_ffn_branch_coef=_copy_f32(pf_b),
+                            post_ffn_residual_coef=_copy_f32(pf_r),
+                        )
+                    )
+
+                # E-11: Drop persistent 180 MiB ep8_stage_buf; prefill allocates dynamic 21-slot (420 MiB)
+                # stage_buf transiently inside PreparedDecoder graph_pool (0 persistent VRAM, 0 S=12 overflow!).
+                ep8_stage_buf = None
+        finally:
+            open_cache.clear()
+
+        mapped_host_bytes = 0
+        if use_host_emb:
+            mapped_host_bytes += int(embedding.nbytes)
+        for layer in layers_list:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Exlr8RoutedExpertsWeights):
+                if ffn.experts.host_w_up is not None:
+                    mapped_host_bytes += int(ffn.experts.host_w_up.nbytes)
+                if ffn.experts.host_w_dn is not None:
+                    mapped_host_bytes += int(ffn.experts.host_w_dn.nbytes)
+
+        draft = None
+        if draft_snapshot is not None:
+            from .dspark_weights import DraftWeights
+
+            with loading():
+                draft = DraftWeights.load(
+                    draft_snapshot, config, dev, shard, progress=progress, host_arena=host_arena
+                )
+            if (
+                host_arena is not None
+                and os.getenv("FLARE_ERGO_HOST_MARKOV_EMBEDDING", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            ):
+                mapped_host_bytes += int(draft.markov_embedding.nbytes)
+
+        if host_arena is not None:
+            host_arena.freeze()
+
+        return cls(
+            config=config,
+            shard=shard,
+            embedding=embedding,
+            norm=norm,
+            head=head,
+            layers=tuple(layers_list),
+            allocated_bytes=(allocated_tensor_bytes(dev) - before) if dev.type == "cuda" else 0,
+            draft=draft,
+            host_weights=host_arena,
+            mapped_host_bytes=mapped_host_bytes,
+            ep8_stage_buf=ep8_stage_buf,
+            vram_cache_pool=None,
+            elastic_min_slots=elastic_min_slots,
+        )
+
+    @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+        cfg_probe = ModelConfig.load(manifest.snapshot, draft_snapshot=draft_snapshot)
+        if cfg_probe.expert_quantization == "exl3":
+            return cls._load_exl3_mcg(
+                manifest,
+                device,
+                shard=shard,
+                progress=progress,
+                core_storage=core_storage,
+                draft_snapshot=draft_snapshot,
+            )
+        if cfg_probe.expert_quantization == "exlr8":
+            return cls._load_exlr8(
+                manifest,
+                device,
+                shard=shard,
+                progress=progress,
+                core_storage=core_storage,
+                draft_snapshot=draft_snapshot,
+            )
         before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
         with loading(), ErgoWeightLoader(

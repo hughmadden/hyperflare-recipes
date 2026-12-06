@@ -106,6 +106,8 @@ class PreparedLayer(torch.nn.Module):
             self.post_ffn = None
             self.ep8_stage_buf = None
             self._ep8_prefetch = False
+            self._ep8_2mb_exlr8_all_vram = False
+            self._ep8_2mb_exlr8_elastic = False
             self._ep8_2mb_pingpong = False
             self._ep2tp4_prefetch = False
             self._ep2tp4_2mb_pingpong = False
@@ -114,12 +116,28 @@ class PreparedLayer(torch.nn.Module):
             self._half_tokens = 0
             return
 
+        from .exlr8_loader import Exlr8RoutedExpertsWeights
         from .tfq5_weights import Tfq5Ep2Tp4RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights
 
-        # Detect 2-MB Ping-Pong eligibility for EP8 or EP2xTP4 dynamic LRU prefill
+        # Detect 2-MB Ping-Pong eligibility for EP8 (EXLR8 all-VRAM or TFQ5 dynamic LRU) or EP2xTP4 dynamic LRU prefill
         min_2mb_ep8 = int(os.getenv("FLARE_ERGO_EP8_2MB_MIN_TOKENS", "10240") or "0")
+        min_2mb_exlr8 = int(os.getenv("FLARE_ERGO_EXLR8_2MB_MIN_TOKENS", "4096") or "0")
         min_2mb_ep2tp4 = int(os.getenv("FLARE_ERGO_EP2TP4_2MB_MIN_TOKENS", "8192") or "0")
         ex_w = getattr(weights.feed_forward, "experts", None) if self.is_moe else None
+        is_exlr8_ep8_all_vram = bool(
+            ex_w is not None
+            and isinstance(ex_w, Exlr8RoutedExpertsWeights)
+            and bool(getattr(ex_w, "is_ep8", False))
+            and bool(getattr(ex_w, "is_all_resident", False))
+        )
+        is_exlr8_ep8_elastic = bool(
+            ex_w is not None
+            and isinstance(ex_w, Exlr8RoutedExpertsWeights)
+            and bool(getattr(ex_w, "is_ep8", False))
+            and not bool(getattr(ex_w, "is_all_resident", True))
+            and getattr(ex_w, "host_w_up", None) is not None
+            and getattr(ex_w, "host_w_dn", None) is not None
+        )
         is_dyn_cold = bool(
             ex_w is not None
             and hasattr(ex_w, "vram_w_packed")
@@ -128,16 +146,40 @@ class PreparedLayer(torch.nn.Module):
             and int(getattr(ex_w, "static_hot", 1)) == 0
             and int(getattr(ex_w, "max_slots", 0)) < int(getattr(ex_w, "num_local_experts", 0))
         )
-        self._ep8_2mb_pingpong = bool(
-            min_2mb_ep8 > 0
+        self._ep8_2mb_exlr8_all_vram = bool(
+            min_2mb_exlr8 > 0
             and not kv_only
             and mode == "prefill"
             and self.is_moe
-            and isinstance(ex_w, Tfq5Ep8RoutedExpertsWeights)
-            and ep8_stage_buf is not None
-            and is_dyn_cold
-            and source.shape[0] >= min_2mb_ep8
+            and is_exlr8_ep8_all_vram
+            and source.shape[0] >= min_2mb_exlr8
             and (source.shape[0] % 2 == 0)
+            and metadata.starts.numel() == 1
+        )
+        self._ep8_2mb_exlr8_elastic = bool(
+            min_2mb_exlr8 > 0
+            and not kv_only
+            and mode == "prefill"
+            and self.is_moe
+            and is_exlr8_ep8_elastic
+            and source.shape[0] >= min_2mb_exlr8
+            and (source.shape[0] % 2 == 0)
+            and metadata.starts.numel() == 1
+        )
+        self._ep8_2mb_pingpong = bool(
+            self._ep8_2mb_exlr8_all_vram
+            or self._ep8_2mb_exlr8_elastic
+            or (
+                min_2mb_ep8 > 0
+                and not kv_only
+                and mode == "prefill"
+                and self.is_moe
+                and isinstance(ex_w, Tfq5Ep8RoutedExpertsWeights)
+                and ep8_stage_buf is not None
+                and is_dyn_cold
+                and source.shape[0] >= min_2mb_ep8
+                and (source.shape[0] % 2 == 0)
+            )
         )
         self._ep2tp4_2mb_pingpong = bool(
             min_2mb_ep2tp4 > 0
@@ -175,6 +217,7 @@ class PreparedLayer(torch.nn.Module):
             unit_scale=unit_scale,
             kv_only=kv_only,
             half_o_proj=use_2mb,
+            half_attn=(self._ep8_2mb_exlr8_all_vram or self._ep8_2mb_exlr8_elastic),
         )
         self.post_attention = PreparedResidualBoundary(
             ffn_source,
@@ -235,11 +278,22 @@ class PreparedLayer(torch.nn.Module):
             examples=examples,
         )
         self.ep8_stage_buf = ep8_stage_buf
-        self._ep8_prefetch = (
+        self._ep8_prefetch = bool(
             self.is_moe
-            and ep8_stage_buf is not None
-            and getattr(self.feed_forward, "_is_tfq5_ep8", False)
-            and self.feed_forward.experts.has_cold_prefetch
+            and not kv_only
+            and (
+                (
+                    ep8_stage_buf is not None
+                    and getattr(self.feed_forward, "_is_tfq5_ep8", False)
+                    and self.feed_forward.experts.has_cold_prefetch
+                )
+                or (
+                    mode == "prefill"
+                    and not self._ep8_2mb_pingpong
+                    and getattr(self.feed_forward, "_is_exlr8_ep8", False)
+                    and self.feed_forward.experts.has_cold_prefetch
+                )
+            )
         )
         self._ep2tp4_prefetch = (
             self.is_moe
@@ -277,7 +331,9 @@ class PreparedLayer(torch.nn.Module):
         next_layer=None,
         accum_d2d_freq: bool = False,
         run_d2d_install: bool = False,
+        ep8_stage_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, object]:
+        stage_buf = ep8_stage_buf if ep8_stage_buf is not None else self.ep8_stage_buf
         if self._kv_only:
             self.attention.forward_kv_only(hidden, metadata)
             return residual, hidden, None, None
@@ -425,24 +481,115 @@ class PreparedLayer(torch.nn.Module):
             )
             residual, next_input = self.post_ffn(routed, residual, shared=shared)
             return residual, next_input, retained, None
+        if self._ep8_2mb_exlr8_all_vram:
+            from hyperflare_recipes.components.collectives import record_stream_event, wait_stream_event
+
+            M = self._half_tokens
+            ar_ptr = self._ar_stream_handle
+            # Step 1 (E-10 Causal Half-A Carry, ZERO ar_hi bubble!):
+            partial_a = (
+                carry
+                if carry is not None
+                else self.attention.forward_half(hidden[:M], metadata, is_second_half=False)
+            )
+            retained = None
+            # Step 2: ar_hi attn_ar(A) || main Half-B (QKV + QKNorm/RoPE + KV + causal Attn + o_proj)
+            pend_attn_a = self.attention.reduce.start_on_stream(partial_a, ar_ptr)
+            partial_b = self.attention.forward_half(hidden[M:], metadata, is_second_half=True)
+            attn_a = self.attention.reduce.join_stream(pend_attn_a, partial_b, ar_ptr)
+            # Step 3: ar_hi attn_ar(B) || main FFN(A) (post_attn + router + shared + all-VRAM EXLR8 MoE)
+            pend_attn_b = self.attention.reduce.start_on_stream(partial_b, ar_ptr, dependencies=(attn_a,))
+            live = metadata.live_counts[:1]
+            live_a = live.clamp(max=M)
+            live_b = (live - M).clamp(min=0, max=M)
+            r1_a, h1_a = self.post_attention(attn_a, residual[:M])
+            routes_a, sh_p_a = self.feed_forward.forward_2mb_pre_moe(h1_a, live_a)
+            rt_p_a = self.feed_forward.forward_2mb_moe(h1_a, routes_a, live_a)
+            attn_b = self.attention.reduce.join_stream(pend_attn_b, rt_p_a, ar_ptr)
+            # Step 4: ar_hi [sh_ar(A), rt_ar(A), (evA), sh_ar(B)] || main FFN(B)
+            pend_sh_a = self.feed_forward.shared_reduce.start_on_stream(sh_p_a, ar_ptr, dependencies=(attn_b,))
+            pend_rt_a = self.feed_forward.routed_reduce.start_on_stream(
+                rt_p_a, ar_ptr, dependencies=(pend_sh_a.output,)
+            )
+            ev_a_tok = record_stream_event((pend_sh_a.output, pend_rt_a.output), ar_ptr, slot=0)
+            r1_b, h1_b = self.post_attention(attn_b, residual[M:])
+            routes_b, sh_p_b = self.feed_forward.forward_2mb_pre_moe(h1_b, live_b)
+            pend_sh_b = self.feed_forward.shared_reduce.start_on_stream(
+                sh_p_b, ar_ptr, dependencies=(ev_a_tok,)
+            )
+            rt_p_b = self.feed_forward.forward_2mb_moe(h1_b, routes_b, live_b)
+            # Step 5: ar_hi rt_ar(B) || main [in-place post_ffn(A) + L+1 Causal Half-A Attn+o_proj!]
+            pend_rt_b = self.feed_forward.routed_reduce.start_on_stream(
+                rt_p_b, ar_ptr, dependencies=(pend_sh_b.source, pend_sh_b.output)
+            )
+            res_out = residual
+            next_out = torch.empty_like(hidden)
+            wait_stream_event(
+                pend_sh_a.output,
+                pend_rt_a.output,
+                (pend_sh_a.source, pend_rt_a.source),
+                ev_a_tok,
+                pend_rt_b.output,
+                slot=0,
+            )
+            self.post_ffn(
+                pend_rt_a.output,
+                r1_a,
+                shared=pend_sh_a.output,
+                residual_out=res_out[:M],
+                next_input=next_out[:M],
+            )
+            if next_layer is not None:
+                next_partial_a = next_layer.attention.forward_half(next_out[:M], metadata, is_second_half=False)
+                rt_b = self.feed_forward.routed_reduce.join_stream(pend_rt_b, next_partial_a, ar_ptr)
+                self.post_ffn(
+                    rt_b,
+                    r1_b,
+                    shared=pend_sh_b.output,
+                    residual_out=res_out[M:],
+                    next_input=next_out[M:],
+                )
+                return res_out, next_out, retained, next_partial_a
+            rt_b = self.feed_forward.routed_reduce.join_stream(pend_rt_b, next_out, ar_ptr)
+            self.post_ffn(
+                rt_b,
+                r1_b,
+                shared=pend_sh_b.output,
+                residual_out=res_out[M:],
+                next_input=next_out[M:],
+            )
+            return res_out, next_out, retained, None
         if self._ep8_2mb_pingpong:
             from hyperflare_recipes.components.collectives import record_stream_event, wait_stream_event
             from .ergo_tfq5_ep8_sm89 import ep8_ce_prefetch_join
 
             M = self._half_tokens
             ar_ptr = self._ar_stream_handle
-            # Step 1 (Window A — H2D ONLY, ZERO P2P!): Copy ALL cold experts || Attn(T) + o_proj(A)
-            if carry is not None:
-                pre_qkv_a, dyn_plan_buf, tok_all = carry
+            use_half_attn = self._ep8_2mb_exlr8_elastic
+            if use_half_attn:
+                # Step 1 (E-10 Causal Half-A Carry + strict H2D-vs-P2P isolation on dynamic 21-slot stage_buf):
+                if carry is not None:
+                    partial_a, dyn_plan_buf, tok_all = carry
+                else:
+                    dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(hidden, stage_buf)
+                    partial_a = self.attention.forward_half(hidden[:M], metadata, is_second_half=False)
+                retained = None
+                ep8_ce_prefetch_join(partial_a, tok_all, stage_buf)
+                # ZERO H2D FROM HERE ON — all P2P DmaAllReduces run on hi-priority (-3) ar_stream!
+                # Step 2: ar_hi attn_ar(A) || main Half-B (QKV + QKNorm/RoPE + KV + causal Attn + o_proj)
+                pend_attn_a = self.attention.reduce.start_on_stream(partial_a, ar_ptr)
+                partial_b = self.attention.forward_half(hidden[M:], metadata, is_second_half=True)
             else:
-                pre_qkv_a = None
-                dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(hidden, self.ep8_stage_buf)
-            partial_a, attended_b, retained = self.attention.forward_pre_o(hidden, metadata, qkv_a=pre_qkv_a)
-            ep8_ce_prefetch_join(partial_a, tok_all, self.ep8_stage_buf)
-            # ZERO H2D FROM HERE ON — all P2P DmaAllReduces run on hi-priority (-3) ar_stream!
-            # Step 2: ar_hi attn_ar(A) || main o_proj(B)
-            pend_attn_a = self.attention.reduce.start_on_stream(partial_a, ar_ptr)
-            partial_b = self.attention.forward_o_b(attended_b)
+                # Step 1 (TFQ5 EP8 2-MB): Copy ALL cold experts || Attn(T) + o_proj(A)
+                if carry is not None:
+                    pre_qkv_a, dyn_plan_buf, tok_all = carry
+                else:
+                    pre_qkv_a = None
+                    dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(hidden, stage_buf)
+                partial_a, attended_b, retained = self.attention.forward_pre_o(hidden, metadata, qkv_a=pre_qkv_a)
+                ep8_ce_prefetch_join(partial_a, tok_all, stage_buf)
+                pend_attn_a = self.attention.reduce.start_on_stream(partial_a, ar_ptr)
+                partial_b = self.attention.forward_o_b(attended_b)
             attn_a = self.attention.reduce.join_stream(pend_attn_a, partial_b, ar_ptr)
             # Step 3: ar_hi attn_ar(B) || main FFN(A) (post_attn + router + shared + Single-Pass 32-exp MoE!)
             pend_attn_b = self.attention.reduce.start_on_stream(partial_b, ar_ptr, dependencies=(attn_a,))
@@ -455,7 +602,7 @@ class PreparedLayer(torch.nn.Module):
                 h1_a,
                 routes_a,
                 live_a,
-                stage_buf=self.ep8_stage_buf,
+                stage_buf=stage_buf,
                 dyn_plan_buf=dyn_plan_buf,
                 accum_freq=accum_d2d_freq,
             )
@@ -475,19 +622,19 @@ class PreparedLayer(torch.nn.Module):
                 h1_b,
                 routes_b,
                 live_b,
-                stage_buf=self.ep8_stage_buf,
+                stage_buf=stage_buf,
                 dyn_plan_buf=dyn_plan_buf,
                 accum_freq=accum_d2d_freq,
             )
-            # Step 5: ar_hi rt_ar(B) || main [optional D2D install (0 B PCIe!) + post_ffn(A) + next_layer QKV(A)]
+            # Step 5: ar_hi rt_ar(B) || main [D2D install (0 B PCIe!) + in-place post_ffn(A) + L+1 Causal Half-A]
             pend_rt_b = self.feed_forward.routed_reduce.start_on_stream(
                 rt_p_b, ar_ptr, dependencies=(pend_sh_b.source, pend_sh_b.output)
             )
             if run_d2d_install:
                 self.feed_forward.run_d2d_install(
-                    pend_rt_b.source, stage_buf=self.ep8_stage_buf, dyn_plan_buf=dyn_plan_buf
+                    pend_rt_b.source, stage_buf=stage_buf, dyn_plan_buf=dyn_plan_buf
                 )
-            res_out = torch.empty_like(residual)
+            res_out = residual if use_half_attn else torch.empty_like(residual)
             next_out = torch.empty_like(hidden)
             wait_stream_event(
                 pend_sh_a.output,
@@ -505,12 +652,14 @@ class PreparedLayer(torch.nn.Module):
                 next_input=next_out[:M],
             )
             if next_layer is not None:
-                # Cross-layer overlap: run L+1 QKV(A) while L rt_ar(B) is in flight (ZERO H2D!)
-                next_qkv_a = next_layer.attention.forward_qkv_half(next_out[:M])
-                rt_b = self.feed_forward.routed_reduce.join_stream(pend_rt_b, next_qkv_a, ar_ptr)
+                if use_half_attn:
+                    next_carry_attn = next_layer.attention.forward_half(next_out[:M], metadata, is_second_half=False)
+                else:
+                    next_carry_attn = next_layer.attention.forward_qkv_half(next_out[:M])
+                rt_b = self.feed_forward.routed_reduce.join_stream(pend_rt_b, next_carry_attn, ar_ptr)
                 # P2P is now 100% DONE -> immediately start L+1 cold H2D BEFORE L post_ffn(B)!
                 next_dyn_plan, next_tok_all = next_layer.feed_forward.experts.start_dyn_prefetch_all(
-                    rt_b, self.ep8_stage_buf
+                    rt_b, stage_buf
                 )
                 self.post_ffn(
                     rt_b,
@@ -519,7 +668,7 @@ class PreparedLayer(torch.nn.Module):
                     residual_out=res_out[M:],
                     next_input=next_out[M:],
                 )
-                return res_out, next_out, retained, (next_qkv_a, next_dyn_plan, next_tok_all)
+                return res_out, next_out, retained, (next_carry_attn, next_dyn_plan, next_tok_all)
             rt_b = self.feed_forward.routed_reduce.join_stream(pend_rt_b, next_out, ar_ptr)
             self.post_ffn(
                 rt_b,
@@ -531,6 +680,23 @@ class PreparedLayer(torch.nn.Module):
             return res_out, next_out, retained, None
         if self._ep8_prefetch:
             from .ergo_tfq5_ep8_sm89 import ep8_ce_prefetch_join, ep8_ce_prefetch_start
+
+            if getattr(self.feed_forward, "_is_exlr8_ep8", False):
+                dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(hidden, stage_buf)
+                partial, retained = self.attention.forward_local(hidden, metadata)
+                ep8_ce_prefetch_join(partial, tok_all, stage_buf)
+                attn_out = self.attention.reduce(partial)
+                residual, ffn_input = self.post_attention(attn_out, residual)
+                routed, shared = self.feed_forward(
+                    ffn_input,
+                    metadata,
+                    stage_buf=stage_buf,
+                    dyn_plan_buf=dyn_plan_buf,
+                    accum_freq=accum_d2d_freq,
+                    run_d2d_install=run_d2d_install,
+                )
+                residual, next_input = self.post_ffn(routed, residual, shared=shared)
+                return residual, next_input, retained, None
 
             if self.feed_forward.experts.is_dynamic_lru:
                 dyn_plan_buf, tok_a = self.feed_forward.experts.start_dyn_prefetch_a(hidden, self.ep8_stage_buf)
@@ -773,6 +939,26 @@ class PreparedDecoder:
                 )
             )
 
+        self._exl3_dynamic_stage_bytes = 0
+        if mode == "prefill" and weights.ep8_stage_buf is None:
+            from .exlr8_loader import Exlr8RoutedExpertsWeights, resolve_exl3_stage_slots
+
+            for lw in weights.layers:
+                ex_w = getattr(lw.feed_forward, "experts", None)
+                if (
+                    isinstance(ex_w, Exlr8RoutedExpertsWeights)
+                    and bool(getattr(ex_w, "is_ep8", False))
+                    and not bool(getattr(ex_w, "is_all_resident", True))
+                ):
+                    el_min = int(weights.elastic_min_slots or 12)
+                    st_slots = resolve_exl3_stage_slots(
+                        num_local_experts=int(ex_w.num_local_experts),
+                        max_slots=int(ex_w.max_slots),
+                        min_slots=el_min,
+                    )
+                    self._exl3_dynamic_stage_bytes = st_slots * (int(ex_w.up_slot_bytes) + int(ex_w.down_slot_bytes))
+                    break
+
         self.scoring = (
             None
             if scoring is None
@@ -786,11 +972,27 @@ class PreparedDecoder:
                 logits_dtype=torch.float32,
             )
         )
+        compact_head_env = os.getenv("FLARE_ERGO_COMPACT_HEAD_ALLGATHER", "1").strip().lower() not in (
+            "0", "false", "no", "off"
+        )
+        self._compact_head_allgather = bool(
+            self.sample
+            and compact_head_env
+            and (not self.compact_logits)
+            and (not self.vocabulary_parallel)
+            and (tokens < int(sampled_ex.shape[0]))
+        )
         if self.sample:
-            head_source = hidden_ex if self.compact_logits else sampled_ex
-            head_local = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
-            head_output = head_local if self.vocabulary_parallel else scratch.logits
-            self.local_logits = head_local
+            use_compact_head = self.compact_logits or self._compact_head_allgather
+            head_source = hidden_ex if use_compact_head else sampled_ex
+            head_local = scratch.local_logits[:tokens] if use_compact_head else scratch.local_logits
+            if self.vocabulary_parallel:
+                head_output = head_local
+            elif self._compact_head_allgather:
+                head_output = scratch.logits[:tokens]
+            else:
+                head_output = scratch.logits
+            self.local_logits = head_local if self.compact_logits else scratch.local_logits
             self.head = PreparedVocabularyProjection(
                 head_source,
                 weights.head,
@@ -818,6 +1020,11 @@ class PreparedDecoder:
         carry = None
         is_prefill = self.mode == "prefill"
         run_d2d = bool(is_prefill and self.sample)
+        dyn_stage_buf = (
+            torch.empty((self._exl3_dynamic_stage_bytes,), dtype=torch.uint8, device=residual.device)
+            if self._exl3_dynamic_stage_bytes > 0
+            else None
+        )
         n_layers = len(self.layers)
         for index, layer in enumerate(self.layers):
             nxt = (
@@ -826,10 +1033,23 @@ class PreparedDecoder:
                     (layer._ep8_2mb_pingpong or layer._ep2tp4_2mb_pingpong)
                     and index + 1 < n_layers
                     and (
-                        (layer._ep8_2mb_pingpong and self.layers[index + 1]._ep8_2mb_pingpong)
-                        or (layer._ep2tp4_2mb_pingpong and self.layers[index + 1]._ep2tp4_2mb_pingpong)
+                        (layer._ep8_2mb_exlr8_all_vram and self.layers[index + 1]._ep8_2mb_exlr8_all_vram)
+                        or (layer._ep8_2mb_exlr8_elastic and self.layers[index + 1]._ep8_2mb_exlr8_elastic)
+                        or (
+                            layer._ep8_2mb_pingpong
+                            and not layer._ep8_2mb_exlr8_all_vram
+                            and not layer._ep8_2mb_exlr8_elastic
+                            and self.layers[index + 1]._ep8_2mb_pingpong
+                            and not self.layers[index + 1]._ep8_2mb_exlr8_all_vram
+                            and not self.layers[index + 1]._ep8_2mb_exlr8_elastic
+                            and index not in self.auxiliary_projections
+                        )
+                        or (
+                            layer._ep2tp4_2mb_pingpong
+                            and self.layers[index + 1]._ep2tp4_2mb_pingpong
+                            and index not in self.auxiliary_projections
+                        )
                     )
-                    and index not in self.auxiliary_projections
                 )
                 else None
             )
@@ -841,6 +1061,7 @@ class PreparedDecoder:
                 next_layer=nxt,
                 accum_d2d_freq=is_prefill,
                 run_d2d_install=run_d2d,
+                ep8_stage_buf=dyn_stage_buf,
             )
             if self.mode == "verify":
                 records.append(retained)
@@ -858,6 +1079,10 @@ class PreparedDecoder:
             logits = self.head(hidden)
             return hidden, logits, auxiliary, tuple(records)
         sampled_hidden = hidden[metadata.sample_indices].contiguous()
+        if self._compact_head_allgather:
+            compact_logits = self.head(hidden)
+            logits = compact_logits[metadata.sample_indices]
+            return sampled_hidden, logits, auxiliary, tuple(records)
         logits = self.head(sampled_hidden)
         return sampled_hidden, logits, auxiliary, tuple(records)
 

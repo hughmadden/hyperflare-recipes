@@ -6,6 +6,10 @@
 from pathlib import Path
 
 from ignition.cli import main as ignition_main
+from ignition.preparation import checkpoint as _ignition_checkpoint
+_ignition_checkpoint._DTYPE_BYTES.setdefault("F16", 2)
+_ignition_checkpoint._DTYPE_BYTES.setdefault("I16", 2)
+
 
 from .recipes import recipes
 

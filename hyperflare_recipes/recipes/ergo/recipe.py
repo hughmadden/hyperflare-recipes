@@ -10,6 +10,10 @@ import os
 from pathlib import Path
 from types import MappingProxyType
 
+from ignition.preparation import checkpoint as _ignition_checkpoint
+_ignition_checkpoint._DTYPE_BYTES.setdefault("F16", 2)
+_ignition_checkpoint._DTYPE_BYTES.setdefault("I16", 2)
+
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.parameters import PromptLogprobsParameters, RecipeParameters, SpeculationParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -51,9 +55,21 @@ def prepare(
 
     draft_checkpoint = None
     if plan.speculation is not None:
+        env_draft = os.environ.get("FLARE_ERGO_DRAFT_SNAPSHOT", "").strip()
         local_draft = Path(snapshot) / DRAFT_DIRECTORY
-        if local_draft.is_dir():
+        sibling_draft = Path(snapshot).resolve().parent / "Ergo-dspark"
+        if env_draft and Path(env_draft).is_dir():
+            draft_checkpoint = str(Path(env_draft).resolve())
+        elif local_draft.is_dir() and (
+            (local_draft / "model.safetensors").is_file()
+            or (local_draft / "model.safetensors.index.json").is_file()
+        ):
             draft_checkpoint = str(local_draft)
+        elif sibling_draft.is_dir() and (
+            (sibling_draft / "model.safetensors").is_file()
+            or (sibling_draft / "model.safetensors.index.json").is_file()
+        ):
+            draft_checkpoint = str(sibling_draft)
         else:
             from huggingface_hub import snapshot_download
 
@@ -115,9 +131,106 @@ _ERGO_DSPARK_RANKS = MappingProxyType({
 
 
 
+def _inspect_exlr8_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint:
+    from .exlr8_loader import (
+        parse_exlr8_manifest,
+        resolve_exlr8_elastic_min_slots,
+        resolve_exlr8_topology,
+    )
+
+    manifest = parse_exlr8_manifest(metadata)
+    mode, ep_size, _tp_size = resolve_exlr8_topology(8, manifest.num_experts)
+    total_routed = manifest.total_routed_bytes
+    total_shared_fp8 = len(manifest.layers) * 2 * manifest.hidden_size * manifest.shared_intermediate_size
+    side_bytes = manifest.per_gpu_side_bytes(world_size=8, ep_size=ep_size) * 8
+
+    use_host_emb = os.environ.get("FLARE_ERGO_HOST_EMBEDDING", "1").strip().lower() not in ("0", "false", "no", "off")
+    emb_bf16_bytes = 262_144 * manifest.hidden_size * 4
+    dense_vram_bytes = 14_600_000_000 + (0 if use_host_emb else emb_bf16_bytes)
+    mapped_host_bytes = emb_bf16_bytes if use_host_emb else 0
+
+    vram_routed_bytes = total_routed
+    if manifest.uniform_routed_bits is not None:
+        e_local = manifest.num_experts // ep_size
+        slot_up = (manifest.per_gpu_routed_bytes(8) // len(manifest.layers)) // (2 * e_local)
+        el_min = resolve_exlr8_elastic_min_slots(
+            num_local_experts=e_local,
+            up_slot_bytes=slot_up,
+            down_slot_bytes=slot_up,
+            topology_mode=mode,
+        )
+        if el_min is not None:
+            vram_routed_bytes = (total_routed * el_min) // e_local
+            mapped_host_bytes += total_routed
+
+    draft_vram_bytes = DSPARK_WEIGHT_BYTES // 2
+    return replace(
+        replacement,
+        stored_bytes=dense_vram_bytes + total_routed + total_shared_fp8 + side_bytes,
+        device_bytes=dense_vram_bytes + vram_routed_bytes + total_shared_fp8 + side_bytes + draft_vram_bytes,
+        mapped_host_bytes=mapped_host_bytes,
+        expansion_bytes=4 << 30,
+        draft_bytes=draft_vram_bytes,
+        scale_compressed_device_bytes={},
+    )
+
+
+def _inspect_exl3_mcg_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint:
+    from .exlr8_loader import resolve_exl3_elastic_slots
+
+    cfg = json.loads((metadata / "config.json").read_text())
+    num_layers = int(cfg["num_hidden_layers"])
+    num_dense = int(cfg.get("num_dense_blocks", 1))
+    num_moe = max(0, num_layers - num_dense)
+    num_experts = int(cfg["num_experts"])
+    hidden = int(cfg["hidden_size"])
+    inter = int(cfg["moe_intermediate_size"])
+    shared_inter = int(cfg["shared_intermediate_size"])
+    quant = cfg.get("quantization_config") or {}
+    bpp = quant.get("bits_per_projection") or {}
+    bits_up = int(bpp.get("up_proj", 2))
+    bits_dn = int(bpp.get("down_proj", 3))
+
+    e_local = num_experts // 8
+    up_slot_bytes = (inter * hidden * bits_up) // 8
+    down_slot_bytes = (hidden * inter * bits_dn) // 8
+    slot_bytes = up_slot_bytes + down_slot_bytes
+    _max_slots, min_slots = resolve_exl3_elastic_slots(
+        num_local_experts=e_local,
+        up_slot_bytes=up_slot_bytes,
+        down_slot_bytes=down_slot_bytes,
+    )
+
+    total_routed = num_moe * num_experts * slot_bytes
+    vram_routed_floor = num_moe * 8 * min_slots * slot_bytes
+    total_shared_fp8 = num_moe * 2 * hidden * shared_inter
+    # Per-layer F16 side vectors (suh_in, svh_up, suh_dn, svh_dn) + F32 out_norm
+    side_bytes = num_moe * (8 * hidden * 2 + num_experts * (inter * 4 + hidden * 2 + hidden * 4))
+
+    use_host_emb = os.environ.get("FLARE_ERGO_HOST_EMBEDDING", "1").strip().lower() not in ("0", "false", "no", "off")
+    emb_fp32_bytes = int(cfg["vocab_size"]) * hidden * 4
+    dense_vram_bytes = 14_600_000_000 + (0 if use_host_emb else emb_fp32_bytes)
+    mapped_host_bytes = total_routed + (emb_fp32_bytes if use_host_emb else 0)
+    draft_vram_bytes = DSPARK_WEIGHT_BYTES // 2
+    return replace(
+        replacement,
+        stored_bytes=dense_vram_bytes + total_routed + total_shared_fp8 + side_bytes,
+        device_bytes=dense_vram_bytes + vram_routed_floor + total_shared_fp8 + side_bytes + draft_vram_bytes,
+        mapped_host_bytes=mapped_host_bytes,
+        expansion_bytes=4 << 30,
+        draft_bytes=draft_vram_bytes,
+        scale_compressed_device_bytes={},
+    )
+
+
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    from .exlr8_loader import is_exl3_mcg_snapshot, is_exlr8_snapshot
     from .tfq5_weights import BLK_WORDS, is_tfq5_snapshot
 
+    if is_exl3_mcg_snapshot(metadata):
+        return _inspect_exl3_mcg_replacement(metadata, replacement)
+    if is_exlr8_snapshot(metadata):
+        return _inspect_exlr8_replacement(metadata, replacement)
     if not is_tfq5_snapshot(metadata):
         return None
     cfg = json.loads((metadata / "config.json").read_text())
@@ -238,6 +351,28 @@ RECIPE = Recipe(
             device_bytes=1_171_460_423_680 + DSPARK_WEIGHT_BYTES,
             expansion_bytes=4 << 30,
             draft_bytes=DSPARK_WEIGHT_BYTES,
+        ),
+        Checkpoint(
+            alias="ergo-exlr8-k2",
+            repository="kindlingai/amazon-ergo-exlr8-k2-k3-k4",
+            revision="1.0",
+            architecture="ErgoForCausalLM",
+            stored_bytes=296_000_000_000,
+            device_bytes=296_000_000_000 + DSPARK_WEIGHT_BYTES // 2,
+            mapped_host_bytes=8_589_934_592,
+            expansion_bytes=4 << 30,
+            draft_bytes=DSPARK_WEIGHT_BYTES // 2,
+        ),
+        Checkpoint(
+            alias="ergo-exl3-mia",
+            repository="Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks",
+            revision="main",
+            architecture="ErgoForCausalLM",
+            stored_bytes=363_000_000_000,
+            device_bytes=165_000_000_000 + DSPARK_WEIGHT_BYTES // 2,
+            mapped_host_bytes=355_000_000_000,
+            expansion_bytes=4 << 30,
+            draft_bytes=DSPARK_WEIGHT_BYTES // 2,
         ),
     ),
     context=1048576,

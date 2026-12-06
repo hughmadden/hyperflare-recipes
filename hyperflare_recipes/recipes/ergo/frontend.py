@@ -74,6 +74,20 @@ def runtime_assets(snapshot):
     with tokenizer.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     upstream = snapshot / "chat_template.jinja"
+    if not upstream.is_file():
+        import os
+        from .exlr8_loader import is_exl3_mcg_snapshot, is_exlr8_snapshot
+
+        fallback_env = os.environ.get("FLARE_ERGO_CHAT_TEMPLATE", "").strip()
+        candidates = []
+        if fallback_env:
+            candidates.append(Path(fallback_env))
+        if is_exlr8_snapshot(snapshot) or is_exl3_mcg_snapshot(snapshot):
+            candidates.append(snapshot.parent / "Ergo-TFQ-Balanced" / "chat_template.jinja")
+        for cand in candidates:
+            if cand.is_file():
+                upstream = cand
+                break
     upstream_digest = hashlib.sha256(upstream.read_bytes()).hexdigest()
     if upstream_digest != UPSTREAM_CHAT_TEMPLATE_SHA256:
         raise ValueError(

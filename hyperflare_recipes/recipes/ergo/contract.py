@@ -45,7 +45,8 @@ def elastic_expert_bands(
 
 
 def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = True) -> dict | None:
-    """Build single-tensor ``elastic_expert_cache`` contract for Ergo TP8/EP8 TFQ5 (``w2_bytes_per_slot=0``)."""
+    """Build ``elastic_expert_cache`` contract for Ergo TFQ5 (single-tensor) or EXLR8 (dual-tensor)."""
+    from .exlr8_loader import Exlr8RoutedExpertsWeights
     from .tfq5_weights import Tfq5Ep2Tp4RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5RoutedExpertsWeights
     from .weights import MoEFeedForwardWeights
 
@@ -53,29 +54,36 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
     if min_slots is None:
         return None
     layers: list[int] = []
-    geometry: tuple[int, int, int, int] | None = None
+    geometry: tuple[int, int, int, int, int] | None = None
     for layer_index, layer in enumerate(weights.layers):
         ffn = layer.feed_forward
-        if not isinstance(ffn, MoEFeedForwardWeights) or not isinstance(
-            ffn.experts, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)
-        ):
+        if not isinstance(ffn, MoEFeedForwardWeights):
             continue
         ex = ffn.experts
-        if ex.host_w_packed is None:
-            raise ValueError(f"Elastic TFQ5 layer {layer_index} requires MappedHost host_w_packed")
-        is_ep8 = isinstance(ex, Tfq5Ep8RoutedExpertsWeights)
-        is_ep2tp4 = isinstance(ex, Tfq5Ep2Tp4RoutedExpertsWeights)
-        n_exp = int(ex.num_local_experts) if (is_ep8 or is_ep2tp4) else int(ex.num_experts)
-        b_quantum = 1 if is_ep8 else (4 if is_ep2tp4 else ELASTIC_BAND_QUANTUM_TP8)
-        layer_geom = (n_exp, int(ex.max_slots), int(ex.vram_w_packed[0].nbytes), b_quantum)
+        if isinstance(ex, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)):
+            if ex.host_w_packed is None:
+                raise ValueError(f"Elastic TFQ5 layer {layer_index} requires MappedHost host_w_packed")
+            is_ep8 = isinstance(ex, Tfq5Ep8RoutedExpertsWeights)
+            is_ep2tp4 = isinstance(ex, Tfq5Ep2Tp4RoutedExpertsWeights)
+            n_exp = int(ex.num_local_experts) if (is_ep8 or is_ep2tp4) else int(ex.num_experts)
+            b_quantum = 1 if is_ep8 else (4 if is_ep2tp4 else ELASTIC_BAND_QUANTUM_TP8)
+            layer_geom = (n_exp, int(ex.max_slots), int(ex.vram_w_packed[0].nbytes), 0, b_quantum)
+        elif isinstance(ex, Exlr8RoutedExpertsWeights):
+            if ex.host_w_up is None or ex.host_w_dn is None:
+                raise ValueError(f"Elastic EXLR8 layer {layer_index} requires MappedHost host_w_up/host_w_dn")
+            n_exp = int(ex.num_local_experts)
+            b_quantum = 1 if ex.is_ep8 else (4 if ex.is_ep2tp4 else ELASTIC_BAND_QUANTUM_TP8)
+            layer_geom = (n_exp, int(ex.max_slots), int(ex.up_slot_bytes), int(ex.down_slot_bytes), b_quantum)
+        else:
+            continue
         if geometry is None:
             geometry = layer_geom
         elif layer_geom != geometry:
-            raise ValueError(f"Elastic TFQ5 layer {layer_index} geometry {layer_geom} != {geometry}")
+            raise ValueError(f"Elastic layer {layer_index} geometry {layer_geom} != {geometry}")
         layers.append(layer_index)
     if geometry is None:
-        raise ValueError("Elastic TFQ5 requires at least one TFQ5 routed MoE layer")
-    num_experts, max_slots, slot_bytes, band_slots = geometry
+        raise ValueError("Elastic expert cache requires at least one TFQ5 or EXLR8 routed MoE layer")
+    num_experts, max_slots, w13_slot_bytes, w2_slot_bytes, band_slots = geometry
     bands = elastic_expert_bands(
         num_experts=num_experts,
         min_slots=int(min_slots),
@@ -83,35 +91,35 @@ def elastic_expert_cache_contract(weights, *, validate_vmm_alignment: bool = Tru
         band_slots=band_slots,
     )
     if validate_vmm_alignment:
-        if (int(min_slots) * slot_bytes) % CUDA_VMM_GRANULARITY_BYTES != 0:
-            raise ValueError(
-                f"Elastic pinned base bytes ({int(min_slots) * slot_bytes}) must be 2 MiB-aligned"
-            )
-        for band in bands:
-            band_bytes = (band["slot_end"] - band["slot_start"]) * slot_bytes
-            if band_bytes % CUDA_VMM_GRANULARITY_BYTES != 0:
-                raise ValueError(
-                    f"Elastic band {band['band_id']} bytes ({band_bytes}) must be 2 MiB-aligned"
-                )
+        for sb in (w13_slot_bytes, w2_slot_bytes):
+            if sb == 0:
+                continue
+            if (int(min_slots) * sb) % CUDA_VMM_GRANULARITY_BYTES != 0:
+                raise ValueError(f"Elastic pinned base bytes ({int(min_slots) * sb}) must be 2 MiB-aligned")
+            for band in bands:
+                band_bytes = (band["slot_end"] - band["slot_start"]) * sb
+                if band_bytes % CUDA_VMM_GRANULARITY_BYTES != 0:
+                    raise ValueError(f"Elastic band {band['band_id']} bytes ({band_bytes}) must be 2 MiB-aligned")
     return {
         "num_experts": num_experts,
         "min_slots": int(min_slots),
         "max_slots": max_slots,
-        "w13_bytes_per_slot": slot_bytes,
-        "w2_bytes_per_slot": 0,
+        "w13_bytes_per_slot": w13_slot_bytes,
+        "w2_bytes_per_slot": w2_slot_bytes,
         "bands": bands,
         "layers": layers,
     }
 
 
 def register_elastic_expert_buffers(buffers: dict, weights) -> None:
-    """Register per-layer single-tensor TFQ5 elastic LRU tensors as named execution buffers."""
+    """Register per-layer TFQ5 (single-tensor) or EXLR8 (dual-tensor) elastic LRU execution buffers."""
+    from .exlr8_loader import Exlr8RoutedExpertsWeights
     from .tfq5_weights import Tfq5Ep2Tp4RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5RoutedExpertsWeights
     from .weights import MoEFeedForwardWeights
 
     if getattr(weights, "elastic_min_slots", None) is None:
         return
-    mapping = (
+    tfq_mapping = (
         ("vram_w13", "vram_w_packed"),
         ("host_w13", "host_w_packed"),
         ("expert_to_slot", "expert_to_slot"),
@@ -119,18 +127,32 @@ def register_elastic_expert_buffers(buffers: dict, weights) -> None:
         ("slot_last_used", "slot_stamp"),
         ("active_slots", "active_slots"),
     )
+    exlr8_mapping = (
+        ("vram_w13", "w_up"),
+        ("host_w13", "host_w_up"),
+        ("vram_w2", "w_dn"),
+        ("host_w2", "host_w_dn"),
+        ("expert_to_slot", "expert_to_slot"),
+        ("slot_to_expert", "slot_to_expert"),
+        ("slot_last_used", "slot_stamp"),
+        ("active_slots", "active_slots"),
+    )
     for layer_index, layer in enumerate(weights.layers):
         ffn = layer.feed_forward
-        if not isinstance(ffn, MoEFeedForwardWeights) or not isinstance(
-            ffn.experts, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)
-        ):
+        if not isinstance(ffn, MoEFeedForwardWeights):
             continue
         ex = ffn.experts
+        if isinstance(ex, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)):
+            mapping = tfq_mapping
+        elif isinstance(ex, Exlr8RoutedExpertsWeights):
+            mapping = exlr8_mapping
+        else:
+            continue
         prefix = f"elastic.L{layer_index}"
         for contract_field, attr in mapping:
             tensor = getattr(ex, attr, None)
             if tensor is None:
-                raise ValueError(f"Elastic TFQ5 layer {layer_index} missing required buffer {attr!r}")
+                raise ValueError(f"Elastic layer {layer_index} missing required buffer {attr!r}")
             name = f"{prefix}.{contract_field}"
             if name in buffers:
                 raise ValueError(f"Duplicate elastic execution buffer {name!r}")
