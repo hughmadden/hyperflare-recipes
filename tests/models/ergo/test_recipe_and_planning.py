@@ -158,8 +158,10 @@ def test_ergo_declared_rank_costs_match_pool_layout_and_meta_allocation(world_si
 
     pool = ContinuationPool.allocate(cfg, shard, slots=3, pages=4, device="meta")
     assert pool.layout.row_bytes == costs.state_row_bytes
-    expected_paged_regions = 32 + (10 if with_dspark else 0)
-    assert len(pool.pages) == expected_paged_regions
+    from hyperflare_recipes.recipes.ergo.pool import packed_page_layout
+    expected_sub_planes = 32 + (10 if with_dspark else 0)
+    assert list(pool.pages) == ["kv_packed"]
+    assert len(packed_page_layout(cfg, shard)[0]) == expected_sub_planes
     assert sum(page[0].nbytes for page in pool.pages.values()) == costs.page_bytes
     for layer in range(cfg.layers):
         for kind in ("key", "value"):
@@ -267,7 +269,9 @@ def test_ergo_contract_declares_continuation_state_and_global_kv_regions(draftin
     assert contract["cache"]["page_tokens"] == PAGE_TOKENS
     kinds = [r["kind"] for r in contract["cache"]["regions"]]
     assert kinds[0] == p.CONTINUATION_STATE
-    assert kinds[1:] == [p.PAGED_KEY_VALUE] * (42 if drafting else 32)
+    assert kinds[1:] == [p.PAGED_KEY_VALUE]
+    assert set(pool.pages) == {"kv_packed"}
+    assert pool.pages["kv_packed"].shape == (4, 851_968 if drafting else 524_288)
     assert contract["frontend"]["tools"] == {
         "kind": p.TAGGED_JSON,
         "wrapping_newlines": 0,
