@@ -38,9 +38,13 @@ class PreparedVocabularyProjection:
                 or output.shape[0] < rows):
             raise ValueError("vocabulary row indices require one device int64 index per expanded output row")
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+        from hyperflare_recipes.recipes.ergo.row_fp8_sm89 import PreparedRowFP8Projection, RowFP8Weight
 
         self.row_indices = row_indices
-        if isinstance(weight, torch.Tensor):
+        if isinstance(weight, RowFP8Weight):
+            self.projection = PreparedRowFP8Projection(source, weight, local_output,
+                session=session, name=f"{name}.projection")
+        elif isinstance(weight, torch.Tensor):
             self.projection = UnquantizedProjection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
         elif isinstance(weight, TensorFP8Weight):

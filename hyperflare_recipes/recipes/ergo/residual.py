@@ -225,11 +225,15 @@ class PreparedResidualBoundary:
         residual: torch.Tensor,
         *,
         shared: torch.Tensor | None = None,
+        residual_out: torch.Tensor | None = None,
+        next_input: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.has_shared != (shared is not None):
             raise ValueError("Ergo residual boundary shared argument must match its prepared specialization")
-        residual_out = torch.empty((self.tokens, self.hidden), dtype=torch.float32, device=branch.device)
-        next_input = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=branch.device)
+        if residual_out is None:
+            residual_out = torch.empty((self.tokens, self.hidden), dtype=torch.float32, device=branch.device)
+        if next_input is None:
+            next_input = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=branch.device)
         launch_triton(
             _residual_boundary_kernel,
             self.compiled,

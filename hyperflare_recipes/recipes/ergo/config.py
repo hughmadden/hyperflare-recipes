@@ -54,7 +54,13 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot, *, draft_snapshot=None) -> ModelConfig:
+        from .tfq5_weights import is_tfq5_snapshot
+
         config = cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
+        if config.expert_quantization == "bf16" and is_tfq5_snapshot(snapshot):
+            if config.hidden % 128 or config.moe_intermediate_size % 128:
+                raise ValueError("Ergo TFQ5 requires hidden_size and moe_intermediate_size divisible by 128")
+            config = replace(config, expert_quantization="tfq5")
         if draft_snapshot is not None:
             from .dspark_config import DSparkConfig
 
@@ -132,6 +138,8 @@ class ModelConfig:
             method = quant.get("quant_method")
             if method == "mxfp4":
                 expert_quantization = "mxfp4"
+            elif method == "tfq5":
+                expert_quantization = "tfq5"
             elif method == "mxfp8":
                 if (
                     quant.get("activation_scheme") != "dynamic"
@@ -149,6 +157,9 @@ class ModelConfig:
         if expert_quantization in ("mxfp4", "mxfp8"):
             if config["hidden_size"] % 32 or config["moe_intermediate_size"] % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 require hidden_size and moe_intermediate_size divisible by 32")
+        elif expert_quantization == "tfq5":
+            if config["hidden_size"] % 128 or config["moe_intermediate_size"] % 128:
+                raise ValueError("Ergo TFQ5 requires hidden_size and moe_intermediate_size divisible by 128")
 
         return cls(
             text=dict(config),
@@ -263,6 +274,10 @@ class ModelConfig:
             local_hidden = self.hidden // shard.world_size
             if local_moe % 32 or local_hidden % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 rank partitions must align to 32-element blocks")
+        elif self.expert_quantization == "tfq5":
+            local_moe = self.moe_intermediate_size // shard.world_size
+            if local_moe % 128 or self.hidden % 128:
+                raise ValueError("Ergo TFQ5 requires 128-aligned hidden_size and local moe_intermediate_size")
         if self.draft is not None:
             self.draft.validate_shard(shard)
 

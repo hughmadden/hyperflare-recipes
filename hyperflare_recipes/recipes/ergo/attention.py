@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import math
 
 import torch
@@ -14,7 +16,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.examples import declaration_tensor
@@ -23,6 +25,12 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .pool import KV_DTYPE, PAGE_TOKENS
+from .row_fp8_sm89 import (
+    PreparedRowFP8Projection,
+    RowFP8Weight,
+    is_fused_kv_stage_enabled,
+    stage_windows_kv_fused,
+)
 
 
 def rotary_inv_freq(head_dim: int, theta: float, device) -> torch.Tensor:
@@ -191,6 +199,13 @@ class PreparedQKNormRoPE:
         return q, k, v
 
 
+class _HalfWindowMetadata(NamedTuple):
+    starts: torch.Tensor
+    lengths: torch.Tensor
+    state_rows: torch.Tensor
+    query_start_loc: torch.Tensor
+
+
 class PreparedAttention(torch.nn.Module):
     """Functional hybrid GQA attention with FP8 circular sliding windows and FP8 paged global caches."""
 
@@ -213,6 +228,9 @@ class PreparedAttention(torch.nn.Module):
         examples,
         inv_freq: torch.Tensor | None,
         unit_scale: torch.Tensor,
+        kv_only: bool = False,
+        half_o_proj: bool = False,
+        half_attn: bool = False,
     ):
         super().__init__()
         if mode not in ("prefill", "decode", "verify"):
@@ -223,28 +241,60 @@ class PreparedAttention(torch.nn.Module):
         self.heads, self.kv_heads = geometry.local(shard)
         self.dim = geometry.key_dim
         self.tokens = tokens = source.shape[0]
+        self.kv_only = bool(kv_only)
+        self.half_attn = bool(half_attn and not kv_only and mode == "prefill")
+        self.half_o_proj = bool((half_o_proj or self.half_attn) and not kv_only)
+        self.half_tokens = tokens // 2 if self.half_o_proj else tokens
+        self.attn_tokens = attn_tokens = self.half_tokens if self.half_attn else tokens
         device = source.device
 
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "ergo.attn." + role, shape, dtype, device)
 
         qkv_width = (self.heads + 2 * self.kv_heads) * self.dim
-        qkv_ex = example("qkv", (tokens, qkv_width))
-        q_ex = example("q", (tokens, self.heads, self.dim))
-        k_ex = example("k", (tokens, self.kv_heads, self.dim))
-        v_ex = example("v", (tokens, self.kv_heads, self.dim))
-        attended_ex = example("attended", (tokens, self.heads, self.dim))
-        partial_ex = example("partial", (tokens, config.hidden))
-        reduced_ex = example("reduced", (tokens, config.hidden))
+        qkv_ex = example("qkv_half" if self.half_attn else "qkv", (attn_tokens, qkv_width))
+        q_ex = example("q_half" if self.half_attn else "q", (attn_tokens, self.heads, self.dim))
+        k_ex = example("k_half" if self.half_attn else "k", (attn_tokens, self.kv_heads, self.dim))
+        v_ex = example("v_half" if self.half_attn else "v", (attn_tokens, self.kv_heads, self.dim))
+        o_tokens = self.half_tokens
+        qkv_src = source[:o_tokens] if self.half_o_proj else source
+        qkv_proj_ex = example("qkv_half", (o_tokens, qkv_width)) if self.half_o_proj else qkv_ex
+        attended_ex = example("attended_half" if self.half_attn else "attended", (attn_tokens, self.heads, self.dim))
+        attended_o_ex = example("attended_half", (o_tokens, self.heads, self.dim)) if self.half_o_proj else attended_ex
+        partial_ex = example("partial_half" if self.half_o_proj else "partial", (o_tokens, config.hidden))
+        reduced_ex = example("reduced_half" if self.half_o_proj else "reduced", (o_tokens, config.hidden))
 
-        self.qkv_proj = UnquantizedProjection(
-            source, weights.wqkv, qkv_ex, session=session, name=name + ".wqkv"
-        ).functional(session=session)
+        if isinstance(weights.wqkv, RowFP8Weight):
+            self.qkv_proj = PreparedRowFP8Projection(
+                qkv_src,
+                weights.wqkv,
+                qkv_proj_ex,
+                unit_scale=unit_scale,
+                session=session,
+                name=name + ".wqkv",
+            ).functional(session=session)
+        elif isinstance(weights.wqkv, torch.Tensor):
+            self.qkv_proj = UnquantizedProjection(
+                qkv_src, weights.wqkv, qkv_proj_ex, session=session, name=name + ".wqkv"
+            ).functional(session=session)
+        else:
+            self.qkv_proj = QuantizedProjection(
+                qkv_src,
+                weights.wqkv,
+                qkv_proj_ex,
+                session=session,
+                name=name + ".wqkv",
+                workspace=workspace,
+                activation_mode="quantized",
+                mxfp8_min_amax=0.0,
+                examples=examples,
+                example_role="ergo.attn.wqkv",
+            ).functional(session=session)
         self.qk_norm_rope = PreparedQKNormRoPE(
             qkv_ex,
             weights.q_norm,
             weights.k_norm,
-            metadata.positions,
+            metadata.positions[:attn_tokens],
             num_q_heads=self.heads,
             num_kv_heads=self.kv_heads,
             head_dim=self.dim,
@@ -253,25 +303,52 @@ class PreparedAttention(torch.nn.Module):
             global_attention_scale=geometry.global_attention_scale,
             examples=examples,
         )
-        self.o_proj = UnquantizedProjection(
-            attended_ex.view(tokens, self.heads * self.dim),
-            weights.wo,
-            partial_ex,
-            session=session,
-            name=name + ".wo",
-        ).functional(session=session)
-        self.reduce = PreparedChunkedAllReduce(
-            partial_ex,
-            reduced_ex,
-            runtime=runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".reduce",
-        ).functional(session=session)
+        if self.kv_only:
+            self.o_proj = None
+            self.reduce = None
+        else:
+            if isinstance(weights.wo, RowFP8Weight):
+                self.o_proj = PreparedRowFP8Projection(
+                    attended_o_ex.view(o_tokens, self.heads * self.dim),
+                    weights.wo,
+                    partial_ex,
+                    unit_scale=unit_scale,
+                    session=session,
+                    name=name + ".wo",
+                ).functional(session=session)
+            elif isinstance(weights.wo, torch.Tensor):
+                self.o_proj = UnquantizedProjection(
+                    attended_o_ex.view(o_tokens, self.heads * self.dim),
+                    weights.wo,
+                    partial_ex,
+                    session=session,
+                    name=name + ".wo",
+                ).functional(session=session)
+            else:
+                self.o_proj = QuantizedProjection(
+                    attended_o_ex.view(o_tokens, self.heads * self.dim),
+                    weights.wo,
+                    partial_ex,
+                    session=session,
+                    name=name + ".wo",
+                    workspace=workspace,
+                    activation_mode="quantized",
+                    mxfp8_min_amax=0.0,
+                    examples=examples,
+                    example_role="ergo.attn.wo",
+                ).functional(session=session)
+            self.reduce = PreparedChunkedAllReduce(
+                partial_ex,
+                reduced_ex,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".reduce",
+            ).functional(session=session)
 
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")
-        slots_ex = example("slots", (tokens,), torch.int64)
+        slots_ex = example("slots_half" if self.half_attn else "slots", (attn_tokens,), torch.int64)
         lengths_ex = example("lengths", metadata.lengths.shape, metadata.lengths.dtype)
 
         self.window_pages_shape = None
@@ -285,20 +362,21 @@ class PreparedAttention(torch.nn.Module):
         if geometry.window > 0:
             rows = metadata.lengths.numel()
             if mode in ("prefill", "verify"):
-                if mode == "prefill":
-                    page_count = (tokens + geometry.window + PAGE_TOKENS - 1) // PAGE_TOKENS
+                if mode == "prefill" and rows == 1:
+                    page_count = (attn_tokens + geometry.window + PAGE_TOKENS - 1) // PAGE_TOKENS
                 else:
-                    page_count = rows * ((geometry.window + metadata.max_query_tokens + PAGE_TOKENS - 1) // PAGE_TOKENS)
+                    max_q = metadata.max_query_tokens if mode == "verify" else attn_tokens
+                    page_count = rows * ((geometry.window + max_q + PAGE_TOKENS - 1) // PAGE_TOKENS)
                 self.window_pages_shape = (page_count, PAGE_TOKENS, self.kv_heads, self.dim)
-                key_ex = example("window_key", self.window_pages_shape, KV_DTYPE)
-                value_ex = example("window_value", self.window_pages_shape, KV_DTYPE)
+                key_ex = example("window_key_half" if self.half_attn else "window_key", self.window_pages_shape, KV_DTYPE)
+                value_ex = example("window_value_half" if self.half_attn else "window_value", self.window_pages_shape, KV_DTYPE)
                 pages_ex = persistent_copy(
                     torch.arange(page_count, dtype=torch.int32, device=device).view(rows, -1)
                 )
                 self.staged_pages = pages_ex
                 window_arg = geometry.window - 1
                 tuning_page_count = page_count
-                if mode == "verify":
+                if mode == "verify" or (mode == "prefill" and rows > 1):
                     self.commit_writer = PreparedPagedKVWriter(
                         k_ex,
                         v_ex,
@@ -321,6 +399,7 @@ class PreparedAttention(torch.nn.Module):
                 pages_ex = example("window_page_table", (rows, self.window_columns.numel()), torch.int32)
                 self.decode_key_pages = key_ex
                 self.decode_value_pages = value_ex
+                window_arg = geometry.window - 1
                 tuning_page_count = (
                     (int(pool.memory_capacity[0].item()) - 1) * self.window_row_stride
                     + geometry.window // PAGE_TOKENS
@@ -353,34 +432,37 @@ class PreparedAttention(torch.nn.Module):
                 caller_owned_placeholders=True,
             ).functional()
 
-        self.attention = PreparedPagedAttention(
-            q_ex,
-            key_ex,
-            value_ex,
-            pages_ex,
-            lengths_ex,
-            metadata.query_start_loc,
-            attended_ex,
-            mode=mode,
-            window=window_arg,
-            width=1 if mode == "prefill" else metadata.max_query_tokens,
-            k_descale=unit_scale,
-            v_descale=unit_scale,
-            tuning_page_count=tuning_page_count,
-            session=session,
-            workspace=workspace,
-            name=name + ".attention",
-            caller_owned_placeholders=True,
-        ).functional(
-            session=session,
-            k_cache=None if (geometry.window > 0 and mode in ("prefill", "verify")) else key_ex,
-            v_cache=None if (geometry.window > 0 and mode in ("prefill", "verify")) else value_ex,
-            page_table=None if (geometry.window < 0 or mode == "decode") else pages_ex,
-            cache_seqlens=None,
-            cu_seqlens_q=None,
-        )
+        if self.kv_only:
+            self.attention = None
+        else:
+            self.attention = PreparedPagedAttention(
+                q_ex,
+                key_ex,
+                value_ex,
+                pages_ex,
+                lengths_ex,
+                metadata.query_start_loc,
+                attended_ex,
+                mode=mode,
+                window=window_arg,
+                width=1 if mode == "prefill" else metadata.max_query_tokens,
+                k_descale=unit_scale,
+                v_descale=unit_scale,
+                tuning_page_count=tuning_page_count,
+                session=session,
+                workspace=workspace,
+                name=name + ".attention",
+                caller_owned_placeholders=True,
+            ).functional(
+                session=session,
+                k_cache=None if (geometry.window > 0 and mode in ("prefill", "verify")) else key_ex,
+                v_cache=None if (geometry.window > 0 and mode in ("prefill", "verify")) else value_ex,
+                page_table=None if (geometry.window < 0 or mode == "decode") else pages_ex,
+                cache_seqlens=None,
+                cu_seqlens_q=None,
+            )
 
-    def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    def forward_local(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         m, a = metadata, self.geometry
         qkv = self.qkv_proj(hidden)
         q, k, v = self.qk_norm_rope(qkv, m.positions)
@@ -406,8 +488,11 @@ class PreparedAttention(torch.nn.Module):
         else:
             window_key = torch.empty(self.window_pages_shape, dtype=KV_DTYPE, device=q.device)
             window_value = torch.empty(self.window_pages_shape, dtype=KV_DTYPE, device=q.device)
-            stage_windows(self.key_cache, k, window_key, m)
-            stage_windows(self.value_cache, v, window_value, m)
+            if is_fused_kv_stage_enabled():
+                stage_windows_kv_fused(self.key_cache, self.value_cache, k, v, window_key, window_value, m)
+            else:
+                stage_windows(self.key_cache, k, window_key, m)
+                stage_windows(self.value_cache, v, window_value, m)
             lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window).int() + m.lengths, 0)
             attended = self.attention(
                 q,
@@ -417,11 +502,149 @@ class PreparedAttention(torch.nn.Module):
                 cu_seqlens_q=m.query_start_loc,
             )
             if self.mode == "prefill":
-                commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
-                commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
+                self._commit_prefill_window(k, v, m)
             else:
                 retained = (k, v)
         partial = self.o_proj(attended.reshape(self.tokens, self.heads * self.dim))
+        return partial, retained
+
+    def forward_kv_only(self, hidden: torch.Tensor, metadata) -> None:
+        """Non-terminal final-layer prefill skip (recipes#155): write KV cache only."""
+        m, a = metadata, self.geometry
+        qkv = self.qkv_proj(hidden)
+        _q, k, v = self.qk_norm_rope(qkv, m.positions)
+        if a.window < 0:
+            columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+            rows = torch.arange(m.positions.numel(), device=m.positions.device)
+            pages = m.token_page_table[rows, columns]
+            slots = torch.where((m.positions >= 0) & (pages >= 0), pages.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS), -1)
+            self.writer(k, v, slots)
+        else:
+            self._commit_prefill_window(k, v, m)
+
+    def _commit_prefill_window(self, k: torch.Tensor, v: torch.Tensor, m) -> None:
+        """Commit trailing SWA window tokens for single-row or multi-row (E-04) prefill batches."""
+        if m.starts.numel() == 1:
+            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
+            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
+            return
+        window = self.geometry.window
+        req = m.requests
+        end = m.starts[req] + m.lengths[req]
+        keep = (m.positions >= 0) & (m.positions >= end - window) & (m.positions < end)
+        slots = torch.where(keep, m.state_rows[req].long() * window + m.positions.remainder(window), -1)
+        self.commit_writer(k, v, slots)
+
+    def forward_qkv_half(self, hidden_half: torch.Tensor) -> torch.Tensor:
+        """Cross-layer 2-MB ping-pong: compute QKV for MB0 while previous layer's rt_ar(B) is in flight!"""
+        return self.qkv_proj(hidden_half)
+
+    def forward_half(self, hidden_half: torch.Tensor, metadata, *, is_second_half: bool) -> torch.Tensor:
+        """Causal Half-A / Half-B attention + o_proj (E-10): zero ar_hi bubble across consecutive EP8 layers."""
+        m, a = metadata, self.geometry
+        M = self.half_tokens
+        pos = m.positions[M:] if is_second_half else m.positions[:M]
+        qkv = self.qkv_proj(hidden_half)
+        q, k, v = self.qk_norm_rope(qkv, pos)
+        len_a = m.lengths.clamp(max=M)
+        len_b = (m.lengths - M).clamp(min=0, max=M)
+        half_len = len_b if is_second_half else len_a
+        half_start = (m.starts + len_a) if is_second_half else m.starts
+        cu_q = torch.cat((m.query_start_loc[:1], half_len.to(m.query_start_loc.dtype)), dim=0)
+        if a.window < 0:
+            tpt = m.token_page_table[M:] if is_second_half else m.token_page_table[:M]
+            columns = (pos.clamp_min(0) // PAGE_TOKENS).clamp(max=tpt.shape[1] - 1)
+            rows = torch.arange(M, device=pos.device)
+            pages = tpt[rows, columns]
+            slots = torch.where(
+                (pos >= 0) & (pages >= 0),
+                pages.long() * PAGE_TOKENS + pos.remainder(PAGE_TOKENS),
+                -1,
+            )
+            self.writer(k, v, slots)
+            lengths = torch.where(half_len > 0, (half_start + half_len).int(), 0)
+            attended = self.attention(q, page_table=m.page_table, cache_seqlens=lengths, cu_seqlens_q=cu_q)
+        else:
+            window_key = torch.empty(self.window_pages_shape, dtype=KV_DTYPE, device=q.device)
+            window_value = torch.empty(self.window_pages_shape, dtype=KV_DTYPE, device=q.device)
+            m_half = _HalfWindowMetadata(
+                starts=half_start,
+                lengths=half_len,
+                state_rows=m.state_rows,
+                query_start_loc=cu_q,
+            )
+            if is_fused_kv_stage_enabled():
+                stage_windows_kv_fused(self.key_cache, self.value_cache, k, v, window_key, window_value, m_half)
+            else:
+                stage_windows(self.key_cache, k, window_key, m_half)
+                stage_windows(self.value_cache, v, window_value, m_half)
+            lengths = torch.where(half_len > 0, half_start.clamp(max=a.window).int() + half_len.int(), 0)
+            attended = self.attention(
+                q,
+                k_cache=window_key,
+                v_cache=window_value,
+                cache_seqlens=lengths,
+                cu_seqlens_q=cu_q,
+            )
+            commit_window(self.key_cache, k, m.state_rows[0], half_start[0], half_len[0])
+            commit_window(self.value_cache, v, m.state_rows[0], half_start[0], half_len[0])
+        partial = self.o_proj(attended.reshape(M, self.heads * self.dim))
+        if is_second_half:
+            partial = torch.where(half_len[0] > 0, partial, partial.new_zeros(()))
+        return partial
+
+    def forward_pre_o(
+        self,
+        hidden: torch.Tensor,
+        metadata,
+        *,
+        qkv_a: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """2-MB ping-pong Window A: QKV(B)+Attn + o_proj(MB0); returns (partial_a, attended_b, retained)."""
+        m, a = metadata, self.geometry
+        if self.half_o_proj:
+            half = self.half_tokens
+            qa = self.qkv_proj(hidden[:half]) if qkv_a is None else qkv_a
+            qb = self.qkv_proj(hidden[half:])
+            qkv = torch.cat((qa, qb), dim=0)
+        else:
+            qkv = self.qkv_proj(hidden)
+        q, k, v = self.qk_norm_rope(qkv, m.positions)
+        retained = None
+        if a.window < 0:
+            columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+            rows = torch.arange(m.positions.numel(), device=m.positions.device)
+            pages = m.token_page_table[rows, columns]
+            slots = torch.where((m.positions >= 0) & (pages >= 0), pages.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS), -1)
+            lengths = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
+            self.writer(k, v, slots)
+            attended = self.attention(q, page_table=m.page_table, cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
+        else:
+            window_key = torch.empty(self.window_pages_shape, dtype=KV_DTYPE, device=q.device)
+            window_value = torch.empty(self.window_pages_shape, dtype=KV_DTYPE, device=q.device)
+            if is_fused_kv_stage_enabled():
+                stage_windows_kv_fused(self.key_cache, self.value_cache, k, v, window_key, window_value, m)
+            else:
+                stage_windows(self.key_cache, k, window_key, m)
+                stage_windows(self.value_cache, v, window_value, m)
+            lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window).int() + m.lengths, 0)
+            attended = self.attention(
+                q,
+                k_cache=window_key,
+                v_cache=window_value,
+                cache_seqlens=lengths,
+                cu_seqlens_q=m.query_start_loc,
+            )
+            self._commit_prefill_window(k, v, m)
+        half = self.half_tokens
+        partial_a = self.o_proj(attended[:half].reshape(half, self.heads * self.dim))
+        return partial_a, attended[half:], retained
+
+    def forward_o_b(self, attended_b: torch.Tensor) -> torch.Tensor:
+        return self.o_proj(attended_b.reshape(self.half_tokens, self.heads * self.dim))
+
+    def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        partial, retained = self.forward_local(hidden, metadata)
         return self.reduce(partial), retained
 
     def commit(self, retained, counts, metadata):

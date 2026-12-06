@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,12 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .dspark_config import DSparkConfig
+from .row_fp8_sm89 import (
+    RowFP8Weight,
+    is_fp8_markov_enabled,
+    is_row_fp8_dspark_enabled,
+    maybe_row_fp8,
+)
 
 
 class _SingleFileCheckpoint(IndexedCheckpoint):
@@ -128,6 +135,7 @@ class DraftWeights:
         shard,
         *,
         progress=None,
+        host_arena=None,
     ) -> DraftWeights:
         d = config.draft
         if d is None:
@@ -158,10 +166,21 @@ class DraftWeights:
                     raise ValueError(f"Ergo DSpark requires BF16 matrix {name}")
                 return value
 
+            use_row_fp8 = is_row_fp8_dspark_enabled()
+            use_fp8_markov = is_fp8_markov_enabled()
+
+            def _pack_draft(t: torch.Tensor):
+                if not use_row_fp8:
+                    return t
+                q = maybe_row_fp8(t)
+                if isinstance(q, RowFP8Weight):
+                    return q
+                return persistent_cat((q,))
+
             # Slice fc.weight per auxiliary tap so PreparedDecoder accumulates each tap
             # immediately into [tokens, local_hidden] instead of retaining all 5 [tokens, hidden] taps.
             projection = tuple(
-                matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden))
+                _pack_draft(matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden), temporary=use_row_fp8))
                 for slot in range(len(d.auxiliary_layers))
             )
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
@@ -173,9 +192,9 @@ class DraftWeights:
                 q = matrix(f"{prefix}.self_attn.q_proj", rows=q_rows, temporary=True)
                 k = matrix(f"{prefix}.self_attn.k_proj", rows=kv_rows, temporary=True)
                 v = matrix(f"{prefix}.self_attn.v_proj", rows=kv_rows, temporary=True)
-                qkv = persistent_cat((q, k, v))
+                qkv = _pack_draft(torch.cat((q, k, v), dim=0)) if use_row_fp8 else persistent_cat((q, k, v))
                 context_rows.extend((k, v))
-                output = matrix(f"{prefix}.self_attn.o_proj", columns=q_rows)
+                output = _pack_draft(matrix(f"{prefix}.self_attn.o_proj", columns=q_rows, temporary=use_row_fp8))
                 query_norm, key_norm, input_norm, post_norm = loader.load_tensors((
                     f"{prefix}.self_attn.q_norm.weight",
                     f"{prefix}.self_attn.k_norm.weight",
@@ -186,8 +205,8 @@ class DraftWeights:
                     record_numeric_tensor(vec)
                 gate = matrix(f"{prefix}.mlp.gate_proj", rows=intermediate, temporary=True)
                 up = matrix(f"{prefix}.mlp.up_proj", rows=intermediate, temporary=True)
-                gate_up = persistent_cat((gate, up))
-                down = matrix(f"{prefix}.mlp.down_proj", columns=intermediate)
+                gate_up = _pack_draft(torch.cat((gate, up), dim=0)) if use_row_fp8 else persistent_cat((gate, up))
+                down = _pack_draft(matrix(f"{prefix}.mlp.down_proj", columns=intermediate, temporary=use_row_fp8))
                 layers.append(
                     DraftLayerWeights(
                         qkv=qkv,
@@ -199,11 +218,31 @@ class DraftWeights:
                         mlp=MLPWeights(gate_up, down),
                     )
                 )
-            context_kv = persistent_cat(context_rows)
+            context_kv = _pack_draft(torch.cat(context_rows, dim=0)) if use_row_fp8 else persistent_cat(context_rows)
             context_rows.clear()
 
-            markov_embedding = matrix("markov_head.markov_w1")
-            markov_head = matrix("markov_head.markov_w2")
+            use_host_markov = (
+                host_arena is not None
+                and os.getenv("FLARE_ERGO_HOST_MARKOV_EMBEDDING", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            )
+            if use_host_markov:
+                mw1_tmp = matrix("markov_head.markov_w1", temporary=True)
+                hv_m, markov_embedding = host_arena.allocate(
+                    tuple(mw1_tmp.shape), torch.bfloat16, alignment=4096
+                )
+                hv_m.copy_(mw1_tmp.cpu())
+                del mw1_tmp
+            else:
+                markov_embedding = matrix("markov_head.markov_w1")
+            if use_fp8_markov:
+                from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+
+                mh_tmp = matrix("markov_head.markov_w2", temporary=True)
+                markov_head = fp8_markov_head(mh_tmp)
+                del mh_tmp
+            else:
+                markov_head = matrix("markov_head.markov_w2")
 
             confidence_head = confidence_bias = None
             if d.enable_confidence_head:

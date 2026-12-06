@@ -15,26 +15,51 @@ from ignition.components.state import StateLayout
 PAGE_TOKENS = 128
 KV_DTYPE = torch.float8_e4m3fn
 DRAFT_KV_DTYPE = torch.bfloat16
+PACKED_PLANE = "kv_packed"
 
 
-def page_specs(config, shard):
-    """Yield physical KV page region specs for global full-attention layers and optional DSpark draft layers."""
+def packed_page_layout(config, shard):
+    """Byte offsets ``(offset, nbytes, shape)`` inside one packed uint8 KV page per rank."""
+    offsets = {}
+    cursor = 0
+    record_alignments = [16]
     for layer in range(config.layers):
         geometry = config.attention(layer)
         if geometry.window < 0:
             _, heads = geometry.local(shard)
             for kind, dim in (("key", geometry.key_dim), ("value", geometry.value_dim)):
-                yield f"layer{layer}.{kind}", (PAGE_TOKENS * heads * dim * KV_DTYPE.itemsize,)
+                nbytes = PAGE_TOKENS * heads * dim * KV_DTYPE.itemsize
+                offsets[(layer, kind)] = (cursor, nbytes, (PAGE_TOKENS, heads, dim))
+                cursor += nbytes
+                record_alignments.append(nbytes)
     draft = config.draft
     if draft is not None:
         _, heads = draft.local_heads(shard)
+        align = max(16, DRAFT_KV_DTYPE.itemsize)
         for layer in range(draft.layers):
             for kind in ("key", "value"):
-                yield f"draft{layer}.{kind}", (PAGE_TOKENS * heads * draft.head_dim * DRAFT_KV_DTYPE.itemsize,)
+                cursor = (cursor + align - 1) // align * align
+                nbytes = PAGE_TOKENS * heads * draft.head_dim * DRAFT_KV_DTYPE.itemsize
+                offsets[("draft", layer, kind)] = (cursor, nbytes, (PAGE_TOKENS, heads, draft.head_dim))
+                cursor += nbytes
+                record_alignments.append(nbytes)
+    # Pad total page stride to LCM of all per-plane full-page record sizes so every
+    # strided K/V view satisfies 16-byte alignment and b12x stage_rows divisibility.
+    # On real Ergo (TP4/TP8/TP16, plain and DSpark), cursor is already an exact multiple (0 padding).
+    page_align = math.lcm(*record_alignments)
+    total = (cursor + page_align - 1) // page_align * page_align if cursor > 0 else 0
+    return offsets, total
+
+
+def page_specs(config, shard):
+    """Yield the single packed physical KV page region spec (global FP8 + optional DSpark BF16)."""
+    _, total = packed_page_layout(config, shard)
+    yield PACKED_PLANE, (total,)
 
 
 def page_bytes(config, shard):
-    return sum(shape[0] for _, shape in page_specs(config, shard))
+    _, total = packed_page_layout(config, shard)
+    return total
 
 
 def continuation_layout(config, shard):
@@ -82,9 +107,10 @@ class ContinuationPool(PagedStateStorage):
         backed_slots=None,
     ):
         layout = continuation_layout(config, shard)
+        specs = tuple(page_specs(config, shard))
         backing = PagedStateStorage.allocate(
             layout,
-            page_specs(config, shard),
+            specs,
             slots,
             pages,
             device,
@@ -103,21 +129,31 @@ class ContinuationPool(PagedStateStorage):
             shard,
         )
 
+    def _packed_view(self, key, dtype):
+        offsets, _ = packed_page_layout(self.config, self.shard)
+        offset, _, shape = offsets[key]
+        packed = self.pages[PACKED_PLANE]
+        itemsize = dtype.itemsize
+        if packed.stride(0) % itemsize or (packed.storage_offset() + offset) % itemsize:
+            raise ValueError(f"packed KV plane offset/stride not aligned to {dtype}")
+        inner_strides = (shape[1] * shape[2], shape[2], 1)
+        return packed.view(dtype).as_strided(
+            (packed.shape[0], *shape),
+            (packed.stride(0) // itemsize, *inner_strides),
+            storage_offset=(packed.storage_offset() + offset) // itemsize,
+        )
+
     def cache(self, layer, kind):
         geometry = self.config.attention(layer)
         name = f"layer{layer}.{kind}"
         if geometry.window > 0:
             return self.reserved_region(name)
-        _, heads = geometry.local(self.shard)
-        dim = geometry.key_dim if kind == "key" else geometry.value_dim
-        return self.pages[name].view(KV_DTYPE).view(-1, PAGE_TOKENS, heads, dim)
+        return self._packed_view((layer, kind), KV_DTYPE)
 
     def draft_cache(self, layer, kind):
-        draft = self.config.draft
-        if draft is None:
+        if self.config.draft is None:
             raise ValueError("Ergo ContinuationPool has no allocated DSpark draft KV pages")
-        _, heads = draft.local_heads(self.shard)
-        return self.pages[f"draft{layer}.{kind}"].view(DRAFT_KV_DTYPE).view(-1, PAGE_TOKENS, heads, draft.head_dim)
+        return self._packed_view(("draft", layer, kind), DRAFT_KV_DTYPE)
 
     def window_page_stride(self, layer):
         geometry = self.config.attention(layer)

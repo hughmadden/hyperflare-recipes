@@ -4,7 +4,9 @@
 
 """Amazon-FMR/Ergo checkpoint declarations and Pure-TP preparation entry points."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
+import os
 from pathlib import Path
 from types import MappingProxyType
 
@@ -111,6 +113,94 @@ _ERGO_DSPARK_RANKS = MappingProxyType({
 })
 
 
+
+
+def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    from .tfq5_weights import BLK_WORDS, is_tfq5_snapshot
+
+    if not is_tfq5_snapshot(metadata):
+        return None
+    cfg = json.loads((metadata / "config.json").read_text())
+    num_layers = int(cfg["num_hidden_layers"])
+    num_dense = int(cfg.get("num_dense_blocks", 0))
+    num_moe = max(0, num_layers - num_dense)
+    num_experts = int(cfg["num_experts"])
+    hidden = int(cfg["hidden_size"])
+    inter = int(cfg["moe_intermediate_size"])
+    # Each expert across all ranks has up + down blocks of 128x128 at 3.0 bpw (BLK_WORDS * 4 bytes each).
+    expert_bytes = 2 * (inter // 128) * (hidden // 128) * BLK_WORDS * 4
+    total_moe_bytes = num_moe * num_experts * expert_bytes
+    meta_bytes = num_moe * num_experts * (
+        2 * (inter // 128) * (hidden // 128) * 2 + 2 * (hidden + inter) * 2
+    )
+    from .row_fp8_sm89 import is_row_fp8_dense_enabled
+    from .tfq5_weights import (
+        is_ep2tp4_enabled,
+        is_ep8_enabled,
+        is_mxfp8_dense_enabled,
+        prefer_elastic_tfq5_min_slots,
+        resolve_ep2tp4_slots,
+    )
+
+    if is_ep2tp4_enabled(8) and num_experts % 2 == 0:
+        e_local = num_experts // 2
+        r, d = resolve_ep2tp4_slots(num_local_experts=e_local, num_moe_layers=num_moe)
+        elastic_floor = (
+            prefer_elastic_tfq5_min_slots(num_experts=e_local, max_slots=r + d, is_ep2tp4=True)
+            if r == 0 and (r + d) < e_local
+            else None
+        )
+        # Per-GPU VRAM non-KV floor: elastic bands convert directly into KV pages under memory pressure.
+        effective_slots = elastic_floor if elastic_floor is not None else (r + d)
+        vram_moe_bytes = num_moe * effective_slots * 2 * expert_bytes
+        mapped_host_bytes = num_moe * max(0, e_local - r) * 2 * expert_bytes
+        meta_bytes = meta_bytes // 2
+        nonmoe_bytes = (
+            int(replacement.stored_bytes * 0.60)
+            if (is_row_fp8_dense_enabled() or is_mxfp8_dense_enabled(8))
+            else replacement.stored_bytes
+        )
+    elif is_ep8_enabled(8) and num_experts % 8 == 0:
+        e_local = num_experts // 8
+        env_r = os.environ.get("FLARE_ERGO_EP8_STATIC_HOT", "").strip()
+        env_d = os.environ.get("FLARE_ERGO_EP8_DECODE_LRU", "").strip()
+        if env_r or env_d:
+            r = int(env_r) if env_r else e_local
+            d = int(env_d) if env_d else (0 if r >= e_local else 2)
+        elif num_moe <= 4:
+            r, d = e_local, 0
+        else:
+            r, d = min(e_local, 20), 2
+        slots = (r + d) * 8
+        vram_moe_bytes = num_moe * slots * expert_bytes
+        mapped_host_bytes = num_moe * max(0, e_local - r) * 8 * expert_bytes
+        meta_bytes = meta_bytes // 8
+        nonmoe_bytes = (
+            int(replacement.stored_bytes * 0.60)
+            if (is_row_fp8_dense_enabled() or is_mxfp8_dense_enabled(8))
+            else replacement.stored_bytes
+        )
+    else:
+        env_slots = os.environ.get("FLARE_ERGO_TFQ5_VRAM_SLOTS")
+        if env_slots and env_slots.strip():
+            slots = max(1, min(num_experts, int(env_slots.strip())))
+        elif num_moe <= 4:
+            slots = num_experts
+        else:
+            slots = min(num_experts, 160)
+        vram_moe_bytes = num_moe * slots * expert_bytes
+        mapped_host_bytes = total_moe_bytes if slots < num_experts else 0
+        nonmoe_bytes = replacement.stored_bytes
+    return replace(
+        replacement,
+        stored_bytes=nonmoe_bytes + total_moe_bytes + meta_bytes,
+        device_bytes=nonmoe_bytes + vram_moe_bytes + meta_bytes + DSPARK_WEIGHT_BYTES,
+        mapped_host_bytes=mapped_host_bytes,
+        expansion_bytes=4 << 30,
+        draft_bytes=DSPARK_WEIGHT_BYTES,
+    )
+
+
 RECIPE = Recipe(
     name="ergo",
     served_model_name="Amazon-Ergo",
@@ -125,6 +215,17 @@ RECIPE = Recipe(
             architecture="ErgoForCausalLM",
             stored_bytes=625_993_710_592,
             device_bytes=625_993_710_592 + DSPARK_WEIGHT_BYTES,
+            expansion_bytes=4 << 30,
+            draft_bytes=DSPARK_WEIGHT_BYTES,
+        ),
+        Checkpoint(
+            alias="ergo-tfq",
+            repository="TensorFold/Ergo-TFQ-Balanced",
+            revision="b0216c7e58790f32e7d213788f59328027bd6e36",
+            architecture="ErgoForCausalLM",
+            stored_bytes=457_843_000_000,
+            device_bytes=315_500_000_000 + DSPARK_WEIGHT_BYTES,
+            mapped_host_bytes=405_874_409_472,
             expansion_bytes=4 << 30,
             draft_bytes=DSPARK_WEIGHT_BYTES,
         ),
@@ -157,4 +258,5 @@ RECIPE = Recipe(
     ),
     ranks=_ERGO_DSPARK_RANKS,
     plain_ranks=_ERGO_PLAIN_RANKS,
+    inspect_replacement=_inspect_replacement,
 )

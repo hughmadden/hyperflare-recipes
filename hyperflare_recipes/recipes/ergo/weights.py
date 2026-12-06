@@ -22,15 +22,44 @@ from ignition.preparation.persistent import (
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+import os
+from pathlib import Path
+from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.packed_host_weights import PackedHostWeights
+
 from .config import ModelConfig
 from .residual import residual_coefficients
+from .row_fp8_sm89 import (
+    RowFP8Weight,
+    is_row_fp8_dense_enabled,
+    is_row_fp8_head_enabled,
+    maybe_row_fp8,
+)
+from .tfq5_weights import (
+    Tfq5Ep2Tp4RoutedExpertsWeights,
+    Tfq5Ep8RoutedExpertsWeights,
+    Tfq5RoutedExpertsWeights,
+    ep2tp4_topology,
+    is_ep2tp4_enabled,
+    is_ep8_enabled,
+    is_mxfp8_dense_enabled,
+    load_tfq5_ep2tp4_layer_experts,
+    load_tfq5_ep8_layer_experts,
+    load_tfq5_layer_experts,
+    load_tfq5_lut_fp16,
+    prefer_elastic_tfq5_min_slots,
+    resolve_ep2tp4_slots,
+    resolve_ep8_k_spare,
+    resolve_ep8_slots,
+    resolve_tfq5_vram_slots,
+)
 
 
 @weight_container(("wqkv", "wo", "q_norm", "k_norm"))
 @dataclass(frozen=True)
 class AttentionWeights:
-    wqkv: torch.Tensor
-    wo: torch.Tensor
+    wqkv: object
+    wo: object
     q_norm: torch.Tensor
     k_norm: torch.Tensor
 
@@ -38,19 +67,19 @@ class AttentionWeights:
 @weight_container(("up", "down"))
 @dataclass(frozen=True)
 class DenseFeedForwardWeights:
-    up: torch.Tensor
-    down: torch.Tensor
+    up: object
+    down: object
 
 
 @weight_container(("router", "router_bias", "experts", "expert_output_norm", "shared_up", "shared_down", "shared_output_norm"))
 @dataclass(frozen=True)
 class MoEFeedForwardWeights:
-    router: torch.Tensor
+    router: object
     router_bias: torch.Tensor
     experts: object
     expert_output_norm: torch.Tensor
-    shared_up: torch.Tensor
-    shared_down: torch.Tensor
+    shared_up: object
+    shared_down: object
     shared_output_norm: torch.Tensor
 
 
@@ -80,30 +109,135 @@ class LayerWeights:
     post_ffn_residual_coef: torch.Tensor
 
 
-@weight_container(("embedding", "norm", "head", "layers", "draft"))
+@weight_container(("embedding", "norm", "head", "layers", "draft", "ep8_stage_buf"))
 @dataclass(frozen=True)
 class ModelWeights:
     config: ModelConfig
     shard: object
     embedding: torch.Tensor
     norm: torch.Tensor
-    head: torch.Tensor
+    head: object
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     draft: object | None = None
+    host_weights: object | None = None
+    mapped_host_bytes: int = 0
+    ep8_stage_buf: torch.Tensor | None = None
+    vram_cache_pool: object | None = None
+    elastic_min_slots: int | None = None
+
+    def reset_expert_caches_for_export(self) -> None:
+        if self.ep8_stage_buf is not None:
+            self.ep8_stage_buf.zero_()
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(
+                ffn.experts, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)
+            ):
+                ffn.experts.reset_lru_for_export()
+
+    def expert_cache_zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        vram_buffers = []
+        sub_ranges: list[tuple[int, int]] = []
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights):
+                if isinstance(ffn.experts, Tfq5RoutedExpertsWeights):
+                    if ffn.experts.host_w_packed is not None:
+                        vram_buffers.append(ffn.experts.vram_w_packed)
+                elif isinstance(ffn.experts, (Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)):
+                    zr = ffn.experts.decode_lru_zero_range()
+                    if zr is not None:
+                        sub_ranges.append(zr)
+        if self.ep8_stage_buf is not None:
+            vram_buffers.append(self.ep8_stage_buf)
+        ranges = list(storage_ranges(vram_buffers)) if vram_buffers else []
+        ranges.extend(sub_ranges)
+        if self.host_weights is not None:
+            ranges.extend(
+                (start, end - start)
+                for start, end in self.host_weights.inactive_ranges()
+                if end > start
+            )
+        return tuple(ranges)
+
+    @property
+    def is_ep8(self) -> bool:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Tfq5Ep8RoutedExpertsWeights):
+                return True
+        return False
+
+    @property
+    def is_ep2tp4(self) -> bool:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Tfq5Ep2Tp4RoutedExpertsWeights):
+                return True
+        return False
+
+    @property
+    def ep2tp4_slot_summary(self) -> tuple[int, int, int, int] | None:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, Tfq5Ep2Tp4RoutedExpertsWeights):
+                ex = ffn.experts
+                return (ex.num_local_experts, ex.static_hot, ex.decode_lru, ex.local_inter)
+        return None
+
+    @property
+    def tfq5_vram_slots(self) -> int | None:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(
+                ffn.experts, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)
+            ):
+                return ffn.experts.max_slots
+        return None
+
+    @property
+    def ep8_slot_summary(self) -> tuple[int, int, int] | None:
+        for layer in self.layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, (Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)):
+                return (ffn.experts.static_hot, ffn.experts.decode_lru, ffn.experts.cold_experts)
+        return None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
         before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
         with loading(), ErgoWeightLoader(
-            manifest, device, shard=shard, progress=progress, draft_snapshot=draft_snapshot
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_snapshot=draft_snapshot,
+            core_storage=core_storage,
         ) as loader:
             config = loader.config
             h0, h1 = shard.partition(config.hidden)
-            embedding = loader.load_tensor("tok_embeddings.weight", extent=(slice(None), slice(h0, h1)))
-            if embedding.dtype != torch.float32:
-                raise ValueError(f"Ergo tok_embeddings.weight must be FP32, got {embedding.dtype}")
+            use_host_emb = (
+                core_storage is not None
+                and os.getenv("FLARE_ERGO_HOST_EMBEDDING", "1").strip() != "0"
+            )
+            if use_host_emb:
+                emb_tmp = loader.load_tensor(
+                    "tok_embeddings.weight", extent=(slice(None), slice(h0, h1)), temporary=True
+                )
+                if emb_tmp.dtype != torch.float32:
+                    raise ValueError(f"Ergo tok_embeddings.weight must be FP32, got {emb_tmp.dtype}")
+                emb_arena = PackedHostWeights(
+                    core_storage, chunk_bytes=1 << 30, alignment=4096, name_prefix="ergo-tok-embedding"
+                )
+                _, embedding = emb_arena.tensor(emb_tmp)
+                emb_arena.freeze()
+                del emb_tmp
+            else:
+                embedding = loader.load_tensor("tok_embeddings.weight", extent=(slice(None), slice(h0, h1)))
+                if embedding.dtype != torch.float32:
+                    raise ValueError(f"Ergo tok_embeddings.weight must be FP32, got {embedding.dtype}")
             norm = loader.load_tensor("norm.weight")
             if norm.dtype != torch.float32 or norm.shape != (config.hidden,):
                 raise ValueError("Ergo final norm.weight must be FP32 [hidden_size]")
@@ -111,10 +245,58 @@ class ModelWeights:
             head_src = loader._sources["output.weight"]
             if head_src.dtype != torch.bfloat16 or head_src.shape != (config.vocabulary, config.hidden):
                 raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
-            head = persistent_zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
-            loader._copy(head[: v1 - v0], head_src[v0:v1])
-            loader._session.flush()
+            if is_row_fp8_head_enabled():
+                head_tmp = torch.zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
+                loader._copy(head_tmp[: v1 - v0], head_src[v0:v1])
+                loader._session.flush()
+                head = maybe_row_fp8(head_tmp)
+                if isinstance(head, torch.Tensor):
+                    head = persistent_copy(head)
+                del head_tmp
+            else:
+                head = persistent_zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
+                loader._copy(head[: v1 - v0], head_src[v0:v1])
+                loader._session.flush()
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
+            if loader.host_arena is not None:
+                loader.host_arena.freeze()
+            host_weights = loader.host_arena
+            ep8_stage_buf = None
+            max_cold = 0
+            slab_words = 0
+            for layer in layers:
+                ffn = layer.feed_forward
+                if isinstance(ffn, MoEFeedForwardWeights) and isinstance(ffn.experts, (Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)):
+                    if ffn.experts.host_w_packed is not None:
+                        if int(ffn.experts.static_hot) == 0:
+                            k_spare = 0 if isinstance(ffn.experts, Tfq5Ep2Tp4RoutedExpertsWeights) else resolve_ep8_k_spare(int(ffn.experts.max_slots))
+                            stage_need = min(
+                                int(ffn.experts.num_local_experts),
+                                int(ffn.experts.num_local_experts - ffn.experts.max_slots + k_spare),
+                            )
+                        else:
+                            stage_need = int(ffn.experts.cold_experts)
+                        if stage_need > max_cold:
+                            max_cold = stage_need
+                            slab_words = int(ffn.experts.vram_w_packed.shape[1])
+            if max_cold > 0:
+                if loader.vram_cache_pool is not None:
+                    with loader.vram_cache_pool:
+                        ep8_stage_buf = torch.zeros((max_cold, slab_words), dtype=torch.int32, device=device)
+                else:
+                    ep8_stage_buf = persistent_zeros((max_cold, slab_words), dtype=torch.int32, device=device)
+                record_numeric_tensor(ep8_stage_buf)
+            mapped_host_bytes = (
+                host_weights.used_bytes
+                if host_weights is not None
+                else sum(
+                    layer.feed_forward.experts.host_w_packed.nbytes
+                    for layer in layers
+                    if isinstance(layer.feed_forward, MoEFeedForwardWeights)
+                    and isinstance(layer.feed_forward.experts, (Tfq5RoutedExpertsWeights, Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights))
+                    and layer.feed_forward.experts.host_w_packed is not None
+                )
+            )
         draft = None
         if draft_snapshot is not None:
             from .dspark_weights import DraftWeights
@@ -130,15 +312,129 @@ class ModelWeights:
             layers=layers,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             draft=draft,
+            host_weights=host_weights,
+            mapped_host_bytes=mapped_host_bytes,
+            ep8_stage_buf=ep8_stage_buf,
+            vram_cache_pool=loader.vram_cache_pool,
+            elastic_min_slots=loader.elastic_min_slots,
         )
 
 
 class ErgoWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, draft_snapshot=None):
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        shard,
+        progress=None,
+        prefixes=None,
+        draft_snapshot=None,
+        core_storage=None,
+    ):
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
+        self._snapshot = Path(manifest.snapshot)
         self.config = ModelConfig.load(manifest.snapshot, draft_snapshot=draft_snapshot)
         self.shard = shard
         self.config.validate_shard(shard)
+        self.tfq5_lut = None
+        self.tfq5_lut_e4m3 = None
+        self.tfq5_vram_slots = None
+        self.ep8_enabled = False
+        self.ep8_static_hot = 0
+        self.ep8_decode_lru = 0
+        self.ep2tp4_enabled = False
+        self.ep2tp4_static_hot = 0
+        self.ep2tp4_decode_lru = 0
+        self.row_fp8_dense = is_row_fp8_dense_enabled()
+        self.mxfp8_dense = False
+        self._mxfp8_qplans: dict[tuple[int, int], object] = {}
+        self.core_storage = core_storage
+        self.host_arena = None
+        self.vram_cache_pool = None
+        self.elastic_min_slots = None
+        want_vram_pool = os.environ.get("FLARE_ERGO_RELEASE_VRAM_CACHE_DURING_TUNE", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if self.config.expert_quantization == "tfq5":
+            self.tfq5_lut = load_tfq5_lut_fp16(self._snapshot, device)
+            num_moe_layers = sum(1 for i in range(self.config.layers) if self.config.is_moe_layer(i))
+            self.mxfp8_dense = (not self.row_fp8_dense) and is_mxfp8_dense_enabled(shard.world_size)
+            if is_ep2tp4_enabled(shard.world_size) and self.config.num_experts % 2 == 0:
+                from .ergo_tfq5_ep8_sm89 import build_lut_e4m3_from_fp16
+
+                self.ep2tp4_enabled = True
+                self.tfq5_lut_e4m3 = persistent_copy(build_lut_e4m3_from_fp16(self.tfq5_lut))
+                record_numeric_tensor(self.tfq5_lut_e4m3)
+                e_local = self.config.num_experts // 2
+                self.ep2tp4_static_hot, self.ep2tp4_decode_lru = resolve_ep2tp4_slots(
+                    num_local_experts=e_local,
+                    num_moe_layers=num_moe_layers,
+                )
+                self.tfq5_vram_slots = self.ep2tp4_static_hot + self.ep2tp4_decode_lru
+                if self.ep2tp4_static_hot < e_local and core_storage is not None:
+                    self.host_arena = PackedHostWeights(
+                        core_storage, chunk_bytes=3 << 30, alignment=4096, name_prefix="ergo-tfq5-ep2tp4-cold"
+                    )
+                if self.ep2tp4_static_hot == 0 and self.tfq5_vram_slots < e_local and core_storage is not None:
+                    self.elastic_min_slots = prefer_elastic_tfq5_min_slots(
+                        num_experts=e_local,
+                        max_slots=self.tfq5_vram_slots,
+                        is_ep2tp4=True,
+                    )
+                if self.ep2tp4_static_hot == 0 and self.elastic_min_slots is None and core_storage is not None and want_vram_pool:
+                    self.vram_cache_pool = core_storage.scratch_pool()
+            elif is_ep8_enabled(shard.world_size) and self.config.num_experts % shard.world_size == 0:
+                from .ergo_tfq5_ep8_sm89 import build_lut_e4m3_from_fp16
+
+                self.ep8_enabled = True
+                self.tfq5_lut_e4m3 = persistent_copy(build_lut_e4m3_from_fp16(self.tfq5_lut))
+                record_numeric_tensor(self.tfq5_lut_e4m3)
+                e_local = self.config.num_experts // shard.world_size
+                self.ep8_static_hot, self.ep8_decode_lru = resolve_ep8_slots(
+                    num_local_experts=e_local,
+                    num_moe_layers=num_moe_layers,
+                    hidden=self.config.hidden,
+                    inter=self.config.moe_intermediate_size,
+                    device=device,
+                    has_draft=draft_snapshot is not None,
+                )
+                self.tfq5_vram_slots = self.ep8_static_hot + self.ep8_decode_lru
+                if self.ep8_static_hot < e_local and core_storage is not None:
+                    self.host_arena = PackedHostWeights(
+                        core_storage, chunk_bytes=3 << 30, alignment=4096, name_prefix="ergo-tfq5-ep8-cold"
+                    )
+                if self.ep8_static_hot == 0 and self.tfq5_vram_slots < e_local and core_storage is not None:
+                    self.elastic_min_slots = prefer_elastic_tfq5_min_slots(
+                        num_experts=e_local,
+                        max_slots=self.tfq5_vram_slots,
+                        is_ep8=True,
+                    )
+                if self.ep8_static_hot == 0 and self.elastic_min_slots is None and core_storage is not None and want_vram_pool:
+                    self.vram_cache_pool = core_storage.scratch_pool()
+            else:
+                first, last = shard.partition(self.config.moe_intermediate_size, alignment=128)
+                self.tfq5_vram_slots = resolve_tfq5_vram_slots(
+                    num_experts=self.config.num_experts,
+                    num_moe_layers=num_moe_layers,
+                    hidden=self.config.hidden,
+                    local_inter=last - first,
+                    device=device,
+                    has_draft=draft_snapshot is not None,
+                )
+                if self.tfq5_vram_slots < self.config.num_experts and core_storage is not None:
+                    self.host_arena = PackedHostWeights(
+                        core_storage, chunk_bytes=3 << 30, alignment=4096, name_prefix="ergo-tfq5-experts"
+                    )
+                    self.elastic_min_slots = prefer_elastic_tfq5_min_slots(
+                        num_experts=self.config.num_experts,
+                        max_slots=self.tfq5_vram_slots,
+                    )
+                    if self.elastic_min_slots is None and want_vram_pool:
+                        self.vram_cache_pool = core_storage.scratch_pool()
 
     @cached_property
     def quantization(self):
@@ -149,6 +445,43 @@ class ErgoWeightLoader(DirectWeightLoader):
         if tensor.dtype != torch.float32 or tensor.shape != (width,):
             raise ValueError(f"{name}: expected FP32 [{width}], got {tensor.dtype} {tuple(tensor.shape)}")
         return tensor
+
+    def _maybe_quantize_mxfp8(self, w_bf16: torch.Tensor):
+        """Quantize a temporary BF16 [N, K] weight into persistent RowFP8Weight or MXFP8LinearWeight."""
+        if self.row_fp8_dense:
+            q = maybe_row_fp8(w_bf16)
+            if isinstance(q, RowFP8Weight):
+                return q
+            out = persistent_copy(q.contiguous())
+            record_numeric_tensor(out)
+            return out
+        if not self.mxfp8_dense or w_bf16.shape[1] % 128 != 0 or w_bf16.shape[0] % 64 != 0:
+            out = persistent_copy(w_bf16.contiguous())
+            record_numeric_tensor(out)
+            return out
+        from b12x.gemm import blockscaled
+        from b12x.quantization import mxfp8
+
+        w = w_bf16.contiguous()
+        n, k = int(w.shape[0]), int(w.shape[1])
+        v_s, r_s, m_s = mxfp8.dense_rows_storage_shapes(n, k)
+        vals = persistent_empty(v_s, dtype=torch.float8_e4m3fn, device=self.device)
+        sr = persistent_empty(r_s, dtype=torch.uint8, device=self.device)
+        sm_tmp = torch.empty(m_s, dtype=torch.uint8, device=self.device)
+        rows = mxfp8.dense_rows_from_bases(vals, sr, sm_tmp)
+        key = (n, k)
+        qplan = self._mxfp8_qplans.get(key)
+        if qplan is None:
+            qplan = mxfp8.plan(mxfp8.query_from_call(w, rows.values, rows.scale_rows, rows.scale_mma))
+            self._mxfp8_qplans[key] = qplan
+        mxfp8.quantize_rows(w, rows.values, rows.scale_rows, rows.scale_mma, plan=qplan)
+        del sm_tmp
+        packed = blockscaled.pack_mxfp8_linear_weight(
+            rows.values, rows.scale_rows.squeeze(0), allocate=persistent_empty
+        )
+        for t in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
+            record_numeric_tensor(t)
+        return packed
 
     def _load_residual_coefs(self, name: str, width: int) -> tuple[torch.Tensor, torch.Tensor]:
         scale = self.load_tensor(name, temporary=True)
@@ -176,20 +509,28 @@ class ErgoWeightLoader(DirectWeightLoader):
         wqkv_src = self._sources[prefix + ".wqkv.weight"]
         if wqkv_src.dtype != torch.bfloat16 or wqkv_src.shape != (q_total + 2 * kv_total, hidden):
             raise ValueError(f"{prefix}.wqkv.weight: unexpected dtype/shape {wqkv_src.dtype} {tuple(wqkv_src.shape)}")
-        wqkv = persistent_empty((local_q + 2 * local_kv, hidden), dtype=torch.bfloat16, device=self.device)
-        self._copy(wqkv[:local_q], wqkv_src[q0 * dim : q1 * dim])
-        self._copy(wqkv[local_q : local_q + local_kv], wqkv_src[q_total + k0 * dim : q_total + k1 * dim])
+        quant_dense = self.row_fp8_dense or self.mxfp8_dense
+        alloc_fn = torch.empty if quant_dense else persistent_empty
+        wqkv_bf = alloc_fn((local_q + 2 * local_kv, hidden), dtype=torch.bfloat16, device=self.device)
+        self._copy(wqkv_bf[:local_q], wqkv_src[q0 * dim : q1 * dim])
+        self._copy(wqkv_bf[local_q : local_q + local_kv], wqkv_src[q_total + k0 * dim : q_total + k1 * dim])
         self._copy(
-            wqkv[local_q + local_kv :],
+            wqkv_bf[local_q + local_kv :],
             wqkv_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim],
         )
 
         wo_src = self._sources[prefix + ".wo.weight"]
         if wo_src.dtype != torch.bfloat16 or wo_src.shape != (hidden, q_total):
             raise ValueError(f"{prefix}.wo.weight: unexpected dtype/shape {wo_src.dtype} {tuple(wo_src.shape)}")
-        wo = persistent_empty((hidden, local_q), dtype=torch.bfloat16, device=self.device)
-        self._copy(wo, wo_src[:, q0 * dim : q1 * dim])
+        wo_bf = alloc_fn((hidden, local_q), dtype=torch.bfloat16, device=self.device)
+        self._copy(wo_bf, wo_src[:, q0 * dim : q1 * dim])
         self._session.flush()
+        if quant_dense:
+            wqkv = self._maybe_quantize_mxfp8(wqkv_bf)
+            wo = self._maybe_quantize_mxfp8(wo_bf)
+            del wqkv_bf, wo_bf
+        else:
+            wqkv, wo = wqkv_bf, wo_bf
 
         q_norm = self._load_fp32_vector(prefix + ".q_norm.weight", dim)
         k_norm = self._load_fp32_vector(prefix + ".k_norm.weight", dim)
@@ -208,11 +549,19 @@ class ErgoWeightLoader(DirectWeightLoader):
             raise ValueError(f"{prefix}.up.weight: unexpected dtype/shape")
         if down_src.dtype != torch.bfloat16 or down_src.shape != (hidden, inter):
             raise ValueError(f"{prefix}.down.weight: unexpected dtype/shape")
-        up = persistent_empty((local, hidden), dtype=torch.bfloat16, device=self.device)
-        down = persistent_empty((hidden, local), dtype=torch.bfloat16, device=self.device)
-        self._copy(up, up_src[first:last])
-        self._copy(down, down_src[:, first:last])
+        quant_dense = self.row_fp8_dense or self.mxfp8_dense
+        alloc_fn = torch.empty if quant_dense else persistent_empty
+        up_bf = alloc_fn((local, hidden), dtype=torch.bfloat16, device=self.device)
+        down_bf = alloc_fn((hidden, local), dtype=torch.bfloat16, device=self.device)
+        self._copy(up_bf, up_src[first:last])
+        self._copy(down_bf, down_src[:, first:last])
         self._session.flush()
+        if quant_dense:
+            up = self._maybe_quantize_mxfp8(up_bf)
+            down = self._maybe_quantize_mxfp8(down_bf)
+            del up_bf, down_bf
+        else:
+            up, down = up_bf, down_bf
         return DenseFeedForwardWeights(up=up, down=down)
 
     def _load_moe_ffn(self, layer: int) -> MoEFeedForwardWeights:
@@ -227,8 +576,14 @@ class ErgoWeightLoader(DirectWeightLoader):
         gate_raw = self.load_tensor(prefix + ".gate_kernel", temporary=True)
         if gate_raw.dtype != torch.bfloat16 or gate_raw.shape != (hidden, num_experts):
             raise ValueError(f"{prefix}.gate_kernel: expected BF16 [{hidden}, {num_experts}]")
-        router = persistent_copy(gate_raw.t().contiguous())
-        record_numeric_tensor(router)
+        quant_dense = self.row_fp8_dense or self.mxfp8_dense
+        from .fused_router_sm89 import is_fused_router_enabled
+
+        if self.row_fp8_dense and not is_fused_router_enabled():
+            router = self._maybe_quantize_mxfp8(gate_raw.t())
+        else:
+            router = persistent_copy(gate_raw.t().contiguous())
+            record_numeric_tensor(router)
         del gate_raw
 
         router_bias = self._load_fp32_vector(prefix + ".router_bias", num_experts)
@@ -237,23 +592,37 @@ class ErgoWeightLoader(DirectWeightLoader):
         shared_up_raw = self.load_tensor(prefix + ".shared_up_proj", extent=(slice(None), slice(s0, s1)), temporary=True)
         if shared_up_raw.dtype != torch.bfloat16 or shared_up_raw.shape != (hidden, s1 - s0):
             raise ValueError(f"{prefix}.shared_up_proj: unexpected dtype/shape")
-        shared_up = persistent_copy(shared_up_raw.t().contiguous())
-        record_numeric_tensor(shared_up)
+        if quant_dense:
+            shared_up = self._maybe_quantize_mxfp8(shared_up_raw.t())
+        else:
+            shared_up = persistent_copy(shared_up_raw.t().contiguous())
+            record_numeric_tensor(shared_up)
         del shared_up_raw
 
         shared_down_raw = self.load_tensor(prefix + ".shared_down_proj", extent=(slice(s0, s1), slice(None)), temporary=True)
         if shared_down_raw.dtype != torch.bfloat16 or shared_down_raw.shape != (s1 - s0, hidden):
             raise ValueError(f"{prefix}.shared_down_proj: unexpected dtype/shape")
-        shared_down = persistent_copy(shared_down_raw.t().contiguous())
-        record_numeric_tensor(shared_down)
+        if quant_dense:
+            shared_down = self._maybe_quantize_mxfp8(shared_down_raw.t())
+        else:
+            shared_down = persistent_copy(shared_down_raw.t().contiguous())
+            record_numeric_tensor(shared_down)
         del shared_down_raw
 
         shared_output_norm = self._load_fp32_vector(prefix + ".shared_expert_output_norm.scale", hidden)
-        expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
-        if expert_output_norm.dtype != torch.float32 or expert_output_norm.shape != (num_experts, hidden):
-            raise ValueError(f"{prefix}.expert_output_norm.scale: expected FP32 [{num_experts}, {hidden}]")
-
         experts = self._load_routed_experts(layer)
+        if isinstance(experts, (Tfq5Ep8RoutedExpertsWeights, Tfq5Ep2Tp4RoutedExpertsWeights)):
+            enorm_raw = self.load_tensor(prefix + ".expert_output_norm.scale", temporary=True)
+            if enorm_raw.dtype != torch.float32 or enorm_raw.shape != (num_experts, hidden):
+                raise ValueError(f"{prefix}.expert_output_norm.scale: expected FP32 [{num_experts}, {hidden}]")
+            idx_t = torch.tensor(experts.local_experts, dtype=torch.long, device=enorm_raw.device)
+            expert_output_norm = persistent_copy(enorm_raw.index_select(0, idx_t).contiguous())
+            record_numeric_tensor(expert_output_norm)
+            del enorm_raw, idx_t
+        else:
+            expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
+            if expert_output_norm.dtype != torch.float32 or expert_output_norm.shape != (num_experts, hidden):
+                raise ValueError(f"{prefix}.expert_output_norm.scale: expected FP32 [{num_experts}, {hidden}]")
         return MoEFeedForwardWeights(
             router=router,
             router_bias=router_bias,
@@ -270,8 +639,66 @@ class ErgoWeightLoader(DirectWeightLoader):
         hidden = c.hidden
         inter = c.moe_intermediate_size
         count = c.num_experts
-        first, last = self.shard.partition(inter, alignment=64)
         fmt = c.expert_quantization
+        if fmt == "tfq5":
+            if self.ep2tp4_enabled:
+                return load_tfq5_ep2tp4_layer_experts(
+                    snapshot=self._snapshot,
+                    layer=layer,
+                    moe_layer_idx=layer - c.num_dense_blocks,
+                    num_experts=count,
+                    hidden=hidden,
+                    inter=inter,
+                    rank=self.shard.rank,
+                    world_size=self.shard.world_size,
+                    lut_fp16=self.tfq5_lut,
+                    lut_e4m3=self.tfq5_lut_e4m3,
+                    device=self.device,
+                    static_hot=self.ep2tp4_static_hot,
+                    decode_lru=self.ep2tp4_decode_lru,
+                    host_arena=self.host_arena,
+                    vram_cache_pool=self.vram_cache_pool,
+                    core_storage=self.core_storage,
+                    elastic_min_slots=self.elastic_min_slots,
+                )
+            if self.ep8_enabled:
+                return load_tfq5_ep8_layer_experts(
+                    snapshot=self._snapshot,
+                    layer=layer,
+                    moe_layer_idx=layer - c.num_dense_blocks,
+                    num_experts=count,
+                    hidden=hidden,
+                    inter=inter,
+                    rank=self.shard.rank,
+                    world_size=self.shard.world_size,
+                    lut_fp16=self.tfq5_lut,
+                    lut_e4m3=self.tfq5_lut_e4m3,
+                    device=self.device,
+                    static_hot=self.ep8_static_hot,
+                    decode_lru=self.ep8_decode_lru,
+                    host_arena=self.host_arena,
+                    vram_cache_pool=self.vram_cache_pool,
+                    core_storage=self.core_storage,
+                    elastic_min_slots=self.elastic_min_slots,
+                )
+            first, last = self.shard.partition(inter, alignment=128)
+            return load_tfq5_layer_experts(
+                snapshot=self._snapshot,
+                layer=layer,
+                num_experts=count,
+                hidden=hidden,
+                inter=inter,
+                first=first,
+                last=last,
+                lut_fp16=self.tfq5_lut,
+                device=self.device,
+                vram_slots=self.tfq5_vram_slots,
+                host_arena=self.host_arena,
+                vram_cache_pool=self.vram_cache_pool,
+                core_storage=self.core_storage,
+                elastic_min_slots=self.elastic_min_slots,
+            )
+        first, last = self.shard.partition(inter, alignment=64)
         if fmt == "bf16":
             raise NotImplementedError(
                 "Ergo BF16 routed experts are not yet implemented; prepare Amazon-FMR/Ergo (MXFP4) or Amazon-FMR/Ergo-mxfp8 (MXFP8)"

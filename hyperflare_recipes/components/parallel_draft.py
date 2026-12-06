@@ -232,7 +232,8 @@ class PreparedParallelDraftRound:
         target = None if self.proposal_only else PreparedSpeculativeDistributions(
             self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
             token_limits=o.inputs.query_lengths[:b],
-            workspace=None
+            workspace=None,
+            chunk_width=getattr(o, "target_distribution_chunk_width", None),
         )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight

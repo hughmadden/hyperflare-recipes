@@ -25,6 +25,13 @@ from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .pool import DRAFT_KV_DTYPE, PAGE_TOKENS
+from .row_fp8_sm89 import (
+    PreparedRowFP8Projection,
+    PreparedRowFP8SwiGLUMLP,
+    RowFP8Weight,
+    is_fused_kv_stage_enabled,
+    stage_paged_tail_kv_fused,
+)
 
 
 def inverse_frequencies(draft, device) -> torch.Tensor:
@@ -123,9 +130,14 @@ class PreparedContext:
             auxiliary, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
         )
         self.hidden_norm = _norm(projected, draft.hidden_norm, normalized, eps=eps, session=session, name=name + ".hidden_norm")
-        self.project_kv = UnquantizedProjection(
-            normalized, draft.context_kv, kv, session=session, name=name + ".kv"
-        ).functional(session=session)
+        if isinstance(draft.context_kv, RowFP8Weight):
+            self.project_kv = PreparedRowFP8Projection(
+                normalized, draft.context_kv, kv, session=session, name=name + ".kv"
+            ).functional(session=session)
+        else:
+            self.project_kv = UnquantizedProjection(
+                normalized, draft.context_kv, kv, session=session, name=name + ".kv"
+            ).functional(session=session)
         self.inverse = inverse_frequencies(d, device)
         self.head_dim = d.head_dim
         self.key_shape = (tokens, kv_heads, d.head_dim)
@@ -187,7 +199,17 @@ class DraftScratch:
     logits: torch.Tensor
 
     @classmethod
-    def allocate(cls, config, shard, tokens: int, block: int, device) -> DraftScratch:
+    def allocate(
+        cls,
+        config,
+        shard,
+        tokens: int,
+        block: int,
+        device,
+        *,
+        examples=None,
+        logit_rows: int | None = None,
+    ) -> DraftScratch:
         del block
         d = config.draft
         heads, kv_heads = d.local_heads(shard)
@@ -195,24 +217,36 @@ class DraftScratch:
         local_hidden = hidden // shard.world_size
         local_inter = d.intermediate // shard.world_size
         local_vocab = config.vocabulary_partition(shard)[2]
+        eff_logit_rows = tokens if logit_rows is None else min(tokens, int(logit_rows))
 
-        def empty(*shape: int, dtype=torch.bfloat16) -> torch.Tensor:
+        def alloc(role: str, *shape: int, dtype=torch.bfloat16) -> torch.Tensor:
+            if examples is not None:
+                return declaration_tensor(examples, "ergo.dspark.draft." + role, shape, dtype, device)
             return torch.empty(shape, dtype=dtype, device=device)
 
+        mlp = (
+            MLPScratch(
+                alloc("mlp_gate_up", tokens, 2 * local_inter),
+                alloc("mlp_intermediate", tokens, local_inter),
+                alloc("mlp_output", tokens, hidden),
+            )
+            if examples is not None
+            else MLPScratch.allocate(tokens, hidden, local_inter, device)
+        )
         return cls(
-            local_embedding=empty(tokens, local_hidden, dtype=torch.float32),
-            embedding=empty(tokens, hidden, dtype=torch.float32),
-            hidden=empty(tokens, hidden),
-            qkv=empty(tokens, (heads + 2 * kv_heads) * d.head_dim),
-            query=empty(tokens, heads, d.head_dim),
-            key=empty(tokens, kv_heads, d.head_dim),
-            value=empty(tokens, kv_heads, d.head_dim),
-            attended=empty(tokens, heads, d.head_dim),
-            partial=empty(tokens, hidden),
-            output=empty(tokens, hidden),
-            mlp=MLPScratch.allocate(tokens, hidden, local_inter, device),
-            local_logits=empty(tokens, local_vocab),
-            logits=empty(tokens, config.vocabulary),
+            local_embedding=alloc("local_embedding", tokens, local_hidden, dtype=torch.float32),
+            embedding=alloc("embedding", tokens, hidden, dtype=torch.float32),
+            hidden=alloc("hidden", tokens, hidden),
+            qkv=alloc("qkv", tokens, (heads + 2 * kv_heads) * d.head_dim),
+            query=alloc("query", tokens, heads, d.head_dim),
+            key=alloc("key", tokens, kv_heads, d.head_dim),
+            value=alloc("value", tokens, kv_heads, d.head_dim),
+            attended=alloc("attended", tokens, heads, d.head_dim),
+            partial=alloc("partial", tokens, hidden),
+            output=alloc("output", tokens, hidden),
+            mlp=mlp,
+            local_logits=alloc("local_logits", eff_logit_rows, local_vocab),
+            logits=alloc("logits", eff_logit_rows, config.vocabulary),
         )
 
     def rows(self, tokens: int, samples: int) -> DraftScratch:
@@ -220,7 +254,13 @@ class DraftScratch:
             raise ValueError("Ergo DSpark projects every block position")
         return type(self)(
             *(
-                self.mlp.rows(tokens) if name == "mlp" else getattr(self, name)[:tokens]
+                self.mlp.rows(tokens)
+                if name == "mlp"
+                else (
+                    getattr(self, name)[: min(tokens, getattr(self, name).shape[0])]
+                    if name in ("local_logits", "logits")
+                    else getattr(self, name)[:tokens]
+                )
                 for name in self.__dataclass_fields__
             )
         )
@@ -251,9 +291,14 @@ class DraftAttention:
         self.key_shape = tuple(scratch.key.shape)
         self.head_dim = d.head_dim
         self.inverse = inverse_frequencies(d, scratch.hidden.device)
-        self.qkv = UnquantizedProjection(
-            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv"
-        ).functional(session=session)
+        if isinstance(weights.qkv, RowFP8Weight):
+            self.qkv = PreparedRowFP8Projection(
+                scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv"
+            ).functional(session=session)
+        else:
+            self.qkv = UnquantizedProjection(
+                scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv"
+            ).functional(session=session)
         self.q_norm = _norm(
             scratch.query.flatten(0, 1),
             weights.query_norm,
@@ -306,13 +351,22 @@ class DraftAttention:
             tail_key=None,
             tail_value=None,
         )
-        self.output = UnquantizedProjection(
-            scratch.attended.flatten(1),
-            weights.output,
-            scratch.partial,
-            session=session,
-            name=name + ".output",
-        ).functional(session=session)
+        if isinstance(weights.output, RowFP8Weight):
+            self.output = PreparedRowFP8Projection(
+                scratch.attended.flatten(1),
+                weights.output,
+                scratch.partial,
+                session=session,
+                name=name + ".output",
+            ).functional(session=session)
+        else:
+            self.output = UnquantizedProjection(
+                scratch.attended.flatten(1),
+                weights.output,
+                scratch.partial,
+                session=session,
+                name=name + ".output",
+            ).functional(session=session)
         self.reduce = PreparedChunkedAllReduce(
             scratch.partial,
             scratch.output,
@@ -332,8 +386,11 @@ class DraftAttention:
         q = rotate_half(q, m.positions, self.inverse)
         k = rotate_half(k, m.positions, self.inverse)
         v = v.contiguous().view(self.key_shape)
-        tail_key = stage_paged_tail(self.key_cache, k, m, self.tail_pages)
-        tail_value = stage_paged_tail(self.value_cache, v, m, self.tail_pages)
+        if is_fused_kv_stage_enabled():
+            tail_key, tail_value = stage_paged_tail_kv_fused(self.key_cache, self.value_cache, k, v, m, self.tail_pages)
+        else:
+            tail_key = stage_paged_tail(self.key_cache, k, m, self.tail_pages)
+            tail_value = stage_paged_tail(self.value_cache, v, m, self.tail_pages)
         lengths = torch.where(m.lengths > 0, m.starts.int() + m.lengths, 0)
         attended = self.attention(
             q,
@@ -390,17 +447,28 @@ class DraftLayer:
             name=name + ".post_norm",
         )
         s = scratch.mlp
-        self.mlp = PreparedMLP(
-            scratch.hidden,
-            weights.mlp,
-            s.gate_up,
-            s.intermediate,
-            s.output,
-            session=session,
-            workspace=workspace,
-            name=name + ".mlp",
-            activation_mode="a16",
-        ).functional(session=session)
+        if isinstance(weights.mlp.gate_up, RowFP8Weight):
+            self.mlp = PreparedRowFP8SwiGLUMLP(
+                scratch.hidden,
+                weights.mlp,
+                s.gate_up,
+                s.intermediate,
+                s.output,
+                session=session,
+                name=name + ".mlp",
+            ).functional(session=session)
+        else:
+            self.mlp = PreparedMLP(
+                scratch.hidden,
+                weights.mlp,
+                s.gate_up,
+                s.intermediate,
+                s.output,
+                session=session,
+                workspace=workspace,
+                name=name + ".mlp",
+                activation_mode="a16",
+            ).functional(session=session)
         self.mlp_reduce = PreparedChunkedAllReduce(
             s.output,
             scratch.output,
@@ -435,6 +503,7 @@ class PreparedDraft:
         workspace,
         draft_vocabulary_runtime=None,
         vocabulary_parallel: bool = False,
+        logit_slice: tuple[int, int] | None = None,
         **kwargs,
     ):
         del kwargs
@@ -442,11 +511,33 @@ class PreparedDraft:
         eps = config.draft.eps
         self.batch = metadata.lengths.numel()
         self.hidden_size = config.hidden
+        self.block = block
         self.head_hidden_shape = (self.batch, block, config.hidden)
-        self.local_logit_shape = tuple(scratch.local_logits.shape)
-        self.local_logit_dtype = scratch.local_logits.dtype
-        self.logit_shape = self.local_logit_shape if vocabulary_parallel else tuple(scratch.logits.shape)
-        self.logit_dtype = self.local_logit_dtype if vocabulary_parallel else scratch.logits.dtype
+        if logit_slice is not None:
+            start, stop = logit_slice
+            if (
+                type(start) is not int
+                or type(stop) is not int
+                or not 0 <= start < stop <= block
+            ):
+                raise ValueError(f"Ergo DSpark logit_slice must satisfy 0 <= start < stop <= {block}, got {logit_slice!r}")
+            self.logit_slice = (start, stop)
+            self.logit_pre_sliced = True
+            logit_rows = self.batch * (stop - start)
+        else:
+            self.logit_slice = None
+            self.logit_pre_sliced = False
+            logit_rows = self.batch * block
+        if scratch.local_logits.shape[0] < logit_rows or scratch.logits.shape[0] < logit_rows:
+            raise ValueError(
+                f"Ergo DSpark DraftScratch logit rows ({scratch.logits.shape[0]}) < required ({logit_rows})"
+            )
+        local_logits = scratch.local_logits[:logit_rows]
+        full_logits = scratch.logits[:logit_rows]
+        self.local_logit_shape = tuple(local_logits.shape)
+        self.local_logit_dtype = local_logits.dtype
+        self.logit_shape = self.local_logit_shape if vocabulary_parallel else tuple(full_logits.shape)
+        self.logit_dtype = self.local_logit_dtype if vocabulary_parallel else full_logits.dtype
 
         self.embedding = PreparedShardedEmbedding(
             weights.embedding,
@@ -482,10 +573,10 @@ class PreparedDraft:
         head_weight = weights.head if draft.draft_head is None else draft.draft_head
         gather_runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
         self.head = PreparedVocabularyProjection(
-            scratch.hidden,
+            scratch.hidden[:logit_rows],
             head_weight,
-            scratch.local_logits,
-            scratch.local_logits if vocabulary_parallel else scratch.logits,
+            local_logits,
+            local_logits if vocabulary_parallel else full_logits,
             runtime=gather_runtime,
             coordinator=coordinator,
             session=session,
@@ -502,8 +593,13 @@ class PreparedDraft:
         for layer in self.layers:
             hidden = layer(hidden, metadata)
         head_hidden = self.norm(hidden[metadata.sample_indices].contiguous())
-        logits = self.head(head_hidden)
-        return logits, None, {"head_hidden": head_hidden.view(self.batch, -1, self.hidden_size)}
+        head_view = head_hidden.view(self.batch, -1, self.hidden_size)
+        if self.logit_slice is not None:
+            s0, s1 = self.logit_slice
+            logits = self.head(head_view[:, s0:s1].contiguous().view(-1, self.hidden_size))
+        else:
+            logits = self.head(head_hidden)
+        return logits, None, {"head_hidden": head_view}
 
 
 class PreparedMarkov:
@@ -524,9 +620,19 @@ class PreparedMarkov:
         self.embed = PreparedEmbedding(
             draft.markov_embedding, tokens, embedding, session=session, name=name + ".embed"
         ).functional(session=session, dynamic_inputs=True)
-        self.projection = UnquantizedProjection(
-            embedding, draft.markov_head, logits, session=session, name=name + ".head"
-        ).functional(session=session)
+        from hyperflare_recipes.components.markov_sampling import (
+            PreparedRowScaledFP8MarkovProjection,
+            RowScaledFP8MarkovWeight,
+        )
+
+        if isinstance(draft.markov_head, RowScaledFP8MarkovWeight):
+            self.projection = PreparedRowScaledFP8MarkovProjection(
+                embedding, draft.markov_head, logits, session=session, name=name + ".head"
+            ).functional(session=session)
+        else:
+            self.projection = UnquantizedProjection(
+                embedding, draft.markov_head, logits, session=session, name=name + ".head"
+            ).functional(session=session)
 
     def __call__(self, tokens: torch.Tensor) -> torch.Tensor:
         return self.projection(self.embed(token_ids=tokens))
@@ -588,6 +694,8 @@ class SpeculativePreparation:
         draft_vocabulary_runtime=None,
         page_tokens: int = PAGE_TOKENS,
         examples=None,
+        max_draft_logit_rows: int | None = None,
+        target_distribution_chunk_width: int | None = None,
     ):
         d = weights.config.draft
         if not 0 <= draft_tokens <= d.block_size:
@@ -624,7 +732,11 @@ class SpeculativePreparation:
             ),
             markov=partial(PreparedMarkov, examples=examples),
         )
-        self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
+        self.target_distribution_chunk_width = target_distribution_chunk_width
+        self.rng = SpeculativeRngState(
+            persistent_zeros((requests.capacity,), torch.int64, pool.backing.device),
+            persistent_zeros((requests.capacity,), torch.int64, pool.backing.device),
+        )
         self.generation, self.offset = (
             persistent_zeros(requests.generation.shape, requests.generation.dtype, requests.generation.device)
             for _ in range(2)
@@ -635,6 +747,8 @@ class SpeculativePreparation:
             requests.capacity * self.block_size,
             self.block_size,
             pool.backing.device,
+            examples=examples,
+            logit_rows=max_draft_logit_rows,
         )
 
     def release_examples(self):

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -17,6 +19,8 @@ import torch
 from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    create_dma_reduce_scatter_runtime,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -56,16 +60,42 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .contract import prepare as prepare_contract
+from .contract import (
+    elastic_expert_cache_contract,
+    prepare as prepare_contract,
+    register_elastic_expert_buffers,
+)
 from .decoder import PreparedDecoder, Scratch
 from .frontend import prepare_frontend, runtime_assets
+from .moe import MOE_MAX_CHUNK_TOKENS, dma_route_min_tokens, register_dma_route_runtime
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
+from .row_fp8_sm89 import is_bf16_logits_enabled
 from .recipe import ErgoParameters, RECIPE
 from .weights import ModelWeights
 
 
 def _default_parameters() -> ErgoParameters:
     return RECIPE.parameters
+
+
+def _ergo_dma_max_bytes(*, tokens: int, hidden: int, routed_width: int) -> int:
+    """Compute DmaAllReduce max_bytes for Ergo prefill and large route_reduce.
+
+    Controlled by ``FLARE_ERGO_DMA_MAX_MB`` (default ``64`` MiB = zero chunking for
+    512-row MoE route_reduce and 4096-row wo/shared_reduce; set ``16`` or ``32`` for
+    tighter VRAM budgets at the cost of 4x/2x chunked DMA calls in prefill4096).
+    """
+    raw = os.getenv("FLARE_ERGO_DMA_MAX_MB", "64").strip()
+    cap_mb = int(raw) if raw else 64
+    if cap_mb <= 0:
+        raise ValueError(f"FLARE_ERGO_DMA_MAX_MB must be positive, got {raw!r}")
+    needed = max(
+        tokens * hidden * 2,
+        min(tokens, MOE_MAX_CHUNK_TOKENS) * routed_width * 2,
+    )
+    row_bytes = routed_width * 2
+    cap_bytes = max(row_bytes, (cap_mb << 20) // row_bytes * row_bytes)
+    return min(needed, cap_bytes)
 
 
 @dataclass(frozen=True)
@@ -90,15 +120,59 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculation is not None and self.draft_checkpoint is not None
 
     @property
+    def max_verify_samples(self) -> int:
+        """Per-round ``batch * width`` ceiling for decoupled-width verification (avoids C32 +1.44 GiB bloat).
+
+        Defaults to ``144`` (= C16 x W9) when ``max_active > 16`` and ``speculative_fixed_width``
+        is unset, so C1..C16 keep full W=9 while C24 narrows to W=6 (24x6=144) and C32 narrows
+        to W=4 (32x4=128). Override via ``FLARE_ERGO_MAX_VERIFY_SAMPLES`` (``0`` disables).
+        """
+        if self.speculative_fixed_width is not None:
+            return 0
+        raw = os.getenv("FLARE_ERGO_MAX_VERIFY_SAMPLES", "").strip()
+        if raw:
+            val = int(raw)
+            if val < 0:
+                raise ValueError(f"FLARE_ERGO_MAX_VERIFY_SAMPLES must be non-negative, got {raw!r}")
+            return val
+        return 144 if self.max_active > 16 else 0
+
+    @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
         if not self.drafting:
             return ()
-        return parallel_speculative_shapes(
+        raw_shapes = parallel_speculative_shapes(
             self.max_active,
             self.speculative_widths,
             self.speculative_token_capacity,
             self.speculative_graph_budget or 64,
             fixed_width=self.speculative_fixed_width,
+        )
+        cap = self.max_verify_samples
+        if cap <= 0:
+            return raw_shapes
+        seen: set[tuple[int, int, int]] = set()
+        decoupled: list[tuple[int, int, int]] = []
+        for batch, width, packed in raw_shapes:
+            if width > 1 and batch * width > cap:
+                eff_w = min(width, max(1, cap // batch), packed - batch + 1)
+                eff_packed = min(packed, batch * eff_w)
+            else:
+                eff_w = width
+                eff_packed = packed
+            entry = (batch, eff_w, eff_packed)
+            if entry not in seen:
+                seen.add(entry)
+                decoupled.append(entry)
+        return tuple(decoupled)
+
+    @property
+    def max_draft_logit_rows(self) -> int:
+        if not self.drafting:
+            return 0
+        return max(
+            (b * (w - 1) for b, w, _ in self.speculative_round_shapes if w > 1),
+            default=request_capacity(self.max_active) * max(1, self.draft_tokens),
         )
 
     @property
@@ -180,11 +254,30 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_snapshot=draft_snapshot,
     )
     del manifest
-    release_unused()
+    unbacked_elastic: list[tuple[object, int]] = []
+    if core_storage is not None and getattr(core_storage, "elastic_regions", None):
+        want_release = os.environ.get("FLARE_ERGO_RELEASE_VRAM_CACHE_DURING_TUNE", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if want_release:
+            import ctypes as _C
 
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient())
+            torch.cuda.synchronize(device)
+            for region in core_storage.elastic_regions:
+                saved_nbytes = int(region.nbytes)
+                if saved_nbytes <= 0 or region.closed:
+                    continue
+                while region.mappings:
+                    addr, sz = region.mappings.pop()
+                    region.cuda.call("cuMemUnmap", _C.c_uint64(addr), _C.c_size_t(sz))
+                    region.nbytes -= sz
+                unbacked_elastic.append((region, saved_nbytes))
+
+    release_unused()
+    torch.cuda.empty_cache()
 
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
@@ -234,6 +327,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = embedding_collective = None
         context_collective = draft_vocabulary_collective = None
+        sock_rs_collective = None
+        sock_oneshot_collective = None
+        sock_groups = ()
+        dma_route_threshold = 0
+        dma_max_bytes = 0
         routed_width = weights.config.top_k * weights.config.hidden
         local_vocab = weights.config.vocabulary_partition(shard)[2]
         decode_reduce_tokens = max(slots, config.decode_tokens)
@@ -241,9 +339,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_block = weights.config.draft.block_size if config.drafting else 0
 
         if coordinator is not None and coordinator.spans_hosts:
-            # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
+            vocab_elem_bytes = 2 if is_bf16_logits_enabled() else 4
             gather_bytes = max(
-                vocabulary_rows * local_vocab * 4,
+                vocabulary_rows * local_vocab * vocab_elem_bytes,
                 min(tokens, 128) * (weights.config.hidden // shard.world_size) * 4,
                 slots * draft_block * local_vocab * 2 if config.drafting else 0,
             )
@@ -261,20 +359,75 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             if config.drafting:
                 context_collective = draft_vocabulary_collective = collective
         elif group is not None:
-            # Share one PCIe AllReduce channel across decode, speculative, and chunked prefill
-            # reductions (sized for [max(decode, min(prefill, 128)), top_k * hidden] routes) so
-            # prefill avoids allocating a separate DmaAllReduce buffer and avoids exploding CUDA
-            # graph node counts across chunked multi-stream DMA reductions.
-            collective = prefill_collective = create_all_reduce_runtime(
-                group,
-                device,
-                max_tokens=max(decode_reduce_tokens, min(tokens, 128)),
-                hidden_size=routed_width,
-                ipc=ipc,
-            )
-            # PreparedAllGather transports FP32 target logits as two BF16 lanes per float.
+            dma_route_threshold = dma_route_min_tokens()
+            if dma_route_threshold > 0:
+                # Split small decode/verify payloads (Hier-4+4 OneShot, <=2-4 MiB -> 64-128 MiB/GPU
+                # IPC slab) from large prefill & T>=dma_route_threshold route_reduce (DmaAllReduce
+                # CE-DMA ring). Recovers ~730-835 MiB/GPU VRAM and speeds up prefill route_reduce 5-10x.
+                small_candidates = [
+                    cap
+                    for cap in (
+                        *batch_capacities(config.max_active),
+                        *(packed for _, _, packed in config.speculative_round_shapes),
+                    )
+                    if cap < dma_route_threshold
+                ]
+                small_route_tokens = (
+                    max(small_candidates)
+                    if small_candidates
+                    else (
+                        min(decode_reduce_tokens, dma_route_threshold - 1)
+                        if dma_route_threshold > 1
+                        else 0
+                    )
+                )
+                # Size OneShot for decode/verify wo/shared_reduce (+ prefill64).
+                # In EP8 mode there is no route_reduce; packed [2*T, hidden] moe_shared_reduce
+                # needs only 2*decode_reduce_tokens (saves ~350 MiB/GPU IPC VRAM!).
+                if weights.is_ep8 or weights.is_ep2tp4:
+                    ep8_dma_prefill_min = int(os.getenv("FLARE_ERGO_EP8_DMA_PREFILL_MIN_TOKENS", "512") or "512")
+                    oneshot_hidden_tokens = max(
+                        2 * decode_reduce_tokens,
+                        min(2 * tokens, max(128, 2 * (ep8_dma_prefill_min // 2))),
+                    )
+                else:
+                    oneshot_hidden_tokens = max(
+                        decode_reduce_tokens,
+                        min(tokens, 64),
+                        small_route_tokens * weights.config.top_k,
+                    )
+                collective = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=oneshot_hidden_tokens,
+                    hidden_size=weights.config.hidden,
+                    ipc=ipc,
+                )
+                dma_max_bytes = _ergo_dma_max_bytes(
+                    tokens=tokens,
+                    hidden=weights.config.hidden,
+                    routed_width=routed_width,
+                )
+                prefill_collective = create_dma_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=dma_max_bytes // (weights.config.hidden * 2),
+                    hidden_size=weights.config.hidden,
+                    ipc=ipc,
+                )
+                register_dma_route_runtime(collective, prefill_collective)
+            else:
+                # FLARE_ERGO_DMA_ROUTE_MIN_TOKENS=0: stock single OneShot channel (A/B rollback).
+                collective = prefill_collective = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=max(decode_reduce_tokens, min(tokens, 128)),
+                    hidden_size=routed_width,
+                    ipc=ipc,
+                )
+            vocab_lanes = 1 if is_bf16_logits_enabled() else 2
             vocabulary_collective = create_all_gather_runtime(
-                group, device, max_rows=vocabulary_rows, columns=2 * local_vocab * shard.world_size, ipc=ipc
+                group, device, max_rows=vocabulary_rows, columns=vocab_lanes * local_vocab * shard.world_size, ipc=ipc
             )
             # PreparedChunkedAllGather transports FP32 embeddings as two BF16 lanes per float.
             embedding_collective = create_all_gather_runtime(
@@ -287,20 +440,114 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 draft_vocabulary_collective = create_all_gather_runtime(
                     group,
                     device,
-                    max_rows=slots * draft_block,
+                    max_rows=max(1, config.max_draft_logit_rows),
                     columns=local_vocab * shard.world_size,
                     ipc=ipc,
                 )
+            if weights.is_ep2tp4:
+                import torch.distributed as dist
+                from .tfq5_weights import ep2tp4_topology
+
+                _ep_size, sock_world, sock_id, _sock_rank = ep2tp4_topology(rank, shard.world_size)
+                if sock_world > 1:
+                    sock_groups = tuple(
+                        dist.new_group(
+                            ranks=list(range(start, start + sock_world)),
+                            backend=dist.get_backend(group),
+                        )
+                        for start in range(0, shard.world_size, sock_world)
+                    )
+                    for start, subgroup in zip(range(0, shard.world_size, sock_world), sock_groups, strict=True):
+                        coordinator.register_group(tuple(range(start, start + sock_world)), subgroup)
+                    sock_group = sock_groups[sock_id]
+                    sock_ipc = None if ipc is None else ipc.for_group(sock_group)
+                    sock_rs_max_mb = int(os.getenv("FLARE_ERGO_SOCK_RS_MAX_MB", "64") or "64")
+                    row_bytes = weights.config.hidden * 2
+                    sock_rs_max_rows = max(
+                        sock_world,
+                        ((sock_rs_max_mb << 20) // row_bytes) // sock_world * sock_world,
+                    )
+                    raw_fp8 = os.getenv("FLARE_ERGO_SOCK_RS_FP8", "i6_ring").strip()
+                    sock_rs_fp8 = None if raw_fp8.lower() in ("0", "off", "none", "false") else (raw_fp8 or "i6_ring")
+                    sock_rs_collective = create_dma_reduce_scatter_runtime(
+                        sock_group,
+                        device,
+                        max_rows=sock_rs_max_rows,
+                        hidden_size=weights.config.hidden,
+                        ipc=sock_ipc,
+                        fp8=sock_rs_fp8,
+                        ring_order=tuple(range(sock_world)),
+                    )
+                    sock_os_rows = int(os.getenv("FLARE_ERGO_SOCK_ONESHOT_MAX_ROWS", "48") or "48")
+                    if sock_os_rows > 0:
+                        sock_os_rows = ((sock_os_rows + sock_world - 1) // sock_world) * sock_world
+                        sock_oneshot_collective = create_all_reduce_runtime(
+                            sock_group,
+                            device,
+                            max_tokens=sock_os_rows,
+                            hidden_size=weights.config.hidden,
+                            ipc=sock_ipc,
+                        )
 
         identity_payload = dict(
             config=weights.config.text,
             headers=headers,
             kv_dtype="float8_e4m3fn",
+            kv_packed=True,
             world_size=shard.world_size,
-            contract="ergo.text.v1",
+            contract="ergo.text.v2" if weights.elastic_min_slots is None else "ergo.text.v3",
         )
+        if weights.elastic_min_slots is not None:
+            identity_payload["elastic_min_slots"] = weights.elastic_min_slots
         if config.drafting:
             identity_payload["draft"] = weights.config.draft.text
+        if weights.config.expert_quantization == "tfq5":
+            identity_payload["expert_quantization"] = "tfq5"
+            identity_payload["tfq5_vram_slots"] = weights.tfq5_vram_slots
+            if weights.is_ep8:
+                from .ergo_tfq5_ep8_sm89 import resolve_ep8_prefill_mode
+
+                identity_payload["ep8"] = True
+                identity_payload["ep8_slots"] = list(weights.ep8_slot_summary or ())
+                identity_payload["ep8_prefill_mode"] = resolve_ep8_prefill_mode()
+                identity_payload["mxfp8_dense"] = not isinstance(weights.layers[0].attention.wqkv, torch.Tensor)
+                identity_payload["ep8_dma_prefill_min"] = int(
+                    os.getenv("FLARE_ERGO_EP8_DMA_PREFILL_MIN_TOKENS", "512") or "512"
+                )
+                identity_payload["ep8_prefill_half_a"] = os.getenv("FLARE_ERGO_EP8_PREFILL_HALF_A", "")
+                identity_payload["dma_fp8"] = os.getenv("B12X_PCIE_DMA_FP8", "")
+                identity_payload["dma_max_mb"] = os.getenv("FLARE_ERGO_DMA_MAX_MB", "")
+                identity_payload["ep8_2mb_min"] = os.getenv("FLARE_ERGO_EP8_2MB_MIN_TOKENS", "10240")
+                identity_payload["skip_l63_nonterm"] = os.getenv("FLARE_ERGO_SKIP_L63_NONTERM", "1")
+                identity_payload["term_prefill_min"] = os.getenv("FLARE_ERGO_TERMINAL_PREFILL_MIN_TOKENS", "")
+                identity_payload["ep8_parallax_lfu"] = os.getenv("FLARE_ERGO_EP8_PARALLAX_LFU", "0")
+                identity_payload["ep8_d2d_install"] = os.getenv("FLARE_ERGO_EP8_D2D_INSTALL", "")
+                identity_payload["ep8_k_spare"] = os.getenv("FLARE_ERGO_EP8_K_SPARE", "1")
+                identity_payload["prefill_chunk_size"] = int(config.prefill_chunk_size)
+            elif weights.is_ep2tp4:
+                identity_payload["ep2tp4"] = True
+                identity_payload["ep2tp4_slots"] = list(weights.ep2tp4_slot_summary or ())
+                identity_payload["sock_rs_max_mb"] = os.getenv("FLARE_ERGO_SOCK_RS_MAX_MB", "64")
+                identity_payload["sock_rs_fp8"] = os.getenv("FLARE_ERGO_SOCK_RS_FP8", "i6_ring")
+                identity_payload["sock_oneshot_max_rows"] = os.getenv("FLARE_ERGO_SOCK_ONESHOT_MAX_ROWS", "48")
+                identity_payload["ep2tp4_zs_prefetch"] = os.getenv("FLARE_ERGO_EP2TP4_ZS_PREFETCH", "1")
+                identity_payload["ep2tp4_zs_budget"] = os.getenv("FLARE_ERGO_EP2TP4_ZS_BUDGET", "auto")
+                identity_payload["ep2tp4_zs_tau"] = os.getenv("FLARE_ERGO_EP2TP4_ZS_TAU", "0.02")
+                identity_payload["ep2tp4_zs_copy_ctas"] = os.getenv("FLARE_ERGO_EP2TP4_ZS_COPY_CTAS", "4")
+                identity_payload["ep2tp4_zs_global_only"] = os.getenv("FLARE_ERGO_EP2TP4_ZS_GLOBAL_ONLY", "1")
+                identity_payload["ergo_fused_router"] = os.getenv("FLARE_ERGO_FUSED_ROUTER", "1")
+                identity_payload["ergo_fused_router_max_tokens"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_MAX_TOKENS", "16")
+                identity_payload["ergo_fused_router_split_k"] = os.getenv("FLARE_ERGO_FUSED_ROUTER_SPLIT_K", "4")
+                identity_payload["ep2tp4_2mb_min"] = os.getenv("FLARE_ERGO_EP2TP4_2MB_MIN_TOKENS", "8192")
+                identity_payload["ep2tp4_prefill_bm"] = os.getenv("FLARE_ERGO_EP2TP4_PREFILL_BM", "320")
+                identity_payload["ep2tp4_d2d_install"] = os.getenv("FLARE_ERGO_EP2TP4_D2D_INSTALL", "1")
+                identity_payload["ep2tp4_admit_threshold"] = os.getenv("FLARE_ERGO_EP2TP4_ADMIT_THRESHOLD", "")
+                identity_payload["ep2tp4_route_mult"] = os.getenv("FLARE_ERGO_EP2TP4_PREFILL_ROUTE_MULT", "5.0")
+                identity_payload["dma_fp8"] = os.getenv("B12X_PCIE_DMA_FP8", "")
+                identity_payload["oneshot_hier4x2_quant"] = os.getenv("B12X_ONESHOT_HIER4X2_QUANT", "")
+                identity_payload["dma_max_mb"] = os.getenv("FLARE_ERGO_DMA_MAX_MB", "")
+                identity_payload["skip_l63_nonterm"] = os.getenv("FLARE_ERGO_SKIP_L63_NONTERM", "1")
+                identity_payload["prefill_chunk_size"] = int(config.prefill_chunk_size)
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -349,11 +596,19 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         runtime=collective,
         coordinator=coordinator,
     )
+    # Keep disposable declaration storage separate from persistent serving buffers
+    # so transient pool segments return cleanly to CUDA before tuning and capture.
+    transient = contextlib.ExitStack()
+    if core_storage is not None:
+        transient.enter_context(core_storage.transient())
     forwards, signatures = {}, {}
     prefills = prefill_capacities(config.prefill_chunk_size)
     batches = batch_capacities(config.max_active)
     examples = {}
     speculation = None
+    decode_storage = None
+    raw_chunk_w = os.getenv("FLARE_ERGO_TARGET_CHUNK_WIDTH", "").strip()
+    target_chunk_width = int(raw_chunk_w) if raw_chunk_w and int(raw_chunk_w) > 0 else None
     if config.drafting:
         from .dspark import SpeculativePreparation
 
@@ -368,6 +623,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             coordinator=coordinator,
             examples=examples,
             overlap=config.stream_overlap,
+            sock_rs_runtime=sock_rs_collective,
+            sock_oneshot_runtime=sock_oneshot_collective,
         )
         speculation = SpeculativePreparation(
             weights,
@@ -386,6 +643,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             draft_vocabulary_runtime=draft_vocabulary_collective,
             page_tokens=PAGE_TOKENS,
             examples=examples,
+            max_draft_logit_rows=config.max_draft_logit_rows,
+            target_distribution_chunk_width=target_chunk_width,
         )
 
     modes = serving_modes(config.drafting, config.mtp_only)
@@ -408,6 +667,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         terminal_capacities = set(
             terminal_prefill_capacities(prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
         )
+        raw_term_min = os.getenv("FLARE_ERGO_TERMINAL_PREFILL_MIN_TOKENS", "").strip()
+        if raw_term_min:
+            term_min = int(raw_term_min)
+            terminal_capacities = {c for c in terminal_capacities if c >= term_min}
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
             suffix = "-no-mtp" if config.drafting and not enabled else ""
@@ -424,8 +687,29 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                             m,
                             pool,
                             mode=mode,
-                            runtime=prefill_collective if mode == "prefill" else collective,
-                            route_runtime=prefill_collective if mode == "prefill" else collective,
+                            runtime=(
+                                prefill_collective
+                                if (
+                                    mode == "prefill"
+                                    and (
+                                        prefill_collective is collective
+                                        or capacity >= (
+                                            int(os.getenv("FLARE_ERGO_EP8_DMA_PREFILL_MIN_TOKENS", "512") or "512")
+                                            if (weights.is_ep8 or weights.is_ep2tp4)
+                                            else 128
+                                        )
+                                    )
+                                )
+                                else collective
+                            ),
+                            route_runtime=(
+                                prefill_collective
+                                if (
+                                    prefill_collective is not collective
+                                    and (mode == "prefill" or capacity >= dma_route_threshold)
+                                )
+                                else (prefill_collective if mode == "prefill" else collective)
+                            ),
                             embedding_runtime=embedding_collective,
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
@@ -436,6 +720,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                             overlap=config.stream_overlap,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
                             sample=sample,
+                            sock_rs_runtime=sock_rs_collective,
+                            sock_oneshot_runtime=sock_oneshot_collective,
                         )
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool)
                         forward = PreparedGeneration(
@@ -496,7 +782,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     coordinator=coordinator,
                     session=session,
                     name=name,
-                    logits_dtype=torch.float32,
+                    logits_dtype=torch.bfloat16 if is_bf16_logits_enabled() else torch.float32,
                     workspace=arena,
                 )
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
@@ -530,44 +816,85 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                         enabled=enabled,
                     )
 
-    if speculation is not None:
-        speculation.release_examples()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
-        tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
-    torch.cuda.synchronize(device)
-    arena.release_preparation()
-    examples.clear()
+    vram_cache_pool = weights.vram_cache_pool
+    vram_cache_materialized = True
 
-    stream = torch.cuda.Stream(device=device)
-    graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+    def _materialize_vram_cache_pool():
+        nonlocal vram_cache_materialized
+        if vram_cache_pool is not None and not vram_cache_materialized:
+            vram_cache_pool.materialize()
+            vram_cache_materialized = True
+        while unbacked_elastic:
+            region, saved_nbytes = unbacked_elastic.pop(0)
+            region.grow(saved_nbytes)
 
     def materialize():
+        _materialize_vram_cache_pool()
         pool.clear_for_preparation()
 
-    graphs, compiled = capture_forwards(
-        forwards,
-        signatures,
-        session=session,
-        device=device,
-        stream=stream,
-        pool=graph_pool,
-        collective=collective,
-        coordinator=coordinator,
-        compile_decoder=config.compile_decoder,
-        progress=progress,
-        cache_root=config.kernel_cache,
-        retain_graphs=config.retain_graphs,
-        materialize=materialize,
-        warmup_storage=core_storage,
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
-    )
+    if speculation is not None:
+        speculation.release_examples()
+    transient.close()
+    if vram_cache_pool is not None:
+        vram_cache_pool.release_backing()
+        vram_cache_materialized = False
+    release_unused()
+    gc.collect()
+    torch.cuda.empty_cache()
+    if progress is not None and rank == 0:
+        ex_mib = sum(t.nbytes for t in examples.values()) >> 20
+        progress(
+            f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB torch_alloc, "
+            f"{torch.cuda.memory_reserved(device) >> 20} MiB torch_reserved, "
+            f"{ex_mib} MiB examples, "
+            f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free"
+        )
+    try:
+        tune_transient = core_storage.transient() if core_storage is not None else contextlib.nullcontext()
+        with phase(progress, "Prepare and tune kernels") as stage, tune_transient:
+            tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+        torch.cuda.synchronize(device)
+        decode_storage = scratch = m = None
+        examples.clear()
+        arena.release_preparation()
+        release_unused()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        stream = torch.cuda.Stream(device=device)
+        graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=stream,
+            pool=graph_pool,
+            collective=collective,
+            coordinator=coordinator,
+            compile_decoder=config.compile_decoder,
+            progress=progress,
+            cache_root=config.kernel_cache,
+            retain_graphs=config.retain_graphs,
+            materialize=materialize,
+            warmup_storage=core_storage,
+            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
+        )
+    finally:
+        _materialize_vram_cache_pool()
     session.freeze()
     pool.clear_for_preparation()
+    weights.reset_expert_caches_for_export()
     torch.cuda.synchronize(device)
     release_unused()
 
     assets = runtime_assets(snapshot)
     frontend = prepare_frontend(snapshot, eos_token_ids=weights.config.text["eos_token_id"])
+    elastic_expert_cache = None
+    if weights.elastic_min_slots is not None:
+        register_elastic_expert_buffers(buffers, weights)
+        elastic_expert_cache = elastic_expert_cache_contract(weights)
     server_config = dict(
         identity=identity,
         model_id=snapshot.name,
@@ -581,7 +908,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
         model_contract=prepare_contract(
-            signatures, buffers, pool, vocabulary=vocabulary, drafting=config.drafting
+            signatures,
+            buffers,
+            pool,
+            vocabulary=vocabulary,
+            drafting=config.drafting,
+            elastic_expert_cache=elastic_expert_cache,
         ),
     )
     if config.drafting:
@@ -596,7 +928,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         world_size=shard.world_size,
         device=device_id,
         weights_bytes=weights.allocated_bytes,
-        mapped_host_bytes=0,
+        mapped_host_bytes=weights.mapped_host_bytes,
         offloaded_bytes=0,
         continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows,
@@ -614,6 +946,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         free_device_bytes=free,
         total_device_bytes=total,
         headroom_bytes=config.headroom_bytes,
+        dma_route_min_tokens=dma_route_threshold,
+        dma_max_bytes=dma_max_bytes,
         tuning=tuning,
         compiled_decoder=config.compile_decoder,
     )
@@ -630,6 +964,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 embedding_collective,
                 context_collective,
                 draft_vocabulary_collective,
+                sock_rs_collective,
+                sock_oneshot_collective,
             )
             if c is not None
         )
@@ -659,10 +995,13 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             *(() if scoring is None else scoring.zero_ranges()),
             *storage_ranges(disposable),
             *completion.zero_ranges(),
+            *weights.expert_cache_zero_ranges(),
         ),
         resources=(
             scoring,
             weights,
+            weights.host_weights,
+            weights.vram_cache_pool,
             pool,
             requests,
             inputs,
@@ -676,6 +1015,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             session,
             coordinator,
             speculation,
+            *sock_groups,
             *channels,
         ),
         close_resources=tuple(c for c in (*channels, scoring) if c is not None),

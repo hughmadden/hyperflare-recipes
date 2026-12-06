@@ -130,6 +130,24 @@ def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc
     return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
 
 
+def create_dma_reduce_scatter_runtime(
+    group, device, *, max_rows, hidden_size, ipc=None, fp8=None, ring_order=None, element_bytes=2
+):
+    """Allocate a b12x copy-engine ring for intra-socket subgroup reduce-scatter."""
+    from b12x.comm.pcie import DmaAllReduce
+
+    if any(type(value) is not int or value <= 0 for value in (max_rows, hidden_size)):
+        raise ValueError("reduce-scatter capacities must be positive integers")
+    return DmaAllReduce(
+        exchange_group=group,
+        device=device,
+        max_bytes=max_rows * hidden_size * element_bytes,
+        ipc=ipc,
+        fp8=fp8,
+        ring_order=ring_order,
+    )
+
+
 def packed_broadcast_layout(fields):
     """Return byte offsets and extent for eight-byte-aligned typed fields."""
     offsets, size = [], 0
@@ -248,7 +266,11 @@ def _launch_auxiliary(source: torch.Tensor, output: torch.Tensor, handle: int, s
             send.copy_(source)
     else:
         send = source
-    auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
+    if stream == -1:
+        from hyperflare_recipes.recipes.ergo.ergo_tfq5_ep8_sm89 import get_ep8_ar_stream
+        _, auxiliary = get_ep8_ar_stream(source.device)
+    else:
+        auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
         execute(owner, send, output)
@@ -271,12 +293,82 @@ def _fake_start_all_reduce(source, output, dependencies, handle, stream):
 @torch.library.custom_op("flare::join_all_reduce", mutates_args=("output",))
 def _join_all_reduce(source: torch.Tensor, output: torch.Tensor, dependencies: list[torch.Tensor],
                      dependency: torch.Tensor, stream: int) -> None:
-    torch.cuda.current_stream(source.device).wait_stream(torch.cuda.ExternalStream(stream, device=source.device))
+    if stream == -1:
+        from hyperflare_recipes.recipes.ergo.ergo_tfq5_ep8_sm89 import get_ep8_ar_stream
+        _, auxiliary = get_ep8_ar_stream(source.device)
+    else:
+        auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
+    torch.cuda.current_stream(source.device).wait_stream(auxiliary)
 
 
 @_join_all_reduce.register_fake
 def _fake_join_all_reduce(source, output, dependencies, dependency, stream):
     pass
+
+
+_STREAM_EVENTS: dict[tuple[int, int], torch.cuda.Event] = {}
+
+
+def _get_stream_event(device: torch.device, slot: int) -> torch.cuda.Event:
+    key = (int(device.index if device.index is not None else torch.cuda.current_device()), int(slot))
+    ev = _STREAM_EVENTS.get(key)
+    if ev is None:
+        with torch.cuda.device(key[0]):
+            ev = torch.cuda.Event(enable_timing=False)
+        _STREAM_EVENTS[key] = ev
+    return ev
+
+
+@torch.library.custom_op("flare::record_stream_event", mutates_args=())
+def _record_stream_event(dependencies: list[torch.Tensor], stream: int, slot: int) -> torch.Tensor:
+    dev = dependencies[0].device
+    ev = _get_stream_event(dev, slot)
+    if stream == -1:
+        from hyperflare_recipes.recipes.ergo.ergo_tfq5_ep8_sm89 import get_ep8_ar_stream
+        _, auxiliary = get_ep8_ar_stream(dev)
+    else:
+        auxiliary = torch.cuda.ExternalStream(stream, device=dev)
+    ev.record(auxiliary)
+    return torch.empty((1,), dtype=torch.int8, device=dev)
+
+
+@_record_stream_event.register_fake
+def _fake_record_stream_event(dependencies, stream, slot):
+    return torch.empty((1,), dtype=torch.int8, device=dependencies[0].device)
+
+
+@torch.library.custom_op("flare::wait_stream_event", mutates_args=("out_a", "out_b"))
+def _wait_stream_event(
+    out_a: torch.Tensor,
+    out_b: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    token: torch.Tensor,
+    dependency: torch.Tensor,
+    slot: int,
+) -> None:
+    dev = dependency.device
+    ev = _get_stream_event(dev, slot)
+    torch.cuda.current_stream(dev).wait_event(ev)
+
+
+@_wait_stream_event.register_fake
+def _fake_wait_stream_event(out_a, out_b, dependencies, token, dependency, slot):
+    pass
+
+
+def record_stream_event(dependencies, stream_handle: int, slot: int = 0) -> torch.Tensor:
+    return _record_stream_event(list(dependencies), int(stream_handle), int(slot))
+
+
+def wait_stream_event(
+    out_a: torch.Tensor,
+    out_b: torch.Tensor,
+    dependencies,
+    token: torch.Tensor,
+    dependency: torch.Tensor,
+    slot: int = 0,
+) -> None:
+    _wait_stream_event(out_a, out_b, list(dependencies), token, dependency, int(slot))
 
 
 @dataclass(frozen=True)
@@ -637,7 +729,12 @@ def _fake_start_reduce_scatter(source, output, dependencies, handle, stream):
 @torch.library.custom_op("flare::join_reduce_scatter", mutates_args=("output",))
 def _join_reduce_scatter(source: torch.Tensor, output: torch.Tensor, dependencies: list[torch.Tensor],
                          dependency: torch.Tensor, stream: int) -> None:
-    torch.cuda.current_stream(source.device).wait_stream(torch.cuda.ExternalStream(stream, device=source.device))
+    if stream == -1:
+        from hyperflare_recipes.recipes.ergo.ergo_tfq5_ep8_sm89 import get_ep8_ar_stream
+        _, auxiliary = get_ep8_ar_stream(source.device)
+    else:
+        auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
+    torch.cuda.current_stream(source.device).wait_stream(auxiliary)
 
 
 @_join_reduce_scatter.register_fake
@@ -799,6 +896,114 @@ class PreparedReduceScatter:
             else:
                 _reduce_scatter(source, output, self.handle)
         return output
+
+
+class PreparedChunkedReduceScatter:
+    """Ordered equal-sized row-chunk reduce-scatter over a fixed-capacity PCIe DMA ring.
+
+    Each chunk of ``chunk_rows`` contiguous rows in ``source`` reduces into ``chunk_rows // world``
+    contiguous rows of ``output``, with both synchronous ``__call__`` and stream-overlapped
+    ``start_on_stream`` / ``join_stream`` execution.
+    """
+
+    def __init__(self, source, output, *, runtime, session, coordinator, name, chunk_rows: int | None = None):
+        if source.ndim < 1 or not source.is_contiguous() or not output.is_contiguous():
+            raise ValueError("chunked reduce-scatter requires contiguous source and output tensors")
+        rows = source.shape[0]
+        world = 1 if runtime is None else int(runtime.world_size)
+        if rows % world != 0 or output.shape != (rows // world, *source.shape[1:]):
+            raise ValueError(
+                f"chunked reduce-scatter shape mismatch: source={tuple(source.shape)} output={tuple(output.shape)} world={world}"
+            )
+        if runtime is None:
+            c_rows = rows
+        else:
+            row_bytes = source.numel() // max(rows, 1) * source.element_size()
+            cap_rows = (_row_shard_capacity_bytes(runtime) // max(row_bytes, 1)) // world * world
+            if cap_rows <= 0:
+                raise ValueError("reduce-scatter runtime capacity cannot hold one world-aligned row group")
+            c_rows = rows if chunk_rows is None else int(chunk_rows)
+            if c_rows > cap_rows:
+                # Choose largest exact divisor of rows <= cap_rows divisible by world
+                best = 0
+                for d in range(cap_rows, 0, -world):
+                    if rows % d == 0:
+                        best = d
+                        break
+                if best <= 0:
+                    raise ValueError(
+                        f"rows={rows} has no exact chunk_rows <= {cap_rows} divisible by world={world}"
+                    )
+                c_rows = best
+            if rows % c_rows != 0 or c_rows % world != 0:
+                raise ValueError(f"chunk_rows={c_rows} must divide rows={rows} and be divisible by world={world}")
+        self.world_size = world
+        self.chunk_rows = c_rows
+        self.shard_chunk_rows = c_rows // world
+        self.bounds = tuple((s, s + c_rows) for s in range(0, rows, c_rows))
+        self.parts = [
+            PreparedReduceScatter(
+                source[lo:hi],
+                output[lo // world : hi // world],
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=name if len(self.bounds) == 1 else f"{name}.{idx}",
+            )
+            for idx, (lo, hi) in enumerate(self.bounds)
+        ]
+        self.output = output
+
+    def functional(self, *, session):
+        if self.output is not None:
+            self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+            self.output = None
+            for part in self.parts:
+                part.functional(session=session)
+        return self
+
+    def __call__(self, source, output=None, *, dependencies=()):
+        if output is None:
+            if self.output is not None:
+                output = self.output
+            else:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        prev = None
+        w = self.world_size
+        for part, (lo, hi) in zip(self.parts, self.bounds, strict=True):
+            deps = dependencies if prev is None else (*dependencies, prev)
+            out_slice = output[lo // w : hi // w]
+            if deps:
+                part(source[lo:hi], out_slice, dependencies=deps)
+            else:
+                part(source[lo:hi], out_slice)
+            prev = out_slice
+        return output
+
+    def start_on_stream(self, source, stream_handle: int, output=None, *, dependencies=()):
+        if output is None:
+            if self.output is not None:
+                output = self.output
+            else:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        if all(part.single for part in self.parts):
+            output.copy_(source)
+            return PendingReduceScatter(source, output, list(dependencies))
+        deps = list(dependencies)
+        w = self.world_size
+        for part, (lo, hi) in zip(self.parts, self.bounds, strict=True):
+            out_slice = output[lo // w : hi // w]
+            _start_reduce_scatter(source[lo:hi], out_slice, deps, part.handle, int(stream_handle))
+            deps = [out_slice]
+        return PendingReduceScatter(source, output, list(dependencies))
+
+    def join_stream(self, pending: PendingReduceScatter, dependency: torch.Tensor, stream_handle: int) -> torch.Tensor:
+        if all(part.single for part in self.parts):
+            return pending.output
+        _join_reduce_scatter(pending.source, pending.output, pending.dependencies, dependency, int(stream_handle))
+        return pending.output
 
 
 @torch.library.custom_op("flare::roce_gather_shards", mutates_args=("output",))
@@ -1573,6 +1778,36 @@ class PreparedChunkedAllReduce:
                 self.parts[idx](source[lo:hi], output[lo:hi])
             prev = output[lo:hi]
         return output
+
+    def start_on_stream(self, source, stream_handle: int, output=None, *, dependencies=()):
+        """Launch all row chunks asynchronously on stream_handle without cloning source.
+
+        Caller must keep source and returned output live until join_stream or
+        wait_stream_event completes on the consuming stream.
+        """
+        rows = self.bounds[-1][1]
+        if source.shape[0] != rows:
+            raise ValueError(f"source has {source.shape[0]} rows, expected {rows}")
+        if output is None:
+            if self.output is not None:
+                output = self.output
+            else:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided((rows, *shape[1:]), stride, dtype=dtype, device=source.device)
+        if all(part.single for part in self.parts):
+            output.copy_(source)
+            return PendingAllReduce(source, output, list(dependencies))
+        deps = list(dependencies)
+        for part, (lo, hi) in zip(self.parts, self.bounds, strict=True):
+            _start_all_reduce(source[lo:hi], output[lo:hi], deps, part.handle, int(stream_handle))
+            deps = [output[lo:hi]]
+        return PendingAllReduce(source, output, list(dependencies))
+
+    def join_stream(self, pending: PendingAllReduce, dependency: torch.Tensor, stream_handle: int) -> torch.Tensor:
+        if all(part.single for part in self.parts):
+            return pending.output
+        _join_all_reduce(pending.source, pending.output, pending.dependencies, dependency, int(stream_handle))
+        return pending.output
 
 
 @dataclass(frozen=True)
