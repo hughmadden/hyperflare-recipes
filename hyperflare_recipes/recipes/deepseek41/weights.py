@@ -100,6 +100,7 @@ class ModelWeights:
     allocated_bytes: int
     vision: dict | None = None
     replicated_attention: dict | None = None
+    loop_sidecar: object | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,

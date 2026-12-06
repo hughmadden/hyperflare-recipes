@@ -674,15 +674,29 @@ class PreparedBF16GroupedOutputProjection:
         self.wo_b.functional(session=session)
         return self
 
-    def __call__(self, source, *, positions=None, cos_sin_cache=None):
+    def __call__(self, source, *, positions=None, cos_sin_cache=None,
+                 wo_a_lora=None, wo_b_lora=None, overlay=None, requests=None):
         del positions
         x = source.clone() if self.angles is not None else source
         if self.angles is not None:
             self.angles.apply(x, cos_sin_cache, inverse=True)
         tokens = x.shape[0]
-        grouped = x.reshape(tokens, self.groups, -1).transpose(0, 1).contiguous()
-        mid = self.wo_a(grouped).transpose(0, 1).contiguous().reshape(tokens, -1)
-        return self.wo_b(mid)
+        x_tgd = x.reshape(tokens, self.groups, -1)
+        grouped = x_tgd.transpose(0, 1).contiguous()
+        mid_tgr = self.wo_a(grouped).transpose(0, 1).contiguous()
+        if wo_a_lora is not None:
+            from .loop_sidecar import grouped_wo_a_lora_delta
+
+            mid_tgr = mid_tgr + grouped_wo_a_lora_delta(x_tgd, wo_a_lora[0], wo_a_lora[1])
+        mid = mid_tgr.reshape(tokens, -1)
+        out = self.wo_b(mid)
+        if overlay is not None:
+            out = overlay(out, requests)
+        if wo_b_lora is not None:
+            from .loop_sidecar import lora_addmm
+
+            out = lora_addmm(out, mid, wo_b_lora[0], wo_b_lora[1])
+        return out
 
 
 def _should_use_request_page_table(
@@ -718,20 +732,25 @@ class PreparedAttention:
     index_query_dense_rope = False
     use_request_page_table = False
     overlay_wo_b = None
+    lora_weights = None
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
                  mla_compute_mode="auto", window_metadata=None, examples=None, pipelined_mode=None,
                  qkv_encoded=None, shard_tokens=None, replicated_weights=None, dfly_target_layer=None,
-                 shard_rows=None, window_target=None, runtime=None, coordinator=None, overlay_state=None):
+                 shard_rows=None, window_target=None, runtime=None, coordinator=None, overlay_state=None,
+                 lora_weights=None, window_name=None):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
         self.dfly_target_layer = dfly_target_layer
+        self.lora_weights = lora_weights
         if dfly_target_layer is not None and mode != "draft":
             raise ValueError("dfly_target_layer is only valid in draft attention mode")
         if pipelined_mode not in (None, "full", "mla_wo"):
             raise ValueError(f"unsupported pipelined attention mode: {pipelined_mode!r}")
+        if lora_weights is not None and (pipelined_mode is not None or shard_rows is not None or shard_tokens is not None):
+            raise ValueError("attention LoRA requires serial non-row-sharded attention")
         if qkv_encoded is not None and (
             (mode == "prefill" and pipelined_mode != "full")
             or (mode != "prefill" and pipelined_mode is not None)
@@ -806,8 +825,12 @@ class PreparedAttention:
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
         self.window_page_size = 128 if mode == "decode" else 128 + metadata.max_query_tokens
-        self.window = (pool.window(dfly_target_layer, draft=False) if dfly_target_layer is not None
-                       else pool.window(layer, draft=draft))
+        if window_name is not None:
+            self.window = pool.reserved_region(window_name)
+        elif dfly_target_layer is not None:
+            self.window = pool.window(dfly_target_layer, draft=False)
+        else:
+            self.window = pool.window(layer, draft=draft)
         if window_staging is not None:
             if (mode != "verify" or window_staging.shape != (rows, self.window_page_size * 528)
                     or window_staging.dtype != torch.uint8 or window_staging.device != device
@@ -939,7 +962,8 @@ class PreparedAttention:
                 inv_rope=self.angles is not None,
                 heads_per_group=attended_buf.shape[1] // getattr(output_weight, "groups", 1),
                 nope_dim=448, rope_dim=64, positions=self.token_offsets[:mla_tokens],
-                cos_sin_cache=None if self.angles is None else self.angles.values[:mla_tokens])
+                cos_sin_cache=None if self.angles is None else self.angles.values[:mla_tokens],
+                split_lora=bool(lora_weights is not None and lora_weights.has_wo_lora))
         self.overlay_wo_b = (
             None if overlay_state is None else PreparedOverlayProjection(
                 scratch.output[:mla_tokens],
@@ -1049,6 +1073,7 @@ class PreparedAttention:
         self.concurrent_query = None
         overlap_indexer = False
         if (mode in ("decode", "verify", "draft") and not (mode == "decode" and tokens == 1)
+                and not (lora_weights is not None and lora_weights.wq_b is not None)
                 and isinstance(workspace, ScratchArena) and workspace.overlap
                 and self.angles is not None and self.angles.split
                 and isinstance(self.projections["q_b"], QuantizedProjection)
@@ -1125,13 +1150,16 @@ class PreparedAttention:
 
     def _finalize_standalone_rope(self):
         q_b = self.projections["q_b"]
-        if (not self.row_shard_attention and self.shard_rows is None
+        has_wq_b_lora = getattr(self, "lora_weights", None) is not None and self.lora_weights.wq_b is not None
+        if (not has_wq_b_lora
+                and not self.row_shard_attention and self.shard_rows is None
                 and self.concurrent_query is None
                 and self.angles is not None and self.angles.split
                 and isinstance(q_b, QuantizedProjection)
                 and q_b.encoded is None and q_b.encoded_layout is None):
             self.q_b_fused_rope = register_tc_gemv_rope(q_b.plan, head_dim=512, rope_dim=64)
-        if (not self.q_b_fused_rope and self.concurrent_query is None
+        if (not has_wq_b_lora
+                and not self.q_b_fused_rope and self.concurrent_query is None
                 and self.angles is not None and self.angles.split
                 and isinstance(q_b, QuantizedProjection)):
             self.q_b_dense_rope = register_dense_gemm_rope(
@@ -1167,8 +1195,14 @@ class PreparedAttention:
                     ).view(self.query_shape)
             else:
                 return run_mxfp8_projection_rope(q_b, query_low, layer_angles, head_dim=512).view(self.query_shape)
-        query = (q_b(query_low, encoded_bases=encoded_bases) if isinstance(q_b, QuantizedProjection)
-                 else q_b(query_low)).view(self.query_shape)
+        query_flat = (q_b(query_low, encoded_bases=encoded_bases) if isinstance(q_b, QuantizedProjection)
+                      else q_b(query_low))
+        lora = getattr(self, "lora_weights", None)
+        if lora is not None and lora.wq_b is not None:
+            from .loop_sidecar import lora_addmm
+
+            query_flat = lora_addmm(query_flat, query_low, lora.wq_b[0], lora.wq_b[1])
+        query = query_flat.view(self.query_shape)
         self.angles.apply(query, layer_angles)
         return query
 
@@ -1450,7 +1484,9 @@ class PreparedAttention:
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
             page_table=m.token_page_table[sl] if self.ratio else None, window=window_cache)
         output = self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles)
-        return self._apply_wo_b_overlay(output, metadata.requests[sl])
+        if self.overlay_wo_b is not None:
+            output = self._apply_wo_b_overlay(output, metadata.requests[sl])
+        return output
 
     def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
@@ -1523,7 +1559,9 @@ class PreparedAttention:
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
             page_table=metadata.token_page_table[sl] if self.ratio else None, window=window_cache)
         output = self.output_projection(attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl])
-        return self._apply_wo_b_overlay(output, metadata.requests[sl])
+        if self.overlay_wo_b is not None:
+            output = self._apply_wo_b_overlay(output, metadata.requests[sl])
+        return output
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  shard_inputs=None, qkv_encoded_bases=None):
@@ -1566,6 +1604,11 @@ class PreparedAttention:
                 torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in qkv.encoded_layout)
         projected = (qkv(source, encoded_bases=qkv_encoded_bases) if isinstance(qkv, QuantizedProjection)
                      else qkv(source))
+        lora = getattr(self, "lora_weights", None)
+        if lora is not None and lora.qkv_a is not None:
+            from .loop_sidecar import lora_addmm
+
+            projected = lora_addmm(projected, source, lora.qkv_a[0], lora.qkv_a[1])
         encoded_bases = None
         angle_key = (self.use_compressed_rope, 0)
         layer_angles = (
@@ -1703,8 +1746,17 @@ class PreparedAttention:
                 indexed_indices=selected if self.ratio else None,
                 indexed_lengths=index_lengths if self.ratio else None,
                 page_table=page_table if self.ratio else None, window=window_cache)
-        output = self.output_projection(attended, positions=self.token_offsets, cos_sin_cache=layer_angles)
-        output = self._apply_wo_b_overlay(output, rank_rows(m.requests))
+        if lora is not None and lora.has_wo_lora:
+            ov_req = rank_rows(m.requests) if self.overlay_wo_b is not None else None
+            output = self.output_projection(
+                attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
+                wo_a_lora=lora.wo_a, wo_b_lora=lora.wo_b,
+                overlay=self.overlay_wo_b, requests=ov_req,
+            )
+        else:
+            output = self.output_projection(attended, positions=self.token_offsets, cos_sin_cache=layer_angles)
+            if self.overlay_wo_b is not None:
+                output = self._apply_wo_b_overlay(output, rank_rows(m.requests))
         record = window_cache, records
         if self.mode == "prefill":
             self.commit(m.lengths, record, m)

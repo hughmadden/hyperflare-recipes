@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 from ignition.declaration import (
     Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod,
@@ -18,6 +18,7 @@ from ignition.declaration import (
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterGroup,
     ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
@@ -86,6 +87,211 @@ def _resolve_dfly2_checkpoint(snapshot, plan):
     ))
 
 
+_LOOP_EXTRA_PASS_STATE_BYTES = 12 * 128 * 528  # 811,008 B/slot per extra pass (0 global KV pages)
+_LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
+_LOOP_CD_MAX_OMEGA = 2.0
+
+
+def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise UsageError("--loop-depths must be a non-empty comma-separated list of integers in 1..8")
+    values: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as error:
+            raise UsageError(f"--loop-depths contains invalid integer {part!r}") from error
+        if not 1 <= value <= 8:
+            raise UsageError(f"--loop-depths values must lie in 1..8; got {value}")
+        values.append(value)
+    if len(set(values)) != len(values):
+        raise UsageError(f"--loop-depths must not contain duplicate depths: {raw!r}")
+    return tuple(sorted(values))
+
+
+def _sidecar_weight_bytes_pure(world_size: int) -> int:
+    ws = max(1, int(world_size))
+    local_groups = ((8 + ws - 1) // ws)
+    local_inter = (72 // ws) * 32 if 72 % ws == 0 else ((2304 + ws - 1) // ws)
+    entry_elems = 2 * 4 * 5120 + 2 * 5120 * 128 + 128 * 5120
+    entry_bytes = 2 * entry_elems * 4
+    qkv_a_elems = 5120 * 32 + 32 * 1792
+    wq_b_elems = 1280 * 16 + 16 * (local_groups * 4096)
+    wo_a_elems = local_groups * (4096 * 16 + 16 * 1024)
+    wo_b_elems = (local_groups * 1024) * 16 + 16 * 5120
+    w13_elems = 5120 * 32 + 32 * (2 * local_inter)
+    w2_elems = local_inter * 16 + 16 * 5120
+    layer_bytes = (qkv_a_elems + wq_b_elems + wo_a_elems + wo_b_elems + w13_elems + w2_elems) * 2
+    return entry_bytes + 14 * layer_bytes
+
+
+@dataclass(frozen=True)
+class LoopParameters(ParameterGroup):
+    """Multi-depth recurrent-depth loop adapter sharing base DeepSeek-V4.1 weights."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    sidecar: str | None = param(
+        None,
+        flag="--loop-sidecar",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="loop_sidecar",
+        dict_key="loop_sidecar",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="path to a Looped-DeepSeek-V4.1-Flash sidecar checkpoint directory enabling "
+             "shared-weight stock (T=1) and looped (T>1) serving variants",
+    )
+    depths: str = param(
+        "1,3",
+        flag="--loop-depths",
+        metavar="LIST",
+        value_type=str,
+        manifest_key="loop_depths",
+        dict_key="loop_depths",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1,3",
+        help="comma-separated pass depths to prepare with --loop-sidecar (must include 1 and a depth >= 2)",
+    )
+    loop_cd: bool = param(
+        True,
+        negated_flag="--no-loop-cd",
+        manifest_key="loop_cd",
+        dict_key="loop_cd",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="disable LoopCD-Hidden per-request core parameter and contrast on looped variants",
+    )
+    loop_cd_omega: float = param(
+        0.3,
+        flag="--loop-cd-omega",
+        metavar="FLOAT",
+        value_type=float,
+        manifest_key="loop_cd_omega",
+        dict_key="loop_cd_omega",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="0.3",
+        help="default LoopCD-Hidden strength omega in [0.0, 2.0] for -Looped / -CD variants",
+    )
+    loop_cd_ref: str = param(
+        "prev",
+        flag="--loop-cd-ref",
+        choices=("prev", "p0", "first"),
+        manifest_key="loop_cd_ref",
+        dict_key="loop_cd_ref",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="prev",
+        help="LoopCD-Hidden reference pass ('prev' for pass T-2, or 'p0'/'first' for pass 0)",
+    )
+    expose_all_loop_variants: bool = param(
+        False,
+        flag="--expose-all-loop-variants",
+        manifest_key="expose_all_loop_variants",
+        dict_key="expose_all_loop_variants",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="compact (base + -Looped)",
+        help="expose per-depth -Looped-T{d} and -Looped-T{d}-CD model variants alongside -Looped",
+    )
+
+    def parsed_depths(self) -> tuple[int, ...]:
+        if self.sidecar is None:
+            return (1,)
+        return _parse_loop_depths_pure(self.depths)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.sidecar is None:
+            if (
+                self.depths != "1,3"
+                or not self.loop_cd
+                or float(self.loop_cd_omega) != 0.3
+                or self.loop_cd_ref != "prev"
+                or self.expose_all_loop_variants
+            ):
+                raise UsageError(
+                    "--loop-depths, --no-loop-cd, --loop-cd-omega, --loop-cd-ref, and "
+                    "--expose-all-loop-variants require --loop-sidecar"
+                )
+            return
+        if any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError("--loop-sidecar is not supported on reference SM103 preparation")
+        depths = self.parsed_depths()
+        if 1 not in depths or max(depths) < 2:
+            raise UsageError("--loop-depths must include 1 (stock non-looped) and at least one depth >= 2")
+        if not 0.0 <= float(self.loop_cd_omega) <= _LOOP_CD_MAX_OMEGA:
+            raise UsageError(f"--loop-cd-omega must lie in [0.0, {_LOOP_CD_MAX_OMEGA}]; got {self.loop_cd_omega}")
+        if self.loop_cd_ref not in ("prev", "p0", "first"):
+            raise UsageError(f"--loop-cd-ref must be 'prev', 'p0', or 'first'; got {self.loop_cd_ref!r}")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if self.sidecar is None:
+            return weights_bytes
+        world = context.world_size if context.world_size is not None else 4
+        return weights_bytes + _sidecar_weight_bytes_pure(world)
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        if self.sidecar is None:
+            return costs
+        depths = self.parsed_depths()
+        extra_passes = max(depths) - 1
+        extra_depths = len(depths) - 1
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes + extra_passes * _LOOP_EXTRA_PASS_STATE_BYTES,
+            graph_bytes=costs.graph_bytes + extra_depths * _LOOP_EXTRA_DEPTH_GRAPH_BYTES,
+        )
+
+    def manifest_parameters(self, context: ParameterContext):
+        if self.sidecar is None:
+            return []
+        depths = self.parsed_depths()
+        return [
+            ("loop_sidecar", ParameterScope.TARGET_WEIGHT, self.sidecar),
+            ("loop_depths", ParameterScope.DEPLOYMENT, ",".join(str(d) for d in depths)),
+            ("loop_cd", ParameterScope.DEPLOYMENT, bool(self.loop_cd)),
+            ("loop_cd_omega", ParameterScope.DEPLOYMENT, float(self.loop_cd_omega)),
+            ("loop_cd_ref", ParameterScope.DEPLOYMENT, self.loop_cd_ref),
+            ("expose_all_loop_variants", ParameterScope.DEPLOYMENT, bool(self.expose_all_loop_variants)),
+        ]
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if self.sidecar is None:
+            return []
+        depths = self.parsed_depths()
+        args = ["--loop-sidecar", self.sidecar]
+        if depths != (1, 3):
+            args.extend(["--loop-depths", ",".join(str(d) for d in depths)])
+        if not self.loop_cd:
+            args.append("--no-loop-cd")
+        elif float(self.loop_cd_omega) != 0.3:
+            args.extend(["--loop-cd-omega", str(float(self.loop_cd_omega))])
+        if self.loop_cd_ref != "prev":
+            args.extend(["--loop-cd-ref", self.loop_cd_ref])
+        if self.expose_all_loop_variants:
+            args.append("--expose-all-loop-variants")
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        if self.sidecar is None:
+            return {}
+        return {
+            "loop_sidecar": self.sidecar,
+            "loop_depths": list(self.parsed_depths()),
+            "loop_cd": bool(self.loop_cd),
+            "loop_cd_omega": float(self.loop_cd_omega),
+            "loop_cd_ref": self.loop_cd_ref,
+            "expose_all_loop_variants": bool(self.expose_all_loop_variants),
+        }
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if self.sidecar is None:
+            return []
+        depths = ",".join(str(d) for d in self.parsed_depths())
+        suffix = f" + LoopCD(omega={float(self.loop_cd_omega):g})" if self.loop_cd else ""
+        return [f"looped T={depths}{suffix}"]
+
+
 @dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
@@ -102,6 +308,7 @@ class DeepSeek41Parameters(RecipeParameters):
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
     )
+    loop: LoopParameters = LoopParameters()
     mla_compute_mode: str = param(
         "bf16",
         flag="--mla-compute-mode",
@@ -253,6 +460,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 context.checkpoint, context.world_size, self.speculation,
             )
             weights_bytes = self.tiered_moe_offload.adjust_weights_bytes(base, context)
+            weights_bytes = self.loop.adjust_weights_bytes(weights_bytes, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if self.row_shard_attention and context.world_size is not None:

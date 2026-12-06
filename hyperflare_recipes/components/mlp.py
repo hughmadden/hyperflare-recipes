@@ -49,9 +49,12 @@ class PreparedMLP:
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
                  activation_mode="auto", gate_up_bias=None, down_bias=None, clamp_after_silu=False,
-                 swiglu_alpha=1., swiglu_beta=0., encoded=None):
+                 swiglu_alpha=1., swiglu_beta=0., encoded=None, disable_fused_swiglu_down=False):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
+        self.clamp_after_silu = bool(clamp_after_silu)
+        self.swiglu_alpha = swiglu_alpha
+        self.swiglu_beta = swiglu_beta
         if source.ndim != 2 or intermediate.ndim != 2:
             raise ValueError("MLP input and intermediate must be matrices")
         tokens, hidden = source.shape
@@ -78,7 +81,7 @@ class PreparedMLP:
                                        activation_mode=activation_mode, bias=bias, encoded=preencoded)
 
         self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
-        if supports_fused_swiglu_down(
+        if not disable_fused_swiglu_down and supports_fused_swiglu_down(
             intermediate, weights.down, output,
             activation_mode=activation_mode, down_bias=down_bias, session=session,
         ):
@@ -107,6 +110,28 @@ class PreparedMLP:
             ),))
         self._functional_layout = None
 
+    def _run_swiglu(self, gate_up: torch.Tensor, out: torch.Tensor) -> None:
+        if gate_up.is_cuda:
+            hyperconnection.run_swiglu(
+                gate_up, limit=self.swiglu_limit, round_silu=self.round_silu,
+                out=out, plan=self.activation_plan,
+            )
+            return
+        width = out.shape[1]
+        gate = gate_up[:, :width].to(torch.float32)
+        up = gate_up[:, width:].to(torch.float32)
+        limit = self.swiglu_limit
+        if limit != float("inf"):
+            if not self.clamp_after_silu:
+                gate = gate.clamp(max=limit)
+            up = up.clamp(-limit, limit)
+        activated = gate * torch.sigmoid(gate * self.swiglu_alpha)
+        if limit != float("inf") and self.clamp_after_silu:
+            activated = activated.clamp(max=limit)
+        if self.round_silu:
+            activated = activated.to(out.dtype).to(torch.float32)
+        out.copy_((activated * (up + self.swiglu_beta)).to(out.dtype))
+
     @property
     def supports_residual(self) -> bool:
         return self.fused_swiglu_down is not None and self.fused_swiglu_down.supports_residual
@@ -124,9 +149,12 @@ class PreparedMLP:
             self.gate_up = self.intermediate = self.output = None
         return self
 
-    def __call__(self, source, *, encoded_bases=None, residual=None):
+    def __call__(self, source, *, encoded_bases=None, residual=None,
+                 w13_lora=None, w2_lora=None, overlay=None, requests=None):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
         if self.fused_swiglu_down is not None:
+            if w13_lora is not None or w2_lora is not None or overlay is not None:
+                raise ValueError("MLP LoRA and overlay hooks require disable_fused_swiglu_down=True")
             if self._functional_layout is not None:
                 gate_up = self.up_projection(source, **up_kwargs)
                 return self.fused_swiglu_down(gate_up, residual=residual)
@@ -135,18 +163,31 @@ class PreparedMLP:
         if self._functional_layout is not None:
             _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source, **up_kwargs)
+            if w13_lora is not None:
+                from hyperflare_recipes.recipes.deepseek41.loop_sidecar import lora_addmm
+                gate_up = lora_addmm(gate_up, source, w13_lora[0], w13_lora[1])
             intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
                                                device=source.device)
-            hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
-                                      round_silu=self.round_silu, out=intermediate,
-                                      plan=self.activation_plan)
+            self._run_swiglu(gate_up, intermediate)
             result = self.down_projection(intermediate)
+            if overlay is not None:
+                result = overlay(result, requests)
+            if w2_lora is not None:
+                from hyperflare_recipes.recipes.deepseek41.loop_sidecar import lora_addmm
+                result = lora_addmm(result, intermediate, w2_lora[0], w2_lora[1])
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
-        hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
-                                  round_silu=self.round_silu, out=self.intermediate,
-                                  plan=self.activation_plan)
+        gate_up = self.gate_up
+        if w13_lora is not None:
+            from hyperflare_recipes.recipes.deepseek41.loop_sidecar import lora_addmm
+            gate_up = lora_addmm(gate_up, source, w13_lora[0], w13_lora[1])
+        self._run_swiglu(gate_up, self.intermediate)
         result = self.down_projection(self.intermediate)
+        if overlay is not None:
+            result = overlay(result, requests)
+        if w2_lora is not None:
+            from hyperflare_recipes.recipes.deepseek41.loop_sidecar import lora_addmm
+            result = lora_addmm(result, self.intermediate, w2_lora[0], w2_lora[1])
         return result if residual is None else result + residual
 
 

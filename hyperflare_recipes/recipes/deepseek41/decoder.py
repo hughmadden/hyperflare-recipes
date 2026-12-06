@@ -48,6 +48,8 @@ from .attention import (
 from .decoder_prefill import PreparedDecoderSuffix
 from .config import DFly2Config
 from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
+from .loop_sidecar import loop_cd_hidden, workspace_entry_apply
+from .pool import window_region_name
 
 
 def _row_shard_min_shard_align() -> int:
@@ -737,6 +739,8 @@ def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
 
 class PreparedLayer:
     overlay_shared = None
+    lora_weights = None
+    has_shared_lora = False
 
     def __init__(self, index, weights, tables, scratch, metadata, pool, rotary, *, shard, mode,
                  runtime, coordinator, session, name, workspace, carry, defer_post,
@@ -746,10 +750,13 @@ class PreparedLayer:
                  row_shard_dma=False, row_shard_roce=False, row_shard_attn=False,
                  shard_rows=None, replicated_attention=None,
                  kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None,
-                 shard_attention_scratch=None, window_target=None, overlay_state=None):
+                 shard_attention_scratch=None, window_target=None, overlay_state=None,
+                 lora_weights=None, window_name=None):
         s, text = scratch, pool.config.text
         self.scratch, self.carry = s, carry
         self.metadata = metadata
+        self.lora_weights = lora_weights
+        self.has_shared_lora = bool(lora_weights is not None and lora_weights.has_shared_lora)
         self.image_mask = (torch.zeros(metadata.token_ids.shape, dtype=torch.bool, device=metadata.token_ids.device)
                            if mode == "prefill" and weights.experts.vision_correction is not None else None)
         self.boundary = boundary
@@ -763,6 +770,8 @@ class PreparedLayer:
         self.row_shard_attn = bool(row_shard_attn) and self.row_shard_roce
         if self.row_shard_dma and self.row_shard_roce:
             raise ValueError("a layer cannot combine DMA and RoCE row-sharded prefill")
+        if lora_weights is not None and (self.row_shard_dma or self.row_shard_roce or self.pipelined_ffn):
+            raise ValueError("layer LoRA requires serial non-row-sharded execution")
         self.world_size = shard.world_size
         tokens = s.attention.output.shape[0]
         h = tokens // 2
@@ -989,7 +998,8 @@ class PreparedLayer:
                 qkv_encoded=attn_qkv_encoded,
                 shard_tokens=self.shard_tokens if self.row_shard_attention else None,
                 replicated_weights=replicated_attention if self.row_shard_attention else None,
-                dfly_target_layer=dfly_target_layer, overlay_state=overlay_state)
+                dfly_target_layer=dfly_target_layer, overlay_state=overlay_state,
+                lora_weights=lora_weights, window_name=window_name)
         shared_overlay_tokens = h if (self.row_shard_dma or self.pipelined_ffn) else tokens
         self.overlay_shared = (
             None if overlay_state is None else PreparedOverlayProjection(
@@ -1521,9 +1531,11 @@ class PreparedLayer:
                     pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
             self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
-                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
+                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
+                disable_fused_swiglu_down=self.has_shared_lora)
             self.concurrent_shared = None
-            if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
+            if (mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128
+                    and workspace.overlap and not self.has_shared_lora):
                 rows = s.ffn_hc.normalized.shape[0]
                 self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                     parallel_plans=(self.router_projection.plan, self.router.plan, self.experts.plan),
@@ -1675,6 +1687,21 @@ class PreparedLayer:
     def _apply_shared_overlay(self, shared, requests):
         if self.overlay_shared is not None:
             shared = self.overlay_shared(shared, requests)
+        return shared
+
+    def _run_shared_mlp(self, normalized, metadata):
+        if getattr(self, "has_shared_lora", False):
+            ov_req = metadata.requests if self.overlay_shared is not None else None
+            return self.shared(
+                normalized,
+                w13_lora=self.lora_weights.w13,
+                w2_lora=self.lora_weights.w2,
+                overlay=self.overlay_shared,
+                requests=ov_req,
+            )
+        shared = self.shared(normalized)
+        if self.overlay_shared is not None:
+            shared = self._apply_shared_overlay(shared, metadata.requests)
         return shared
 
     def _run_ffn_gathered(self, vals_full_bf16, meta_full=None, *, requests=None):
@@ -2138,8 +2165,11 @@ class PreparedLayer:
         if ffn_eng_0 is not None:
             p_eng_0 = _start_concurrent(
                 cr_e0, eng_src_0, dependencies=(_ffn_pending_output(p_ffn_b),), copy_input=False)
-        partial_a, _ = self._run_ffn_gathered(
-            vals_a_full, meta_a_full, requests=metadata.requests[:self.half_tokens])
+        partial_a, _ = (
+            self._run_ffn_gathered(vals_a_full, meta_a_full, requests=metadata.requests[:self.half_tokens])
+            if self.overlay_shared is not None
+            else self._run_ffn_gathered(vals_a_full, meta_a_full)
+        )
         vals_b_full, meta_b_full, mlp0_dep = _finish_ffn_gather(1, p_ffn_b, partial_a)
         if p_eng_0 is not None:
             eng_chunk_0 = cr_e0.finish(p_eng_0, mlp0_dep)
@@ -2165,8 +2195,11 @@ class PreparedLayer:
         if ffn_eng_1 is not None:
             p_eng_1 = _start_concurrent(
                 cr_e1, eng_src_1, dependencies=(p_mlp_a.output,), copy_input=False)
-        partial_b, _ = self._run_ffn_gathered(
-            vals_b_full, meta_b_full, requests=metadata.requests[self.half_tokens:])
+        partial_b, _ = (
+            self._run_ffn_gathered(vals_b_full, meta_b_full, requests=metadata.requests[self.half_tokens:])
+            if self.overlay_shared is not None
+            else self._run_ffn_gathered(vals_b_full, meta_b_full)
+        )
         mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
         mlp1_dep = mlp_a
         if p_eng_1 is not None:
@@ -2284,7 +2317,11 @@ class PreparedLayer:
                 p_eng = _start_concurrent(cr_e, eng_src, dependencies=(eng_dep,), copy_input=False)
                 pending_engrams.append((cr_e, p_eng, st_e))
                 eng_dep = p_eng.output
-        partial, _ = self._run_ffn_gathered(vals_full, meta_full, requests=metadata.requests)
+        partial, _ = (
+            self._run_ffn_gathered(vals_full, meta_full, requests=metadata.requests)
+            if self.overlay_shared is not None
+            else self._run_ffn_gathered(vals_full, meta_full)
+        )
         if pending_engrams:
             mlp_dep = partial
             for cr_e, p_eng, st_e in pending_engrams:
@@ -2498,7 +2535,9 @@ class PreparedLayer:
             if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
                 partial_a = self.shared(norm_a, residual=routed_a)
             else:
-                shared_a = self._apply_shared_overlay(self.shared(norm_a), metadata.requests[:h])
+                shared_a = self.shared(norm_a)
+                if self.overlay_shared is not None:
+                    shared_a = self._apply_shared_overlay(shared_a, metadata.requests[:h])
                 partial_a = routed_a + shared_a
             att_b = self.cr_att_1.finish(p_att_b, partial_a)
 
@@ -2515,7 +2554,9 @@ class PreparedLayer:
             if self.overlay_shared is None and getattr(self.shared, "supports_residual", False):
                 partial_b = self.shared(norm_b, residual=routed_b)
             else:
-                shared_b = self._apply_shared_overlay(self.shared(norm_b), metadata.requests[h:])
+                shared_b = self.shared(norm_b)
+                if self.overlay_shared is not None:
+                    shared_b = self._apply_shared_overlay(shared_b, metadata.requests[h:])
                 partial_b = routed_b + shared_b
             mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
 
@@ -2573,13 +2614,17 @@ class PreparedLayer:
                                   selected_logits=route.selected_logits, image_mask=image_mask,
                                   prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **router_kwargs)
             if pending_ffn_hc is not None:
-                shared = (self.shared(normalized) if self.concurrent_shared is None
-                          else self.concurrent_shared.finish(pending, routed))
-                shared = self._apply_shared_overlay(shared, metadata.requests)
+                if self.concurrent_shared is None:
+                    shared = self._run_shared_mlp(normalized, metadata)
+                else:
+                    shared = self.concurrent_shared.finish(pending, routed)
+                    if self.overlay_shared is not None:
+                        shared = self._apply_shared_overlay(shared, metadata.requests)
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
                 incoming = (routed, shared, residual, post, comb)
             else:
                 if (self.overlay_shared is None
+                        and not getattr(self, "has_shared_lora", False)
                         and self.concurrent_shared is None
                         and not getattr(self.mlp_reduce, "fused_addend", False)
                         and getattr(self.shared, "supports_residual", False)):
@@ -2587,9 +2632,12 @@ class PreparedLayer:
                     pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
                     output = self.mlp_reduce(summed, dependencies=(pending_ffn_hc.pre_out,))
                 else:
-                    shared = (self.shared(normalized) if self.concurrent_shared is None
-                              else self.concurrent_shared.finish(pending, routed))
-                    shared = self._apply_shared_overlay(shared, metadata.requests)
+                    if self.concurrent_shared is None:
+                        shared = self._run_shared_mlp(normalized, metadata)
+                    else:
+                        shared = self.concurrent_shared.finish(pending, routed)
+                        if self.overlay_shared is not None:
+                            shared = self._apply_shared_overlay(shared, metadata.requests)
                     pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
                     output = (self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
                               if getattr(self.mlp_reduce, "fused_addend", False)
@@ -2612,14 +2660,18 @@ class PreparedLayer:
         routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                               selected_logits=route.selected_logits, image_mask=image_mask, **router_kwargs)
         if (self.overlay_shared is None
+                and not getattr(self, "has_shared_lora", False)
                 and self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and getattr(self.shared, "supports_residual", False)):
             output = self.mlp_reduce(self.shared(normalized, residual=routed))
         else:
-            shared = (self.shared(normalized) if self.concurrent_shared is None
-                      else self.concurrent_shared.finish(pending, routed))
-            shared = self._apply_shared_overlay(shared, metadata.requests)
+            if self.concurrent_shared is None:
+                shared = self._run_shared_mlp(normalized, metadata)
+            else:
+                shared = self.concurrent_shared.finish(pending, routed)
+                if self.overlay_shared is not None:
+                    shared = self._apply_shared_overlay(shared, metadata.requests)
             output = (self.mlp_reduce(routed, addend=shared)
                       if getattr(self.mlp_reduce, "fused_addend", False) else self.mlp_reduce(routed + shared))
         incoming = ((self.post(output, residual, post, comb),) if self.post is not None
@@ -2634,9 +2686,18 @@ class PreparedDecoder:
                  suffix_runtime=None, kv_runtime=None, embedding_runtime=None,
                  encoder_only=False, row_shard_prefill=False,
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False,
-                 overlay_state=None):
+                 overlay_state=None, loop_sidecar=None, loop_depth=1,
+                 loop_cd_omega=None, loop_cd_ref="prev"):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
+        if type(loop_depth) is not int or loop_depth < 1:
+            raise ValueError(f"loop_depth must be a positive integer; got {loop_depth!r}")
+        normalized_cd_ref = (
+            "first" if str(loop_cd_ref).strip().lower() in ("p0", "first")
+            else str(loop_cd_ref).strip().lower()
+        )
+        if normalized_cd_ref not in ("prev", "first"):
+            raise ValueError(f"loop_cd_ref must be 'prev', 'p0', or 'first'; got {loop_cd_ref!r}")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
         self._offload_runtime = None
         if weights.layers and getattr(
@@ -2649,6 +2710,18 @@ class PreparedDecoder:
             self._offload_runtime = TieredMoeRuntime.from_weights(weights)
         self.mode = mode
         self.encoder_only = bool(encoder_only)
+        self.loop_sidecar = loop_sidecar
+        self.loop_depth = 1 if self.encoder_only else int(loop_depth)
+        self.loop_cd_omega = loop_cd_omega if self.loop_depth > 1 else None
+        self.loop_cd_ref = normalized_cd_ref
+        if self.loop_depth > 1:
+            if loop_sidecar is None:
+                raise ValueError("loop_depth > 1 requires a loaded LoopSidecarWeights instance")
+            if loop_sidecar.core_end > len(weights.layers):
+                raise ValueError(
+                    f"loop core [{loop_sidecar.core_start}, {loop_sidecar.core_end}) exceeds "
+                    f"{len(weights.layers)} layers"
+                )
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
         self.vision = vision if mode == "prefill" else None
@@ -2724,15 +2797,27 @@ class PreparedDecoder:
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
         if mode == "verify":
+            window_names = [window_region_name(index) for index in range(len(weights.layers))]
+            if self.loop_depth > 1:
+                for pass_idx in range(1, self.loop_depth):
+                    window_names.extend(
+                        window_region_name(index, pass_idx=pass_idx) for index in loop_sidecar.core_layers
+                    )
+            total_windows = len(window_names)
+            staging_key = (
+                "verify.window_staging"
+                if total_windows == len(weights.layers)
+                else f"verify.window_staging.{total_windows}"
+            )
             verify_staging = declaration_tensor(
                 examples,
-                "verify.window_staging",
-                (len(weights.layers), metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
+                staging_key,
+                (total_windows, metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
                 torch.uint8,
                 metadata.state_rows.device,
             )
             self.window_commit = PreparedRingCommit(pool.reserved_backing,
-                [pool.layout.region(f"layer{index}.window").offset for index in range(len(weights.layers))],
+                [pool.layout.region(region_name).offset for region_name in window_names],
                 metadata.state_rows, metadata.starts,
                 token_capacity=metadata.max_query_tokens,
                 window_tokens=128, record_bytes=528, staging=verify_staging)
@@ -2803,6 +2888,9 @@ class PreparedDecoder:
             and _layer_tokens(i) % 2 == 0
             for i in range(len(weights.layers))
         ]
+        if self.loop_depth > 1:
+            for i in range(loop_sidecar.core_start, len(layer_pipelined)):
+                layer_pipelined[i] = False
         self.half_tokens = encoder_tokens // 2
         roce_shard_tokens = encoder_tokens // world if world > 1 else 0
         self.row_shard_roce = (
@@ -2936,6 +3024,8 @@ class PreparedDecoder:
                                                       if key not in ("compressor", "index_k", "index_norm")})
             defer = (index + 1 < len(weights.layers) and weights.layers[index + 1].engram is None
                      and index + 1 not in self.aux_layers)
+            if self.loop_depth > 1 and index in (loop_sidecar.core_start - 1, loop_sidecar.core_end - 1):
+                defer = False
             pipelined_ffn = layer_pipelined[index]
             layer_row_shard_dma = self.row_shard_dma and index < decoder_start and pipelined_ffn
             layer_row_shard_roce = self.row_shard_roce and index < decoder_start
@@ -3016,6 +3106,11 @@ class PreparedDecoder:
                 if (pipelined_attn_hc and not carry and layer_row_shard_dma and layer.engram is not None)
                 else None
             )
+            layer_lora = (
+                loop_sidecar.coda_lora.get(index)
+                if self.loop_depth > 1 and index >= loop_sidecar.core_end
+                else None
+            )
             prepared_layer = PreparedLayer(index, layer, tables, layer_scratch, layer_metadata, pool, self.rotary,
                 shard=weights.shard, mode=mode, runtime=layer_runtime,
                 coordinator=coordinator, session=session, name=f"{name}.layer{index}", workspace=workspace,
@@ -3041,7 +3136,8 @@ class PreparedDecoder:
                 incoming_post=incoming_post,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
-                overlay_state=overlay_state)
+                overlay_state=overlay_state,
+                lora_weights=layer_lora)
             if pipelined_attn_hc:
                 prev_plan = self.layers[index - 1].cr_mlp_1.reduce.plan
                 if (prepared_layer.engram is not None
@@ -3166,6 +3262,43 @@ class PreparedDecoder:
             carry = defer
             prev_defer_mlp_b = defer_mlp_b
         _link_fused_mhc_layers(self.layers)
+        self.loop_pass_layers = {}
+        if self.loop_depth > 1:
+            core_start, core_end = loop_sidecar.core_start, loop_sidecar.core_end
+            core_len = core_end - core_start
+            for pass_idx in range(1, self.loop_depth):
+                pass_layers = []
+                pass_carry = False
+                for offset, index in enumerate(range(core_start, core_end)):
+                    layer = weights.layers[index]
+                    layer_scratch, layer_metadata = scratch, metadata
+                    layer_runtime = _layer_runtime(index)
+                    replay_start = None
+                    if self.packing is not None and index >= decoder_start:
+                        layer_scratch, layer_metadata = self.output_scratch, self.output_metadata
+                        replay_start = self.packing.replay_start
+                    pass_defer = (offset + 1 < core_len and weights.layers[index + 1].engram is None
+                                  and index + 1 not in self.aux_layers)
+                    staging_idx = len(weights.layers) + (pass_idx - 1) * core_len + offset
+                    prepared_pass_layer = PreparedLayer(
+                        index, layer, tables, layer_scratch, layer_metadata, pool, self.rotary,
+                        shard=weights.shard, mode=mode, runtime=layer_runtime,
+                        coordinator=coordinator, session=session,
+                        name=f"{name}.layer{index}.p{pass_idx}", workspace=workspace,
+                        carry=pass_carry, defer_post=pass_defer, boundary=None,
+                        replay_start=replay_start,
+                        window_staging=None if self.window_commit is None else self.window_commit.staging[staging_idx],
+                        mla_compute_mode=mla_compute_mode,
+                        window_metadata=(self.window_metadata if layer_metadata is metadata else self.suffix_window_metadata),
+                        examples=examples,
+                        overlay_state=overlay_state,
+                        lora_weights=loop_sidecar.core_lora.get(index),
+                        window_name=window_region_name(index, pass_idx=pass_idx),
+                    )
+                    pass_layers.append(prepared_pass_layer)
+                    pass_carry = pass_defer
+                _link_fused_mhc_layers(pass_layers)
+                self.loop_pass_layers[pass_idx] = pass_layers
         self.encoder_boundary = None
         if self.encoder_only:
             self.encoder_boundary = PreparedDecoderBoundary(
@@ -3348,6 +3481,10 @@ class PreparedDecoder:
         )
         engram_states = {consumer: {"partial": None, "chunks": []} for consumer in self.engram_consumers}
         decoder_start = self.weights.config.decoder_start
+        loop_depth = getattr(self, "loop_depth", 1)
+        core_start = self.loop_sidecar.core_start if loop_depth > 1 else -1
+        core_end = self.loop_sidecar.core_end if loop_depth > 1 else -1
+        anchor_h = anchor_pre = anchor_selection = None
         for index, layer in enumerate(self.layers):
             boundary = None
             if layer.boundary is not None:
@@ -3359,6 +3496,11 @@ class PreparedDecoder:
                 selection = (torch.full((metadata.positions.numel(), 512), -1,
                                        dtype=torch.int32, device=embedding.device), None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
+            if loop_depth > 1 and index == core_start:
+                anchor_h, = incoming
+                anchor_pre = pre_mix
+                anchor_selection = selection
+                incoming = (anchor_h.clone(),)
             if aux_inputs is not None and index in self.aux_layers:
                 aux_inputs[self.aux_layers.index(index)] = incoming[0]
             engram_projected = None
@@ -3398,6 +3540,47 @@ class PreparedDecoder:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
             records.append(record)
+            if loop_depth > 1 and index == core_end - 1:
+                s_curr, = incoming
+                s_first = s_curr
+                s_prev = None
+                s_pre_curr = pre_mix
+                core_len = core_end - core_start
+                for pass_idx in range(1, loop_depth):
+                    entry = self.loop_sidecar.entry_for_pass(pass_idx)
+                    if entry.is_zero:
+                        pass_in = anchor_h.clone()
+                    else:
+                        pass_in = workspace_entry_apply(
+                            anchor_h, s_curr, entry,
+                            delta_rms_match=self.loop_sidecar.delta_rms_match,
+                        )
+                    pass_incoming = (pass_in,)
+                    pass_pre_mix = anchor_pre
+                    pass_selection = anchor_selection
+                    for offset, pass_layer in enumerate(self.loop_pass_layers[pass_idx]):
+                        staging_idx = len(self.layers) + (pass_idx - 1) * core_len + offset
+                        pass_incoming, pass_pre_mix, _, pass_selection = pass_layer(
+                            pass_incoming, pass_pre_mix, metadata, indices, pass_selection,
+                            window_cache=None if staging is None else staging[staging_idx],
+                            image_mask=image_mask,
+                        )
+                        if (pass_idx == loop_depth - 1 and self.index_capture_layers
+                                and (core_start + offset) in self.index_capture_layers):
+                            column = self.index_capture_layers.index(core_start + offset)
+                            auxiliary[:, column, :].copy_(pass_selection[0])
+                    s_next, = pass_incoming
+                    s_prev = s_curr
+                    s_curr = s_next
+                    s_pre_curr = pass_pre_mix
+                    selection = pass_selection
+                if self.loop_cd_omega is not None:
+                    s_ref = s_prev if self.loop_cd_ref == "prev" else s_first
+                    coda_h = loop_cd_hidden(s_curr, s_ref, metadata.requests, self.loop_cd_omega)
+                else:
+                    coda_h = s_curr
+                incoming = (coda_h,)
+                pre_mix = s_pre_curr
         if self.encoder_only:
             self.encoder_boundary(incoming, pre_mix, metadata, indices)
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)

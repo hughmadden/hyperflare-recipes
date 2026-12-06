@@ -33,6 +33,7 @@ from ignition.parameters import (
     SpeculationParameters,
     VisionParameters,
 )
+from ignition.preparation import contract as _contract
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
@@ -69,6 +70,13 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
+from .loop_sidecar import (
+    LOOP_CD_MAX_OMEGA,
+    LOOP_CD_OMEGA_PARAM,
+    LoopSidecarWeights,
+    build_loop_model_variants,
+    graph_variant_for_depth,
+)
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -138,7 +146,8 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, embedding_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
-                       overlay_state=None):
+                       overlay_state=None, loop_sidecar=None, loop_depth=1,
+                       loop_cd_omega=None, loop_cd_ref="prev"):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
@@ -149,7 +158,9 @@ def _forward_factories(mla_compute_mode, *, vision,
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, embedding_runtime=embedding_runtime,
                     examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention, overlay_state=overlay_state),
+                    row_shard_attention=row_shard_attention, overlay_state=overlay_state,
+                    loop_sidecar=loop_sidecar, loop_depth=loop_depth,
+                    loop_cd_omega=loop_cd_omega, loop_cd_ref=loop_cd_ref),
             draft_factory)
 
 
@@ -228,6 +239,34 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.overlay_pool_vectors
 
     @property
+    def loop_sidecar(self) -> str | None:
+        return self.parameters.loop.sidecar
+
+    @property
+    def loop_depths(self) -> tuple[int, ...]:
+        return self.parameters.loop.parsed_depths()
+
+    @property
+    def max_loop_passes(self) -> int:
+        return max(self.loop_depths)
+
+    @property
+    def loop_cd(self) -> bool:
+        return bool(self.loop_sidecar is not None and self.parameters.loop.loop_cd)
+
+    @property
+    def loop_cd_omega(self) -> float:
+        return float(self.parameters.loop.loop_cd_omega)
+
+    @property
+    def loop_cd_ref(self) -> str:
+        return str(self.parameters.loop.loop_cd_ref)
+
+    @property
+    def expose_all_loop_variants(self) -> bool:
+        return bool(self.parameters.loop.expose_all_loop_variants)
+
+    @property
     def packed_verification(self) -> bool:
         return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
@@ -291,6 +330,16 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("max_overlays must be an integer in [0, 16]")
         if type(self.overlay_pool_vectors) is not int or not 1 <= self.overlay_pool_vectors <= 4096:
             raise ValueError("overlay_pool_vectors must be an integer in [1, 4096]")
+        if self.loop_sidecar is not None:
+            if self.sm103 is not None:
+                raise ValueError("reference SM103 preparation does not support --loop-sidecar")
+            depths = self.loop_depths
+            if 1 not in depths or max(depths) < 2:
+                raise ValueError("--loop-depths must include 1 and at least one depth >= 2")
+            if not 0.0 <= self.loop_cd_omega <= LOOP_CD_MAX_OMEGA:
+                raise ValueError(f"loop_cd_omega must lie in [0.0, {LOOP_CD_MAX_OMEGA}]")
+            if self.loop_cd_ref not in ("prev", "p0", "first"):
+                raise ValueError(f"loop_cd_ref must be 'prev', 'p0', or 'first'; got {self.loop_cd_ref!r}")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -414,21 +463,25 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
 
 
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
-                                 forward_inputs, host_allocate, device):
+                                 forward_inputs, host_allocate, device,
+                                 variant="", name_prefix="", confidence=None, prefix_limits=None):
     if speculation is None:
-        return None
+        return confidence
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
-    confidence = None
     if config.draft_tokens:
         from ignition.components.capacity import proposal_shapes
         from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
 
         slots = config.request_capacity
-        confidence = host_allocate("proposal_confidence", (2, slots, config.draft_tokens), torch.float32)
-        buffers["proposal_confidence"] = confidence.device_view
-        prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
-        buffers["speculative_prefix_limits"] = prefix_limits
+        if confidence is None:
+            confidence = host_allocate("proposal_confidence", (2, slots, config.draft_tokens), torch.float32)
+            buffers["proposal_confidence"] = confidence.device_view
+        if prefix_limits is None:
+            prefix_limits = buffers.get("speculative_prefix_limits")
+        if prefix_limits is None:
+            prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
+            buffers["speculative_prefix_limits"] = prefix_limits
         packed_inputs = (
             *(field for field in forward_inputs if field != "query_lengths"),
             "speculative_prefix_limits",
@@ -439,7 +492,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
                 if batch not in packed_batches:
                     continue
-                name = f"proposal{batch}x{depth + 1}"
+                name = f"{name_prefix}proposal{batch}x{depth + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                     proposal_only=True)
                 source.prepare()
@@ -455,23 +508,24 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                     reverse=True,
                 )
                 widest = depths[0]
-                widest_name = f"proposal{batch}x{widest + 1}"
+                widest_name = f"{name_prefix}proposal{batch}x{widest + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
                     proposal_only=True)
                 source.prepare()
                 proposals[(batch, widest)] = source
                 backbone = getattr(source, "draft", None)
                 for eff_drafts in depths[1:]:
-                    name = f"proposal{batch}x{eff_drafts + 1}"
+                    name = f"{name_prefix}proposal{batch}x{eff_drafts + 1}"
                     narrower = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
                         proposal_only=True, draft_backbone=backbone)
                     narrower.prepare()
                     proposals[(batch, eff_drafts)] = narrower
+    variant_kw = {"variant": variant} if variant else {}
     for batch, _ in reversed(config.speculative_shapes):
-        name = f"speculative{batch}x1"
+        name = f"{name_prefix}speculative{batch}x1"
         forward = PreparedParallelDraftRound(speculation, batch, 1, name)
         forward.prepare()
-        add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
+        add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True, **variant_kw)
     for batch, packed_tokens in sorted(config.packed_speculative_shapes,
             key=lambda shape: (shape[1], shape[0]), reverse=True):
         logical_width = max(config.speculative_widths)
@@ -481,16 +535,16 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
         )
         eff_width = eff_drafts + 1
-        target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
+        target_name = f"{name_prefix}verification{batch}x{eff_width}-tokens{packed_tokens}"
         target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
             generate_proposals=False, target_token_capacity=packed_tokens,
             reported_verification_width=logical_width)
         target.prepare()
-        name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+        name = f"{name_prefix}packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
             name=name)
         add(name, forward, "speculative", batch, logical_width, packed_inputs,
-            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
+            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts, **variant_kw)
     return confidence
 
 
@@ -1424,6 +1478,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 draft=dfly_weights,
                 allocated_bytes=weights.allocated_bytes + dfly_weights.allocated_bytes,
             )
+        loop_sidecar = None
+        if config.loop_sidecar is not None:
+            with phase(progress, "Load loop adapter sidecar"):
+                loop_sidecar = LoopSidecarWeights.load(config.loop_sidecar, device, shard=shard)
+                weights = replace(
+                    weights,
+                    loop_sidecar=loop_sidecar,
+                    allocated_bytes=weights.allocated_bytes + loop_sidecar.allocated_bytes,
+                )
         release_unused()
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
@@ -1437,7 +1500,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     tables = Tables.prepare(manifest, weights.config, tokens=max(config.prefill_chunk_size, config.decode_tokens),
         device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress, shard=shard)
     with phase(progress, "Allocate model state and collectives"):
-        layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+        loop_core_layers = loop_sidecar.core_layers if loop_sidecar is not None else tuple(range(24, 36))
+        layout = continuation_layout(
+            weights.config,
+            dspark=config.dspark and not config.is_dfly2,
+            dfly2=config.is_dfly2,
+            loop_max_depth=config.max_loop_passes,
+            loop_core_layers=loop_core_layers,
+        )
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
@@ -1453,7 +1523,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=total_memory // layout.row_bytes,
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
-            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2,
+            loop_max_depth=config.max_loop_passes, loop_core_layers=loop_core_layers)
         requests = DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
         inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
         admission = AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots)
@@ -1492,6 +1563,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if config.max_overlays > 0:
             identity_payload["max_overlays"] = config.max_overlays
             identity_payload["overlay_pool_vectors"] = config.overlay_pool_vectors
+        if loop_sidecar is not None:
+            identity_payload["loop"] = {
+                "depths": list(config.loop_depths),
+                "loop_cd": config.loop_cd,
+                "loop_cd_omega": config.loop_cd_omega,
+                "loop_cd_ref": config.loop_cd_ref,
+                "expose_all_loop_variants": config.expose_all_loop_variants,
+                "sidecar_sha256": loop_sidecar.source_sha256,
+            }
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -1553,6 +1633,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             submission_sequence=sequence, **completion.buffers())
         if overlay_state is not None:
             buffers.update(overlay_state.buffers())
+        loop_cd_omega_buf = None
+        extra_core_parameters = ()
+        if config.loop_cd:
+            loop_cd_omega_buf = torch.zeros(slots, dtype=torch.float32, device=device)
+            buffers[LOOP_CD_OMEGA_PARAM] = loop_cd_omega_buf
+            extra_core_parameters = (
+                _contract.core_parameter(LOOP_CD_OMEGA_PARAM, 0.0, minimum=0.0, maximum=LOOP_CD_MAX_OMEGA),
+            )
         tiered.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
@@ -1603,16 +1691,23 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     terminal_capacities = frozenset(
         terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
     )
-    count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
-                           + len(terminal_capacities)
-                           + 4 * len(config.batch_capacities))
-             + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
-             + (len(config.batch_capacities) if False in modes else 0))
-    count += len(PATCH_CAPACITIES) if vision_state is not None else 0
+    num_depths = len(config.loop_depths)
+    variant_text_graphs = (
+        len(modes) * (prefill_graph_count(config.prefill_capacities, scoring) + len(terminal_capacities))
+        + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
+        + (len(config.batch_capacities) if False in modes else 0)
+    )
+    shared_graphs = (
+        len(modes) * 4 * len(config.batch_capacities)
+        + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
+    )
+    count = num_depths * variant_text_graphs + shared_graphs
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
+    confidence = prefix_limits = None
     with phase(progress, "Construct graph catalog", total=count) as stage:
-        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None):
+        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None,
+                variant=""):
             nonlocal catalog_previous
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
@@ -1620,7 +1715,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forwards[name] = forward
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,
-                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0)
+                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0,
+                variant=variant)
             allocated = torch.cuda.memory_allocated(device)
             catalog_bytes[kind] = catalog_bytes.get(kind, 0) + allocated - catalog_previous
             catalog_previous = allocated
@@ -1630,63 +1726,92 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             (*inputs.buffers(), "sampling_grammar_mask", OVERLAY_SLOT_PARAMETER)
             if overlay_state is not None else (*inputs.buffers(), "sampling_grammar_mask")
         )
-        for enabled in modes:
-            suffix = "-no-mtp" if config.dspark and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
-            for kind, mode, capacities in prefill_modes(
-                    config.prefill_capacities, () if enabled else config.batch_capacities, scoring):
-                for capacity in capacities:
-                    variants = (
-                        (("prefill", True, False), ("terminal_prefill", False, True))
-                        if kind == "prefill" and capacity in terminal_capacities
-                        else ((kind, False, True),)
-                    )
-                    for graph_kind, encoder_only, sample in variants:
-                        rows = 1 if mode == "prefill" else capacity
-                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
-                        storage = prefill_storage if mode == "prefill" else decoder_storage
-                        if graph_kind == "scored_prefill":
-                            storage = scored_storage
-                        scratch[name] = storage.rows(capacity, rows)
-                        graph_runtime, graph_suffix_runtime = _prefill_graph_collectives(
-                            mode,
-                            capacity,
-                            collective=collective,
-                            prefill_collective=prefill_collective,
-                            world_size=shard.world_size,
-                            sm89=sm89,
-                            spans_hosts=coordinator.spans_hosts,
+        for depth in config.loop_depths:
+            gv = graph_variant_for_depth(depth)
+            var_prefix = "" if not gv else f"{gv}-"
+            var_decoder_factory = (
+                decoder_factory if depth == 1 else partial(
+                    decoder_factory,
+                    loop_sidecar=loop_sidecar,
+                    loop_depth=depth,
+                    loop_cd_omega=loop_cd_omega_buf if config.loop_cd else None,
+                    loop_cd_ref=config.loop_cd_ref,
+                )
+            )
+            var_forward_inputs = (
+                (*forward_inputs, LOOP_CD_OMEGA_PARAM) if (depth > 1 and config.loop_cd) else forward_inputs
+            )
+            for enabled in modes:
+                suffix = "-no-mtp" if config.dspark and not enabled else ""
+                mode_weights = weights if enabled else replace(weights, draft=None)
+                for kind, mode, capacities in prefill_modes(
+                        config.prefill_capacities, () if enabled else config.batch_capacities, scoring):
+                    for capacity in capacities:
+                        variants = (
+                            (("prefill", True, False), ("terminal_prefill", False, True))
+                            if kind == "prefill" and capacity in terminal_capacities
+                            else ((kind, False, True),)
                         )
-                        decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
-                            mode=mode,
-                            scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=graph_runtime,
-                            suffix_runtime=graph_suffix_runtime,
-                            vocabulary_runtime=vocabulary_collective,
-                            coordinator=coordinator, session=session, name=name, workspace=arena,
-                            encoder_only=encoder_only,
-                            lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
-                        batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
-                            input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
-                            validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                        for graph_kind, encoder_only, sample in variants:
+                            rows = 1 if mode == "prefill" else capacity
+                            name = f"{var_prefix}{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                            metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                            storage = prefill_storage if mode == "prefill" else decoder_storage
+                            if graph_kind == "scored_prefill":
+                                storage = scored_storage
+                            scratch[name] = storage.rows(capacity, rows)
+                            graph_runtime, graph_suffix_runtime = _prefill_graph_collectives(
+                                mode,
+                                capacity,
+                                collective=collective,
+                                prefill_collective=prefill_collective,
+                                world_size=shard.world_size,
+                                sm89=sm89,
+                                spans_hosts=coordinator.spans_hosts,
                             )
-                        ctx_factory = (
-                            (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
-                            if config.is_dfly2 else
-                            (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
-                        )
-                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
-                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                            context_factory=ctx_factory,
-                            sample=sample)
-                        fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
-                        if graph_kind == "prefill" and lookahead_inputs is not None:
-                            fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
-                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
-        confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
-            forward_inputs=forward_inputs,
-            host_allocate=core_storage.host_allocate, device=device)
+                            decoder = var_decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
+                                mode=mode,
+                                scoring=scoring if graph_kind == "scored_prefill" else None,
+                                runtime=graph_runtime,
+                                suffix_runtime=graph_suffix_runtime,
+                                vocabulary_runtime=vocabulary_collective,
+                                coordinator=coordinator, session=session, name=name, workspace=arena,
+                                encoder_only=encoder_only,
+                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
+                            batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
+                                input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                                validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
+                                )
+                            ctx_factory = (
+                                (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
+                                if config.is_dfly2 else
+                                (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
+                            )
+                            forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
+                                coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                                context_factory=ctx_factory,
+                                sample=sample)
+                            fields = (
+                                (*var_forward_inputs, "vision_token_indices", "vision_feature_slot")
+                                if mode == "prefill" and vision_state is not None else var_forward_inputs
+                            )
+                            if graph_kind == "prefill" and lookahead_inputs is not None:
+                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                            add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
+                                enabled=enabled, variant=gv)
+            var_speculation = (
+                speculation if (speculation is None or depth == 1) else replace(
+                    speculation,
+                    forwards=replace(speculation.forwards, decoder=var_decoder_factory),
+                )
+            )
+            confidence = _prepare_speculation_catalog(
+                config, var_speculation, add=add, buffers=buffers,
+                forward_inputs=var_forward_inputs,
+                host_allocate=core_storage.host_allocate, device=device,
+                variant=gv, name_prefix=var_prefix,
+                confidence=confidence, prefix_limits=buffers.get("speculative_prefix_limits"),
+            )
         if vision_state is not None:
             vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
             for capacity in reversed(PATCH_CAPACITIES):
@@ -1782,7 +1907,21 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
-            embedding_tables=range(len(tables.sources)), overlay_state=overlay_state)}
+            embedding_tables=range(len(tables.sources)), overlay_state=overlay_state,
+            core_parameters=extra_core_parameters)}
+    if loop_sidecar is not None:
+        base_weight_bytes = max(0, int(weights.allocated_bytes - loop_sidecar.allocated_bytes))
+        core_pass_bytes = (base_weight_bytes * len(loop_sidecar.core_layers)) // max(1, len(weights.layers))
+        server_config["model_variants"] = build_loop_model_variants(
+            RECIPE.served_model_name,
+            loop_depths=config.loop_depths,
+            loop_cd=config.loop_cd,
+            loop_cd_omega=config.loop_cd_omega,
+            expose_all_loop_variants=config.expose_all_loop_variants,
+            base_decode_weight_bytes=base_weight_bytes,
+            core_pass_decode_weight_bytes=core_pass_bytes,
+            lora_decode_weight_bytes=loop_sidecar.allocated_bytes,
+        )
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": 0,
@@ -1794,6 +1933,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "sharded_embedding": sharded_embedding,
         "max_overlays": config.max_overlays,
         "overlay_pool_vectors": config.overlay_pool_vectors if config.max_overlays > 0 else 0,
+        "loop_depths": list(config.loop_depths),
+        "loop_cd": config.loop_cd,
+        "loop_cd_omega": config.loop_cd_omega if config.loop_cd else 0.0,
+        "loop_cd_ref": config.loop_cd_ref if config.loop_cd else None,
+        "loop_sidecar_bytes": 0 if loop_sidecar is None else loop_sidecar.allocated_bytes,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -1837,6 +1981,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     weight_components = ("embedding", "norm", "head", "vision", "draft")
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    if weights.loop_sidecar is not None:
+        weight_components += ("loop_sidecar",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -1846,7 +1992,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
-        resources=(scoring, overlay_state, weights, tables, pool, requests, inputs, admission, commands, forwards,
+        resources=(scoring, overlay_state, loop_sidecar, loop_cd_omega_buf, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, *tiered.resources()),
