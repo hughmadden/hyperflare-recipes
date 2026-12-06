@@ -87,21 +87,25 @@ from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.rebuild_manifest import declare_weights, declared_views, rebuild_weights_metadata
 
-STAGED_SIDECAR_DIR = Path("/mnt/sata-stripe/models/sliderforthewin/Looped-Qwen4-35B-A3B")
-REF_VERIFIER_PATH = Path("/srv/cache/flare-qwen4-sm89/verify_loop_math_ref.py")
-STAGED_LOOP4HC_V30_PATH = Path(
-    "/srv/cache/flare-qwen4-looped/sidecars/loop4hc-v30/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors"
-)
-VLLM_LOOP4HC_REF_PATH = Path("/srv/cache/flare-qwen4-sm89/refs/vllm_loop4hc_layers.py")
-STAGED_WARMIND_PATH = Path(
-    "/srv/cache/flare-qwen4-looped/sidecars/warmind-qwen4-v1/warmind-qwen4-v1-steering.safetensors"
-)
+import os
 
-HAS_STAGED_SIDECAR = (STAGED_SIDECAR_DIR / "ckpt_best.safetensors").is_file()
-HAS_REF_VERIFIER = REF_VERIFIER_PATH.is_file()
-HAS_LOOP4HC_V30 = STAGED_LOOP4HC_V30_PATH.is_file()
-HAS_VLLM_LOOP4HC_REF = VLLM_LOOP4HC_REF_PATH.is_file()
-HAS_STAGED_WARMIND = STAGED_WARMIND_PATH.is_file()
+_ENV_SIDECAR_DIR = os.environ.get("FLARE_TEST_LOOP_SIDECAR_DIR", "")
+_ENV_REF_VERIFIER = os.environ.get("FLARE_TEST_LOOP_REF_VERIFIER", "")
+_ENV_LOOP4HC_V30 = os.environ.get("FLARE_TEST_LOOP4HC_V30_PATH", "")
+_ENV_VLLM_LOOP4HC_REF = os.environ.get("FLARE_TEST_VLLM_LOOP4HC_REF", "")
+_ENV_WARMIND = os.environ.get("FLARE_TEST_WARMIND_PATH", "")
+
+STAGED_SIDECAR_DIR = Path(_ENV_SIDECAR_DIR) if _ENV_SIDECAR_DIR else Path("__unset_sidecar_dir__")
+REF_VERIFIER_PATH = Path(_ENV_REF_VERIFIER) if _ENV_REF_VERIFIER else Path("__unset_ref_verifier__")
+STAGED_LOOP4HC_V30_PATH = Path(_ENV_LOOP4HC_V30) if _ENV_LOOP4HC_V30 else Path("__unset_loop4hc_v30__")
+VLLM_LOOP4HC_REF_PATH = Path(_ENV_VLLM_LOOP4HC_REF) if _ENV_VLLM_LOOP4HC_REF else Path("__unset_vllm_loop4hc_ref__")
+STAGED_WARMIND_PATH = Path(_ENV_WARMIND) if _ENV_WARMIND else Path("__unset_warmind__")
+
+HAS_STAGED_SIDECAR = bool(_ENV_SIDECAR_DIR) and (STAGED_SIDECAR_DIR / "ckpt_best.safetensors").is_file()
+HAS_REF_VERIFIER = bool(_ENV_REF_VERIFIER) and REF_VERIFIER_PATH.is_file()
+HAS_LOOP4HC_V30 = bool(_ENV_LOOP4HC_V30) and STAGED_LOOP4HC_V30_PATH.is_file()
+HAS_VLLM_LOOP4HC_REF = bool(_ENV_VLLM_LOOP4HC_REF) and VLLM_LOOP4HC_REF_PATH.is_file()
+HAS_STAGED_WARMIND = bool(_ENV_WARMIND) and STAGED_WARMIND_PATH.is_file()
 
 
 def _load_vllm_loop4hc_ref():
