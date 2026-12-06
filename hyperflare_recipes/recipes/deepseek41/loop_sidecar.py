@@ -131,6 +131,151 @@ def sidecar_weight_bytes(
     return entry_bytes + num_adapted_layers * layer_bytes
 
 
+def _mxfp8_active_bytes(elements: int) -> int:
+    """Stored/read bytes for block-32 MXFP8 weights (1 B FP8 + 1/32 B UE8M0 scale)."""
+    return (int(elements) * 33) // 32
+
+
+def _mxfp4_active_bytes(elements: int) -> int:
+    """Stored/read bytes for block-32 MXFP4 weights (0.5 B FP4 + 1/32 B UE8M0 scale)."""
+    return (int(elements) * 17) // 32
+
+
+def _nvfp4_active_bytes(elements: int) -> int:
+    """Stored/read bytes for block-16 NVFP4 weights (0.5 B FP4 + 1/16 B FP8 scale)."""
+    return (int(elements) * 9) // 16
+
+
+def deepseek41_decode_weight_bytes(
+    model_config: Any,
+    *,
+    core_layers: tuple[int, ...] = tuple(range(LOOP_DEFAULT_CORE_START, LOOP_DEFAULT_CORE_END)),
+    dspark: bool = False,
+    draft_head_quantization: str | None = None,
+    markov_head_quantization: str | None = None,
+) -> tuple[int, int]:
+    """Return cluster-wide ``(base_decode_weight_bytes, core_pass_decode_weight_bytes)`` for C1 decode.
+
+    Computes the TP-world-size-invariant byte volume read across all ranks for one decode token
+    at checkpoint quantization precision:
+    - Backbone dense attention/norms/mHC/router/shared-MLP + optional KV/indexer/Engram weights
+    - Active routed MoE experts (``num_experts_per_tok / n_routed_experts`` in MXFP4)
+    - One token embedding row, final RMSNorm, and BF16 LM head
+    - Optional one DSpark draft step (3 draft layers with ``draft.top_k / draft.experts`` active
+      MXFP4 experts, ``main_proj``, ``context_kv``, ``markov_head``, and ``draft_head``)
+
+    ``core_pass_decode_weight_bytes`` is the exact active weight footprint of ``core_layers``
+    so looped variants scale by the repeated core rather than double-counting once-per-step
+    LM head, prelude, or DSpark weights.
+    """
+    text = model_config.text if hasattr(model_config, "text") else model_config
+    hidden = int(text["hidden_size"])
+    num_layers = int(text["num_hidden_layers"])
+    num_heads = int(text["num_attention_heads"])
+    head_dim = int(text["head_dim"])
+    q_rank = int(text["q_lora_rank"])
+    kv_rank = head_dim
+    o_groups = int(text["o_groups"])
+    o_rank = int(text["o_lora_rank"])
+    group_width = (num_heads * head_dim) // o_groups
+    vocab = int(text["vocab_size"])
+    moe_inter = int(text["moe_intermediate_size"])
+    n_routed = int(text["n_routed_experts"])
+    n_shared = int(text["n_shared_experts"])
+    top_k = int(text["num_experts_per_tok"])
+    idx_heads = int(text["index_n_heads"])
+    idx_dim = int(text["index_head_dim"])
+    hc = int(text["hc_mult"])
+    engram_n_heads = int(text["engram_n_heads"])
+    engram_head_dim = int(text["engram_head_dim"])
+    engram_ngrams = int(text["engram_max_ngram_size"]) - 1
+
+    kv_sources = set(int(i) for i in text.get("kv_source_layer_ids", ()))
+    index_sources = set(int(i) for i in text.get("index_source_layer_ids", ()))
+    engram_layers = set(int(i) for i in text.get("engram_layer_ids", ()))
+    compress_ratios = text.get("compress_ratios", ())
+
+    attn_dense = (
+        _mxfp8_active_bytes((q_rank + kv_rank) * hidden)
+        + _mxfp8_active_bytes((num_heads * head_dim) * q_rank)
+        + _mxfp8_active_bytes((o_groups * o_rank) * group_width)
+        + _mxfp8_active_bytes(hidden * (o_groups * o_rank))
+        + (q_rank + kv_rank) * 2
+        + num_heads * 4
+    )
+    shared_mlp = _mxfp8_active_bytes(n_shared * 3 * moe_inter * hidden)
+    expert_elems = 3 * moe_inter * hidden
+    mhc_proj = hc * hc + 2 * hc
+    residual_mhc = 2 * ((hc * hidden * mhc_proj) * 2 + (mhc_proj + 3) * 4 + hidden * 2)
+
+    backbone_router = n_routed * hidden * 2 + n_routed * 4
+    backbone_routed_active = _mxfp4_active_bytes(top_k * expert_elems)
+    common_layer = attn_dense + shared_mlp + backbone_router + backbone_routed_active + residual_mhc
+
+    index_source_extra = _mxfp8_active_bytes((idx_heads * idx_dim) * q_rank) + (idx_heads * hidden) * 2
+    engram_cols = engram_ngrams * engram_n_heads * engram_head_dim
+    engram_extra = _mxfp8_active_bytes(((hc + 1) * hidden) * engram_cols) + engram_cols * 4
+
+    layer_bytes: list[int] = []
+    for layer_idx in range(num_layers):
+        total = common_layer
+        if layer_idx in kv_sources:
+            ratio = int(compress_ratios[layer_idx]) if layer_idx < len(compress_ratios) else 1
+            total += kv_rank * hidden * 2 + kv_rank * 4 + idx_dim * hidden * 2 + idx_dim * 2
+            if ratio == 2:
+                total += kv_rank * hidden * 2
+        if layer_idx in index_sources:
+            total += index_source_extra
+        if layer_idx in engram_layers:
+            total += engram_extra
+        layer_bytes.append(total)
+
+    core_set = tuple(int(i) for i in core_layers)
+    if any(not 0 <= i < num_layers for i in core_set):
+        raise ValueError(f"core_layers {core_set!r} out of range for {num_layers} layers")
+    core_pass_bytes = sum(layer_bytes[i] for i in core_set)
+
+    # One embedding row + final RMSNorm + BF16 LM head.
+    base_bytes = sum(layer_bytes) + hidden * 2 + hidden * 2 + vocab * hidden * 2
+
+    if dspark:
+        draft_layers = int(text["num_nextn_predict_layers"])
+        draft_experts = int(text["dspark_n_routed_experts"])
+        draft_top_k = int(text["dspark_num_experts_per_tok"])
+        draft_markov_rank = int(text["dspark_markov_rank"])
+        draft_target_layers = len(text["dspark_target_layer_ids"])
+
+        draft_router = draft_experts * hidden * 2 + draft_experts * 4
+        draft_routed_active = _mxfp4_active_bytes(draft_top_k * expert_elems)
+        draft_layer_bytes = attn_dense + shared_mlp + draft_router + draft_routed_active + residual_mhc
+
+        if markov_head_quantization == "nvfp4":
+            markov_bytes = _nvfp4_active_bytes(vocab * draft_markov_rank)
+        elif markov_head_quantization == "fp8":
+            markov_bytes = vocab * draft_markov_rank
+        else:
+            markov_bytes = vocab * draft_markov_rank * 2
+
+        if draft_head_quantization == "nvfp4":
+            draft_head_bytes = _nvfp4_active_bytes(vocab * hidden)
+        elif draft_head_quantization == "mxfp8":
+            draft_head_bytes = _mxfp8_active_bytes(vocab * hidden)
+        else:
+            draft_head_bytes = vocab * hidden * 2
+
+        dspark_bytes = (
+            draft_layers * draft_layer_bytes
+            + _mxfp8_active_bytes(hidden * (draft_target_layers * hidden))
+            + _mxfp8_active_bytes((draft_layers * kv_rank) * hidden)
+            + 2 * hidden * 2
+            + markov_bytes
+            + draft_head_bytes
+        )
+        base_bytes += dspark_bytes
+
+    return int(base_bytes), int(core_pass_bytes)
+
+
 def build_loop_model_variants(
     base_name: str,
     *,
@@ -141,6 +286,7 @@ def build_loop_model_variants(
     base_decode_weight_bytes: int = 0,
     core_pass_decode_weight_bytes: int = 0,
     lora_decode_weight_bytes: int = 0,
+    coda_lora_decode_weight_bytes: int = 0,
 ) -> list[dict[str, Any]]:
     """Build ``server_config['model_variants']`` entries for DeepSeek-V4.1 Looped.
 
@@ -171,7 +317,11 @@ def build_loop_model_variants(
             if core_pass_decode_weight_bytes > 0
             else (base_decode_weight_bytes * 12) // 40
         )
-        return int(base_decode_weight_bytes + (depth - 1) * extra_core + (depth - 1) * lora_decode_weight_bytes)
+        return int(
+            base_decode_weight_bytes
+            + (depth - 1) * (extra_core + lora_decode_weight_bytes)
+            + coda_lora_decode_weight_bytes
+        )
 
     extra_depths = tuple(d for d in parsed if d > 1)
     max_depth = max(extra_depths)
@@ -312,8 +462,11 @@ def lora_addmm(
     ):
         x_2d = x_2d.contiguous()
     mid = torch.mm(x_2d, a)
-    if base.device.type != "cpu" and base.dtype == a.dtype and base.is_contiguous():
-        return torch.addmm(base.view(-1, out_dim), mid, b_scaled).view(base.shape)
+    if base.dtype == a.dtype:
+        if base.is_contiguous():
+            return torch.addmm(base.view(-1, out_dim), mid, b_scaled).view(base.shape)
+        if base.ndim == 2 and base.stride(1) == 1 and (base.shape[0] <= 1 or base.stride(0) >= out_dim):
+            return torch.addmm(base, mid, b_scaled)
     delta = torch.mm(mid, b_scaled).view(base.shape)
     if delta.dtype == base.dtype:
         return base + delta
@@ -338,9 +491,22 @@ def grouped_wo_a_lora_delta(
         raise ValueError(
             f"grouped_wo_a_lora_delta shape mismatch: x_tgd={tuple(x_tgd.shape)}, a_gdr={tuple(a_gdr.shape)}"
         )
+    if b_scaled_grk.ndim != 3 or b_scaled_grk.shape[0] != a_gdr.shape[0] or b_scaled_grk.shape[1] != a_gdr.shape[2]:
+        raise ValueError(
+            f"grouped_wo_a_lora_delta shape mismatch: a_gdr={tuple(a_gdr.shape)}, b_scaled_grk={tuple(b_scaled_grk.shape)}"
+        )
     if x_tgd.numel() == 0:
         return x_tgd.new_zeros((x_tgd.shape[0], a_gdr.shape[0], b_scaled_grk.shape[2]))
     xg = x_tgd if x_tgd.dtype == a_gdr.dtype else x_tgd.to(a_gdr.dtype)
+    if a_gdr.shape[0] == 1:
+        x_2d = xg[:, 0, :]
+        if not (
+            x_2d.is_contiguous()
+            or (x_2d.stride(-1) == 1 and (x_2d.shape[0] <= 1 or x_2d.stride(0) >= x_2d.shape[1]))
+        ):
+            x_2d = x_2d.contiguous()
+        delta = torch.mm(torch.mm(x_2d, a_gdr[0]), b_scaled_grk[0]).unsqueeze(1)
+        return delta if delta.dtype == x_tgd.dtype else delta.to(x_tgd.dtype)
     mid = torch.bmm(xg.transpose(0, 1), a_gdr)
     delta = torch.bmm(mid, b_scaled_grk).transpose(0, 1).contiguous()
     return delta if delta.dtype == x_tgd.dtype else delta.to(x_tgd.dtype)
@@ -719,6 +885,15 @@ def _extract_trainer_lora(
     return out
 
 
+def _raw_layer_lora_bytes(raw: _RawLayerLoRA, dtype_bytes: int) -> int:
+    """Unsharded byte count of all active LoRA (A, B) pairs in one layer at ``dtype_bytes``."""
+    total_elems = 0
+    for pair in (raw.wq_a, raw.wq_b, raw.wkv, raw.wo_a, raw.wo_b, raw.w1, raw.w3, raw.w2):
+        if pair is not None:
+            total_elems += pair[0].numel() + pair[1].numel()
+    return total_elems * int(dtype_bytes)
+
+
 @weight_container(("entries", "core_lora", "coda_lora"))
 @dataclass(frozen=True)
 class LoopSidecarWeights:
@@ -741,6 +916,8 @@ class LoopSidecarWeights:
     allocated_bytes: int
     source_sha256: str
     format_name: str = "sushi-dsv41-loop-v1"
+    unsharded_core_lora_bytes: int = 0
+    unsharded_coda_lora_bytes: int = 0
 
     @property
     def core_layers(self) -> tuple[int, ...]:
@@ -752,6 +929,44 @@ class LoopSidecarWeights:
             raise ValueError(f"pass_idx must be >= 1, got {pass_idx}")
         slot = min(pass_idx, self.passes - 1)
         return self.entries[slot]
+
+    def active_decode_bytes(self) -> int:
+        """Full unsharded BF16 core LoRA + one FP32 WorkspaceEntry bytes read per extra pass.
+
+        Strictly independent of tensor-parallel world size.
+        """
+        entry_bytes = next(iter(self.entries.values())).nbytes if self.entries else 0
+        if self.unsharded_core_lora_bytes > 0:
+            core_bytes = self.unsharded_core_lora_bytes
+        else:
+            core_bytes = sidecar_weight_bytes(
+                1,
+                num_entries=0,
+                num_adapted_layers=len(self.core_lora),
+                lora_rank=self.lora_rank,
+                entry_rank=self.entry_rank,
+                hidden_size=self.hidden_size,
+                hc_mult=self.hc_mult,
+            )
+        return int(entry_bytes + core_bytes)
+
+    def coda_decode_bytes(self) -> int:
+        """Full unsharded BF16 coda LoRA bytes read once per step for depth > 1."""
+        if self.unsharded_coda_lora_bytes > 0:
+            return int(self.unsharded_coda_lora_bytes)
+        if not self.coda_lora:
+            return 0
+        return int(
+            sidecar_weight_bytes(
+                1,
+                num_entries=0,
+                num_adapted_layers=len(self.coda_lora),
+                lora_rank=self.lora_rank,
+                entry_rank=self.entry_rank,
+                hidden_size=self.hidden_size,
+                hc_mult=self.hc_mult,
+            )
+        )
 
     def zeroed(self) -> LoopSidecarWeights:
         """Return a zero-gate + zero-LoRA-B copy for bitwise ``T>1 == T=1`` verification."""
@@ -805,6 +1020,8 @@ class LoopSidecarWeights:
             allocated_bytes=total_bytes,
             source_sha256=self.source_sha256,
             format_name=self.format_name,
+            unsharded_core_lora_bytes=self.unsharded_core_lora_bytes,
+            unsharded_coda_lora_bytes=self.unsharded_coda_lora_bytes,
         )
 
     @classmethod
@@ -865,17 +1082,23 @@ class LoopSidecarWeights:
             lora_scale = float(meta["lora_scale"])
             delta_rms_match = bool(meta.get("delta_rms_match", False))
             control = bool(meta.get("control", False))
+            if control:
+                raise ValueError("DeepSeek-V4.1 loop sidecar with control=True is not supported yet")
 
             et = load_safetensors(str(entry_path))
+            if any(k.startswith("entry.p") and k.endswith(".rem") for k in et):
+                raise ValueError("DeepSeek-V4.1 loop sidecar horizon rem gates (entry.p*.rem) are not supported yet")
             raw_entries: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
             for q in range(1, passes):
                 rem = et.get(f"entry.p{q}.rem")
+                if rem is not None:
+                    raise ValueError("DeepSeek-V4.1 loop sidecar horizon rem gates (entry.p*.rem) are not supported yet")
                 raw_entries[q] = (
                     et[f"entry.p{q}.gs"].to(torch.float32),
                     et[f"entry.p{q}.gm"].to(torch.float32),
                     et[f"entry.p{q}.a"].to(torch.float32),
                     et[f"entry.p{q}.b"].to(torch.float32),
-                    None if rem is None else rem.to(torch.float32),
+                    None,
                 )
 
             adapters_meta = meta.get("adapters") or {}
@@ -930,17 +1153,23 @@ class LoopSidecarWeights:
             lora_scale = float(tcfg.get("scale", 2.0))
             lora_rank = int(spec["lora_rank"])
             control = bool(tcfg.get("control", False))
+            if control:
+                raise ValueError("DeepSeek-V4.1 loop sidecar with control=True is not supported yet")
             delta_rms_match = bool(spec.get("delta_rms_match", False))
             tensors = load_safetensors(str(weights_path))
+            if any(k.startswith("loop.entry.p") and k.endswith(".rem") for k in tensors):
+                raise ValueError("DeepSeek-V4.1 loop sidecar horizon rem gates (entry.p*.rem) are not supported yet")
             raw_entries = {}
             for q in range(1, passes):
                 rem = tensors.get(f"loop.entry.p{q}.rem")
+                if rem is not None:
+                    raise ValueError("DeepSeek-V4.1 loop sidecar horizon rem gates (entry.p*.rem) are not supported yet")
                 raw_entries[q] = (
                     tensors[f"loop.entry.p{q}.gs"].to(torch.float32),
                     tensors[f"loop.entry.p{q}.gm"].to(torch.float32),
                     tensors[f"loop.entry.p{q}.a"].to(torch.float32),
                     tensors[f"loop.entry.p{q}.b"].to(torch.float32),
-                    None if rem is None else rem.to(torch.float32),
+                    None,
                 )
             meta_hc, meta_hidden = raw_entries[1][0].shape
             entry_rank = int(raw_entries[1][2].shape[1])
@@ -999,6 +1228,10 @@ class LoopSidecarWeights:
                 rem=None if rem is None else _move_f32(rem),
             )
 
+        lora_dtype_bytes = torch.empty((), dtype=lora_dtype).element_size()
+        unsharded_core_lora_bytes = sum(_raw_layer_lora_bytes(raw, lora_dtype_bytes) for raw in raw_core.values())
+        unsharded_coda_lora_bytes = sum(_raw_layer_lora_bytes(raw, lora_dtype_bytes) for raw in raw_coda.values())
+
         core_lora = {
             lid: _shard_layer_lora(raw, scale=lora_scale, shard=shard, device=dev, lora_dtype=lora_dtype, zero=zero)
             for lid, raw in sorted(raw_core.items())
@@ -1035,4 +1268,6 @@ class LoopSidecarWeights:
             allocated_bytes=total_bytes,
             source_sha256=source_sha256,
             format_name=fmt,
+            unsharded_core_lora_bytes=unsharded_core_lora_bytes,
+            unsharded_coda_lora_bytes=unsharded_coda_lora_bytes,
         )

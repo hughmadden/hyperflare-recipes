@@ -25,9 +25,13 @@ from ignition.parameters import ParameterContext
 from ignition.preparation import contract as c
 from ignition.preparation.execution import GraphSignature
 
-from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
+from hyperflare_recipes.components.attention_output import (
+    PreparedGroupedOutputProjection,
+    _apply_inv_rope_unfused,
+)
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
 from hyperflare_recipes.components.runtime_overlay import (
     OVERLAY_SLOT_PARAMETER,
     PreparedOverlayProjection,
@@ -36,7 +40,12 @@ from hyperflare_recipes.components.runtime_overlay import (
     SITE_WO_B,
 )
 from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 from hyperflare_recipes.recipes.deepseek41.attention import PreparedBF16GroupedOutputProjection
+from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+    PreparationConfig,
+    _variant_text_graph_specs,
+)
 from hyperflare_recipes.recipes.deepseek41.config import (
     ModelConfig,
     QUALIFIED_ENCODER_SCHEDULE,
@@ -50,6 +59,7 @@ from hyperflare_recipes.recipes.deepseek41.loop_sidecar import (
     LoopSidecarWeights,
     ShardedLayerLoRA,
     build_loop_model_variants,
+    deepseek41_decode_weight_bytes,
     graph_variant_for_depth,
     grouped_wo_a_lora_delta,
     loop_cd_hidden,
@@ -1145,3 +1155,371 @@ def test_contract_prepare_combines_overlay_slot_and_loop_cd_omega_with_vision_on
     # Resume binds overlay_slot and OMITS loop_cd_omega.
     assert OVERLAY_SLOT_PARAMETER in _input_buffers("resume4")
     assert LOOP_CD_OMEGA_PARAM not in _input_buffers("resume4")
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 1 Carbon High adjudication fixes: D-04, D-05, D-07, D-08
+# ---------------------------------------------------------------------------
+
+def _write_synthetic_sushi_sidecar(root: Path, *, control: bool = False, include_rem: bool = False) -> Path:
+    from safetensors.torch import save_file as save_safetensors
+
+    root.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "format": "sushi-dsv41-loop-v1",
+        "core": [24, 36],
+        "coda": [],
+        "passes": 3,
+        "hidden": 5120,
+        "hc_mult": 4,
+        "entry_rank": 128,
+        "lora_rank": 16,
+        "lora_scale": 2.0,
+        "delta_rms_match": False,
+        "control": control,
+    }
+    (root / "loop.json").write_text(json.dumps(meta))
+    entry_tensors: dict[str, torch.Tensor] = {}
+    for q in (1, 2):
+        entry_tensors[f"entry.p{q}.gs"] = torch.zeros((4, 5120), dtype=torch.float32)
+        entry_tensors[f"entry.p{q}.gm"] = torch.zeros((4, 5120), dtype=torch.float32)
+        entry_tensors[f"entry.p{q}.a"] = torch.zeros((10240, 128), dtype=torch.float32)
+        entry_tensors[f"entry.p{q}.b"] = torch.zeros((128, 5120), dtype=torch.float32)
+        if include_rem and q == 1:
+            entry_tensors[f"entry.p{q}.rem"] = torch.zeros((4, 5120), dtype=torch.float32)
+    save_safetensors(entry_tensors, str(root / "entry.safetensors"))
+    return root
+
+
+def _write_synthetic_trainer_sidecar(root: Path, *, control: bool = False, include_rem: bool = False) -> Path:
+    from safetensors.torch import save_file as save_safetensors
+
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "spec": {
+            "lora_mode": "stem",
+            "core_start": 24,
+            "core_end": 36,
+            "passes": 3,
+            "lora_rank": 16,
+            "delta_rms_match": False,
+        },
+        "training": {"cfg": {"scale": 2.0, "control": control}},
+    }
+    (root / "loop_config.json").write_text(json.dumps(cfg))
+    tensors: dict[str, torch.Tensor] = {}
+    for q in (1, 2):
+        tensors[f"loop.entry.p{q}.gs"] = torch.zeros((4, 5120), dtype=torch.float32)
+        tensors[f"loop.entry.p{q}.gm"] = torch.zeros((4, 5120), dtype=torch.float32)
+        tensors[f"loop.entry.p{q}.a"] = torch.zeros((10240, 128), dtype=torch.float32)
+        tensors[f"loop.entry.p{q}.b"] = torch.zeros((128, 5120), dtype=torch.float32)
+        if include_rem and q == 2:
+            tensors[f"loop.entry.p{q}.rem"] = torch.zeros((4, 5120), dtype=torch.float32)
+    save_safetensors(tensors, str(root / "loop.safetensors"))
+    return root
+
+
+def test_d04_fail_closed_control_rem_and_dfly2(tmp_path):
+    from ignition.parameters import SpeculationParameters
+
+    shard = TensorParallelShard(0, 4)
+
+    # Sushi export: control=True fails closed.
+    ctrl_dir = _write_synthetic_sushi_sidecar(tmp_path / "sushi_ctrl", control=True)
+    with pytest.raises(ValueError, match="control=True is not supported yet"):
+        LoopSidecarWeights.load(ctrl_dir, torch.device("cpu"), shard=shard, verify_sha256=False)
+
+    # Sushi export: entry.p*.rem fails closed.
+    rem_dir = _write_synthetic_sushi_sidecar(tmp_path / "sushi_rem", include_rem=True)
+    with pytest.raises(ValueError, match="horizon rem gates.*not supported yet"):
+        LoopSidecarWeights.load(rem_dir, torch.device("cpu"), shard=shard, verify_sha256=False)
+
+    # Trainer export: control=True and loop.entry.p*.rem also fail closed.
+    tr_ctrl = _write_synthetic_trainer_sidecar(tmp_path / "trainer_ctrl", control=True)
+    with pytest.raises(ValueError, match="control=True is not supported yet"):
+        LoopSidecarWeights.load(tr_ctrl, torch.device("cpu"), shard=shard, verify_sha256=False)
+
+    tr_rem = _write_synthetic_trainer_sidecar(tmp_path / "trainer_rem", include_rem=True)
+    with pytest.raises(ValueError, match="horizon rem gates.*not supported yet"):
+        LoopSidecarWeights.load(tr_rem, torch.device("cpu"), shard=shard, verify_sha256=False)
+
+    # Valid synthetic sushi sidecar (control=False, no rem) still loads cleanly.
+    ok_dir = _write_synthetic_sushi_sidecar(tmp_path / "sushi_ok")
+    loaded = LoopSidecarWeights.load(ok_dir, torch.device("cpu"), shard=shard, verify_sha256=False)
+    assert loaded.control is False
+
+    # --speculative-method dfly2 + --loop-sidecar fails closed in BOTH PreparationConfig and recipe validation.
+    dfly_spec = SpeculationParameters(
+        draft_tokens=5,
+        max_draft_tokens=5,
+        method="dfly2",
+        token_capacity=128,
+        packed_verification=True,
+        draft_prefix_selection="gpu",
+        graph_budget=64,
+    )
+    dfly_params = replace(
+        RECIPE.parameters,
+        speculation=dfly_spec,
+        vocabulary_parallel_sampling=True,
+        loop=LoopParameters(sidecar=str(ok_dir), depths="1,3"),
+    )
+    with pytest.raises(ValueError, match="requires DSpark or plain serving.*dfly2"):
+        PreparationConfig(parameters=dfly_params, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dfly2")
+
+    sm120_gpus = tuple(SimpleNamespace(capability=(12, 0)) for _ in range(4))
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=4, gpus=sm120_gpus, root=dfly_params)
+    with pytest.raises(UsageError, match="requires DSpark or plain serving.*dfly2"):
+        dfly_params.validate(ctx)
+
+
+@pytest.mark.skipif(not REAL_SIDECAR_DIR.is_dir(), reason="real Looped-DeepSeek-V4.1-Flash weights not staged")
+def test_d05_decode_weight_bytes_tp_invariant_and_accurate():
+    cfg = _load_ds41_config()
+    sidecar_tp4 = LoopSidecarWeights.load(REAL_SIDECAR_DIR, torch.device("cpu"), shard=TensorParallelShard(0, 4))
+    sidecar_tp8 = LoopSidecarWeights.load(
+        REAL_SIDECAR_DIR, torch.device("cpu"), shard=TensorParallelShard(0, 8), verify_sha256=False
+    )
+
+    # Per-rank allocated bytes differ across TP4 vs TP8, while active_decode_bytes & coda_decode_bytes are strictly TP-invariant.
+    assert sidecar_tp4.allocated_bytes != sidecar_tp8.allocated_bytes
+    assert sidecar_tp4.active_decode_bytes() == sidecar_tp8.active_decode_bytes()
+    assert sidecar_tp4.coda_decode_bytes() == sidecar_tp8.coda_decode_bytes()
+    assert sidecar_tp4.zeroed().active_decode_bytes() == sidecar_tp4.active_decode_bytes()
+    # Unsharded BF16 core LoRA (44.91 MiB) + 1 FP32 entry (7.66 MiB) = 52.56 MiB per extra pass.
+    assert (27 << 20) <= sidecar_tp4.active_decode_bytes() <= (56 << 20)
+    assert sidecar_tp4.active_decode_bytes() == 55_115_776
+    assert sidecar_tp4.coda_decode_bytes() == 7_847_936
+
+    # Cluster-wide C1 active decode weight bytes for DS4.1-Flash-1017 (6/384 active MXFP4 experts + dense MXFP8 + BF16 head).
+    gib = 1 << 30
+    plain_base, core_12 = deepseek41_decode_weight_bytes(
+        cfg, core_layers=sidecar_tp4.core_layers, dspark=False
+    )
+    dspark_base, core_12_dspark = deepseek41_decode_weight_bytes(
+        cfg, core_layers=sidecar_tp4.core_layers, dspark=True
+    )
+    assert core_12 == core_12_dspark
+    assert 11.5 * gib <= plain_base <= 13.0 * gib
+    assert 13.5 * gib <= dspark_base <= 15.0 * gib
+    assert 3.0 * gib <= core_12 <= 3.5 * gib
+    assert dspark_base > plain_base
+
+    variants_tp4 = build_loop_model_variants(
+        RECIPE.served_model_name,
+        loop_depths=(1, 2, 3),
+        loop_cd=True,
+        loop_cd_omega=0.3,
+        expose_all_loop_variants=True,
+        base_decode_weight_bytes=dspark_base,
+        core_pass_decode_weight_bytes=core_12,
+        lora_decode_weight_bytes=sidecar_tp4.active_decode_bytes(),
+        coda_lora_decode_weight_bytes=sidecar_tp4.coda_decode_bytes(),
+    )
+    variants_tp8 = build_loop_model_variants(
+        RECIPE.served_model_name,
+        loop_depths=(1, 2, 3),
+        loop_cd=True,
+        loop_cd_omega=0.3,
+        expose_all_loop_variants=True,
+        base_decode_weight_bytes=dspark_base,
+        core_pass_decode_weight_bytes=core_12,
+        lora_decode_weight_bytes=sidecar_tp8.active_decode_bytes(),
+        coda_lora_decode_weight_bytes=sidecar_tp8.coda_decode_bytes(),
+    )
+    # Strictly invariant across TP4 vs TP8!
+    assert variants_tp4 == variants_tp8
+    by_name = {v["model_name"]: v["decode_weight_bytes"] for v in variants_tp4}
+    assert by_name["DeepSeek-V4.1-Flash"] == dspark_base
+    assert by_name["DeepSeek-V4.1-Flash-Looped-T2"] == (
+        dspark_base + core_12 + sidecar_tp4.active_decode_bytes() + sidecar_tp4.coda_decode_bytes()
+    )
+    assert by_name["DeepSeek-V4.1-Flash-Looped-T3"] == (
+        dspark_base + 2 * (core_12 + sidecar_tp4.active_decode_bytes()) + sidecar_tp4.coda_decode_bytes()
+    )
+    assert by_name["DeepSeek-V4.1-Flash-Looped"] == by_name["DeepSeek-V4.1-Flash-Looped-T3"]
+    assert 20.0 * gib <= by_name["DeepSeek-V4.1-Flash-Looped-T3"] <= 22.0 * gib
+
+
+def test_d07_plan_state_row_sizing_and_dedup_encoder_only_prefills():
+    from ignition import planning
+
+    cfg = _load_ds41_config()
+    ckpt = RECIPE.checkpoints[0]
+    gpus_sm89 = tuple(
+        planning.Gpu(i, "RTX 4090 D", f"GPU-{i}", 46068 << 20, 46068 << 20, (8, 9))
+        for i in range(8)
+    )
+    gpus_sm120 = tuple(
+        planning.Gpu(i, "RTX PRO 6000", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(4)
+    )
+
+    base_params = replace(
+        RECIPE.parameters,
+        max_concurrency=32,
+        prefill_chunk=4096,
+        vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf"),
+    )
+    loop_params = replace(
+        base_params,
+        max_overlays=4,
+        loop=LoopParameters(sidecar="/tmp/sidecar", depths="1,3"),
+    )
+    for gpus in (gpus_sm89, gpus_sm120):
+        base_plan = planning.fit(RECIPE, ckpt, gpus, parameters=base_params, reserve_bytes=0)
+        loop_plan = planning.fit(RECIPE, ckpt, gpus, parameters=loop_params, reserve_bytes=0)
+        assert loop_plan.fits
+        assert loop_plan.costs.state_row_bytes - base_plan.costs.state_row_bytes == 2 * 12 * 67_584
+        assert loop_plan.costs.state_row_bytes == continuation_layout(cfg, dspark=True, loop_max_depth=3).row_bytes
+        assert loop_plan.pages < base_plan.pages
+
+    # Deduplicating encoder_only loop_t{d}-prefill{256..4096} in bootstrap._variant_text_graph_specs.
+    prep_cfg = PreparationConfig(parameters=loop_params, devices=tuple(range(8)))
+    term_caps = frozenset(terminal_prefill_capacities(prep_cfg.prefill_capacities, has_terminal_op=True))
+    assert term_caps == frozenset({256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096})
+
+    for enabled in (True, False):
+        t1_specs = _variant_text_graph_specs(
+            prep_cfg, depth=1, enabled=enabled, terminal_capacities=term_caps, scoring=True
+        )
+        t3_specs = _variant_text_graph_specs(
+            prep_cfg, depth=3, enabled=enabled, terminal_capacities=term_caps, scoring=True
+        )
+        t1_names = {s[0] for s in t1_specs}
+        t3_names = {s[0] for s in t3_specs}
+        suffix = "" if enabled else "-no-mtp"
+
+        # Stock T=1 keeps both encoder_only prefill{256..4096} and terminal_prefill{256..4096}, plus prefill128.
+        assert f"prefill128{suffix}" in t1_names
+        for cap in term_caps:
+            assert f"prefill{cap}{suffix}" in t1_names
+            assert f"terminal_prefill{cap}{suffix}" in t1_names
+
+        # Looped T=3 SKIPS duplicate encoder_only prefill{256..4096}, while KEEPING prefill128,
+        # terminal_prefill{256..4096}, scored_prefill*, and decode*.
+        assert len(t1_specs) - len(t3_specs) == len(term_caps)
+        assert f"loop_t3-prefill128{suffix}" in t3_names
+        assert not any(s[1] == "prefill" and s[4] is True for s in t3_specs)
+        for cap in term_caps:
+            assert f"loop_t3-prefill{cap}{suffix}" not in t3_names
+            assert f"loop_t3-terminal_prefill{cap}{suffix}" in t3_names
+        assert any(s[1] == "scored_prefill" for s in t3_specs)
+        if not enabled:
+            assert any(s[1] == "decode" for s in t3_specs)
+        else:
+            assert not any(s[1] == "decode" for s in t3_specs)
+
+
+def test_d08_lora_addmm_groups1_fastpath_and_inplace_inv_rope(monkeypatch):
+    from b12x.gemm import wo_projection
+
+    gen = torch.Generator().manual_seed(20261206)
+
+    # 1. lora_addmm uses fused torch.addmm directly on CPU (contiguous and strided 2D) with 0-ULP parity.
+    for dtype in (torch.float32, torch.bfloat16):
+        base = torch.randn((7, 1792), dtype=dtype, generator=gen)
+        x = torch.randn((7, 5120), dtype=dtype, generator=gen) * 0.25
+        a = torch.randn((5120, 32), dtype=dtype, generator=gen) * 0.02
+        b = torch.randn((32, 1792), dtype=dtype, generator=gen) * 0.02
+
+        got = lora_addmm(base, x, a, b)
+        ref = torch.addmm(base, torch.mm(x, a), b)
+        assert torch.equal(got, ref), f"lora_addmm diverged from fused torch.addmm on {dtype}"
+
+        # Non-contiguous 2D base with unit inner stride and stride(0) >= out_dim.
+        padded = torch.randn((7, 2048), dtype=dtype, generator=gen)
+        strided_base = padded[:, :1792]
+        assert not strided_base.is_contiguous()
+        got_strided = lora_addmm(strided_base, x, a, b)
+        ref_strided = torch.addmm(strided_base, torch.mm(x, a), b)
+        assert torch.equal(got_strided, ref_strided)
+
+    # 2. grouped_wo_a_lora_delta groups==1 (SM89 TP8) fast path matches bmm path with zero copy.
+    for dtype in (torch.float32, torch.bfloat16):
+        x_tgd = torch.randn((11, 1, 4096), dtype=dtype, generator=gen) * 0.25
+        a_gdr = torch.randn((1, 4096, 16), dtype=dtype, generator=gen) * 0.02
+        b_grk = torch.randn((1, 16, 1024), dtype=dtype, generator=gen) * 0.02
+
+        got_g1 = grouped_wo_a_lora_delta(x_tgd, a_gdr, b_grk)
+        assert got_g1.shape == (11, 1, 1024)
+        assert got_g1.is_contiguous()
+        ref_bmm = torch.bmm(torch.bmm(x_tgd.transpose(0, 1), a_gdr), b_grk).transpose(0, 1).contiguous()
+        assert torch.equal(got_g1, ref_bmm), (
+            f"groups==1 fast path diverged from bmm on {dtype}: "
+            f"max_abs={(got_g1.float() - ref_bmm.float()).abs().max().item()}"
+        )
+
+    # 3. _apply_inv_rope_unfused inplace=True avoids cloning while matching inplace=False bit-identically.
+    T, heads, dim = 6, 16, 512
+    src = torch.randn((T, heads, dim), dtype=torch.bfloat16, generator=gen)
+    positions = torch.arange(T, dtype=torch.int64)
+    angles = torch.randn((T, 64), dtype=torch.float32, generator=gen)
+    src_copy = src.clone()
+    out_clone = _apply_inv_rope_unfused(src_copy, positions, angles, nope_dim=448, inplace=False)
+    assert torch.equal(src_copy, src)  # Caller input untouched when inplace=False.
+    assert out_clone.data_ptr() != src_copy.data_ptr()
+
+    src_inplace = src.clone()
+    orig_ptr = src_inplace.data_ptr()
+    out_inplace = _apply_inv_rope_unfused(src_inplace, positions, angles, nope_dim=448, inplace=True)
+    assert out_inplace.data_ptr() == orig_ptr  # Zero full-tensor clone!
+    assert torch.equal(out_inplace, out_clone)  # Bit-identical rotated output.
+    assert torch.equal(out_inplace[..., :448], src[..., :448])  # nope slice untouched.
+
+    # 4. PreparedGroupedOutputProjection(split_lora=True, inplace_inv_rope=True) + torch.export safety.
+    class _FakeWoPlan:
+        def request(self, **kwargs):
+            return kwargs
+
+        def scratch_specs(self):
+            return (SimpleNamespace(shape=(64,), dtype=torch.uint8, device=torch.device("cpu"), nbytes=64),)
+
+    monkeypatch.setattr(wo_projection, "plan", lambda caps, invocation=None: _FakeWoPlan())
+    monkeypatch.setattr(
+        wo_projection,
+        "run_with_lora_out",
+        lambda x_tgd, delta, w, *, out, z_out, scratch, plan: (
+            z_out.copy_(delta.reshape(x_tgd.shape[0], -1)),
+            out.copy_(x_tgd.reshape(x_tgd.shape[0], -1)[:, : out.shape[1]]),
+        ),
+        raising=False,
+    )
+    dummy = torch.zeros((1,), dtype=torch.uint8)
+    packed_stub = SimpleNamespace(values=dummy, scale_rows=None, scale_mma=dummy)
+    weights_stub = SimpleNamespace(
+        groups=2, group_width=4096, rank=1024, hidden=5120, wo_a=packed_stub, wo_b=packed_stub
+    )
+    sess = _StubSession()
+    out_buf = torch.zeros((T, 5120), dtype=torch.bfloat16)
+    proj = PreparedGroupedOutputProjection(
+        src, weights_stub, out_buf,
+        session=sess, name="wo.inplace", workspace=None,
+        inv_rope=True, heads_per_group=8, nope_dim=448, rope_dim=64,
+        positions=positions, cos_sin_cache=angles,
+        split_lora=True, inplace_inv_rope=True,
+    )
+    proj.scratch = None
+
+    # Default inplace_inv_rope=True mutates dead scratch source in-place.
+    src_dead = src.clone()
+    y_inplace = proj(src_dead, positions=positions, cos_sin_cache=angles)
+    assert torch.equal(src_dead, out_clone)
+
+    # Override inplace_inv_rope=False (observe=True path) preserves caller's source!
+    src_observed = src.clone()
+    y_observed = proj(src_observed, positions=positions, cos_sin_cache=angles, inplace_inv_rope=False)
+    assert torch.equal(src_observed, src)
+    assert torch.equal(y_inplace, y_observed)
+
+    # Verify torch.export cleanly traces in-place inv-RoPE on a graph-local scratch tensor.
+    class _LocalScratchInvRope(torch.nn.Module):
+        def forward(self, x: torch.Tensor, pos: torch.Tensor, cs: torch.Tensor) -> torch.Tensor:
+            attended = x + 0.0  # Fresh graph-local tensor (mirrors MLA output scratch).
+            return _apply_inv_rope_unfused(attended, pos, cs, nope_dim=448, inplace=True)
+
+    exported = torch.export.export(_LocalScratchInvRope(), (src, positions, angles))
+    assert torch.equal(exported.module()(src, positions, angles), out_clone)
+

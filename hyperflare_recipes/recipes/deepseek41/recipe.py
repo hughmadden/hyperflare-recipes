@@ -400,6 +400,10 @@ class DeepSeek41Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.speculation is not None and self.speculation.method == "dfly2":
+            if self.loop.sidecar is not None:
+                raise UsageError(
+                    "--loop-sidecar currently requires DSpark or plain serving (not --speculative-method dfly2)"
+                )
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
             if self.speculation.draft_tokens > 5:

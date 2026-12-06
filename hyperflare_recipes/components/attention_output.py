@@ -12,9 +12,9 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 
-def _apply_inv_rope_unfused(source, positions, cos_sin_cache, *, nope_dim):
+def _apply_inv_rope_unfused(source, positions, cos_sin_cache, *, nope_dim, inplace=False):
     angles = cos_sin_cache if positions is None else cos_sin_cache.index_select(0, positions.long())
-    rotated = source.clone()
+    rotated = source if inplace else source.clone()
     if rotated.is_cuda:
         from hyperflare_recipes.components.rotary import _rotate_grouped
 
@@ -43,10 +43,11 @@ def _apply_inv_rope_unfused(source, positions, cos_sin_cache, *, nope_dim):
 class PreparedGroupedOutputProjection:
     def __init__(self, source, weights, output, *, session, name, workspace,
                  inv_rope=False, heads_per_group=None, nope_dim=448, rope_dim=64,
-                 positions=None, cos_sin_cache=None, split_lora=False):
+                 positions=None, cos_sin_cache=None, split_lora=False, inplace_inv_rope=False):
         self.weights, self.output, self.workspace = weights, output, workspace
         self.inv_rope = bool(inv_rope)
         self.split_lora = bool(split_lora)
+        self.inplace_inv_rope = bool(inplace_inv_rope)
         self._fused_inv_rope = (
             self.inv_rope and not self.split_lora and hasattr(wo_projection, "run_inv_rope_out")
         )
@@ -160,8 +161,10 @@ class PreparedGroupedOutputProjection:
             self.positions = self.cos_sin_cache = None
 
     def __call__(self, source, *, positions=None, cos_sin_cache=None,
-                 wo_a_lora=None, wo_b_lora=None, overlay=None, requests=None):
+                 wo_a_lora=None, wo_b_lora=None, overlay=None, requests=None,
+                 inplace_inv_rope=None):
         output, scratch = self.output, self.scratch
+        inplace = self.inplace_inv_rope if inplace_inv_rope is None else bool(inplace_inv_rope)
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
@@ -183,9 +186,12 @@ class PreparedGroupedOutputProjection:
             if self.inv_rope:
                 pos = self.positions if positions is None else positions
                 cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
-                x_tgd = _apply_inv_rope_unfused(source, pos, cs, nope_dim=self.nope_dim).view(
-                    tokens, self.weights.groups, self.weights.group_width
+                rotated = _apply_inv_rope_unfused(
+                    source, pos, cs, nope_dim=self.nope_dim, inplace=inplace
                 )
+                if not rotated.is_contiguous():
+                    rotated = rotated.contiguous()
+                x_tgd = rotated.view(tokens, self.weights.groups, self.weights.group_width)
             else:
                 x_tgd = source
             wo_a_delta = (
@@ -215,7 +221,11 @@ class PreparedGroupedOutputProjection:
         elif self.inv_rope:
             pos = self.positions if positions is None else positions
             cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
-            rotated = _apply_inv_rope_unfused(source, pos, cs, nope_dim=self.nope_dim)
+            rotated = _apply_inv_rope_unfused(
+                source, pos, cs, nope_dim=self.nope_dim, inplace=inplace
+            )
+            if not rotated.is_contiguous():
+                rotated = rotated.contiguous()
             wo_projection.run_out(
                 rotated.view(rotated.shape[0], self.weights.groups, self.weights.group_width),
                 self.weights, out=output, scratch=scratch, plan=self.plan)

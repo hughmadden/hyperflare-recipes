@@ -16,7 +16,7 @@ import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prompt_logprobs import (
-    PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
+    PreparedScoredPrefill, PromptScoring, prefill_modes,
     terminal_prefill_capacities,
 )
 
@@ -75,6 +75,7 @@ from .loop_sidecar import (
     LOOP_CD_OMEGA_PARAM,
     LoopSidecarWeights,
     build_loop_model_variants,
+    deepseek41_decode_weight_bytes,
     graph_variant_for_depth,
 )
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -288,6 +289,10 @@ class PreparationConfig(BasePreparationConfig):
                 or self.draft_body_quantization is not None) and (not self.dspark or self.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
         if self.is_dfly2:
+            if self.loop_sidecar is not None:
+                raise ValueError(
+                    "--loop-sidecar currently requires DSpark or plain serving (not --speculative-method dfly2)"
+                )
             if not self.draft_tokens:
                 raise ValueError("DeepSeek V4.1 DFly2 requires positive draft depth")
             if max(self.speculative_widths) > 6:
@@ -644,6 +649,43 @@ def _embedding_gather_runtime(config, group, device, *, coordinator, core_storag
     embed_rows = max(min(max_tokens, 512), config.decode_tokens)
     return create_all_gather_runtime(
         group, device, max_rows=embed_rows, columns=5120, ipc=core_storage.peer_storage)
+
+
+def _variant_text_graph_specs(
+    config: PreparationConfig,
+    *,
+    depth: int,
+    enabled: bool,
+    terminal_capacities: frozenset[int],
+    scoring: bool,
+) -> tuple[tuple[str, str, str, int, bool, bool], ...]:
+    """Return ``(name, graph_kind, mode, capacity, encoder_only, sample)`` specs for one depth & mode.
+
+    For ``depth > 1`` (``graph_variant != ""``), omits duplicate ``encoder_only`` non-terminal
+    ``prefill{capacity}`` graphs (``capacity in terminal_capacities``) because they execute only
+    encoder layers ``0..decoder_start`` (strictly below ``core_start``) and are identical to
+    ``variant=""``'s ``prefill{capacity}``; Helios ``GraphCatalog`` resolves them directly to
+    ``variant=""``.
+    """
+    gv = graph_variant_for_depth(depth)
+    var_prefix = "" if not gv else f"{gv}-"
+    suffix = "-no-mtp" if config.dspark and not enabled else ""
+    entries: list[tuple[str, str, str, int, bool, bool]] = []
+    for kind, mode, capacities in prefill_modes(
+        config.prefill_capacities, () if enabled else config.batch_capacities, scoring
+    ):
+        for capacity in capacities:
+            variants = (
+                (("prefill", True, False), ("terminal_prefill", False, True))
+                if kind == "prefill" and capacity in terminal_capacities
+                else ((kind, False, True),)
+            )
+            for graph_kind, encoder_only, sample in variants:
+                if gv and graph_kind == "prefill" and encoder_only:
+                    continue
+                name = f"{var_prefix}{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                entries.append((name, graph_kind, mode, capacity, encoder_only, sample))
+    return tuple(entries)
 
 
 def _prefill_graph_collectives(mode, capacity, *, collective, prefill_collective,
@@ -1691,17 +1733,27 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     terminal_capacities = frozenset(
         terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
     )
-    num_depths = len(config.loop_depths)
-    variant_text_graphs = (
-        len(modes) * (prefill_graph_count(config.prefill_capacities, scoring) + len(terminal_capacities))
-        + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
-        + (len(config.batch_capacities) if False in modes else 0)
-    )
+    prefill_decode_specs = {
+        (depth, enabled): _variant_text_graph_specs(
+            config,
+            depth=depth,
+            enabled=enabled,
+            terminal_capacities=terminal_capacities,
+            scoring=scoring is not None,
+        )
+        for depth in config.loop_depths
+        for enabled in modes
+    }
+    speculative_graphs = len(config.speculative_shapes) + len(config.packed_speculative_shapes)
     shared_graphs = (
         len(modes) * 4 * len(config.batch_capacities)
         + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
     )
-    count = num_depths * variant_text_graphs + shared_graphs
+    count = (
+        sum(len(entries) for entries in prefill_decode_specs.values())
+        + len(config.loop_depths) * speculative_graphs
+        + shared_graphs
+    )
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     confidence = prefix_limits = None
@@ -1742,63 +1794,53 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 (*forward_inputs, LOOP_CD_OMEGA_PARAM) if (depth > 1 and config.loop_cd) else forward_inputs
             )
             for enabled in modes:
-                suffix = "-no-mtp" if config.dspark and not enabled else ""
                 mode_weights = weights if enabled else replace(weights, draft=None)
-                for kind, mode, capacities in prefill_modes(
-                        config.prefill_capacities, () if enabled else config.batch_capacities, scoring):
-                    for capacity in capacities:
-                        variants = (
-                            (("prefill", True, False), ("terminal_prefill", False, True))
-                            if kind == "prefill" and capacity in terminal_capacities
-                            else ((kind, False, True),)
+                for name, graph_kind, mode, capacity, encoder_only, sample in prefill_decode_specs[(depth, enabled)]:
+                    rows = 1 if mode == "prefill" else capacity
+                    metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                    storage = prefill_storage if mode == "prefill" else decoder_storage
+                    if graph_kind == "scored_prefill":
+                        storage = scored_storage
+                    scratch[name] = storage.rows(capacity, rows)
+                    graph_runtime, graph_suffix_runtime = _prefill_graph_collectives(
+                        mode,
+                        capacity,
+                        collective=collective,
+                        prefill_collective=prefill_collective,
+                        world_size=shard.world_size,
+                        sm89=sm89,
+                        spans_hosts=coordinator.spans_hosts,
+                    )
+                    decoder = var_decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
+                        mode=mode,
+                        scoring=scoring if graph_kind == "scored_prefill" else None,
+                        runtime=graph_runtime,
+                        suffix_runtime=graph_suffix_runtime,
+                        vocabulary_runtime=vocabulary_collective,
+                        coordinator=coordinator, session=session, name=name, workspace=arena,
+                        encoder_only=encoder_only,
+                        lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
+                    batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
+                        input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
+                        validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
                         )
-                        for graph_kind, encoder_only, sample in variants:
-                            rows = 1 if mode == "prefill" else capacity
-                            name = f"{var_prefix}{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                            metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
-                            storage = prefill_storage if mode == "prefill" else decoder_storage
-                            if graph_kind == "scored_prefill":
-                                storage = scored_storage
-                            scratch[name] = storage.rows(capacity, rows)
-                            graph_runtime, graph_suffix_runtime = _prefill_graph_collectives(
-                                mode,
-                                capacity,
-                                collective=collective,
-                                prefill_collective=prefill_collective,
-                                world_size=shard.world_size,
-                                sm89=sm89,
-                                spans_hosts=coordinator.spans_hosts,
-                            )
-                            decoder = var_decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
-                                mode=mode,
-                                scoring=scoring if graph_kind == "scored_prefill" else None,
-                                runtime=graph_runtime,
-                                suffix_runtime=graph_suffix_runtime,
-                                vocabulary_runtime=vocabulary_collective,
-                                coordinator=coordinator, session=session, name=name, workspace=arena,
-                                encoder_only=encoder_only,
-                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None)
-                            batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool,
-                                input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
-                                validate_prefill=vision_state.validate_prefill if vision_state is not None and mode == "prefill" else None,
-                                )
-                            ctx_factory = (
-                                (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
-                                if config.is_dfly2 else
-                                (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
-                            )
-                            forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
-                                coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                                context_factory=ctx_factory,
-                                sample=sample)
-                            fields = (
-                                (*var_forward_inputs, "vision_token_indices", "vision_feature_slot")
-                                if mode == "prefill" and vision_state is not None else var_forward_inputs
-                            )
-                            if graph_kind == "prefill" and lookahead_inputs is not None:
-                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
-                            add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
-                                enabled=enabled, variant=gv)
+                    ctx_factory = (
+                        (PreparedDFly2Context if graph_kind == "scored_prefill" else _CONTEXT_DFLY2)
+                        if config.is_dfly2 else
+                        (scored_context_factory if graph_kind == "scored_prefill" else context_factory)
+                    )
+                    forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
+                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                        context_factory=ctx_factory,
+                        sample=sample)
+                    fields = (
+                        (*var_forward_inputs, "vision_token_indices", "vision_feature_slot")
+                        if mode == "prefill" and vision_state is not None else var_forward_inputs
+                    )
+                    if graph_kind == "prefill" and lookahead_inputs is not None:
+                        fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
+                    add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields,
+                        enabled=enabled, variant=gv)
             var_speculation = (
                 speculation if (speculation is None or depth == 1) else replace(
                     speculation,
@@ -1910,8 +1952,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             embedding_tables=range(len(tables.sources)), overlay_state=overlay_state,
             core_parameters=extra_core_parameters)}
     if loop_sidecar is not None:
-        base_weight_bytes = max(0, int(weights.allocated_bytes - loop_sidecar.allocated_bytes))
-        core_pass_bytes = (base_weight_bytes * len(loop_sidecar.core_layers)) // max(1, len(weights.layers))
+        base_weight_bytes, core_pass_bytes = deepseek41_decode_weight_bytes(
+            weights.config,
+            core_layers=loop_sidecar.core_layers,
+            dspark=config.dspark,
+            draft_head_quantization=config.draft_head_quantization,
+            markov_head_quantization=config.markov_head_quantization,
+        )
+        if base_weight_bytes > 0:
+            server_config["decode_weight_bytes"] = base_weight_bytes
         server_config["model_variants"] = build_loop_model_variants(
             RECIPE.served_model_name,
             loop_depths=config.loop_depths,
@@ -1920,7 +1969,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             expose_all_loop_variants=config.expose_all_loop_variants,
             base_decode_weight_bytes=base_weight_bytes,
             core_pass_decode_weight_bytes=core_pass_bytes,
-            lora_decode_weight_bytes=loop_sidecar.allocated_bytes,
+            lora_decode_weight_bytes=loop_sidecar.active_decode_bytes(),
+            coda_lora_decode_weight_bytes=loop_sidecar.coda_decode_bytes(),
         )
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,

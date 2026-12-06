@@ -675,9 +675,10 @@ class PreparedBF16GroupedOutputProjection:
         return self
 
     def __call__(self, source, *, positions=None, cos_sin_cache=None,
-                 wo_a_lora=None, wo_b_lora=None, overlay=None, requests=None):
+                 wo_a_lora=None, wo_b_lora=None, overlay=None, requests=None,
+                 inplace_inv_rope=False):
         del positions
-        x = source.clone() if self.angles is not None else source
+        x = source if (self.angles is None or inplace_inv_rope) else source.clone()
         if self.angles is not None:
             self.angles.apply(x, cos_sin_cache, inverse=True)
         tokens = x.shape[0]
@@ -956,6 +957,7 @@ class PreparedAttention:
                 attended_buf, output_weight, scratch.output[:mla_tokens],
                 session=session, name=name + ".output", angles=self.angles)
         else:
+            has_wo_lora = bool(lora_weights is not None and lora_weights.has_wo_lora)
             self.output_projection = PreparedGroupedOutputProjection(
                 attended_buf, output_weight, scratch.output[:mla_tokens],
                 session=session, name=name + ".output", workspace=workspace,
@@ -963,7 +965,8 @@ class PreparedAttention:
                 heads_per_group=attended_buf.shape[1] // getattr(output_weight, "groups", 1),
                 nope_dim=448, rope_dim=64, positions=self.token_offsets[:mla_tokens],
                 cos_sin_cache=None if self.angles is None else self.angles.values[:mla_tokens],
-                split_lora=bool(lora_weights is not None and lora_weights.has_wo_lora))
+                split_lora=has_wo_lora,
+                inplace_inv_rope=has_wo_lora)
         self.overlay_wo_b = (
             None if overlay_state is None else PreparedOverlayProjection(
                 scratch.output[:mla_tokens],
@@ -1568,11 +1571,12 @@ class PreparedAttention:
         output, record, selection, _ = self._run(source, metadata, selection, indices=indices,
                                                replay_start=replay_start, window_cache=window_cache,
                                                shard_inputs=shard_inputs,
-                                               qkv_encoded_bases=qkv_encoded_bases)
+                                               qkv_encoded_bases=qkv_encoded_bases,
+                                               observe=False)
         return output, record, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             shard_inputs=None, qkv_encoded_bases=None):
+             shard_inputs=None, qkv_encoded_bases=None, observe=True):
         m = metadata
         indices = (self.window_metadata(m, replay_start=replay_start)
                    if self.owns_window_metadata else indices)
@@ -1752,6 +1756,7 @@ class PreparedAttention:
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
                 wo_a_lora=lora.wo_a, wo_b_lora=lora.wo_b,
                 overlay=self.overlay_wo_b, requests=ov_req,
+                inplace_inv_rope=not observe,
             )
         else:
             output = self.output_projection(attended, positions=self.token_offsets, cos_sin_cache=layer_angles)
@@ -1760,9 +1765,12 @@ class PreparedAttention:
         record = window_cache, records
         if self.mode == "prefill":
             self.commit(m.lengths, record, m)
-        observations = dict(projected=projected, query_low=query_low, query=query,
-                            window_values=window_values, qkv_encoded_bases=qkv_encoded_bases,
-                            query_encoded_bases=encoded_bases, selected=selected, attended=attended, output=output)
+        observations = (
+            dict(projected=projected, query_low=query_low, query=query,
+                 window_values=window_values, qkv_encoded_bases=qkv_encoded_bases,
+                 query_encoded_bases=encoded_bases, selected=selected, attended=attended, output=output)
+            if observe else None
+        )
         return output, record, (selected, candidates, candidate_counts), observations
 
     def commit(self, counts, records, metadata):
