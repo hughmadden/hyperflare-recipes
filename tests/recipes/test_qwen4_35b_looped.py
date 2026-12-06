@@ -2076,7 +2076,16 @@ def _run_independent_vllm_loop4hc_40layer_reference(
             captured[lid - 1] = mixed[:live_tokens].clone()
         att = attns[(pass_idx, lid)]
         block = att(mixed, rt_meta.qsa if lid % 4 == 3 else rt_meta.gdn)
-        if steering is not None and lid in steering.layers:
+        apply_steering = (
+            steering is not None
+            and lid in steering.layers
+            and (
+                loop_passes == 1
+                or not (LOOP_CORE_START <= lid < LOOP_CORE_END)
+                or pass_idx == loop_passes - 1
+            )
+        )
+        if apply_steering:
             layer_st = steering.layers[lid]
             xf = block.float()
             proj = torch.matmul(xf, layer_st.basis.t())
@@ -2696,4 +2705,330 @@ def test_unified_4model_loop4hc_warmind_contract_variants_and_cli(tmp_path):
     )
     with pytest.raises(UsageError, match="--no-loop-cd-variants"):
         bad_no_sidecar.validate(replace(ctx, root=bad_no_sidecar))
+
+
+def _make_synthetic_steering_sidecar(
+    layers: tuple[int, ...], *, hidden_size: int = LOOP_HIDDEN_SIZE, seed: int = 20261206
+) -> SteeringSidecar:
+    """Build a valid orthonormal rank-2 SteeringSidecar covering the requested layers."""
+    from types import MappingProxyType
+    from hyperflare_recipes.recipes.qwen38.steering import LayerSteering
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    layer_map: dict[int, LayerSteering] = {}
+    for lid in layers:
+        raw = torch.randn((2, hidden_size), generator=gen, dtype=torch.float32)
+        b0 = raw[0] / raw[0].norm()
+        b1 = raw[1] - torch.dot(raw[1], b0) * b0
+        b1 = b1 / b1.norm()
+        basis = torch.stack((b0, b1), dim=0).contiguous()
+        strength = 0.5 + 0.075 * ((lid % 17) + 1)
+        layer_map[lid] = LayerSteering(strength=float(strength), basis=basis)
+    return SteeringSidecar(layers=MappingProxyType(layer_map), sha256=b"\xab" * 32)
+
+
+def _make_synthetic_loop4hc_v30_sidecar(path: Path, *, seed: int = 4042026) -> LoopSidecarWeights:
+    """Write and load a compact synthetic Loop4-HC v3.0 zero-LoRA Depth-AttnRes checkpoint."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    H, D, Q, R, max_ep = LOOP_HC_COUNT, LOOP_HIDDEN_SIZE, 64, 16, 3
+    S = H * D
+    tensors: dict[str, torch.Tensor] = {
+        "workspace_entry.q_proj": (torch.randn((H, D, Q), generator=gen) * 0.05).to(torch.bfloat16),
+        "workspace_entry.k_proj": (torch.randn((H, D, Q), generator=gen) * 0.05).to(torch.bfloat16),
+        "workspace_entry.q_pass_emb": (torch.randn((max_ep, H, Q), generator=gen) * 0.05).to(torch.bfloat16),
+        "workspace_entry.q_rem_emb": (torch.randn((max_ep, H, Q), generator=gen) * 0.05).to(torch.bfloat16),
+        "workspace_entry.anchor_logit_bias": torch.zeros((H,), dtype=torch.float32),
+        "workspace_entry.slot_bias": (torch.randn((max_ep, H), generator=gen) * 0.1).to(torch.float32),
+        "workspace_entry.norm_s.weight": (torch.randn((H, D), generator=gen) * 0.01).to(torch.float32),
+        "workspace_entry.norm_a.weight": (torch.randn((H, D), generator=gen) * 0.01).to(torch.float32),
+        "workspace_entry.entry_a": (torch.randn((R, 2 * S), generator=gen) * 0.02).to(torch.bfloat16),
+        "workspace_entry.entry_b": (torch.randn((S, R), generator=gen) * 0.02).to(torch.bfloat16),
+        "workspace_entry.g_open_base": torch.full((H, D), 0.25, dtype=torch.float32),
+        "workspace_entry.g_open_pass": (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32),
+        "workspace_entry.g_open_rem": (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32),
+        "workspace_entry.g_mix_base": torch.full((H, D), 0.15, dtype=torch.float32),
+        "workspace_entry.g_mix_pass": (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32),
+        "workspace_entry.g_mix_rem": (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32),
+    }
+    for lid in (15, 19, 23, 27):
+        pfx = f"cross_pass_mixers.{lid}."
+        tensors[f"{pfx}q_proj"] = (torch.randn((H, D, Q), generator=gen) * 0.05).to(torch.bfloat16)
+        tensors[f"{pfx}k_proj"] = (torch.randn((H, D, Q), generator=gen) * 0.05).to(torch.bfloat16)
+        tensors[f"{pfx}q_pass_emb"] = (torch.randn((max_ep, H, Q), generator=gen) * 0.05).to(torch.bfloat16)
+        tensors[f"{pfx}q_rem_emb"] = (torch.randn((max_ep, H, Q), generator=gen) * 0.05).to(torch.bfloat16)
+        tensors[f"{pfx}self_logit_bias"] = torch.zeros((H,), dtype=torch.float32)
+        tensors[f"{pfx}slot_bias"] = (torch.randn((max_ep, H), generator=gen) * 0.1).to(torch.float32)
+        tensors[f"{pfx}norm.weight"] = (torch.randn((H, D), generator=gen) * 0.01).to(torch.float32)
+        tensors[f"{pfx}mix_a"] = (torch.randn((R, S), generator=gen) * 0.02).to(torch.bfloat16)
+        tensors[f"{pfx}mix_b"] = (torch.randn((S, R), generator=gen) * 0.02).to(torch.bfloat16)
+        tensors[f"{pfx}g_state_base"] = torch.full((H, D), 0.20, dtype=torch.float32)
+        tensors[f"{pfx}g_state_pass"] = (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32)
+        tensors[f"{pfx}g_state_rem"] = (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32)
+        tensors[f"{pfx}gamma_base"] = torch.full((H, D), 0.10, dtype=torch.float32)
+        tensors[f"{pfx}gamma_pass"] = (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32)
+        tensors[f"{pfx}gamma_rem"] = (torch.randn((max_ep, H, D), generator=gen) * 0.05).to(torch.float32)
+    st_torch.save_file(tensors, str(path))
+    return LoopSidecarWeights.load(path, depths=(1, 2, 3), device="cpu")
+
+
+def test_warmind_final_pass_only_core_steering_gate_all_paths(monkeypatch, tmp_path):
+    """P0-1 gate: core L12..27 steering runs ONLY on final pass (is_final_pass) across all 3 execution paths."""
+    from collections import Counter
+    import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
+
+    full_layers = tuple(range(3, 40))  # 37 steered layers matching WARMIND
+    full_steering = _make_synthetic_steering_sidecar(full_layers, seed=101)
+    core_only_steering = _make_synthetic_steering_sidecar(tuple(range(LOOP_CORE_START, LOOP_CORE_END)), seed=202)
+    v3_sc = _make_synthetic_loop4hc_v30_sidecar(tmp_path / "syn_loop4hc_v30.safetensors")
+
+    # 1. Direct unit check of PreparedDecoder._layer_steering across T=1, 2, 3.
+    for depth in (1, 2, 3):
+        dec = object.__new__(PreparedDecoder)
+        dec.loop_passes = depth
+        for lid in range(40):
+            expected_layer = full_steering.layers.get(lid)
+            if depth == 1:
+                assert dec._layer_steering(full_steering, lid, pass_idx=0) is expected_layer
+            elif LOOP_CORE_START <= lid < LOOP_CORE_END:
+                for p_idx in range(depth):
+                    got = dec._layer_steering(full_steering, lid, pass_idx=p_idx)
+                    if p_idx == depth - 1:
+                        assert got is expected_layer
+                    else:
+                        assert got is None
+            else:
+                assert dec._layer_steering(full_steering, lid, pass_idx=0) is expected_layer
+
+    # 2. Instrument steer_attention to verify exact call counts on T=3 across ALL 3 paths:
+    #    unpipelined = 1 call per layer (37 total, NOT 69),
+    #    pipelined = 2 half calls per layer (74 total, NOT 138),
+    #    2-thread TP2 row_shard_dma = 2 half-shard calls per rank per layer (148 total across 2 ranks).
+    id_to_layer = {id(ls): lid for lid, ls in full_steering.layers.items()}
+    orig_steer = decoder_mod.steer_attention
+    lock = threading.Lock()
+    call_log: list[int] = []
+
+    def _spied_steer(block, layer_steering, token_scale):
+        with lock:
+            call_log.append(id_to_layer[id(layer_steering)])
+        return orig_steer(block, layer_steering, token_scale)
+
+    monkeypatch.setattr(decoder_mod, "steer_attention", _spied_steer)
+
+    tokens, live_tokens = 16, 12
+    zero_scales = torch.tensor([0.0, 0.0], dtype=torch.float32)
+    one_scales = torch.tensor([1.0, 1.0], dtype=torch.float32)
+
+    # (a) Unpipelined _run_looped
+    call_log.clear()
+    unp_dec, _ = _build_prefill_parity_decoder(
+        v3_sc, loop_passes=3, tokens=tokens, mode="unpipelined", steering=full_steering,
+    )
+    unp_s, unp_l, unp_a, _ = unp_dec(_make_prefill_runtime(tokens, live_tokens, steering_scales=one_scales))
+    assert call_log == list(full_layers), f"expected exact 1x pass over L3..39, got {len(call_log)} calls"
+    assert Counter(call_log) == {lid: 1 for lid in full_layers}
+
+    # (b) Unsharded _run_pipelined (2 microbatch halves per layer)
+    call_log.clear()
+    pipe_dec, _ = _build_prefill_parity_decoder(
+        v3_sc, loop_passes=3, tokens=tokens, mode="pipelined", steering=full_steering, row_gather_qsa=True,
+    )
+    pipe_s, pipe_l, pipe_a, _ = pipe_dec(_make_prefill_runtime(tokens, live_tokens, steering_scales=one_scales))
+    assert len(call_log) == 2 * len(full_layers)
+    assert Counter(call_log) == {lid: 2 for lid in full_layers}
+
+    # (c) 2-thread TP2 _run_row_shard_dma (2 halves x 2 ranks per layer)
+    call_log.clear()
+    (tp0_out, _), (tp1_out, _) = _run_tp2_row_shard(
+        v3_sc, loop_passes=3, tokens=tokens, live_tokens=live_tokens,
+        steering=full_steering, steering_scales=one_scales,
+    )
+    tp0_s, tp0_l, tp0_a, _ = tp0_out
+    tp1_s, tp1_l, tp1_a, _ = tp1_out
+    assert len(call_log) == 4 * len(full_layers)
+    assert Counter(call_log) == {lid: 4 for lid in full_layers}
+
+    # Exact bit-identity across unpipelined == pipelined == TP2 (rank0 == rank1) at scale=1.0!
+    assert torch.equal(pipe_s[:live_tokens].view(torch.int16), unp_s[:live_tokens].view(torch.int16))
+    assert torch.equal(pipe_l[:live_tokens].view(torch.int16), unp_l[:live_tokens].view(torch.int16))
+    assert torch.equal(pipe_a.residual[:live_tokens].view(torch.int16), unp_a.residual[:live_tokens].view(torch.int16))
+    assert torch.equal(pipe_a.draft_features[:live_tokens].view(torch.int16), unp_a.draft_features[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_s[:live_tokens].view(torch.int16), unp_s[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_l[:live_tokens].view(torch.int16), unp_l[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_a.residual[:live_tokens].view(torch.int16), unp_a.residual[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_a.draft_features[:live_tokens].view(torch.int16), unp_a.draft_features[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_s[:live_tokens].view(torch.int16), tp1_s[:live_tokens].view(torch.int16))
+
+    # Restore steer_attention before trajectory-isolation check.
+    monkeypatch.setattr(decoder_mod, "steer_attention", orig_steer)
+
+    # 3. Bit-exact steering_scale == 0.0 bypass + active steering_scale == 1.0 delta on WARMIND-Looped.
+    base_dec, _ = _build_prefill_parity_decoder(v3_sc, loop_passes=3, tokens=tokens, mode="unpipelined", steering=None)
+    base_s, base_l, base_a, _ = base_dec(_make_prefill_runtime(tokens, live_tokens))
+    zero_dec, _ = _build_prefill_parity_decoder(v3_sc, loop_passes=3, tokens=tokens, mode="unpipelined", steering=full_steering)
+    zero_s, zero_l, zero_a, _ = zero_dec(_make_prefill_runtime(tokens, live_tokens, steering_scales=zero_scales))
+    assert torch.equal(zero_s[:live_tokens].view(torch.int16), base_s[:live_tokens].view(torch.int16))
+    assert torch.equal(zero_l[:live_tokens].view(torch.int16), base_l[:live_tokens].view(torch.int16))
+    assert torch.equal(zero_a.residual[:live_tokens].view(torch.int16), base_a.residual[:live_tokens].view(torch.int16))
+    assert torch.equal(zero_a.draft_features[:live_tokens].view(torch.int16), base_a.draft_features[:live_tokens].view(torch.int16))
+    assert (unp_s[:live_tokens].float() - base_s[:live_tokens].float()).abs().max().item() > 1e-2
+
+    # 4. Prove passes 0..1 trajectories fed into WorkspaceEntry(p=1,2) and CrossPassMixer(p=1,2 prev_taps)
+    #    remain 100% BIT-EXACT unsteered when core L12..27 steering is active!
+    orig_we = decoder_mod.hc_workspace_entry_v3
+    orig_cm = decoder_mod.hc_cross_pass_mixer_v3
+
+    def _capture_trajectories(mode: str, scales: torch.Tensor):
+        we_inputs: list[tuple[int, torch.Tensor, list[torch.Tensor]]] = []
+        cm_taps: list[tuple[int, int, list[torch.Tensor]]] = []
+        cm_p1_cur: list[tuple[int, torch.Tensor]] = []
+        cm_p2_cur: list[tuple[int, torch.Tensor]] = []
+
+        def _wrap_we(anchor, prev_exits, sidecar, depth, p_idx):
+            with lock:
+                we_inputs.append((p_idx, anchor.clone(), [t.clone() for t in prev_exits]))
+            return orig_we(anchor, prev_exits, sidecar, depth, p_idx)
+
+        def _wrap_cm(cur, prev_taps, sidecar, lid, depth, p_idx):
+            with lock:
+                cm_taps.append((p_idx, lid, [t.clone() for t in prev_taps]))
+                if p_idx == 1:
+                    cm_p1_cur.append((lid, cur.clone()))
+                elif p_idx == 2:
+                    cm_p2_cur.append((lid, cur.clone()))
+            return orig_cm(cur, prev_taps, sidecar, lid, depth, p_idx)
+
+        monkeypatch.setattr(decoder_mod, "hc_workspace_entry_v3", _wrap_we)
+        monkeypatch.setattr(decoder_mod, "hc_cross_pass_mixer_v3", _wrap_cm)
+        try:
+            if mode == "row_shard_dma":
+                (out0, _), _ = _run_tp2_row_shard(
+                    v3_sc, loop_passes=3, tokens=tokens, live_tokens=live_tokens,
+                    steering=core_only_steering, steering_scales=scales,
+                )
+            else:
+                dec, _ = _build_prefill_parity_decoder(
+                    v3_sc, loop_passes=3, tokens=tokens, mode=mode,
+                    steering=core_only_steering, row_gather_qsa=(mode == "pipelined"),
+                )
+                out0 = dec(_make_prefill_runtime(tokens, live_tokens, steering_scales=scales))
+        finally:
+            monkeypatch.setattr(decoder_mod, "hc_workspace_entry_v3", orig_we)
+            monkeypatch.setattr(decoder_mod, "hc_cross_pass_mixer_v3", orig_cm)
+        return out0, we_inputs, cm_taps, cm_p1_cur, cm_p2_cur
+
+    for mode in ("unpipelined", "pipelined"):
+        out_z, we_z, cm_taps_z, cm_p1_z, cm_p2_z = _capture_trajectories(mode, zero_scales)
+        out_o, we_o, cm_taps_o, cm_p1_o, cm_p2_o = _capture_trajectories(mode, one_scales)
+        # All WorkspaceEntry inputs (p=1 and p=2) are 100% BIT-EXACT identical!
+        assert len(we_z) == len(we_o) > 0
+        for (pz, az, ez), (po, ao, eo) in zip(we_z, we_o, strict=True):
+            assert pz == po
+            assert torch.equal(ao.view(torch.int16), az.view(torch.int16))
+            for tz, to in zip(ez, eo, strict=True):
+                assert torch.equal(to.view(torch.int16), tz.view(torch.int16))
+        # All CrossPassMixer prev_taps (passes 0 & 1) and pass-1 current inputs are 100% BIT-EXACT identical!
+        assert len(cm_taps_z) == len(cm_taps_o) > 0
+        for (pz, lz, tz_list), (po, lo, to_list) in zip(cm_taps_z, cm_taps_o, strict=True):
+            assert (pz, lz) == (po, lo)
+            for tz, to in zip(tz_list, to_list, strict=True):
+                assert torch.equal(to.view(torch.int16), tz.view(torch.int16))
+        for (lz, cz), (lo, co) in zip(cm_p1_z, cm_p1_o, strict=True):
+            assert lz == lo and torch.equal(co.view(torch.int16), cz.view(torch.int16))
+        # Pass-2 current inputs into CrossPassMixer ARE steered (non-zero delta), proving final-pass core steering fired!
+        assert any(
+            (co.float() - cz.float()).abs().max().item() > 1e-3
+            for (_, cz), (_, co) in zip(cm_p2_z, cm_p2_o, strict=True)
+        )
+        assert (out_o[0][:live_tokens].float() - out_z[0][:live_tokens].float()).abs().max().item() > 1e-2
+
+    # 5. T=1 Official (scale=0.0) and WARMIND (scale=1.0) remain bit-identical across all 3 paths.
+    for scale_t in (zero_scales, one_scales):
+        t1_unp, _ = _build_prefill_parity_decoder(None, loop_passes=1, tokens=tokens, mode="unpipelined", steering=full_steering)
+        t1_pipe, _ = _build_prefill_parity_decoder(
+            None, loop_passes=1, tokens=tokens, mode="pipelined", steering=full_steering, row_gather_qsa=True,
+        )
+        u_s, u_l, u_a, _ = t1_unp(_make_prefill_runtime(tokens, live_tokens, steering_scales=scale_t))
+        p_s, p_l, p_a, _ = t1_pipe(_make_prefill_runtime(tokens, live_tokens, steering_scales=scale_t))
+        (t_out0, _), (t_out1, _) = _run_tp2_row_shard(
+            None, loop_passes=1, tokens=tokens, live_tokens=live_tokens,
+            steering=full_steering, steering_scales=scale_t,
+        )
+        assert torch.equal(p_s[:live_tokens].view(torch.int16), u_s[:live_tokens].view(torch.int16))
+        assert torch.equal(t_out0[0][:live_tokens].view(torch.int16), u_s[:live_tokens].view(torch.int16))
+        assert torch.equal(t_out0[0][:live_tokens].view(torch.int16), t_out1[0][:live_tokens].view(torch.int16))
+
+
+def test_warmind_real_sidecar_final_pass_only_budget_and_exact_parity(
+    monkeypatch, _loaded_loop4hc_v30, _loaded_warmind
+):
+    """On real WARMIND + Loop4-HC v3.0 checkpoints: verify 1.00x (37-layer) budget and bit-exact 3-path parity."""
+    from collections import Counter
+    import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
+
+    steering = _loaded_warmind
+    sc = _loaded_loop4hc_v30
+    expected_layers = tuple(range(3, 40))
+    id_to_layer = {id(ls): lid for lid, ls in steering.layers.items()}
+    orig_steer = decoder_mod.steer_attention
+    lock = threading.Lock()
+    call_log: list[int] = []
+
+    def _spied_steer(block, layer_steering, token_scale):
+        with lock:
+            call_log.append(id_to_layer[id(layer_steering)])
+        return orig_steer(block, layer_steering, token_scale)
+
+    monkeypatch.setattr(decoder_mod, "steer_attention", _spied_steer)
+
+    tokens, live_tokens = 16, 12
+    zero_scales = torch.tensor([0.0, 0.0], dtype=torch.float32)
+    one_scales = torch.tensor([1.0, 1.0], dtype=torch.float32)
+
+    # Unpipelined T=3 WARMIND-Looped: exact 1.00x strength sum (~98.83, NOT 3x core ~217.39).
+    call_log.clear()
+    unp_dec, _ = _build_prefill_parity_decoder(sc, loop_passes=3, tokens=tokens, mode="unpipelined", steering=steering)
+    unp_s, unp_l, unp_a, _ = unp_dec(_make_prefill_runtime(tokens, live_tokens, steering_scales=one_scales))
+    assert call_log == list(expected_layers)
+    applied_strength = sum(steering.layers[lid].strength for lid in call_log)
+    t1_total_strength = sum(ls.strength for ls in steering.layers.values())
+    assert applied_strength == pytest.approx(t1_total_strength, rel=0.0, abs=1e-6)
+
+    # Pipelined T=3 WARMIND-Looped: 2 halves per layer = 74 calls.
+    call_log.clear()
+    pipe_dec, _ = _build_prefill_parity_decoder(
+        sc, loop_passes=3, tokens=tokens, mode="pipelined", steering=steering, row_gather_qsa=True,
+    )
+    pipe_s, pipe_l, pipe_a, _ = pipe_dec(_make_prefill_runtime(tokens, live_tokens, steering_scales=one_scales))
+    assert Counter(call_log) == {lid: 2 for lid in expected_layers}
+
+    # TP2 row_shard_dma T=3 WARMIND-Looped: 2 halves x 2 ranks per layer = 148 calls.
+    call_log.clear()
+    (tp0_out, _), (tp1_out, _) = _run_tp2_row_shard(
+        sc, loop_passes=3, tokens=tokens, live_tokens=live_tokens, steering=steering, steering_scales=one_scales,
+    )
+    tp0_s, tp0_l, tp0_a, _ = tp0_out
+    tp1_s, tp1_l, tp1_a, _ = tp1_out
+    assert Counter(call_log) == {lid: 4 for lid in expected_layers}
+
+    # Exact bit-identity across unpipelined == pipelined == TP2 (rank0 == rank1) at scale=1.0!
+    assert torch.equal(pipe_s[:live_tokens].view(torch.int16), unp_s[:live_tokens].view(torch.int16))
+    assert torch.equal(pipe_l[:live_tokens].view(torch.int16), unp_l[:live_tokens].view(torch.int16))
+    assert torch.equal(pipe_a.residual[:live_tokens].view(torch.int16), unp_a.residual[:live_tokens].view(torch.int16))
+    assert torch.equal(pipe_a.draft_features[:live_tokens].view(torch.int16), unp_a.draft_features[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_s[:live_tokens].view(torch.int16), unp_s[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_l[:live_tokens].view(torch.int16), unp_l[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_a.residual[:live_tokens].view(torch.int16), unp_a.residual[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_a.draft_features[:live_tokens].view(torch.int16), unp_a.draft_features[:live_tokens].view(torch.int16))
+    assert torch.equal(tp0_s[:live_tokens].view(torch.int16), tp1_s[:live_tokens].view(torch.int16))
+
+    # Bit-exact scale=0.0 bypass + active scale=1.0 steering delta.
+    monkeypatch.setattr(decoder_mod, "steer_attention", orig_steer)
+    (tp_base, _), _ = _run_tp2_row_shard(sc, loop_passes=3, tokens=tokens, live_tokens=live_tokens, steering=None)
+    (tp_zero, _), _ = _run_tp2_row_shard(
+        sc, loop_passes=3, tokens=tokens, live_tokens=live_tokens, steering=steering, steering_scales=zero_scales,
+    )
+    assert torch.equal(tp_zero[0][:live_tokens].view(torch.int16), tp_base[0][:live_tokens].view(torch.int16))
+    assert (tp0_s[:live_tokens].float() - tp_base[0][:live_tokens].float()).abs().max().item() > 1e-2
+
 

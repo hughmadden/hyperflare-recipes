@@ -1499,6 +1499,21 @@ class PreparedDecoder:
             steps.append(_LayerStep(index=index, pass_idx=0, capture_active=True, pre_action=pre_action, post_action=None))
         return tuple(steps)
 
+    def _layer_steering(self, steering: SteeringSidecar | None, index: int, *, pass_idx: int):
+        """Return per-layer steering for ``(index, pass_idx)``.
+
+        When core layers ``L12..L27`` are looped (``loop_passes > 1``), gate core
+        steering to the final pass (``pass_idx == loop_passes - 1``) so earlier
+        passes preserve unsteered trajectories for ``WorkspaceEntry`` /
+        ``CrossPassMixer`` and the full network receives an exact ``1.0x`` budget.
+        """
+        if steering is None:
+            return None
+        loop_passes = getattr(self, "loop_passes", 1)
+        if loop_passes > 1 and LOOP_CORE_START <= index < LOOP_CORE_END and pass_idx != loop_passes - 1:
+            return None
+        return steering.layers.get(index)
+
     def _run_row_shard_dma(self, runtime, residual, capture, *, token_scale=None):
         steering = getattr(getattr(self, "weights", None), "steering", None)
         capture_mixed = getattr(self, "capture_mixed_input", False)
@@ -1713,7 +1728,7 @@ class PreparedDecoder:
              cr_ffn_0, cr_ffn_1, cr_mlp_0, cr_mlp_1) = self.pipelined_reductions[index]
             is_qsa = index % 4 == 3
             has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
-            layer_steering = None if steering is None else steering.layers.get(index)
+            layer_steering = self._layer_steering(steering, index, pass_idx=step.pass_idx)
 
             if mlp_hc is None:
                 attention(attn_a_full, qsa_a)
@@ -2174,7 +2189,7 @@ class PreparedDecoder:
             cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
             is_qsa = index % 4 == 3
             has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
-            layer_steering = None if steering is None else steering.layers.get(index)
+            layer_steering = self._layer_steering(steering, index, pass_idx=step.pass_idx)
             if step_pos == 1:
                 if hasattr(self.ple, "add_to_residual"):
                     residual, _ = self.ple.add_to_residual(residual, runtime.ple, getattr(runtime, "ple_partitions", None))
@@ -2351,7 +2366,7 @@ class PreparedDecoder:
     def _run_looped_layer(self, index: int, attention, gdn_layer_id: int, runtime, residual,
                           normalized, prefetched_mix, capture, records, *,
                           capture_active: bool, force_combine_only: bool,
-                          token_scale=None, defer_post_capture: bool = False):
+                          pass_idx: int = 0, token_scale=None, defer_post_capture: bool = False):
         attn_hc, _, mlp_hc, moe = self.layers[index]
         steering = getattr(getattr(self, "weights", None), "steering", None)
         capture_mixed = getattr(self, "capture_mixed_input", False)
@@ -2388,7 +2403,7 @@ class PreparedDecoder:
             injection = torch.index_select(injection, 0, last_idx)
         if self.reductions:
             block = self.reductions[index][0](block)
-        layer_steering = None if steering is None else steering.layers.get(index)
+        layer_steering = self._layer_steering(steering, index, pass_idx=pass_idx)
         if layer_steering is not None:
             block_scale = torch.index_select(token_scale, 0, last_idx) if is_single_row_tail else token_scale
             block = steer_attention(block, layer_steering, block_scale)
@@ -2502,7 +2517,7 @@ class PreparedDecoder:
                     index, attention, gdn_layer_id, runtime, residual,
                     normalized, prefetched_mix, capture, records,
                     capture_active=is_final_pass, force_combine_only=force_combine_only,
-                    token_scale=token_scale, defer_post_capture=has_v3_post_mixer,
+                    pass_idx=pass_idx, token_scale=token_scale, defer_post_capture=has_v3_post_mixer,
                 )
                 if done:
                     return residual, normalized, prefetched_mix
@@ -2626,7 +2641,7 @@ class PreparedDecoder:
                     injection = torch.index_select(injection, 0, last_idx)
                 if self.reductions:
                     block = self.reductions[index][0](block)
-                layer_steering = None if steering is None else steering.layers.get(index)
+                layer_steering = self._layer_steering(steering, index, pass_idx=0)
                 if layer_steering is not None:
                     block_scale = torch.index_select(token_scale, 0, last_idx) if is_single_row_tail else token_scale
                     block = steer_attention(block, layer_steering, block_scale)
