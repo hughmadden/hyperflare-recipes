@@ -856,3 +856,454 @@ def test_prepared_ungated_mlp_uses_hyperconnection_run_relu2(monkeypatch):
     y_silu = owner_silu(x)
     assert len(calls) == 2
     torch.testing.assert_close(y_silu, torch.nn.functional.silu(x @ w_up.T) @ w_dn.T, atol=0, rtol=0)
+
+
+def test_wrap_exl3_ws_binds_route_sq_blocks_and_pdl_gating(monkeypatch):
+    """W2-01 + W2-05: _alloc_scratch/_wrap_exl3_ws wire route_sq_blocks & sk_done; PDL env/arch gating."""
+    ex = _make_fake_exl3_experts(ep_size=4, tp_size=1, max_slots=64, elastic_min_slots=24, hidden=512, inter=512)
+
+    # Decode / mid-batch (max_tokens < 512): scratch[12] = (r_cap, H // 128) FP32 bound on ws.route_sq_blocks.
+    for m in (1, 16, 128, 256):
+        src = torch.empty((m, 512), dtype=torch.bfloat16)
+        ids = torch.empty((m, 8), dtype=torch.int32)
+        prep = ergo_exl3_ep.PreparedExl3EpRoutedExperts(src, ex, ex.out_norm, ids)
+        scratch = prep._alloc_scratch(torch.device("cpu"))
+        assert len(scratch) == 13
+        assert scratch[12].shape == (prep.r_cap, 512 // 128)
+        assert scratch[12].dtype == torch.float32
+        ws = ergo_exl3_ep._wrap_exl3_ws(
+            scratch,
+            max_tokens=m,
+            top_k=8,
+            hidden=512,
+            inter=512,
+            max_ksplit=prep.max_ksplit,
+            fp8_only=prep.fp8_only_ws,
+        )
+        assert ws.route_sq_blocks is scratch[12]
+        assert ws.route_sq_blocks.shape == (prep.r_cap, 512 // 128)
+        assert ws.sk_done is None
+
+    # Prefill (max_tokens >= 512): scratch[12] is dummy (1, 1) and ws.route_sq_blocks is None.
+    for m in (512, 4096):
+        src = torch.empty((m, 512), dtype=torch.bfloat16)
+        ids = torch.empty((m, 8), dtype=torch.int32)
+        prep = ergo_exl3_ep.PreparedExl3EpRoutedExperts(src, ex, ex.out_norm, ids)
+        scratch = prep._alloc_scratch(torch.device("cpu"))
+        assert len(scratch) == 13
+        assert scratch[12].shape == (1, 1)
+        ws = ergo_exl3_ep._wrap_exl3_ws(
+            scratch,
+            max_tokens=m,
+            top_k=8,
+            hidden=512,
+            inter=512,
+            max_ksplit=prep.max_ksplit,
+            fp8_only=prep.fp8_only_ws,
+        )
+        assert ws.route_sq_blocks is None
+        assert ws.sk_done is None
+
+    # Backward compatibility with legacy 12-element scratch lists.
+    ws12 = ergo_exl3_ep._wrap_exl3_ws(
+        scratch[:12],
+        max_tokens=4,
+        top_k=8,
+        hidden=512,
+        inter=512,
+        max_ksplit=1,
+        fp8_only=False,
+    )
+    assert ws12.route_sq_blocks is None
+    assert ws12.sk_done is None
+
+    # W2-05: FLARE_ERGO_EP_PDL gating on SM120 / SM90 vs SM89.
+    monkeypatch.delenv("FLARE_ERGO_EP_PDL", raising=False)
+    monkeypatch.setattr(ergo_exl3_ep, "_device_capability", lambda dev: (12, 0))
+    assert ergo_exl3_ep._ep_pdl_enabled(0) is True
+    monkeypatch.setenv("FLARE_ERGO_EP_PDL", "0")
+    assert ergo_exl3_ep._ep_pdl_enabled(0) is False
+    monkeypatch.setenv("FLARE_ERGO_EP_PDL", "1")
+    assert ergo_exl3_ep._ep_pdl_enabled(0) is True
+    monkeypatch.setattr(ergo_exl3_ep, "_device_capability", lambda dev: (9, 0))
+    monkeypatch.delenv("FLARE_ERGO_EP_PDL", raising=False)
+    assert ergo_exl3_ep._ep_pdl_enabled(0) is True
+    monkeypatch.setattr(ergo_exl3_ep, "_device_capability", lambda dev: (8, 9))
+    monkeypatch.setenv("FLARE_ERGO_EP_PDL", "1")
+    assert ergo_exl3_ep._ep_pdl_enabled(0) is False
+
+    # W2-05: Source guard check for SM90+ PDL intrinsics in ep_elastic_plan.cu.
+    cu_text = Path(ergo_exl3_ep.__file__).with_name("ep_elastic_plan.cu").read_text()
+    assert "griddepcontrol.wait;" in cu_text
+    assert "griddepcontrol.launch_dependents;" in cu_text
+    assert cu_text.count("ep_pdl_wait()") >= 2
+    assert cu_text.count("ep_pdl_launch_dependents()") >= 4
+
+
+def _make_cuda_exl3_experts(
+    *,
+    device: torch.device,
+    hidden: int = 512,
+    inter: int = 512,
+    num_global_experts: int = 256,
+    ep_size: int = 4,
+    max_slots: int = 64,
+    elastic_min_slots: int = 24,
+    seed: int = 1234,
+) -> Exl3RoutedExpertsWeights:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    e_local = num_global_experts // ep_size
+    up_slot_bytes = (inter * hidden * 2) // 8
+    dn_slot_bytes = (hidden * inter * 3) // 8
+
+    host_w_up = torch.randint(0, 256, (e_local, up_slot_bytes), dtype=torch.uint8, generator=gen).pin_memory()
+    host_w_dn = torch.randint(0, 256, (e_local, dn_slot_bytes), dtype=torch.uint8, generator=gen).pin_memory()
+    w_up = host_w_up[:max_slots].to(device)
+    w_dn = host_w_dn[:max_slots].to(device)
+
+    suh_in = (torch.randint(0, 2, (hidden,), generator=gen).float() * 2.0 - 1.0).to(torch.float16).to(device)
+    svh_up = (torch.randn((e_local, inter), generator=gen) * 0.25).to(torch.float16).to(device)
+    suh_dn = (torch.randint(0, 2, (e_local, inter), generator=gen).float() * 2.0 - 1.0).to(torch.float16).to(device)
+    svh_dn = (torch.randn((e_local, hidden), generator=gen) * 0.25).to(torch.float16).to(device)
+    out_norm = (torch.rand((e_local, hidden), generator=gen) * 0.5 + 0.75).to(torch.float32).to(device)
+
+    g2l = torch.full((num_global_experts,), -1, dtype=torch.int32, device=device)
+    g2l[:e_local] = torch.arange(e_local, dtype=torch.int32, device=device)
+
+    e2s = torch.full((e_local,), -1, dtype=torch.int32, device=device)
+    e2s[:max_slots] = torch.arange(max_slots, dtype=torch.int32, device=device)
+    s2e = torch.arange(max_slots, dtype=torch.int32, device=device)
+
+    return Exl3RoutedExpertsWeights(
+        layer_index=1,
+        num_global_experts=num_global_experts,
+        num_local_experts=e_local,
+        max_slots=max_slots,
+        hidden=hidden,
+        inter=inter,
+        local_inter=inter,
+        local_halves=inter // 128,
+        topology_mode=f"ep{ep_size}",
+        ep_size=ep_size,
+        tp_size=1,
+        ep_rank=0,
+        tp_rank=0,
+        local_experts=tuple(range(e_local)),
+        bits_up=2,
+        bits_dn=3,
+        up_slot_bytes=up_slot_bytes,
+        down_slot_bytes=dn_slot_bytes,
+        w_up=w_up,
+        w_dn=w_dn,
+        suh_in=suh_in,
+        svh_up=svh_up,
+        suh_dn=suh_dn,
+        svh_dn=svh_dn,
+        out_norm=out_norm,
+        global_to_local=g2l,
+        static_hot=0,
+        elastic_min_slots=elastic_min_slots,
+        host_w_up=host_w_up,
+        host_w_dn=host_w_dn,
+        expert_to_slot=e2s,
+        slot_to_expert=s2e,
+        slot_stamp=torch.ones((max_slots,), dtype=torch.int64, device=device),
+        active_slots=torch.tensor([max_slots], dtype=torch.int32, device=device),
+        lru_clock=torch.ones((1,), dtype=torch.int64, device=device),
+        freq_table=torch.zeros((e_local,), dtype=torch.int16, device=device),
+        last_seen=torch.zeros((e_local,), dtype=torch.int32, device=device),
+        slot_born=torch.zeros((max_slots,), dtype=torch.int32, device=device),
+        cooldown=torch.zeros((e_local,), dtype=torch.int32, device=device),
+        lfu_meta=torch.zeros((8,), dtype=torch.int32, device=device),
+        layer_epoch=torch.zeros((1,), dtype=torch.int32, device=device),
+        prefill_freq=torch.zeros((e_local,), dtype=torch.int32, device=device),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_decode_parallax_op_fast_finalize_parity(monkeypatch):
+    """W2-01: End-to-end _ergo_exl3_ep_decode_parallax_op runs local_finalize_fast_bf16 & matches reference."""
+    from flashinfer.experimental.b12x.moe._shared.kernels.exlr8_sm89 import (
+        ergo_exlr8_ep8_sm89 as fi_exlr8,
+    )
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_FAST_FINALIZE", "1")
+    monkeypatch.setenv("FLARE_ERGO_EP_PDL", "1")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PDL", "1")
+    monkeypatch.setenv("FLARE_ERGO_EP_PARALLAX_K_SPARE", "0")
+
+    hidden_dim, inter_dim, m, top_k = 2048, 1024, 4, 8
+    ex = _make_cuda_exl3_experts(device=dev, hidden=hidden_dim, inter=inter_dim)
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    x = (torch.randn((m, hidden_dim), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    # Mix local (0..63) and remote (64..255) expert routes across all M tokens.
+    ids = torch.tensor(
+        [
+            [0, 5, 17, 63, 70, 128, 200, 255],
+            [1, 17, 31, 42, 80, 99, 150, 240],
+            [2, 5, 22, 60, 64, 111, 180, 210],
+            [0, 11, 29, 63, 90, 120, 190, 250],
+        ],
+        dtype=torch.int32,
+        device=dev,
+    )
+    weights = torch.full((m, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+    live = torch.tensor([m], dtype=torch.int32, device=dev)
+
+    prep = ergo_exl3_ep.PreparedExl3EpRoutedExperts(x, ex, ex.out_norm, ids)
+    assert prep.is_elastic_ep is True
+    assert prep.parallax_lfu is True
+    assert prep.k_spare == 0
+
+    fns = fi_exlr8.load_exlr8_ep8_functions(dev)
+    fast_fn = fns["exlr8_ep8_local_finalize_fast_bf16"]
+    slow_fn = fns["exlr8_ep8_local_finalize_bf16"]
+    launched: list[str] = []
+    orig_launch = fi_exlr8._launch
+
+    def spy_launch(fn, *args, **kwargs):
+        if fn is fast_fn:
+            launched.append("fast")
+        elif fn is slow_fn:
+            launched.append("slow")
+        return orig_launch(fn, *args, **kwargs)
+
+    monkeypatch.setattr(fi_exlr8, "_launch", spy_launch)
+
+    out_fast = torch.full((m, hidden_dim), float("nan"), dtype=torch.bfloat16, device=dev)
+    prep(x, ids, weights, live, out=out_fast)
+    torch.cuda.synchronize(dev)
+    assert "fast" in launched, "expected exlr8_ep8_local_finalize_fast_bf16 to execute"
+    assert "slow" not in launched, "unexpected fallback to slow exlr8_ep8_local_finalize_bf16"
+    assert torch.isfinite(out_fast).all()
+    assert out_fast.abs().max().item() > 0.0
+
+    # Compare against reference slow 1-CTA/token finalize (FLARE_ERGO_EXLR8_FAST_FINALIZE=0).
+    launched.clear()
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_FAST_FINALIZE", "0")
+    out_slow = torch.full((m, hidden_dim), float("nan"), dtype=torch.bfloat16, device=dev)
+    prep(x, ids, weights, live, out=out_slow)
+    torch.cuda.synchronize(dev)
+    assert "slow" in launched
+    assert "fast" not in launched
+    assert torch.isfinite(out_slow).all()
+    torch.testing.assert_close(out_fast, out_slow, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_pdl_singlecopy_lfu_and_sm_copy_cudagraph(monkeypatch):
+    """W2-05: ep_singlecopy_lfu_plan + ep_sm_copy_coalesced under SM120 PDL + CUDA Graph (S=64 & S<64)."""
+    import ctypes
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    cap = tuple(int(v) for v in torch.cuda.get_device_capability(dev))
+    monkeypatch.delenv("FLARE_ERGO_EP_PDL", raising=False)
+    use_pdl = ergo_exl3_ep._ep_pdl_enabled(dev)
+    if cap >= (9, 0):
+        assert use_pdl is True
+
+    fns = ergo_exl3_ep.load_ep_elastic_functions(dev)
+    e_local, max_slots, num_global, top_k = 64, 64, 256, 8
+    up_bytes, dn_bytes = 8192, 12288  # 16-byte aligned synthetic dual-slot payloads
+    u4_up, u4_dn = up_bytes // 16, dn_bytes // 16
+
+    host_w_up = torch.empty((e_local, up_bytes), dtype=torch.uint8).pin_memory()
+    host_w_dn = torch.empty((e_local, dn_bytes), dtype=torch.uint8).pin_memory()
+    for le in range(e_local):
+        host_w_up[le].fill_((le + 17) & 0xFF)
+        host_w_dn[le].fill_((le + 91) & 0xFF)
+
+    w_up = torch.zeros((max_slots, up_bytes), dtype=torch.uint8, device=dev)
+    w_dn = torch.zeros((max_slots, dn_bytes), dtype=torch.uint8, device=dev)
+    g2l = torch.full((num_global,), -1, dtype=torch.int32, device=dev)
+    g2l[:e_local] = torch.arange(e_local, dtype=torch.int32, device=dev)
+
+    topk_ids = torch.full((1, top_k), -1, dtype=torch.int32, device=dev)
+    valid_tokens = torch.tensor([1], dtype=torch.int32, device=dev)
+    active_slots = torch.tensor([64], dtype=torch.int32, device=dev)
+    e2s = torch.arange(e_local, dtype=torch.int32, device=dev)
+    s2e = torch.arange(max_slots, dtype=torch.int32, device=dev)
+    slot_stamp = torch.ones((max_slots,), dtype=torch.int64, device=dev)
+    freq_table = torch.zeros((e_local,), dtype=torch.int16, device=dev)
+    last_seen = torch.zeros((e_local,), dtype=torch.int32, device=dev)
+    slot_born = torch.zeros((max_slots,), dtype=torch.int32, device=dev)
+    cooldown = torch.zeros((e_local,), dtype=torch.int32, device=dev)
+    lfu_meta = torch.zeros((8,), dtype=torch.int32, device=dev)
+    prom_src = torch.empty((e_local,), dtype=torch.int32, device=dev)
+    prom_dst = torch.empty((e_local,), dtype=torch.int32, device=dev)
+    num_prom = torch.full((1,), -99, dtype=torch.int32, device=dev)
+
+    def launch_pdl_chain(stream_ptr: int) -> None:
+        ergo_exl3_ep._launch(
+            fns["ep_singlecopy_lfu_plan"],
+            (1, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                ctypes.c_uint64(topk_ids.data_ptr()),
+                ctypes.c_uint64(valid_tokens.data_ptr()),
+                ctypes.c_uint64(g2l.data_ptr()),
+                ctypes.c_uint64(active_slots.data_ptr()),
+                ctypes.c_uint64(e2s.data_ptr()),
+                ctypes.c_uint64(s2e.data_ptr()),
+                ctypes.c_uint64(slot_stamp.data_ptr()),
+                ctypes.c_uint64(freq_table.data_ptr()),
+                ctypes.c_uint64(last_seen.data_ptr()),
+                ctypes.c_uint64(slot_born.data_ptr()),
+                ctypes.c_uint64(cooldown.data_ptr()),
+                ctypes.c_uint64(lfu_meta.data_ptr()),
+                ctypes.c_uint64(prom_src.data_ptr()),
+                ctypes.c_uint64(prom_dst.data_ptr()),
+                ctypes.c_uint64(num_prom.data_ptr()),
+                ctypes.c_uint32(1),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(num_global),
+                ctypes.c_uint32(e_local),
+                ctypes.c_uint32(max_slots),
+                ctypes.c_uint32(1),  # max_promote
+                ctypes.c_uint32(1024),  # reset_window
+                ctypes.c_uint32(0),  # cooldown_steps
+                ctypes.c_uint32(0),  # min_tenure
+                ctypes.c_uint32(1),  # admit_threshold
+            ],
+            use_pdl=use_pdl,
+        )
+        for h_t, d_t, u4 in ((host_w_up, w_up, u4_up), (host_w_dn, w_dn, u4_dn)):
+            ergo_exl3_ep._launch(
+                fns["ep_sm_copy_coalesced"],
+                (16, 1, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    ctypes.c_uint64(h_t.data_ptr()),
+                    ctypes.c_uint64(d_t.data_ptr()),
+                    ctypes.c_uint64(prom_src.data_ptr()),
+                    ctypes.c_uint64(prom_dst.data_ptr()),
+                    ctypes.c_uint64(num_prom.data_ptr()),
+                    ctypes.c_uint64(u4),
+                ],
+                use_pdl=use_pdl,
+            )
+
+    # Warmup on dedicated capture stream, then capture single CUDA graph used for BOTH S=64 & S<64.
+    cap_stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(cap_stream):
+        launch_pdl_chain(int(cap_stream.cuda_stream))
+    cap_stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=cap_stream):
+        launch_pdl_chain(int(cap_stream.cuda_stream))
+    cap_stream.synchronize()
+
+    # Path A: S=64 All-VRAM fast exit inside captured PDL CUDA graph.
+    active_slots.fill_(64)
+    e2s.copy_(torch.arange(e_local, dtype=torch.int32, device=dev))
+    s2e.copy_(torch.arange(max_slots, dtype=torch.int32, device=dev))
+    w_up.zero_()
+    w_dn.zero_()
+    lfu_meta.zero_()
+    num_prom.fill_(-99)
+    topk_ids.fill_(-1)
+    topk_ids[0, 0] = 3
+
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize(dev)
+    assert int(num_prom.item()) == 0
+    assert int(lfu_meta[2].item()) == 64
+    assert int(lfu_meta[3].item()) == 0
+    assert int(w_up.sum().item()) == 0 and int(w_dn.sum().item()) == 0
+
+    # Path B: Elastic shrink S=24 (<64) + TinyLFU promote + coalesced SM copy inside SAME CUDA graph!
+    active_slots.fill_(24)
+    e2s.copy_(torch.arange(e_local, dtype=torch.int32, device=dev))
+    s2e.copy_(torch.arange(max_slots, dtype=torch.int32, device=dev))
+    slot_stamp.fill_(1)
+    freq_table.zero_()
+    last_seen.zero_()
+    slot_born.zero_()
+    cooldown.zero_()
+    lfu_meta.zero_()
+    w_up.zero_()
+    w_dn.zero_()
+
+    # Replay 1: route cold expert 40 -> promoted into slot < 24 and copied byte-exact from host_w_{up,dn}[40].
+    topk_ids.fill_(-1)
+    topk_ids[0, 0] = 40
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    assert int(num_prom.item()) == 1
+    assert int(prom_src[0].item()) == 40
+    dst0 = int(prom_dst[0].item())
+    assert 0 <= dst0 < 24
+    assert int(e2s[40].item()) == dst0
+    assert int(s2e[dst0].item()) == 40
+    assert int(lfu_meta[2].item()) == 24
+    assert int(lfu_meta[3].item()) == 1
+    assert torch.equal(w_up[dst0].cpu(), host_w_up[40])
+    assert torch.equal(w_dn[dst0].cpu(), host_w_dn[40])
+
+    # Replay 2: route a second cold expert 55 inside the same captured graph -> promoted & copied byte-exact!
+    topk_ids.fill_(-1)
+    topk_ids[0, 0] = 55
+    graph.replay()
+    torch.cuda.synchronize(dev)
+    assert int(num_prom.item()) == 1
+    assert int(prom_src[0].item()) == 55
+    dst1 = int(prom_dst[0].item())
+    assert 0 <= dst1 < 24
+    assert int(e2s[55].item()) == dst1
+    assert int(s2e[dst1].item()) == 55
+    assert torch.equal(w_up[dst1].cpu(), host_w_up[55])
+    assert torch.equal(w_dn[dst1].cpu(), host_w_dn[55])
+
+    # End-to-end full PreparedExl3EpRoutedExperts CUDA Graph capture + replay with PDL + fast finalize!
+    ex = _make_cuda_exl3_experts(device=dev, hidden=2048, inter=1024, seed=99)
+    gen = torch.Generator(device="cpu").manual_seed(101)
+    x = (torch.randn((4, 2048), generator=gen) * 0.5).to(torch.bfloat16).to(dev)
+    ids = torch.tensor(
+        [
+            [0, 3, 12, 40, 70, 128, 200, 255],
+            [1, 7, 19, 55, 80, 140, 210, 250],
+            [2, 9, 25, 48, 90, 150, 220, 245],
+            [4, 15, 33, 61, 100, 160, 230, 240],
+        ],
+        dtype=torch.int32,
+        device=dev,
+    )
+    weights = torch.full((4, 8), 0.125, dtype=torch.float32, device=dev)
+    live = torch.tensor([4], dtype=torch.int32, device=dev)
+    out_graph = torch.full((4, 2048), float("nan"), dtype=torch.bfloat16, device=dev)
+
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_FAST_FINALIZE", "1")
+    monkeypatch.setenv("FLARE_ERGO_EP_PDL", "1")
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PDL", "1")
+    monkeypatch.setenv("FLARE_ERGO_EP_PARALLAX_K_SPARE", "0")
+    prep = ergo_exl3_ep.PreparedExl3EpRoutedExperts(x, ex, ex.out_norm, ids)
+
+    # Eager reference at S=64 All-VRAM.
+    out_eager_s64 = prep(x, ids, weights, live).clone()
+    torch.cuda.synchronize(dev)
+
+    # Capture PreparedExl3EpRoutedExperts (PDL TinyLFU + 2x PDL SM-copy + PDL EXLR8 MoE + fast finalize).
+    g_moe = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(cap_stream):
+        prep(x, ids, weights, live, out=out_graph)
+    cap_stream.synchronize()
+    with torch.cuda.graph(g_moe, stream=cap_stream):
+        prep(x, ids, weights, live, out=out_graph)
+    cap_stream.synchronize()
+
+    out_graph.fill_(float("nan"))
+    g_moe.replay()
+    torch.cuda.synchronize(dev)
+    torch.testing.assert_close(out_graph, out_eager_s64, atol=0.0, rtol=0.0)
+
+    # Shrink active_slots -> 24 dynamically and replay SAME captured graph (cold experts via host/promote)!
+    ex.active_slots.fill_(24)
+    out_graph.fill_(float("nan"))
+    g_moe.replay()
+    torch.cuda.synchronize(dev)
+    torch.testing.assert_close(out_graph, out_eager_s64, atol=0.0, rtol=0.0)

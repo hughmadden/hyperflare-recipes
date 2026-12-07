@@ -105,6 +105,19 @@ __device__ __forceinline__ uint32_t ep_clamp_eff_slots(const int32_t* active_slo
     return eff;
 }
 
+// SM90+/SM120 Programmatic Dependent Launch (PDL) barriers (no-op on SM89).
+__device__ __forceinline__ void ep_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void ep_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
 // ============================================================================
 // 1. Coalesced Streaming SM-Copy (H2D / D2D) — 1-branch fast exit on count==0
 // ============================================================================
@@ -117,10 +130,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void ep_sm_copy_coalesced(
     const int32_t* __restrict__ d_num_experts,
     uint64_t u4_per_expert
 ) {
-    const int32_t num_experts = d_num_experts[0];
-    if (num_experts <= 0) return;
     const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    ep_pdl_wait();
+    const int32_t num_experts = d_num_experts[0];
+    if (num_experts <= 0) {
+        ep_pdl_launch_dependents();
+        return;
+    }
     for (int32_t e = 0; e < num_experts; ++e) {
         const uint4* src = host_src + static_cast<uint64_t>(src_ids[e]) * u4_per_expert;
         uint4* dst       = vram_dst + static_cast<uint64_t>(dst_ids[e]) * u4_per_expert;
@@ -139,6 +156,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void ep_sm_copy_coalesced(
             ep_st_cs_u4(dst + i, ep_ld_cs_u4(src + i));
         }
     }
+    ep_pdl_launch_dependents();
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void ep_prefill_d2d_copy(
@@ -573,6 +591,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep_singlecopy_lfu_plan(
     uint32_t admit_threshold
 ) {
     const uint32_t tid = threadIdx.x;
+    ep_pdl_wait();
 
     // Zero-tax All-VRAM fast exit (~20 ns): when eff_slots >= num_local_experts and
     // every local expert [0..E_local-1] is already resident in [0..eff_slots-1].
@@ -592,6 +611,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep_singlecopy_lfu_plan(
             lfu_meta[3] = 0u;
             num_promote_out[0] = 0;
         }
+        __syncthreads();
+        ep_pdl_launch_dependents();
         return;
     }
 
@@ -622,139 +643,141 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep_singlecopy_lfu_plan(
     }
     __syncthreads();
 
-    if (tid != 0u) return;
+    if (tid == 0u) {
+        uint32_t step_now = lfu_meta[0] + 1u;
+        lfu_meta[0] = step_now;
+        lfu_meta[2] = eff_slots;
 
-    uint32_t step_now = lfu_meta[0] + 1u;
-    lfu_meta[0] = step_now;
-    lfu_meta[2] = eff_slots;
+        // 1. Elastic shrink cleanup >= eff_slots
+        for (uint32_t s = eff_slots; s < max_slots; ++s) {
+            int32_t oe = slot_to_expert[s];
+            if (oe >= 0 && static_cast<uint32_t>(oe) < num_local_experts) {
+                if (expert_to_slot[oe] == static_cast<int32_t>(s)) expert_to_slot[oe] = -1;
+            }
+            slot_to_expert[s] = -1;
+            slot_stamp[s] = 0;
+            slot_born[s] = 0u;
+        }
 
-    // 1. Elastic shrink cleanup >= eff_slots
-    for (uint32_t s = eff_slots; s < max_slots; ++s) {
-        int32_t oe = slot_to_expert[s];
-        if (oe >= 0 && static_cast<uint32_t>(oe) < num_local_experts) {
-            if (expert_to_slot[oe] == static_cast<int32_t>(s)) expert_to_slot[oe] = -1;
-        }
-        slot_to_expert[s] = -1;
-        slot_stamp[s] = 0;
-        slot_born[s] = 0u;
-    }
-
-    // 2. TinyLFU update + periodic halving
-    uint32_t local_routes = 0u;
-    bool do_halve = false;
-    for (uint32_t le = 0u; le < num_local_experts; ++le) {
-        int32_t sl = expert_to_slot[le];
-        if (sl >= static_cast<int32_t>(eff_slots)) {
-            sl = -1;
-            expert_to_slot[le] = -1;
-        }
-        uint32_t c = s_counts[le];
-        local_routes += c;
-        uint32_t f = static_cast<uint32_t>(freq_table[le]) + c;
-        if (f >= 60000u) do_halve = true;
-        s_f_arr[le] = f;
-        if (c > 0u) {
-            last_seen[le] = step_now;
-            if (sl >= 0) slot_stamp[sl] = static_cast<int64_t>(step_now);
-        }
-    }
-    uint32_t we = lfu_meta[1] + local_routes;
-    if (reset_window > 0u && we >= reset_window) do_halve = true;
-    if (do_halve) {
+        // 2. TinyLFU update + periodic halving
+        uint32_t local_routes = 0u;
+        bool do_halve = false;
         for (uint32_t le = 0u; le < num_local_experts; ++le) {
-            s_f_arr[le] >>= 1;
-        }
-        we >>= 1;
-    }
-    lfu_meta[1] = we;
-    for (uint32_t le = 0u; le < num_local_experts; ++le) {
-        uint32_t f = (s_f_arr[le] > 65535u) ? 65535u : s_f_arr[le];
-        s_f_arr[le] = f;
-        freq_table[le] = static_cast<uint16_t>(f);
-    }
-
-    // 3. Collect empty slots in [0..eff_slots-1]
-    uint32_t n_empty = 0u;
-    for (uint32_t s = 0u; s < eff_slots; ++s) {
-        if (slot_to_expert[s] < 0) s_empty_slots[n_empty++] = static_cast<int32_t>(s);
-    }
-
-    // 4. Uncapped single-copy refill while n_empty > 0, then up to max_promote TinyLFU swaps
-    uint32_t n_prom = 0u;
-    uint32_t n_evict = 0u;
-    for (uint32_t s = 0u; s < eff_slots; ++s) s_vic_taken[s] = 0u;
-    for (uint32_t le = 0u; le < num_local_experts; ++le) s_cand_taken[le] = 0u;
-
-    const uint32_t loop_cap = n_empty + max_promote;
-    for (uint32_t m = 0u; m < loop_cap && n_prom < num_local_experts; ++m) {
-        if (n_empty == 0u && n_evict >= max_promote) break;
-        uint64_t best_ck = 0ull;
-        int32_t best_e = -1;
-        for (uint32_t le = 0u; le < num_local_experts; ++le) {
-            if (s_cand_taken[le] || s_counts[le] == 0u) continue;
-            if (expert_to_slot[le] >= 0) continue;
-            uint32_t req_f = (n_empty > 0u) ? 1u : admit_threshold;
-            if (s_f_arr[le] < req_f) continue;
-            if (n_empty == 0u && cooldown_steps > 0u && (step_now - cooldown[le]) < cooldown_steps) continue;
-            uint32_t census_inv = (MAX_LOCAL_EXPERTS - 1u) - le;
-            uint64_t ck = (static_cast<uint64_t>(s_f_arr[le]) << 40) |
-                          (static_cast<uint64_t>(s_counts[le] & 0xFFFFu) << 24) |
-                          (static_cast<uint64_t>(census_inv) << 8) |
-                          static_cast<uint64_t>(le + 1u);
-            if (ck > best_ck) {
-                best_ck = ck;
-                best_e = static_cast<int32_t>(le);
+            int32_t sl = expert_to_slot[le];
+            if (sl >= static_cast<int32_t>(eff_slots)) {
+                sl = -1;
+                expert_to_slot[le] = -1;
+            }
+            uint32_t c = s_counts[le];
+            local_routes += c;
+            uint32_t f = static_cast<uint32_t>(freq_table[le]) + c;
+            if (f >= 60000u) do_halve = true;
+            s_f_arr[le] = f;
+            if (c > 0u) {
+                last_seen[le] = step_now;
+                if (sl >= 0) slot_stamp[sl] = static_cast<int64_t>(step_now);
             }
         }
-        if (best_e < 0) break;
-        s_cand_taken[best_e] = 1u;
+        uint32_t we = lfu_meta[1] + local_routes;
+        if (reset_window > 0u && we >= reset_window) do_halve = true;
+        if (do_halve) {
+            for (uint32_t le = 0u; le < num_local_experts; ++le) {
+                s_f_arr[le] >>= 1;
+            }
+            we >>= 1;
+        }
+        lfu_meta[1] = we;
+        for (uint32_t le = 0u; le < num_local_experts; ++le) {
+            uint32_t f = (s_f_arr[le] > 65535u) ? 65535u : s_f_arr[le];
+            s_f_arr[le] = f;
+            freq_table[le] = static_cast<uint16_t>(f);
+        }
 
-        int32_t dst_slot = -1;
-        if (n_empty > 0u) {
-            dst_slot = s_empty_slots[--n_empty];
-        } else {
-            uint64_t best_vk = ~0ull;
-            int32_t best_vs = -1;
-            for (uint32_t s = 0u; s < eff_slots; ++s) {
-                if (s_vic_taken[s]) continue;
-                int32_t ve = slot_to_expert[s];
-                if (ve < 0 || static_cast<uint32_t>(ve) >= num_local_experts) continue;
-                if (s_counts[ve] > 0u) continue;
-                if (min_tenure > 0u && (step_now - slot_born[s]) < min_tenure) continue;
-                uint32_t census_inv = (MAX_LOCAL_EXPERTS - 1u) - static_cast<uint32_t>(ve);
-                uint64_t vk = (static_cast<uint64_t>(s_f_arr[ve]) << 44) |
-                              (static_cast<uint64_t>(last_seen[ve] & 0x7FFFFFFFu) << 13) |
-                              static_cast<uint64_t>(census_inv);
-                if (vk < best_vk) {
-                    best_vk = vk;
-                    best_vs = static_cast<int32_t>(s);
+        // 3. Collect empty slots in [0..eff_slots-1]
+        uint32_t n_empty = 0u;
+        for (uint32_t s = 0u; s < eff_slots; ++s) {
+            if (slot_to_expert[s] < 0) s_empty_slots[n_empty++] = static_cast<int32_t>(s);
+        }
+
+        // 4. Uncapped single-copy refill while n_empty > 0, then up to max_promote TinyLFU swaps
+        uint32_t n_prom = 0u;
+        uint32_t n_evict = 0u;
+        for (uint32_t s = 0u; s < eff_slots; ++s) s_vic_taken[s] = 0u;
+        for (uint32_t le = 0u; le < num_local_experts; ++le) s_cand_taken[le] = 0u;
+
+        const uint32_t loop_cap = n_empty + max_promote;
+        for (uint32_t m = 0u; m < loop_cap && n_prom < num_local_experts; ++m) {
+            if (n_empty == 0u && n_evict >= max_promote) break;
+            uint64_t best_ck = 0ull;
+            int32_t best_e = -1;
+            for (uint32_t le = 0u; le < num_local_experts; ++le) {
+                if (s_cand_taken[le] || s_counts[le] == 0u) continue;
+                if (expert_to_slot[le] >= 0) continue;
+                uint32_t req_f = (n_empty > 0u) ? 1u : admit_threshold;
+                if (s_f_arr[le] < req_f) continue;
+                if (n_empty == 0u && cooldown_steps > 0u && (step_now - cooldown[le]) < cooldown_steps) continue;
+                uint32_t census_inv = (MAX_LOCAL_EXPERTS - 1u) - le;
+                uint64_t ck = (static_cast<uint64_t>(s_f_arr[le]) << 40) |
+                              (static_cast<uint64_t>(s_counts[le] & 0xFFFFu) << 24) |
+                              (static_cast<uint64_t>(census_inv) << 8) |
+                              static_cast<uint64_t>(le + 1u);
+                if (ck > best_ck) {
+                    best_ck = ck;
+                    best_e = static_cast<int32_t>(le);
                 }
             }
-            if (best_vs < 0) break;
-            int32_t ve = slot_to_expert[best_vs];
-            uint32_t cf = s_f_arr[best_e];
-            uint32_t vf = s_f_arr[ve];
-            if (cf < vf) break;
-            if (cf == vf && last_seen[ve] + 2u >= step_now) continue;
+            if (best_e < 0) break;
+            s_cand_taken[best_e] = 1u;
 
-            s_vic_taken[best_vs] = 1u;
-            if (expert_to_slot[ve] == best_vs) expert_to_slot[ve] = -1;
-            cooldown[ve] = step_now;
-            dst_slot = best_vs;
-            n_evict++;
+            int32_t dst_slot = -1;
+            if (n_empty > 0u) {
+                dst_slot = s_empty_slots[--n_empty];
+            } else {
+                uint64_t best_vk = ~0ull;
+                int32_t best_vs = -1;
+                for (uint32_t s = 0u; s < eff_slots; ++s) {
+                    if (s_vic_taken[s]) continue;
+                    int32_t ve = slot_to_expert[s];
+                    if (ve < 0 || static_cast<uint32_t>(ve) >= num_local_experts) continue;
+                    if (s_counts[ve] > 0u) continue;
+                    if (min_tenure > 0u && (step_now - slot_born[s]) < min_tenure) continue;
+                    uint32_t census_inv = (MAX_LOCAL_EXPERTS - 1u) - static_cast<uint32_t>(ve);
+                    uint64_t vk = (static_cast<uint64_t>(s_f_arr[ve]) << 44) |
+                                  (static_cast<uint64_t>(last_seen[ve] & 0x7FFFFFFFu) << 13) |
+                                  static_cast<uint64_t>(census_inv);
+                    if (vk < best_vk) {
+                        best_vk = vk;
+                        best_vs = static_cast<int32_t>(s);
+                    }
+                }
+                if (best_vs < 0) break;
+                int32_t ve = slot_to_expert[best_vs];
+                uint32_t cf = s_f_arr[best_e];
+                uint32_t vf = s_f_arr[ve];
+                if (cf < vf) break;
+                if (cf == vf && last_seen[ve] + 2u >= step_now) continue;
+
+                s_vic_taken[best_vs] = 1u;
+                if (expert_to_slot[ve] == best_vs) expert_to_slot[ve] = -1;
+                cooldown[ve] = step_now;
+                dst_slot = best_vs;
+                n_evict++;
+            }
+
+            expert_to_slot[best_e] = dst_slot;
+            slot_to_expert[dst_slot] = best_e;
+            slot_stamp[dst_slot] = static_cast<int64_t>(step_now);
+            slot_born[dst_slot] = step_now;
+            last_seen[best_e] = step_now;
+            promote_src[n_prom] = best_e;
+            promote_dst[n_prom] = dst_slot;
+            n_prom++;
         }
-
-        expert_to_slot[best_e] = dst_slot;
-        slot_to_expert[dst_slot] = best_e;
-        slot_stamp[dst_slot] = static_cast<int64_t>(step_now);
-        slot_born[dst_slot] = step_now;
-        last_seen[best_e] = step_now;
-        promote_src[n_prom] = best_e;
-        promote_dst[n_prom] = dst_slot;
-        n_prom++;
+        lfu_meta[3] = (eff_slots < num_local_experts || n_empty > 0u) ? 1u : 0u;
+        num_promote_out[0] = static_cast<int32_t>(n_prom);
     }
-    lfu_meta[3] = (eff_slots < num_local_experts || n_empty > 0u) ? 1u : 0u;
-    num_promote_out[0] = static_cast<int32_t>(n_prom);
+    __syncthreads();
+    ep_pdl_launch_dependents();
 }
 
 // ============================================================================

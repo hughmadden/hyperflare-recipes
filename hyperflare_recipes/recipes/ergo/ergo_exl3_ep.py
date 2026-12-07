@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Any
 
 import torch
@@ -60,6 +61,8 @@ _SOURCE = Path(__file__).with_name("ep_elastic_plan.cu")
 _CUBIN_CACHE: dict[str, bytes] = {}
 _MODULES: dict[int, tuple[object, dict[str, object]]] = {}
 _COPY_STREAMS: dict[int, tuple[int, torch.cuda.ExternalStream]] = {}
+_DEVICE_CAPS: dict[int, tuple[int, int]] = {}
+_PDL_TLS = threading.local()
 
 _PLAN_KERNELS: tuple[str, ...] = (
     "ep_sm_copy_coalesced",
@@ -228,6 +231,54 @@ def load_ep_elastic_functions(device: torch.device | int, *, force: bool = False
         return fns
 
 
+def _device_capability(device: torch.device | int) -> tuple[int, int] | None:
+    try:
+        ordinal = device.index if isinstance(device, torch.device) else int(device)
+        if ordinal is None:
+            ordinal = torch.cuda.current_device()
+        cap = _DEVICE_CAPS.get(ordinal)
+        if cap is None:
+            cap = tuple(int(x) for x in torch.cuda.get_device_capability(ordinal))
+            _DEVICE_CAPS[ordinal] = cap
+        return cap
+    except Exception:
+        return None
+
+
+def _ep_pdl_enabled(device: torch.device | int) -> bool:
+    """Return True when SM90+/SM120 PDL launch is supported and enabled (``FLARE_ERGO_EP_PDL``)."""
+    import cuda.bindings.driver as cu
+
+    if not hasattr(cu, "cuLaunchKernelEx") or not hasattr(cu, "CUlaunchConfig"):
+        return False
+    cap = _device_capability(device)
+    if cap is None or cap < (9, 0):
+        return False
+    raw = os.environ.get("FLARE_ERGO_EP_PDL", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return True
+
+
+def _get_thread_pdl_config():
+    import cuda.bindings.driver as cu
+
+    cfg = getattr(_PDL_TLS, "cfg", None)
+    if cfg is None:
+        attr = cu.CUlaunchAttribute()
+        attr.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        attr.value.programmaticStreamSerializationAllowed = 1
+        attrs = [attr]
+        cfg = cu.CUlaunchConfig()
+        cfg.attrs = attrs
+        cfg.numAttrs = 1
+        _PDL_TLS.attrs = attrs
+        _PDL_TLS.cfg = cfg
+    return cfg
+
+
 def _launch(
     fn: object,
     grid: tuple[int, int, int],
@@ -236,10 +287,24 @@ def _launch(
     c_args: list,
     *,
     smem_bytes: int = 0,
+    use_pdl: bool = False,
 ) -> None:
     import cuda.bindings.driver as cu
 
     arr = (ctypes.c_void_p * len(c_args))(*(ctypes.addressof(a) for a in c_args))
+    if use_pdl:
+        cfg = _get_thread_pdl_config()
+        cfg.gridDimX = int(grid[0])
+        cfg.gridDimY = int(grid[1])
+        cfg.gridDimZ = int(grid[2])
+        cfg.blockDimX = int(block[0])
+        cfg.blockDimY = int(block[1])
+        cfg.blockDimZ = int(block[2])
+        cfg.sharedMemBytes = int(smem_bytes)
+        cfg.hStream = cu.CUstream(int(stream_ptr))
+        res = cu.cuLaunchKernelEx(cfg, fn, ctypes.cast(arr, ctypes.c_void_p).value, 0)
+        _check_cu(res, "cuLaunchKernelEx(ep_elastic_plan, PDL)")
+        return
     res = cu.cuLaunchKernel(
         fn,
         int(grid[0]),
@@ -456,6 +521,10 @@ def _wrap_exl3_ws(
     ws.down_out_bf16 = scratch[9]
     ws.sk_buf = scratch[10] if (max_ksplit > 1 and max_tokens <= 128) else None
     ws.overflow_cnt = scratch[11]
+    ws.route_sq_blocks = (
+        scratch[12] if (len(scratch) > 12 and int(max_tokens) < 512) else None
+    )
+    ws.sk_done = None
     return ws
 
 
@@ -1016,6 +1085,7 @@ def _ergo_exl3_ep_decode_parallax_op(
     prom_src, prom_dst, num_prom, prom_vic_e, prom_vic_s = lfu_scratch
 
     if int(k_spare) == 0:
+        use_pdl = _ep_pdl_enabled(dev)
         # Single-copy synchronous TinyLFU (zero-tax fast exit when S == E_local & all resident).
         _launch(
             fns["ep_singlecopy_lfu_plan"],
@@ -1049,6 +1119,7 @@ def _ergo_exl3_ep_decode_parallax_op(
                 ctypes.c_uint32(min_tenure),
                 ctypes.c_uint32(admit_threshold),
             ],
+            use_pdl=use_pdl,
         )
         if int(max_promote) > 0:
             for host_t, vram_t, u4 in ((host_w_up, w_up, u4_up), (host_w_dn, w_dn, u4_dn)):
@@ -1065,6 +1136,7 @@ def _ergo_exl3_ep_decode_parallax_op(
                         ctypes.c_uint64(_ptr(num_prom)),
                         ctypes.c_uint64(u4),
                     ],
+                    use_pdl=use_pdl,
                 )
     else:
         _launch(
@@ -1542,6 +1614,11 @@ class PreparedExl3EpRoutedExperts:
             torch.empty((self.r_cap, self.hidden), dtype=torch.bfloat16, device=device),
             sk_buf,
             torch.empty((1,), dtype=torch.int32, device=device),
+            torch.empty(
+                (self.r_cap, n_bc_h) if self.max_tokens < 512 else (1, 1),
+                dtype=torch.float32,
+                device=device,
+            ),
         ]
 
     def _alloc_lfu_scratch(self, device: torch.device) -> list[torch.Tensor]:
