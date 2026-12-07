@@ -109,7 +109,14 @@ class QSABenchmarkInputs:
 
 def input_factory(caps, binding, dynamic, *, storage=None, session=None):
     def allocate():
-        with (nullcontext() if storage is None else storage.transient()):
+        if storage is None:
+            ctx = nullcontext()
+        else:
+            try:
+                ctx = storage.transient(allow_pinned=True)
+            except TypeError:
+                ctx = storage.transient()
+        with ctx:
             return QSABenchmarkInputs(caps, binding, dynamic)
 
     return candidate_inputs(allocate, session=session)

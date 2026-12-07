@@ -105,7 +105,14 @@ def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
 
 def input_factory(arguments, *, storage=None, session=None):
     def allocate():
-        with (nullcontext() if storage is None else storage.transient()):
+        if storage is None:
+            ctx = nullcontext()
+        else:
+            try:
+                ctx = storage.transient(allow_pinned=True)
+            except TypeError:
+                ctx = storage.transient()
+        with ctx:
             return attention_benchmark_inputs(arguments, reuse_disposable=storage is not None)
 
     return candidate_inputs(allocate, session=session)
