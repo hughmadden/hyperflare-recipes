@@ -141,6 +141,16 @@ class ModelConfig:
                         "Ergo MXFP8 requires activation_scheme='dynamic' and weight_block_size=[1, 32]"
                     )
                 expert_quantization = "mxfp8"
+            elif method == "exl3":
+                cb = str(quant.get("codebook", "")).strip().lower()
+                if cb != "mcg":
+                    raise ValueError(f"Ergo EXL3 requires codebook='mcg', got {cb!r}")
+                bpp = quant.get("bits_per_projection") or {}
+                for proj_key in ("up_proj", "down_proj"):
+                    b_val = int(bpp.get(proj_key, 2 if proj_key == "up_proj" else 3))
+                    if b_val not in (2, 3):
+                        raise ValueError(f"Ergo EXL3 {proj_key} requires 2 or 3 bits, got {b_val}")
+                expert_quantization = "exl3"
             else:
                 raise ValueError(f"unsupported Ergo quantization_config quant_method: {method!r}")
         else:
@@ -149,6 +159,9 @@ class ModelConfig:
         if expert_quantization in ("mxfp4", "mxfp8"):
             if config["hidden_size"] % 32 or config["moe_intermediate_size"] % 32:
                 raise ValueError("Ergo MXFP4 and MXFP8 require hidden_size and moe_intermediate_size divisible by 32")
+        elif expert_quantization == "exl3":
+            if config["hidden_size"] % 128 or config["moe_intermediate_size"] % 128:
+                raise ValueError("Ergo EXL3 requires hidden_size and moe_intermediate_size divisible by 128")
 
         return cls(
             text=dict(config),

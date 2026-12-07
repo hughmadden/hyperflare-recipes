@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare single- or multi-rank Pure-TP Ergo graphs with FP8 hybrid KV caches."""
+"""Prepare single- or multi-rank Pure-TP / EP4 / EP8 Ergo graphs with 1-plane packed FP8 KV caches."""
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -56,8 +59,13 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .contract import prepare as prepare_contract
+from .contract import (
+    elastic_expert_cache_contract,
+    prepare as prepare_contract,
+    register_elastic_expert_buffers,
+)
 from .decoder import PreparedDecoder, Scratch
+from .exl3_loader import is_exl3_mcg_snapshot, resolve_exl3_stage_slots
 from .frontend import prepare_frontend, runtime_assets
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from .recipe import ErgoParameters, RECIPE
@@ -66,6 +74,10 @@ from .weights import ModelWeights
 
 def _default_parameters() -> ErgoParameters:
     return RECIPE.parameters
+
+
+def _spec_catalog_v3_enabled() -> bool:
+    return os.getenv("FLARE_ERGO_SPEC_CATALOG_V3", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -93,13 +105,38 @@ class PreparationConfig(BasePreparationConfig):
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
         if not self.drafting:
             return ()
-        return parallel_speculative_shapes(
+        v3 = _spec_catalog_v3_enabled()
+        raw_budget = os.getenv("FLARE_ERGO_SPEC_GRAPH_BUDGET", "").strip()
+        if raw_budget:
+            budget = int(raw_budget)
+        elif v3 and self.speculative_graph_budget == 64:
+            budget = 28
+        else:
+            budget = self.speculative_graph_budget or 64
+        shapes = parallel_speculative_shapes(
             self.max_active,
             self.speculative_widths,
             self.speculative_token_capacity,
-            self.speculative_graph_budget or 64,
+            budget,
             fixed_width=self.speculative_fixed_width,
         )
+        if not v3 or self.speculative_fixed_width is not None:
+            return shapes
+        max_w = max(self.speculative_widths, default=1)
+        tok_cap = self.speculative_token_capacity
+        upgrades = {(8, 5, 25): (8, 5, 36)}
+        upgraded: list[tuple[int, int, int]] = []
+        seen: set[tuple[int, int, int]] = set()
+        for item in shapes:
+            cand = upgrades.get(item, item)
+            b, w, p = cand
+            if p <= tok_cap and w <= max_w:
+                item = cand
+            if item not in seen:
+                seen.add(item)
+                upgraded.append(item)
+        upgraded.sort(key=lambda x: (x[1] > 1, x[0], x[2], x[1]))
+        return tuple(upgraded)
 
     @property
     def draft_tokens(self) -> int:
@@ -180,7 +217,31 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_snapshot=draft_snapshot,
     )
     del manifest
+
+    # Temporarily release physical backing of Elastic VMM regions during tuning so kernel
+    # autotuning has full GPU headroom (rematerialized before CUDA graph capture & in finally).
+    unbacked_elastic: list[tuple[object, int]] = []
+    if core_storage is not None and getattr(core_storage, "elastic_regions", None):
+        want_release = os.environ.get("FLARE_ERGO_RELEASE_VRAM_CACHE_DURING_TUNE", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if want_release:
+            torch.cuda.synchronize(device)
+            for region in core_storage.elastic_regions:
+                saved_nbytes = int(region.nbytes)
+                if saved_nbytes <= 0 or region.closed:
+                    continue
+                while region.mappings:
+                    addr, sz = region.mappings.pop()
+                    region.cuda.call("cuMemUnmap", ctypes.c_uint64(addr), ctypes.c_size_t(sz))
+                    region.nbytes -= sz
+                unbacked_elastic.append((region, saved_nbytes))
+
     release_unused()
+    torch.cuda.empty_cache()
 
     transient = contextlib.ExitStack()
     if core_storage is not None:
@@ -208,6 +269,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     bytes_per_page = page_bytes(weights.config, shard)
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
 
+    # Derive target logits dtype from weights.head (BF16 head -> exact FP32 logits; MXFP8 head -> BF16 logits).
+    logits_dtype = torch.float32 if isinstance(weights.head, torch.Tensor) else torch.bfloat16
+    vocab_lanes = 2 if logits_dtype == torch.float32 else 1
+
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.allocate(
             weights.config,
@@ -234,16 +299,17 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = embedding_collective = None
         context_collective = draft_vocabulary_collective = None
-        routed_width = weights.config.top_k * weights.config.hidden
+        # EP4/EP8 eliminates route_reduce (8*hidden) and uses fused moe_shared_reduce ([2*T, hidden]).
+        reduce_hidden = weights.config.hidden if weights.is_ep else weights.config.top_k * weights.config.hidden
+        decode_reduce_tokens = max(slots, config.decode_tokens) * (2 if weights.is_ep else 1)
+        prefill_reduce_tokens = min(tokens, 128) * (2 if weights.is_ep else 1)
         local_vocab = weights.config.vocabulary_partition(shard)[2]
-        decode_reduce_tokens = max(slots, config.decode_tokens)
         vocabulary_rows = max(slots, config.decode_samples)
         draft_block = weights.config.draft.block_size if config.drafting else 0
 
         if coordinator is not None and coordinator.spans_hosts:
-            # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
             gather_bytes = max(
-                vocabulary_rows * local_vocab * 4,
+                vocabulary_rows * local_vocab * (2 * vocab_lanes),
                 min(tokens, 128) * (weights.config.hidden // shard.world_size) * 4,
                 slots * draft_block * local_vocab * 2 if config.drafting else 0,
             )
@@ -251,8 +317,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 group,
                 device,
                 max_tokens=decode_reduce_tokens,
-                pipe_tokens=tokens,
-                hidden_size=routed_width,
+                pipe_tokens=tokens * (2 if weights.is_ep else 1),
+                hidden_size=reduce_hidden,
                 gather_bytes=gather_bytes,
                 ring=config.roce_ring,
                 ring_open=config.roce_chain,
@@ -261,20 +327,16 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             if config.drafting:
                 context_collective = draft_vocabulary_collective = collective
         elif group is not None:
-            # Share one PCIe AllReduce channel across decode, speculative, and chunked prefill
-            # reductions (sized for [max(decode, min(prefill, 128)), top_k * hidden] routes) so
-            # prefill avoids allocating a separate DmaAllReduce buffer and avoids exploding CUDA
-            # graph node counts across chunked multi-stream DMA reductions.
+            # Native SM120 4-rank / 8-rank PCIe collectives (zero hier4x2 SM89 workaround).
             collective = prefill_collective = create_all_reduce_runtime(
                 group,
                 device,
-                max_tokens=max(decode_reduce_tokens, min(tokens, 128)),
-                hidden_size=routed_width,
+                max_tokens=max(decode_reduce_tokens, prefill_reduce_tokens),
+                hidden_size=reduce_hidden,
                 ipc=ipc,
             )
-            # PreparedAllGather transports FP32 target logits as two BF16 lanes per float.
             vocabulary_collective = create_all_gather_runtime(
-                group, device, max_rows=vocabulary_rows, columns=2 * local_vocab * shard.world_size, ipc=ipc
+                group, device, max_rows=vocabulary_rows, columns=vocab_lanes * local_vocab * shard.world_size, ipc=ipc
             )
             # PreparedChunkedAllGather transports FP32 embeddings as two BF16 lanes per float.
             embedding_collective = create_all_gather_runtime(
@@ -296,11 +358,29 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             config=weights.config.text,
             headers=headers,
             kv_dtype="float8_e4m3fn",
+            kv_packed=True,
             world_size=shard.world_size,
-            contract="ergo.text.v1",
+            contract="ergo.text.v2",
+            dense_mxfp8=not isinstance(weights.layers[0].attention.wqkv, torch.Tensor),
+            mxfp8_head=not isinstance(weights.head, torch.Tensor),
         )
         if config.drafting:
             identity_payload["draft"] = weights.config.draft.text
+        if is_exl3_mcg_snapshot(snapshot) or weights.is_exl3:
+            e_local = weights.config.num_experts // shard.world_size
+            el_min = weights.elastic_min_slots
+            identity_payload.update(
+                exl3_ep=shard.world_size,
+                exl3_min_slots=el_min,
+                exl3_stage_slots=resolve_exl3_stage_slots(
+                    num_local_experts=e_local,
+                    min_slots=int(el_min or (24 if e_local == 64 else 12)),
+                ),
+                exlr8_prefill_acc=os.getenv("FLARE_ERGO_EXLR8_PREFILL_ACC", "f32acc"),
+                exlr8_decode_mode=os.getenv("FLARE_ERGO_EXLR8_DECODE_MODE", "auto"),
+                spec_catalog_v3=_spec_catalog_v3_enabled(),
+                ergo_fused_router=os.getenv("FLARE_ERGO_FUSED_ROUTER", "1"),
+            )
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -358,7 +438,13 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         from .dspark import SpeculativePreparation
 
         decode_storage = Scratch.allocate(
-            weights.config, shard, config.decode_tokens, config.decode_samples, device, examples=examples
+            weights.config,
+            shard,
+            config.decode_tokens,
+            config.decode_samples,
+            device,
+            examples=examples,
+            logits_dtype=logits_dtype,
         )
         spec_collectives = dict(
             runtime=collective,
@@ -417,7 +503,15 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = Metadata.allocate(capacity, rows, blocks, device)
-                        scratch = Scratch.allocate(weights.config, shard, capacity, rows, device, examples=examples)
+                        scratch = Scratch.allocate(
+                            weights.config,
+                            shard,
+                            capacity,
+                            rows,
+                            device,
+                            examples=examples,
+                            logits_dtype=logits_dtype,
+                        )
                         decoder = PreparedDecoder(
                             mode_weights,
                             scratch,
@@ -496,7 +590,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     coordinator=coordinator,
                     session=session,
                     name=name,
-                    logits_dtype=torch.float32,
+                    logits_dtype=logits_dtype,
                     workspace=arena,
                 )
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
@@ -530,44 +624,62 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                         enabled=enabled,
                     )
 
-    if speculation is not None:
-        speculation.release_examples()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
-        tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
-    torch.cuda.synchronize(device)
-    arena.release_preparation()
-    examples.clear()
-
-    stream = torch.cuda.Stream(device=device)
-    graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+    def _materialize_elastic():
+        while unbacked_elastic:
+            region, saved_nbytes = unbacked_elastic.pop(0)
+            region.grow(saved_nbytes)
 
     def materialize():
+        _materialize_elastic()
         pool.clear_for_preparation()
 
-    graphs, compiled = capture_forwards(
-        forwards,
-        signatures,
-        session=session,
-        device=device,
-        stream=stream,
-        pool=graph_pool,
-        collective=collective,
-        coordinator=coordinator,
-        compile_decoder=config.compile_decoder,
-        progress=progress,
-        cache_root=config.kernel_cache,
-        retain_graphs=config.retain_graphs,
-        materialize=materialize,
-        warmup_storage=core_storage,
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
-    )
+    if speculation is not None:
+        speculation.release_examples()
+    try:
+        with phase(progress, "Prepare and tune kernels") as stage, transient:
+            tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+        torch.cuda.synchronize(device)
+        arena.release_preparation()
+        examples.clear()
+        release_unused()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        stream = torch.cuda.Stream(device=device)
+        graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=stream,
+            pool=graph_pool,
+            collective=collective,
+            coordinator=coordinator,
+            compile_decoder=config.compile_decoder,
+            progress=progress,
+            cache_root=config.kernel_cache,
+            retain_graphs=config.retain_graphs,
+            materialize=materialize,
+            warmup_storage=core_storage,
+            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
+        )
+    finally:
+        _materialize_elastic()
+
     session.freeze()
     pool.clear_for_preparation()
+    weights.reset_expert_caches_for_export()
     torch.cuda.synchronize(device)
     release_unused()
 
     assets = runtime_assets(snapshot)
     frontend = prepare_frontend(snapshot, eos_token_ids=weights.config.text["eos_token_id"])
+    elastic_expert_cache = None
+    if weights.elastic_min_slots is not None:
+        register_elastic_expert_buffers(buffers, weights)
+        elastic_expert_cache = elastic_expert_cache_contract(weights)
     server_config = dict(
         identity=identity,
         model_id=snapshot.name,
@@ -581,7 +693,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
         model_contract=prepare_contract(
-            signatures, buffers, pool, vocabulary=vocabulary, drafting=config.drafting
+            signatures,
+            buffers,
+            pool,
+            vocabulary=vocabulary,
+            drafting=config.drafting,
+            elastic_expert_cache=elastic_expert_cache,
         ),
     )
     if config.drafting:
@@ -596,7 +713,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         world_size=shard.world_size,
         device=device_id,
         weights_bytes=weights.allocated_bytes,
-        mapped_host_bytes=0,
+        mapped_host_bytes=weights.mapped_host_bytes,
         offloaded_bytes=0,
         continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows,
@@ -659,10 +776,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             *(() if scoring is None else scoring.zero_ranges()),
             *storage_ranges(disposable),
             *completion.zero_ranges(),
+            *weights.expert_cache_zero_ranges(),
         ),
         resources=(
             scoring,
             weights,
+            weights.host_weights,
             pool,
             requests,
             inputs,

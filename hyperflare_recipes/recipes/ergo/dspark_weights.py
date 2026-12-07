@@ -2,18 +2,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rank-local checkpoint loading for Amazon-FMR/Ergo-dspark BF16 draft weights."""
+"""Rank-local checkpoint loading for Amazon-FMR/Ergo-dspark BF16 / SM120 MXFP8 draft weights."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
 from ignition.preparation.checkpoint import IndexedCheckpoint, _read_header, inspect_indexed_checkpoint
-from ignition.preparation.persistent import persistent_cat, persistent_zeros
+from ignition.preparation.persistent import persistent_cat
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -84,8 +86,8 @@ def _validate_checkpoint(manifest: IndexedCheckpoint, config: DSparkConfig) -> N
 @weight_container(("qkv", "output", "query_norm", "key_norm", "input_norm", "post_attention_norm", "mlp"))
 @dataclass(frozen=True)
 class DraftLayerWeights:
-    qkv: torch.Tensor
-    output: torch.Tensor
+    qkv: object
+    output: object
     query_norm: torch.Tensor
     key_norm: torch.Tensor
     input_norm: torch.Tensor
@@ -108,12 +110,12 @@ class DraftLayerWeights:
 class DraftWeights:
     """Rank-local Ergo DSpark weights sharing target embedding and vocabulary head."""
 
-    projection: tuple[torch.Tensor, ...]
+    projection: tuple[object, ...]
     hidden_norm: torch.Tensor
-    context_kv: torch.Tensor
+    context_kv: object
     norm: torch.Tensor
     markov_embedding: torch.Tensor
-    markov_head: torch.Tensor
+    markov_head: object
     confidence_head: torch.Tensor | None
     confidence_bias: torch.Tensor | None
     layers: tuple[DraftLayerWeights, ...]
@@ -128,13 +130,27 @@ class DraftWeights:
         shard,
         *,
         progress=None,
+        host_arena=None,
+        dense_mxfp8: bool | None = None,
     ) -> DraftWeights:
+        from .weights import is_dense_mxfp8_enabled, maybe_quantize_mxfp8
+
         d = config.draft
         if d is None:
             raise ValueError("Ergo ModelConfig has no attached DSparkConfig")
         d.validate_shard(shard)
         manifest = _inspect_draft_checkpoint(Path(snapshot))
         _validate_checkpoint(manifest, d)
+
+        dev = torch.device(device)
+        use_dense_mxfp8 = (
+            is_dense_mxfp8_enabled(default=False, device=dev) if dense_mxfp8 is None else bool(dense_mxfp8 and dev.type == "cuda")
+        )
+        raw_fp8_markov = os.environ.get("FLARE_ERGO_FP8_MARKOV", "").strip().lower()
+        use_fp8_markov = (
+            (use_dense_mxfp8 if not raw_fp8_markov else (raw_fp8_markov not in ("0", "false", "no", "off")))
+            and dev.type == "cuda"
+        )
 
         hidden = config.hidden
         local_q, local_kv = d.local_heads(shard)
@@ -147,7 +163,7 @@ class DraftWeights:
 
         layers: list[DraftLayerWeights] = []
         context_rows: list[torch.Tensor] = []
-        with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
+        with DirectWeightLoader(manifest, dev, progress=progress, progress_label="Load draft weights") as loader:
             def matrix(name: str, rows=None, columns=None, *, temporary: bool = False) -> torch.Tensor:
                 value = loader.load_tensor(
                     name + ".weight",
@@ -158,10 +174,15 @@ class DraftWeights:
                     raise ValueError(f"Ergo DSpark requires BF16 matrix {name}")
                 return value
 
+            def pack_linear(w: torch.Tensor):
+                return maybe_quantize_mxfp8(w) if use_dense_mxfp8 else w
+
             # Slice fc.weight per auxiliary tap so PreparedDecoder accumulates each tap
             # immediately into [tokens, local_hidden] instead of retaining all 5 [tokens, hidden] taps.
             projection = tuple(
-                matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden))
+                pack_linear(
+                    matrix("fc", rows=hidden_rows, columns=(slot * hidden, (slot + 1) * hidden), temporary=use_dense_mxfp8)
+                )
                 for slot in range(len(d.auxiliary_layers))
             )
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
@@ -173,9 +194,9 @@ class DraftWeights:
                 q = matrix(f"{prefix}.self_attn.q_proj", rows=q_rows, temporary=True)
                 k = matrix(f"{prefix}.self_attn.k_proj", rows=kv_rows, temporary=True)
                 v = matrix(f"{prefix}.self_attn.v_proj", rows=kv_rows, temporary=True)
-                qkv = persistent_cat((q, k, v))
+                qkv = pack_linear(torch.cat((q, k, v), dim=0) if use_dense_mxfp8 else persistent_cat((q, k, v)))
                 context_rows.extend((k, v))
-                output = matrix(f"{prefix}.self_attn.o_proj", columns=q_rows)
+                output = pack_linear(matrix(f"{prefix}.self_attn.o_proj", columns=q_rows, temporary=use_dense_mxfp8))
                 query_norm, key_norm, input_norm, post_norm = loader.load_tensors((
                     f"{prefix}.self_attn.q_norm.weight",
                     f"{prefix}.self_attn.k_norm.weight",
@@ -186,8 +207,10 @@ class DraftWeights:
                     record_numeric_tensor(vec)
                 gate = matrix(f"{prefix}.mlp.gate_proj", rows=intermediate, temporary=True)
                 up = matrix(f"{prefix}.mlp.up_proj", rows=intermediate, temporary=True)
-                gate_up = persistent_cat((gate, up))
-                down = matrix(f"{prefix}.mlp.down_proj", columns=intermediate)
+                gate_up = pack_linear(
+                    torch.cat((gate, up), dim=0) if use_dense_mxfp8 else persistent_cat((gate, up))
+                )
+                down = pack_linear(matrix(f"{prefix}.mlp.down_proj", columns=intermediate, temporary=use_dense_mxfp8))
                 layers.append(
                     DraftLayerWeights(
                         qkv=qkv,
@@ -199,12 +222,28 @@ class DraftWeights:
                         mlp=MLPWeights(gate_up, down),
                     )
                 )
-            context_kv = persistent_cat(context_rows)
+            context_kv = pack_linear(
+                torch.cat(context_rows, dim=0) if use_dense_mxfp8 else persistent_cat(context_rows)
+            )
             context_rows.clear()
 
-            markov_embedding = matrix("markov_head.markov_w1")
-            markov_head = matrix("markov_head.markov_w2")
+            if host_arena is not None:
+                me_tmp = matrix("markov_head.markov_w1", temporary=True)
+                _, markov_embedding = host_arena.tensor(me_tmp, alignment=4096)
+                del me_tmp
+            else:
+                markov_embedding = matrix("markov_head.markov_w1")
 
+            # Keep markov_w2 on RowScaledFP8MarkovWeight (upstream fp8_markov_head) so fused Markov
+            # sampling in parallel_draft.py remains active with exact FP32 transition logits.
+            if use_fp8_markov:
+                mh_tmp = matrix("markov_head.markov_w2", temporary=True)
+                markov_head = fp8_markov_head(mh_tmp.contiguous())
+                del mh_tmp
+            else:
+                markov_head = matrix("markov_head.markov_w2")
+
+            # confidence_head has shape (1, 8448) (N=1, not 64-aligned) -> always stays BF16.
             confidence_head = confidence_bias = None
             if d.enable_confidence_head:
                 confidence_head = matrix("confidence_head.proj")

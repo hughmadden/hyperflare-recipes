@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared functional Ergo decoder with FP32 residual stream and TP-sharded FP32 logits."""
+"""Prepared functional Ergo decoder with FP32 residual stream and TP/EP-sharded logits."""
 
 from __future__ import annotations
 
@@ -11,13 +11,15 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import PreparedAttention, rotary_inv_freq
+from .ergo_exl3_ep import ep_prefetch_join
+from .exl3_loader import Exl3RoutedExpertsWeights, resolve_exl3_stage_slots
 from .moe import PreparedDenseMLP, PreparedMoE
 from .residual import PreparedInitialRMSNorm, PreparedResidualBoundary
 
@@ -29,11 +31,21 @@ class Scratch:
     tokens: int
 
     @classmethod
-    def allocate(cls, config, shard, tokens: int, samples: int, device, *, examples):
+    def allocate(
+        cls,
+        config,
+        shard,
+        tokens: int,
+        samples: int,
+        device,
+        *,
+        examples,
+        logits_dtype: torch.dtype = torch.float32,
+    ):
         width = config.vocabulary_partition(shard)[2]
         return cls(
-            logits=declaration_tensor(examples, "ergo.decoder.logits", (samples, config.vocabulary), torch.float32, device),
-            local_logits=declaration_tensor(examples, "ergo.decoder.local_logits", (samples, width), torch.float32, device),
+            logits=declaration_tensor(examples, "ergo.decoder.logits", (samples, config.vocabulary), logits_dtype, device),
+            local_logits=declaration_tensor(examples, "ergo.decoder.local_logits", (samples, width), logits_dtype, device),
             tokens=tokens,
         )
 
@@ -139,13 +151,40 @@ class PreparedLayer(torch.nn.Module):
             shared_scale=shared_scale,
             examples=examples,
         )
+        self._ep_prefetch = bool(
+            self.is_moe
+            and mode == "prefill"
+            and getattr(self.feed_forward, "_is_exl3_ep", False)
+            and self.feed_forward.experts.has_cold_prefetch
+        )
 
     def forward(
         self,
         residual: torch.Tensor,
         hidden: torch.Tensor,
         metadata,
+        *,
+        accum_d2d_freq: bool = False,
+        run_d2d_install: bool = False,
+        stage_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        if self._ep_prefetch and stage_buf is not None:
+            dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(hidden, stage_buf)
+            partial, retained = self.attention.forward_local(hidden, metadata)
+            ep_prefetch_join(partial, tok_all, stage_buf)
+            attn_out = self.attention.reduce(partial)
+            residual, ffn_input = self.post_attention(attn_out, residual)
+            routed, shared = self.feed_forward(
+                ffn_input,
+                metadata,
+                stage_buf=stage_buf,
+                dyn_plan_buf=dyn_plan_buf,
+                accum_freq=accum_d2d_freq,
+                run_d2d_install=run_d2d_install,
+            )
+            residual, next_input = self.post_ffn(routed, residual, shared=shared)
+            return residual, next_input, retained
+
         attn_out, retained = self.attention(hidden, metadata)
         residual, ffn_input = self.post_attention(attn_out, residual)
         if self.is_moe:
@@ -161,7 +200,7 @@ class PreparedLayer(torch.nn.Module):
 
 
 class PreparedDecoder:
-    """Functional Ergo decoder returning sampled normalized BF16 hidden state and FP32 logits."""
+    """Functional Ergo decoder returning sampled normalized BF16 hidden state and logits."""
 
     sample: bool = True
 
@@ -225,12 +264,13 @@ class PreparedDecoder:
         if self.auxiliary_layers:
             aux_part_ex = example("auxiliary_part", (tokens, local_hidden), torch.bfloat16)
             for slot, layer_index in enumerate(self.auxiliary_layers):
-                self.auxiliary_projections[layer_index] = UnquantizedProjection(
+                self.auxiliary_projections[layer_index] = prepare_projection(
                     hidden_ex,
                     weights.draft.projection[slot],
                     aux_part_ex,
                     session=session,
                     name=f"{name}.aux_fc{slot}",
+                    workspace=workspace,
                 ).functional(session=session)
 
         self.embedding = PreparedShardedEmbedding(
@@ -284,6 +324,26 @@ class PreparedDecoder:
                 )
             )
 
+        # Transient prefill stage_buf in CUDA graph_pool (capped at 24 slots = 480 MiB; 0 B persistent VRAM).
+        self._exl3_dynamic_stage_bytes = 0
+        if mode == "prefill":
+            for lw in weights.layers:
+                ex_w = getattr(lw.feed_forward, "experts", None)
+                if (
+                    isinstance(ex_w, Exl3RoutedExpertsWeights)
+                    and ex_w.is_ep
+                    and (not ex_w.is_all_resident or ex_w.elastic_min_slots is not None)
+                ):
+                    el_min = int(ex_w.elastic_min_slots or getattr(weights, "elastic_min_slots", None) or 24)
+                    st_slots = resolve_exl3_stage_slots(
+                        num_local_experts=int(ex_w.num_local_experts),
+                        max_slots=int(ex_w.max_slots),
+                        min_slots=el_min,
+                    )
+                    self._exl3_dynamic_stage_bytes = st_slots * (int(ex_w.up_slot_bytes) + int(ex_w.down_slot_bytes))
+                    break
+
+        logits_dtype = scratch.logits.dtype
         self.scoring = (
             None
             if scoring is None
@@ -294,7 +354,7 @@ class PreparedDecoder:
                 session=session,
                 coordinator=coordinator,
                 name=name + ".prompt",
-                logits_dtype=torch.float32,
+                logits_dtype=logits_dtype,
             )
         )
         if self.sample:
@@ -326,8 +386,22 @@ class PreparedDecoder:
         hidden = self.initial_norm(residual)
         records = []
         auxiliary_accum = None
+        is_prefill = self.mode == "prefill"
+        run_d2d = bool(is_prefill and self.sample)
+        dyn_stage_buf = (
+            torch.empty((self._exl3_dynamic_stage_bytes,), dtype=torch.uint8, device=residual.device)
+            if self._exl3_dynamic_stage_bytes > 0
+            else None
+        )
         for index, layer in enumerate(self.layers):
-            residual, hidden, retained = layer(residual, hidden, metadata)
+            residual, hidden, retained = layer(
+                residual,
+                hidden,
+                metadata,
+                accum_d2d_freq=is_prefill,
+                run_d2d_install=run_d2d,
+                stage_buf=dyn_stage_buf,
+            )
             if self.mode == "verify":
                 records.append(retained)
             proj = self.auxiliary_projections.get(index)

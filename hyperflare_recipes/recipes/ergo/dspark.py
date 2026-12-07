@@ -14,7 +14,8 @@ import torch
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.dspark import _prepare_context_gather
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
+from hyperflare_recipes.components.markov_sampling import PreparedRowScaledFP8MarkovProjection, RowScaledFP8MarkovWeight
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
@@ -100,7 +101,7 @@ class PreparedContext:
         coordinator,
         examples=None,
     ):
-        del metadata, workspace
+        del metadata
         config, draft = weights.config, weights.draft
         d = config.draft
         eps = d.eps
@@ -123,8 +124,8 @@ class PreparedContext:
             auxiliary, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
         )
         self.hidden_norm = _norm(projected, draft.hidden_norm, normalized, eps=eps, session=session, name=name + ".hidden_norm")
-        self.project_kv = UnquantizedProjection(
-            normalized, draft.context_kv, kv, session=session, name=name + ".kv"
+        self.project_kv = prepare_projection(
+            normalized, draft.context_kv, kv, session=session, name=name + ".kv", workspace=workspace
         ).functional(session=session)
         self.inverse = inverse_frequencies(d, device)
         self.head_dim = d.head_dim
@@ -251,8 +252,8 @@ class DraftAttention:
         self.key_shape = tuple(scratch.key.shape)
         self.head_dim = d.head_dim
         self.inverse = inverse_frequencies(d, scratch.hidden.device)
-        self.qkv = UnquantizedProjection(
-            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv"
+        self.qkv = prepare_projection(
+            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv", workspace=workspace
         ).functional(session=session)
         self.q_norm = _norm(
             scratch.query.flatten(0, 1),
@@ -306,12 +307,13 @@ class DraftAttention:
             tail_key=None,
             tail_value=None,
         )
-        self.output = UnquantizedProjection(
+        self.output = prepare_projection(
             scratch.attended.flatten(1),
             weights.output,
             scratch.partial,
             session=session,
             name=name + ".output",
+            workspace=workspace,
         ).functional(session=session)
         self.reduce = PreparedChunkedAllReduce(
             scratch.partial,
@@ -390,6 +392,7 @@ class DraftLayer:
             name=name + ".post_norm",
         )
         s = scratch.mlp
+        mlp_act_mode = "a16" if isinstance(weights.mlp.gate_up, torch.Tensor) else "auto"
         self.mlp = PreparedMLP(
             scratch.hidden,
             weights.mlp,
@@ -399,7 +402,7 @@ class DraftLayer:
             session=session,
             workspace=workspace,
             name=name + ".mlp",
-            activation_mode="a16",
+            activation_mode=mlp_act_mode,
         ).functional(session=session)
         self.mlp_reduce = PreparedChunkedAllReduce(
             s.output,
@@ -524,9 +527,14 @@ class PreparedMarkov:
         self.embed = PreparedEmbedding(
             draft.markov_embedding, tokens, embedding, session=session, name=name + ".embed"
         ).functional(session=session, dynamic_inputs=True)
-        self.projection = UnquantizedProjection(
-            embedding, draft.markov_head, logits, session=session, name=name + ".head"
-        ).functional(session=session)
+        if isinstance(draft.markov_head, RowScaledFP8MarkovWeight):
+            self.projection = PreparedRowScaledFP8MarkovProjection(
+                embedding, draft.markov_head, logits, session=session, name=name + ".head"
+            ).functional(session=session)
+        else:
+            self.projection = UnquantizedProjection(
+                embedding, draft.markov_head, logits, session=session, name=name + ".head"
+            ).functional(session=session)
 
     def __call__(self, tokens: torch.Tensor) -> torch.Tensor:
         return self.projection(self.embed(token_ids=tokens))
