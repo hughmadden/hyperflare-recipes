@@ -21,7 +21,12 @@ from ignition.preparation.checkpoint import (
     _inspect_indexed_checkpoint,
     _parse_json,
 )
-from ignition.preparation.quantization import expert_format, linear_format, quantized_layers
+from ignition.preparation.quantization import (
+    expert_format,
+    linear_format,
+    projection_group_format,
+    quantized_layers,
+)
 
 from . import checkpoint_schema as qwen38
 from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
@@ -190,7 +195,7 @@ def _validate_config(config: dict) -> QwenGeometry:
                 continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
-                if name.startswith("mtp.") and fmt == "nvfp4_csf":
+                if name.startswith("mtp.") and fmt in ("nvfp4_csf", "hx6"):
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
             elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
                 mode = qwen38.ple_quant_mode(actual)
@@ -200,10 +205,25 @@ def _validate_config(config: dict) -> QwenGeometry:
                     )
             else:
                 storage = linear_format(actual, name)
-                if storage not in ("mxfp8", "mxfp4", "nvfp4"):
+                if storage not in ("mxfp8", "mxfp4", "nvfp4", "hx8"):
                     raise CheckpointError(
                         f"{name}: Qwen dense projections do not support {storage} storage"
                     )
+        for layer in range(geometry.num_hidden_layers):
+            layer_prefix = f"{qwen38.TEXT_PREFIX}.layers.{layer}"
+            fused_groups = [
+                (f"{layer_prefix}.mlp.shared_expert.gate_proj", f"{layer_prefix}.mlp.shared_expert.up_proj"),
+            ]
+            if layer % 4 == 3:
+                fused_groups.append(tuple(f"{layer_prefix}.self_attn.{proj}" for proj in ("q_proj", "k_proj", "v_proj")))
+            else:
+                fused_groups.append((f"{layer_prefix}.linear_attn.in_proj_qkv", f"{layer_prefix}.linear_attn.in_proj_z"))
+                fused_groups.append((f"{layer_prefix}.linear_attn.in_proj_b", f"{layer_prefix}.linear_attn.in_proj_a"))
+            for group in fused_groups:
+                if all(member in actual for member in group) and any(
+                    linear_format(actual, member) == "hx8" for member in group
+                ):
+                    projection_group_format(actual, group)
     except ValueError as exc:
         raise CheckpointError(str(exc)) from exc
     extra = actual.keys() - expected.keys()

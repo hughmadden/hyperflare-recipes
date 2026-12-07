@@ -54,6 +54,16 @@ def expert_memory_plan(
 ) -> ExpertMemoryPlan:
     geometry = manifest.geometry
     ids = _expert_ids(layer, expert_ids, geometry=geometry)
+    stacked_prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
+    if f"{stacked_prefix}.up_proj.weight" in manifest.tensors:
+        total_packed = 0
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            for suffix in ("weight", "weight_scale"):
+                tensor = manifest.tensors.get(f"{stacked_prefix}.{projection}.{suffix}")
+                if tensor is not None:
+                    total_packed += tensor.nbytes
+        packed_bytes = (total_packed * len(ids)) // max(1, geometry.num_experts)
+        return ExpertMemoryPlan(ids, packed_bytes, 0, 0, 0)
     sizes = {"packed": 0, "csf": 0, "scalar": 0}
     for expert in ids:
         for projection in ("gate_proj", "up_proj", "down_proj"):
@@ -159,17 +169,41 @@ class QwenWeightLoader(DirectWeightLoader):
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 
+    def _uses_hexint_checkpoint(self) -> bool:
+        return any(
+            isinstance(entry, Mapping) and entry.get("quant_algo") in ("HEXINT6", "HEXINT8")
+            for entry in self.quantization.values()
+        )
+
     def load_gdn_projections(self, prefix: str) -> dict[str, Weight]:
+        from ignition.preparation.quantization import projection_group_format
+
         g = self.geometry
         qkv = self.shard.fused_partitions((g.gdn_k_dim, g.gdn_k_dim, g.gdn_v_dim))
         value = self.shard.partition(g.gdn_v_dim)
         heads = self.shard.partition(g.linear_num_value_heads)
+        qkvz_names = (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",)
+        ba_names = (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a")
+        if self._uses_hexint_checkpoint():
+            all_names = (*qkvz_names, *ba_names)
+            all_unquantized = all(name not in self.quantization for name in all_names)
+            all_quantized = all(name in self.quantization for name in all_names)
+            can_fuse = all_unquantized
+            if all_quantized:
+                try:
+                    can_fuse = projection_group_format(self.quantization, all_names) == "hx8"
+                except ValueError:
+                    can_fuse = False
+            if can_fuse:
+                return {
+                    "in_proj_qkvzba": self.load_linear_group(
+                        all_names, row_ranges=(*qkv, value, heads, heads)
+                    ),
+                    "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+                }
         return {
-            "in_proj_qkvz": self.load_linear_group(
-                (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
-                row_ranges=(*qkv, value)),
-            "in_proj_ba": self.load_linear_group(
-                (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"), row_ranges=(heads, heads)),
+            "in_proj_qkvz": self.load_linear_group(qkvz_names, row_ranges=(*qkv, value)),
+            "in_proj_ba": self.load_linear_group(ba_names, row_ranges=(heads, heads)),
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
 
@@ -210,6 +244,21 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        if fmt == "hx6":
+            if self.force_moe_decode_a16:
+                raise ValueError("force_moe_decode_a16 requires calibrated NVFP4 routed experts")
+            entry = self.quantization[prefix]
+            rht_seed_gu = entry["rht_seed_gu"] if "rht_seed_gu" in entry else entry["rht_seed"]
+            rht_seed_dn = entry["rht_seed_dn"] if "rht_seed_dn" in entry else entry["rht_seed"]
+            return self.load_hx6_experts(
+                prefix,
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=128),
+                expert_ids=None if ids == tuple(range(g.num_experts)) else ids,
+                rht_seed_gu=rht_seed_gu,
+                rht_seed_dn=rht_seed_dn,
+            )
         if fmt == "mxfp8":
             return self.load_mxfp8_experts(
                 tuple(f"{prefix}.{expert}" for expert in ids),

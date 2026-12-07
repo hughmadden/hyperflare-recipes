@@ -140,10 +140,22 @@ def _linear(prefix, rows, columns, quant=None, *, quantization=None):
         if prefix in quantization:
             from ignition.preparation.quantization import linear_format
 
-            quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+            quant = {
+                "mxfp8": "MXFP8",
+                "mxfp4": "MXFP4",
+                "nvfp4": quantization[prefix]["quant_algo"],
+                "hx8": "HEXINT8",
+            }[linear_format(quantization, prefix)]
         else:
             quant = None
-    if quant == "MXFP4":
+    if quant == "HEXINT8":
+        if rows % 16 or columns % 128:
+            raise ValueError(
+                f"{prefix}: HEXINT8 requires 16-aligned rows and 128-aligned columns, got {(rows, columns)}"
+            )
+        yield f"{prefix}.weight", "I8", (rows, columns)
+        yield f"{prefix}.weight_scale", "F16", (rows, columns // 128)
+    elif quant == "MXFP4":
         yield f"{prefix}.weight", "U8", (rows, columns // 2)
         yield f"{prefix}.weight_scale", "U8", (rows, columns // 32)
     elif quant == "MXFP8":
@@ -226,6 +238,19 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
         from ignition.preparation.quantization import expert_format
 
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
+        if fmt == "hx6":
+            if hidden % 128 or intermediate % 128:
+                raise ValueError(
+                    f"{prefix}.experts: HEXINT6 experts require 128-aligned hidden and intermediate widths"
+                )
+            for proj, rows, columns in (
+                ("up_proj", intermediate, hidden),
+                ("gate_proj", intermediate, hidden),
+                ("down_proj", hidden, intermediate),
+            ):
+                yield f"{prefix}.experts.{proj}.weight", "U32", (geometry.num_experts, rows, (columns // 16) * 3)
+                yield f"{prefix}.experts.{proj}.weight_scale", "F16", (geometry.num_experts, rows, columns // 128)
+            return
         expert_quant = (
             ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF")
             if fmt == "nvfp4_csf"

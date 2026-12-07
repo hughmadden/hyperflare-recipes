@@ -506,6 +506,21 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     g = getattr(manifest, "geometry", QWEN38_GEOMETRY)
     has_mtp = config.mtp and config.speculative_method == "mtp"
     has_dflash = config.mtp and config.speculative_method == "dflash2"
+    from ignition.preparation.quantization import quantized_layers
+
+    quant_map = quantized_layers(json.loads((manifest.snapshot / "config.json").read_bytes()))
+    is_hexint = any(
+        isinstance(entry, dict) and entry.get("quant_algo") in ("HEXINT6", "HEXINT8")
+        for entry in quant_map.values()
+    )
+    if is_hexint:
+        if config.tiered_moe_offload.enabled:
+            raise ValueError("--tiered-moe-offload is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
+        if has_mtp and torch.cuda.get_device_capability(device) < (10, 0):
+            raise ValueError(
+                "classic MTP speculation is not supported on SM89 (capability < 10.0) for "
+                "HEXINT6/HEXINT8 checkpoints; pass --speculative-method dflash2 or --no-mtp"
+            )
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
@@ -676,7 +691,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
-                geometry=g)
+                geometry=g,
+                pack_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers))
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g, draft_config=draft_config)

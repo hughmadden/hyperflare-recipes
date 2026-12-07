@@ -58,6 +58,12 @@ class QwenMoeWeights:
 
     @classmethod
     def load(cls, loader: QwenWeightLoader, layer: int, *, scale_scratch=None, tiered_packer=None) -> QwenMoeWeights:
+        from ignition.preparation.quantization import expert_format
+
+        if tiered_packer is not None:
+            fmt, _ = expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+            if fmt == "hx6":
+                raise ValueError("--tiered-moe-offload is not supported for HEXINT6 (HX6) routed experts")
         shared = SharedExpertWeights.load(loader, layer)
         router = loader.load_tensor(f"{TEXT_PREFIX}.layers.{layer}.mlp.gate.weight")
         experts = (

@@ -64,6 +64,9 @@ _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 = {1: 27_430_912, 2: 13_733_888, 4: 6_950_9
 _LOOP_EXTRA_PASS_PAGE_BYTES = {1: 4 * 69_632, 2: 4 * 36_864, 4: 4 * 36_864}
 _LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
 _LOOP_SIDECAR_WEIGHT_BYTES = 72 << 20
+_B12X_ENVIRONMENT = MappingProxyType({
+    "B12X_HX6_MOE_PREFILL_THRESHOLD": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "128",
+})
 
 
 def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
@@ -241,6 +244,7 @@ class Qwen38Checkpoint(Checkpoint):
     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
 
     rope_parameters: Mapping[str, object] | None = None
+    is_hexint: bool = False
 
 
 @dataclass(frozen=True)
@@ -327,6 +331,18 @@ class Qwen38Parameters(RecipeParameters):
             or self.draft_quantization.draft_head_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+        if isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.is_hexint:
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--tiered-moe-offload is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
+            if (
+                self.speculation is not None
+                and self.speculation.method == "mtp"
+                and any(gpu.capability < (10, 0) for gpu in context.gpus)
+            ):
+                raise UsageError(
+                    "classic MTP speculation is not supported on SM89 (capability < 10.0) for "
+                    "HEXINT6/HEXINT8 checkpoints; pass --speculative-method dflash2 or --no-mtp"
+                )
 
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         result = super().to_dict(context)
@@ -412,6 +428,10 @@ def inspect_replacement(metadata, replacement):
     # and non-CSF checkpoints need no scale expansion buffer.
     qcfg = raw.get("quantization_config") or {}
     qlayers = qcfg.get("quantized_layers") or {}
+    is_hexint = any(
+        isinstance(entry, dict) and entry.get("quant_algo") in ("HEXINT6", "HEXINT8")
+        for entry in qlayers.values()
+    )
     l0_exp = qlayers.get("model.language_model.layers.0.mlp.experts") or {}
     is_csf = l0_exp.get("weight_scale_encoding") in ("csf", "csf_32x2_v1")
     if geometry is QWEN4_35B_GEOMETRY:
@@ -420,9 +440,13 @@ def inspect_replacement(metadata, replacement):
         values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
         if not is_csf:
             values["expansion_bytes"] = 0
-    if values == original:
+    if values == original and not is_hexint:
         return None
-    return Qwen38Checkpoint(**values, rope_parameters=MappingProxyType(dict(text["rope_parameters"])))
+    return Qwen38Checkpoint(
+        **values,
+        rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
+        is_hexint=is_hexint,
+    )
 
 
 def usage(prepared):
@@ -492,6 +516,7 @@ RECIPE = Recipe(
     }),
     max_images=4,
     image_bytes=32 << 20,
+    b12x_environment=_B12X_ENVIRONMENT,
 )
 
 QWEN4_35B_RECIPE = Recipe(
@@ -580,4 +605,5 @@ QWEN4_35B_RECIPE = Recipe(
     }),
     max_images=4,
     image_bytes=32 << 20,
+    b12x_environment=_B12X_ENVIRONMENT,
 )

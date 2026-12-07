@@ -245,7 +245,8 @@ class DecoderScratch:
     @classmethod
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
-                 geometry: QwenGeometry = QWEN38_GEOMETRY):
+                 geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 pack_ba: bool = False):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -273,6 +274,7 @@ class DecoderScratch:
         gdn = GDNScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
             hidden_size=g.hidden_size, key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
+            pack_ba=pack_ba,
         )
         qsa = QSAScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,

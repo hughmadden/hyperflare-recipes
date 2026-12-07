@@ -27,13 +27,14 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
                        bias=None, source_activation="identity", compute_sms: int | None = None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
+    from .hexint import HexInt8Projection, HexInt8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
     from .weights import GroupedLinearWeights
 
-    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight)):
+    if source_activation != "identity" and isinstance(weight, (GroupedLinearWeights, torch.Tensor, BlockFP8Weight, TensorFP8Weight, HexInt8Weight)):
         raise ValueError(f"{name}: source_activation={source_activation!r} requires a blockscaled QuantizedProjection")
-    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight)):
-        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, or tensor-FP8 projections")
+    if bias is not None and isinstance(weight, (GroupedLinearWeights, BlockFP8Weight, TensorFP8Weight, HexInt8Weight)):
+        raise ValueError(f"{name}: bias is not supported for grouped, block-FP8, tensor-FP8, or HexInt8 projections")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
                                        activation_mode=activation_mode, staging=staging)
@@ -43,6 +44,8 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    if isinstance(weight, HexInt8Weight):
+        return HexInt8Projection(source, weight, output, session=session, name=name, workspace=workspace)
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,

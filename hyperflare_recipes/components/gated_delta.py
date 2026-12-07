@@ -351,10 +351,14 @@ class PreparedGDN:
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
 
         def projection(key, inputs, output):
+            from hyperflare_recipes.components.hexint import HexInt8Projection, HexInt8Weight
+
             weight = projections[key]
             options = dict(session=session, name=f"{name}.{key}")
             if isinstance(weight, TensorFP8Weight):
                 return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
+            if isinstance(weight, HexInt8Weight):
+                return HexInt8Projection(inputs, weight, output, workspace=projection_workspace, **options)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(inputs, weight, output, **options)
             return QuantizedProjection(inputs, weight, output, activation_mode="auto",
