@@ -792,9 +792,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         for entry in quant_map.values()
     )
     if is_hexint:
+        from hyperflare_recipes.components.hexint import SUPPORTED_HEXINT_CAPABILITIES
+
+        capability = tuple(int(v) for v in torch.cuda.get_device_capability(device))
+        if capability not in SUPPORTED_HEXINT_CAPABILITIES:
+            raise ValueError(
+                f"HEXINT6/HEXINT8 (HX6/HX8) checkpoints require SM89, SM120, or SM121 GPUs; "
+                f"got SM{capability[0]}{capability[1]}"
+            )
+        if config.force_moe_decode_a16:
+            raise ValueError("--force-moe-decode-a16 is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
         if config.tiered_moe_offload.enabled:
             raise ValueError("--tiered-moe-offload is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
-        if has_mtp and torch.cuda.get_device_capability(device) < (10, 0):
+        if has_mtp and capability < (10, 0):
             raise ValueError(
                 "classic MTP speculation is not supported on SM89 (capability < 10.0) for "
                 "HEXINT6/HEXINT8 checkpoints; pass --speculative-method dflash2 or --no-mtp"
@@ -840,10 +850,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         LoopSidecarWeights.load(config.loop_sidecar, depths=config.loop_depths, device=device)
         if config.loop_sidecar is not None else None
     )
-    if torch.cuda.get_device_properties(device).is_integrated:
+    is_integrated = bool(torch.cuda.get_device_properties(device).is_integrated)
+    if is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
-        release_page_cache(manifest.shard_paths)
+        extra_paths = []
+        if config.loop_sidecar is not None:
+            sidecar_path = Path(config.loop_sidecar).expanduser()
+            if sidecar_path.is_file():
+                extra_paths.append(sidecar_path)
+            elif sidecar_path.is_dir():
+                extra_paths.extend(sorted(sidecar_path.glob("*.safetensors")))
+        release_page_cache((*manifest.shard_paths, *extra_paths))
     mtp_weights = None
     draft_config = draft_weights = draft_head = draft_embedding = None
     if has_mtp:
@@ -862,6 +880,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         draft_config.validate_context(config.context)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)
+        if is_integrated:
+            release_page_cache(sorted(config.draft_snapshot.glob("*.safetensors")))
         from .dflash import draft_embedding as rank_draft_embedding
 
         draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)

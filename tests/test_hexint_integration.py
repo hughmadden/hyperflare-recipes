@@ -1398,4 +1398,362 @@ def test_hx6_fail_closed_tiered_moe_offload_and_sm89_classic_mtp(tmp_path):
         QwenMoeWeights.load(mock_loader, 0, tiered_packer=object())
 
 
+# ---------------------------------------------------------------------------
+# 6. Single-Spark SM121 (GB10, 48 SMs, 128 GB UMA) + TP=1 Integration Tests
+# ---------------------------------------------------------------------------
+
+
+def _fake_detected_device(capability: tuple[int, int], sm_count: int, ordinal: int = 0):
+    return SimpleNamespace(
+        ordinal=ordinal,
+        identity=SimpleNamespace(
+            compute_capability=capability,
+            multi_processor_count=sm_count,
+            name=f"mock-sm{capability[0]}{capability[1]}",
+        ),
+    )
+
+
+def test_hexint_multiarch_capability_tactics_and_sm121_workspace_sizing(monkeypatch):
+    """SM89/SM120/SM121 capability detection, arch-specific tactics, and GB10 48-SM workspace sizing."""
+    from b12x.quantization import hexint as real_hexint_mod
+    from hyperflare_recipes.components.hexint import (
+        HEXINT6_MOE_COMPONENT,
+        HEXINT8_LINEAR_COMPONENT,
+        HX6_MOE_CONTRACT,
+        HX8_LINEAR_CONTRACT,
+        HexInt6MoeQuery,
+        HexInt8LinearQuery,
+        _HexInt6MoeState,
+        _HexInt8LinearState,
+        compile_hexint,
+        compile_sm89_hexint,
+        hexint_arch_tag,
+        hexint_tactics_for_device,
+        plan_hx6_moe,
+        plan_hx8_linear,
+    )
+    from hyperflare_recipes.components.native_operator import NativeConfig
+    from ignition.preparation import forward_metadata
+
+    assert HEXINT8_LINEAR_COMPONENT == HX8_LINEAR_COMPONENT
+    assert HEXINT6_MOE_COMPONENT == HX6_MOE_COMPONENT
+    assert compile_sm89_hexint is compile_hexint
+
+    dev_sm89 = _fake_detected_device((8, 9), 114)
+    dev_sm120 = _fake_detected_device((12, 0), 188)
+    dev_sm121 = _fake_detected_device((12, 1), 48)
+    dev_sm103 = _fake_detected_device((10, 3), 148)
+    dev_sm87 = _fake_detected_device((8, 7), 16)
+
+    assert hexint_arch_tag(None) == "sm89"
+    assert hexint_arch_tag(torch.device("cpu")) == "sm89"
+    assert hexint_arch_tag(dev_sm89) == "sm89"
+    assert hexint_arch_tag(dev_sm120) == "sm120"
+    assert hexint_arch_tag(dev_sm121) == "sm121"
+    assert hexint_tactics_for_device(dev_sm89) == ("sm89_cubin",)
+    assert hexint_tactics_for_device(dev_sm120) == ("sm120_cubin",)
+    assert hexint_tactics_for_device(dev_sm121) == ("sm121_cubin",)
+
+    for bad_dev in (dev_sm103, dev_sm87):
+        with pytest.raises(ValueError, match="SM89, SM120, or SM121"):
+            hexint_arch_tag(bad_dev)
+
+    # Contracts choose arch-specific cubin tactics and fail closed on mismatched/unsupported arch.
+    q_hx8 = HexInt8LinearQuery(max_tokens=16, in_features=2048, out_features=12352)
+    q_hx6 = HexInt6MoeQuery(max_tokens=16, num_experts=256, hidden_size=2048, intermediate_size=512, top_k=8)
+    for contract, query in ((HX8_LINEAR_CONTRACT, q_hx8), (HX6_MOE_CONTRACT, q_hx6)):
+        assert contract.default_config(query, dev_sm89) == NativeConfig("sm89_cubin")
+        assert contract.default_config(query, dev_sm120) == NativeConfig("sm120_cubin")
+        assert contract.default_config(query, dev_sm121) == NativeConfig("sm121_cubin")
+        assert contract.parameters(query, dev_sm121) == {"tactic": ("sm121_cubin",)}
+        contract.validate_query(query, dev_sm121)
+        contract.validate_config(query, NativeConfig("sm121_cubin"), dev_sm121)
+        with pytest.raises(ValueError, match="not a legal"):
+            contract.validate_config(query, NativeConfig("sm89_cubin"), dev_sm121)
+        with pytest.raises(ValueError, match="SM89, SM120, or SM121"):
+            contract.validate_query(query, dev_sm103)
+
+    # Real b12x workspace sizing receives `device=detected` and respects GB10's 48 SMs vs SM89's 114 SMs.
+    real_hx8_ws = real_hexint_mod.hx8_linear_workspace_bytes
+    real_hx6_ws = real_hexint_mod.hx6_moe_workspace_bytes
+    plan8 = plan_hx8_linear(16, 2048, 12352, torch.device("cpu"))
+    plan6 = plan_hx6_moe(16, 256, 2048, 512, 8, torch.device("cpu"))
+    mem8_sm121 = plan8._memory_requirements(NativeConfig("sm121_cubin"), dev_sm121)
+    mem8_sm89 = plan8._memory_requirements(NativeConfig("sm89_cubin"), dev_sm89)
+    assert mem8_sm121.scratch_nbytes == real_hx8_ws(16, 2048, 12352, device=dev_sm121)
+    assert mem8_sm89.scratch_nbytes == real_hx8_ws(16, 2048, 12352, device=dev_sm89)
+    assert mem8_sm121.scratch_nbytes <= mem8_sm89.scratch_nbytes
+
+    mem6_sm121 = plan6._memory_requirements(NativeConfig("sm121_cubin"), dev_sm121)
+    mem6_sm89 = plan6._memory_requirements(NativeConfig("sm89_cubin"), dev_sm89)
+    assert mem6_sm121.scratch_nbytes == real_hx6_ws(16, 2048, 512, 256, 8, device=dev_sm121)
+    assert mem6_sm89.scratch_nbytes == real_hx6_ws(16, 2048, 512, 256, 8, device=dev_sm89)
+    assert mem6_sm121.scratch_nbytes > 0
+
+    # Materialize SM121 states with mocked cubin load (real workspace_bytes preserved) & pickle round-trip.
+    seen_prepare: list[object] = []
+    seen_load: list[object] = []
+    monkeypatch.setattr(
+        real_hexint_mod,
+        "prepare_sm89_hexint_program",
+        lambda dev=None: (seen_prepare.append(dev), SimpleNamespace(name="hexint_sm89", arch="sm_121a", digest="m"))[1],
+    )
+    monkeypatch.setattr(
+        real_hexint_mod,
+        "load_sm89_hexint_functions",
+        lambda dev: (seen_load.append(dev), {"hx8_linear": object()})[1],
+    )
+    state8 = _HexInt8LinearState(torch.device("cpu"), q_hx8, detected=dev_sm121)
+    state6 = _HexInt6MoeState(torch.device("cpu"), q_hx6, detected=dev_sm121)
+    assert state8.arch == "sm121" and state8.implementation == "sm121_hexint8"
+    assert state6.arch == "sm121" and state6.implementation == "sm121_hexint6"
+    assert state8.workspace_nbytes == mem8_sm121.scratch_nbytes
+    assert state6.workspace_nbytes == mem6_sm121.scratch_nbytes
+    assert seen_prepare == [dev_sm121, dev_sm121]
+    assert seen_load == [torch.device("cpu"), torch.device("cpu")]
+
+    prog = compile_hexint(dev_sm121)
+    assert prog.arch == "sm_121a"
+    restored8, restored6 = forward_metadata.loads(forward_metadata.dumps((state8, state6)))
+    assert restored8.implementation == "sm121_hexint8"
+    assert restored6.implementation == "sm121_hexint6"
+
+
+def test_qwen4_35b_tp1_full_hx6_hx8_shapes_and_alignments(monkeypatch):
+    """Verify EVERY Qwen4-35B-A3B HX6/HX8 projection, QSA slice, and routed expert shape at TP=1."""
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+
+    _, calls = _install_mock_b12x_hexint(monkeypatch)
+    monkeypatch.setattr("hyperflare_recipes.components.weights.persistent_empty", torch.empty)
+
+    g = QWEN4_35B_GEOMETRY
+    shard = TensorParallelShard(0, 1)  # TP=1 (Single DGX Spark)
+    assert (g.hidden_size, g.moe_intermediate_size, g.shared_expert_intermediate_size) == (2048, 512, 512)
+
+    # 1) Full TP=1 GDN layer 4 (in_proj_qkvzba N=12352, K=2048; out_proj N=2048, K=4096)
+    l4_gdn = f"{TEXT_PREFIX}.layers.4.linear_attn"
+    l7_qsa = f"{TEXT_PREFIX}.layers.7.self_attn"
+    l4_shared = f"{TEXT_PREFIX}.layers.4.mlp.shared_expert"
+    l0_exp = f"{TEXT_PREFIX}.layers.0.mlp.experts"
+    qlayers = _hx6_hx8_quantized_layers()
+
+    # Exact full TP=1 Qwen4-35B-A3B projection shapes
+    sources = {
+        f"{l4_gdn}.in_proj_qkv.weight": torch.zeros((8192, 2048), dtype=torch.int8),
+        f"{l4_gdn}.in_proj_qkv.weight_scale": torch.ones((8192, 16), dtype=torch.float16),
+        f"{l4_gdn}.in_proj_z.weight": torch.zeros((4096, 2048), dtype=torch.int8),
+        f"{l4_gdn}.in_proj_z.weight_scale": torch.ones((4096, 16), dtype=torch.float16),
+        f"{l4_gdn}.in_proj_b.weight": torch.zeros((32, 2048), dtype=torch.int8),
+        f"{l4_gdn}.in_proj_b.weight_scale": torch.ones((32, 16), dtype=torch.float16),
+        f"{l4_gdn}.in_proj_a.weight": torch.zeros((32, 2048), dtype=torch.int8),
+        f"{l4_gdn}.in_proj_a.weight_scale": torch.ones((32, 16), dtype=torch.float16),
+        f"{l4_gdn}.out_proj.weight": torch.zeros((2048, 4096), dtype=torch.int8),
+        f"{l4_gdn}.out_proj.weight_scale": torch.ones((2048, 32), dtype=torch.float16),
+        f"{l7_qsa}.q_proj.weight": torch.zeros((8192, 2048), dtype=torch.int8),
+        f"{l7_qsa}.q_proj.weight_scale": torch.ones((8192, 16), dtype=torch.float16),
+        f"{l7_qsa}.k_proj.weight": torch.zeros((512, 2048), dtype=torch.int8),
+        f"{l7_qsa}.k_proj.weight_scale": torch.ones((512, 16), dtype=torch.float16),
+        f"{l7_qsa}.v_proj.weight": torch.zeros((512, 2048), dtype=torch.int8),
+        f"{l7_qsa}.v_proj.weight_scale": torch.ones((512, 16), dtype=torch.float16),
+        f"{l7_qsa}.o_proj.weight": torch.zeros((2048, 4096), dtype=torch.int8),
+        f"{l7_qsa}.o_proj.weight_scale": torch.ones((2048, 32), dtype=torch.float16),
+        f"{l7_qsa}.indexer.index_qk_proj.weight": torch.zeros((640, 2048), dtype=torch.bfloat16),
+        f"{l4_shared}.gate_proj.weight": torch.zeros((512, 2048), dtype=torch.int8),
+        f"{l4_shared}.gate_proj.weight_scale": torch.ones((512, 16), dtype=torch.float16),
+        f"{l4_shared}.up_proj.weight": torch.zeros((512, 2048), dtype=torch.int8),
+        f"{l4_shared}.up_proj.weight_scale": torch.ones((512, 16), dtype=torch.float16),
+        f"{l4_shared}.down_proj.weight": torch.zeros((2048, 512), dtype=torch.int8),
+        f"{l4_shared}.down_proj.weight_scale": torch.ones((2048, 4), dtype=torch.float16),
+    }
+
+    loader = _make_mock_loader(QwenWeightLoader, sources, qlayers, shard=shard, geometry=g)
+
+    gdn = loader.load_gdn_projections(l4_gdn)
+    assert set(gdn) == {"in_proj_qkvzba", "out_proj"}
+    assert isinstance(gdn["in_proj_qkvzba"], HexInt8Weight)
+    assert (gdn["in_proj_qkvzba"].in_features, gdn["in_proj_qkvzba"].out_features) == (2048, 12352)
+    assert (gdn["out_proj"].in_features, gdn["out_proj"].out_features) == (4096, 2048)
+    assert calls["pack_rht_signs_u32"][-1]["full_k"] == 4096
+    assert (calls["pack_rht_signs_u32"][-1]["col_start"], calls["pack_rht_signs_u32"][-1]["col_end"]) == (0, 4096)
+
+    qsa = loader.load_qsa_projections(l7_qsa)
+    assert isinstance(qsa["qkv_proj"], HexInt8Weight)
+    assert (qsa["qkv_proj"].in_features, qsa["qkv_proj"].out_features) == (2048, 9216)
+    assert (qsa["o_proj"].in_features, qsa["o_proj"].out_features) == (4096, 2048)
+    # Zero-copy QSA kv_only_prefill slice [8192:9216] (1024 % 16 == 0) + indexer [512:640]
+    kv_only = _slice_linear_weight_rows(qsa["qkv_proj"], 8192, 9216)
+    assert isinstance(kv_only, HexInt8Weight)
+    assert (kv_only.in_features, kv_only.out_features) == (2048, 1024)
+    idx_k = _slice_linear_weight_rows(qsa["indexer.index_qk_proj"], 512, 640)
+    assert isinstance(idx_k, torch.Tensor) and tuple(idx_k.shape) == (128, 2048)
+
+    # Shared expert at TP=1: gate_up (N=1024, K=2048), down (N=2048, K=512)
+    sh_up = loader.load_linear_group((f"{l4_shared}.up_proj", f"{l4_shared}.gate_proj"))
+    sh_dn = loader.load_linear(f"{l4_shared}.down_proj")
+    assert isinstance(sh_up, HexInt8Weight) and (sh_up.in_features, sh_up.out_features) == (2048, 1024)
+    assert isinstance(sh_dn, HexInt8Weight) and (sh_dn.in_features, sh_dn.out_features) == (512, 2048)
+
+    # Routed HX6 experts at TP=1 with exact H=2048, I=512 (use E=4 to keep CPU RAM light)
+    tp1_exp_g = SimpleNamespace(
+        num_hidden_layers=1,
+        num_experts=4,
+        hidden_size=2048,
+        moe_intermediate_size=512,
+    )
+    exp_sources = {
+        f"{l0_exp}.up_proj.weight": torch.zeros((4, 512, 384), dtype=torch.uint32),
+        f"{l0_exp}.up_proj.weight_scale": torch.ones((4, 512, 16), dtype=torch.float16),
+        f"{l0_exp}.gate_proj.weight": torch.zeros((4, 512, 384), dtype=torch.uint32),
+        f"{l0_exp}.gate_proj.weight_scale": torch.ones((4, 512, 16), dtype=torch.float16),
+        f"{l0_exp}.down_proj.weight": torch.zeros((4, 2048, 96), dtype=torch.uint32),
+        f"{l0_exp}.down_proj.weight_scale": torch.ones((4, 2048, 4), dtype=torch.float16),
+    }
+    exp_loader = _make_mock_loader(
+        QwenWeightLoader, exp_sources, qlayers, shard=shard, force_moe_decode_a16=False, geometry=tp1_exp_g
+    )
+    experts = exp_loader.load_experts(0)
+    assert isinstance(experts, HexInt6Experts)
+    assert (experts.num_experts, experts.hidden_size, experts.intermediate_size) == (4, 2048, 512)
+    assert tuple(experts.sign_gu.shape) == (64,)
+    assert tuple(experts.sign_dn.shape) == (16,)
+    gu_call, dn_call = calls["pack_rht_signs_u32"][-2:]
+    assert (gu_call["full_k"], gu_call["col_start"], gu_call["col_end"]) == (2048, 0, 2048)
+    assert (dn_call["full_k"], dn_call["col_start"], dn_call["col_end"]) == (512, 0, 512)
+
+    # DecoderScratch at TP=1 with pack_ba=True gives exact contiguous 12352 width
+    dec_scratch = DecoderScratch.allocate(8, "cpu", sample_rows=2, world_size=1, geometry=g, pack_ba=True)
+    assert dec_scratch.gdn.projected_qkvz.shape == (8, 12288)
+    assert dec_scratch.gdn.projected_ba.shape == (8, 64)
+    assert dec_scratch.gdn.projected_qkvz.stride(0) == 12352
+    assert dec_scratch.gdn.projected_ba.stride(0) == 12352
+
+
+def test_single_spark_sm121_uma_tp1_planning_vision_looped_warmind_dflash2_and_guards(tmp_path, monkeypatch):
+    """End-to-end Single-Spark SM121 128 GB UMA TP=1 planning (Vision ON + Loop4-HC + WARMIND + DFlash2)."""
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, SpeculationParameters, VisionParameters
+    from ignition.planning import Gpu, plan as ignition_plan
+    from hyperflare_recipes.parameters import DraftQuantizationParameters, OnlineMXFP8Parameters
+    from hyperflare_recipes.recipes.qwen38.recipe import (
+        LoopParameters,
+        Qwen38Checkpoint,
+        Qwen38Parameters,
+        _build_b12x_environment,
+    )
+
+    cfg = _hx6_hx8_config()
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    steering_file = tmp_path / "warmind_steering.safetensors"
+    steering_file.write_bytes(b"\x00" * 64)
+    loop_file = tmp_path / "loop4hc_v3.safetensors"
+    loop_file.write_bytes(b"\x00" * 64)
+
+    mxfp8_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == "qwen4-35b-a3b-mxfp8")
+    hx6_stored = 52_155_756_028
+    hx6_repl = inspect_replacement(tmp_path, replace(mxfp8_ckpt, repository="local/hx6", revision="local", stored_bytes=hx6_stored))
+    assert isinstance(hx6_repl, Qwen38Checkpoint)
+    assert hx6_repl.is_hexint is True
+    assert hx6_repl.expansion_bytes == 0
+
+    # Simulated Single DGX Spark (GB10 SM121, 128 GB UMA -> ~115 GiB MemAvailable)
+    spark_gpu = Gpu(
+        index=0,
+        name="NVIDIA GB10",
+        uuid="GPU-MOCK-SM121",
+        total_bytes=120 * (1 << 30),
+        free_bytes=115 * (1 << 30),
+        capability=(12, 1),
+        integrated=True,
+    )
+
+    params_unified = Qwen38Parameters(
+        max_concurrency=16,
+        max_concurrency_limit=64,
+        prefill_chunk=4096,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            token_capacity=128,
+            method="dflash2",
+            supported_methods=("mtp", "dflash2"),
+        ),
+        vision=VisionParameters(language_model_only=False),
+        loop=LoopParameters(sidecar=str(loop_file), depths="1,3", loop_cd=True, loop_cd_variants=False),
+        steering_sidecar=str(steering_file),
+    )
+
+    hx6_plan = ignition_plan(
+        QWEN4_35B_RECIPE,
+        hx6_repl,
+        (spark_gpu,),
+        parameters=params_unified,
+        reserve_bytes=4 * (1 << 30),
+    )
+    mxfp8_plan = ignition_plan(
+        QWEN4_35B_RECIPE,
+        mxfp8_ckpt,
+        (spark_gpu,),
+        parameters=params_unified,
+        reserve_bytes=4 * (1 << 30),
+    )
+    assert hx6_plan.fits and mxfp8_plan.fits
+    assert hx6_plan.world_size == 1
+    assert hx6_plan.language_model_only is False
+    assert hx6_plan.max_images == QWEN4_35B_RECIPE.max_images
+    assert hx6_plan.costs.state_row_bytes == 74_087_168 + 2 * 27_430_912 == 128_948_992
+    assert hx6_plan.costs.page_bytes == 18 * 69_632 == 1_253_376
+    saved_gib = (mxfp8_plan.weights_bytes - hx6_plan.weights_bytes) / (1 << 30)
+    assert 7.9 < saved_gib < 8.1
+    assert hx6_plan.pages > mxfp8_plan.pages
+    assert (hx6_plan.pages - mxfp8_plan.pages) * 64 > 400_000
+
+    # Online MXFP8 draft body + NVFP4 draft head also validates cleanly on SM121 with DFlash2!
+    params_fast_draft = replace(
+        params_unified,
+        online_mxfp8=OnlineMXFP8Parameters(enabled=True),
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_quantization="nvfp4", draft_head_choices=("mxfp8", "nvfp4")
+        ),
+    )
+    params_fast_draft.validate(
+        ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=hx6_repl, world_size=1, gpus=(spark_gpu,))
+    )
+
+    # Fail closed on --force-moe-decode-a16 for HX6/HX8 even on SM121!
+    params_a16 = replace(params_unified, force_moe_decode_a16=True)
+    with pytest.raises(UsageError, match="--force-moe-decode-a16 is not supported for HEXINT6/HEXINT8"):
+        params_a16.validate(
+            ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=hx6_repl, world_size=1, gpus=(spark_gpu,))
+        )
+
+    # Fail closed on unsupported GPU capability (e.g., SM103 / SM87) for HX6/HX8!
+    for bad_cap in ((10, 3), (8, 7)):
+        bad_gpu = Gpu(
+            index=0,
+            name="unsupported",
+            uuid="GPU-MOCK-BAD",
+            total_bytes=120 * (1 << 30),
+            free_bytes=115 * (1 << 30),
+            capability=bad_cap,
+            integrated=False,
+        )
+        with pytest.raises(UsageError, match="SM89, SM120, or SM121"):
+            params_unified.validate(
+                ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=hx6_repl, world_size=1, gpus=(bad_gpu,))
+            )
+
+    # Verify _build_b12x_environment forwards B12X_HX6_*/B12X_HX8_*/B12X_SM89_CUBIN_CACHE but NEVER B12X_COMPILE_CACHE_DIR.
+    monkeypatch.setenv("B12X_HX6_MOE_PREFILL_THRESHOLD", "64")
+    monkeypatch.setenv("B12X_HX8_TEST_FLAG", "1")
+    monkeypatch.setenv("B12X_SM89_CUBIN_CACHE", "/tmp/cubins")
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", "/tmp/forbidden")
+    env = _build_b12x_environment()
+    assert env["B12X_HX6_MOE_PREFILL_THRESHOLD"] == "64"
+    assert env["B12X_HX8_TEST_FLAG"] == "1"
+    assert env["B12X_SM89_CUBIN_CACHE"] == "/tmp/cubins"
+    assert "B12X_COMPILE_CACHE_DIR" not in env
+
+
+
 

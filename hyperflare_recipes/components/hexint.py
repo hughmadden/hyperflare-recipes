@@ -2,29 +2,114 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared SM89 HexInt8 (HX8) linear projections and HexInt6 (HX6) routed experts."""
+"""Prepared HexInt8 (HX8) linear projections and HexInt6 (HX6) routed experts (SM89/SM120/SM121)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import inspect
 from typing import Optional
 
 import torch
-from b12x.preparation import CompileJob, PreparedCall
+from b12x.preparation import (
+    CompileJob,
+    Knob,
+    MemoryRequirements,
+    PreparedCall,
+    TuningContract,
+    custom_plan,
+    scratch_buffer_spec,
+)
 
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
-from .native_operator import native_contract, native_plan
+from .native_operator import NativeConfig
 
+# Keep legacy SM89 component IDs stable for serialized cores and tuning caches,
+# while exporting arch-neutral aliases for multi-arch (SM89/SM120/SM121) callers.
 HX8_LINEAR_COMPONENT = "flare.sm89.hexint8_linear"
 HX6_MOE_COMPONENT = "flare.sm89.hexint6_moe"
+HEXINT8_LINEAR_COMPONENT = HX8_LINEAR_COMPONENT
+HEXINT6_MOE_COMPONENT = HX6_MOE_COMPONENT
+
+SUPPORTED_HEXINT_CAPABILITIES: tuple[tuple[int, int], ...] = ((8, 9), (12, 0), (12, 1))
+
+
+def hexint_capability_for_device(device: object = None) -> tuple[int, int] | None:
+    """Resolve ``(major, minor)`` CUDA capability for a device or descriptor, or ``None`` on CPU."""
+    for obj in (device, getattr(device, "identity", None)):
+        for attr in ("compute_capability", "capability"):
+            cc = getattr(obj, attr, None)
+            if cc is not None:
+                return int(cc[0]), int(cc[1])
+    if isinstance(device, str):
+        device = torch.device(device)
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return None
+        if torch.cuda.is_available():
+            ordinal = torch.cuda.current_device() if device.index is None else int(device.index)
+            cap = torch.cuda.get_device_capability(ordinal)
+            return int(cap[0]), int(cap[1])
+        return None
+    if isinstance(device, int) and not isinstance(device, bool):
+        if torch.cuda.is_available():
+            cap = torch.cuda.get_device_capability(int(device))
+            return int(cap[0]), int(cap[1])
+        return None
+    return None
+
+
+def hexint_arch_tag(device: object = None) -> str:
+    """Return ``sm89``, ``sm120``, or ``sm121`` for ``device`` (CPU/unit-test default: ``sm89``)."""
+    cap = hexint_capability_for_device(device)
+    if cap is None:
+        return "sm89"
+    if cap not in SUPPORTED_HEXINT_CAPABILITIES:
+        raise ValueError(
+            f"HexInt6/HexInt8 requires SM89, SM120, or SM121 GPU capability; got SM{cap[0]}{cap[1]}"
+        )
+    return f"sm{cap[0]}{cap[1]}"
+
+
+def hexint_tactics_for_device(device: object = None) -> tuple[str, ...]:
+    """Return the legal cubin tactic tuple for ``device``."""
+    return (f"{hexint_arch_tag(device)}_cubin",)
+
+
+def _call_workspace_bytes(fn, *args, device: object = None) -> int:
+    if device is not None:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_device = "device" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if accepts_device:
+            return int(fn(*args, device=device))
+    return int(fn(*args))
+
+
+def _prepare_hexint_program(device: object):
+    from b12x.quantization import hexint as _hexint_mod
+
+    fn = getattr(_hexint_mod, "prepare_hexint_program", None) or _hexint_mod.prepare_sm89_hexint_program
+    return fn(device)
+
+
+def _load_hexint_functions(device: torch.device | int):
+    from b12x.quantization import hexint as _hexint_mod
+
+    fn = getattr(_hexint_mod, "load_hexint_functions", None) or _hexint_mod.load_sm89_hexint_functions
+    return fn(device)
 
 
 @weight_container(("w_packed", "s_packed", "sign_bits"))
 @dataclass(frozen=True)
 class HexInt8Weight:
-    """Prepared SM89 HexInt8 (INT8 g128 + RHT-128) linear projection weight."""
+    """Prepared HexInt8 (INT8 g128 + RHT-128) linear projection weight."""
 
     w_packed: torch.Tensor
     s_packed: torch.Tensor
@@ -40,7 +125,7 @@ class HexInt8Weight:
 @weight_container(("w13_packed", "s13_packed", "w2_packed", "s2_packed", "sign_gu", "sign_dn"))
 @dataclass(frozen=True, eq=False)
 class HexInt6Experts:
-    """Prepared SM89 HexInt6 (INT6 g128 + RHT-128) routed SwiGLU experts."""
+    """Prepared HexInt6 (INT6 g128 + RHT-128) routed SwiGLU experts."""
 
     w13_packed: torch.Tensor
     s13_packed: torch.Tensor
@@ -281,11 +366,12 @@ def _fake_hx6_moe_out(
     pass
 
 
-def compile_sm89_hexint(ordinal: int):
-    """Compile (or load from disk cache) the SM89 HexInt cubin carrier for ``ordinal``."""
-    from b12x.quantization.hexint import prepare_sm89_hexint_program
+def compile_hexint(device: object):
+    """Compile (or load from disk cache) the HexInt cubin carrier for ``device`` (SM89/SM120/SM121)."""
+    return _prepare_hexint_program(device)
 
-    return prepare_sm89_hexint_program(ordinal)
+
+compile_sm89_hexint = compile_hexint
 
 
 @dataclass(frozen=True)
@@ -304,17 +390,48 @@ class HexInt6MoeQuery:
     top_k: int
 
 
-HX8_LINEAR_CONTRACT = native_contract(
+def _hexint_contract(*, component_id: str, query_type: type, semantic_version: int = 1) -> TuningContract:
+    names = frozenset(field.name for field in fields(query_type))
+
+    def validate_query(query, device):
+        if not isinstance(query, query_type):
+            raise TypeError(f"{component_id} queries must be {query_type.__name__}")
+        hexint_tactics_for_device(device)
+
+    def validate_config(query, config, device):
+        if not isinstance(config, NativeConfig):
+            raise TypeError(f"{component_id} configs must be NativeConfig")
+        legal = hexint_tactics_for_device(device)
+        if config.tactic not in legal:
+            raise ValueError(f"{config.tactic!r} is not a legal {component_id} tactic for {device}")
+
+    return TuningContract(
+        component_id=component_id,
+        query_schema_version=1,
+        config_schema_version=1,
+        query_fields=names,
+        config_fields=frozenset({"tactic"}),
+        encode_query=lambda query: {name: getattr(query, name) for name in names},
+        encode_config=NativeConfig.to_dict,
+        decode_config=NativeConfig.from_config,
+        validate_query=validate_query,
+        validate_config=validate_config,
+        default_config=lambda _query, device: NativeConfig(hexint_tactics_for_device(device)[0]),
+        knobs=(Knob(name="tactic", values=None),),
+        parameters=lambda _query, device: {"tactic": hexint_tactics_for_device(device)},
+        semantic_version=semantic_version,
+    )
+
+
+HX8_LINEAR_CONTRACT = _hexint_contract(
     component_id=HX8_LINEAR_COMPONENT,
     query_type=HexInt8LinearQuery,
-    tactics=lambda query: ("sm89_cubin",),
     semantic_version=1,
 )
 
-HX6_MOE_CONTRACT = native_contract(
+HX6_MOE_CONTRACT = _hexint_contract(
     component_id=HX6_MOE_COMPONENT,
     query_type=HexInt6MoeQuery,
-    tactics=lambda query: ("sm89_cubin",),
     semantic_version=1,
 )
 
@@ -322,65 +439,90 @@ HX6_MOE_CONTRACT = native_contract(
 class _HexInt8LinearState:
     implementation = "sm89_hexint8"
 
-    def __init__(self, device: torch.device, query: HexInt8LinearQuery):
-        from b12x.quantization.hexint import (
-            hx8_linear_workspace_bytes,
-            load_sm89_hexint_functions,
-            prepare_sm89_hexint_program,
-        )
+    def __init__(self, device: torch.device, query: HexInt8LinearQuery, *, detected: object = None):
+        from b12x.quantization.hexint import hx8_linear_workspace_bytes
 
-        self.device = device
+        self.device = torch.device(device)
         self.query = query
-        self.program = prepare_sm89_hexint_program(device)
-        # Pre-load the SM89 cubin CUmodule outside CUDA graph capture so heliopause
+        descriptor = self.device if detected is None else detected
+        self.arch = hexint_arch_tag(descriptor)
+        self.implementation = f"{self.arch}_hexint8"
+        self.program = _prepare_hexint_program(descriptor)
+        # Pre-load the arch-specific cubin CUmodule outside CUDA graph capture so heliopause
         # captures cuModuleLoadData and graph capture sees only cuLaunchKernel.
         # Do not store CUfunction handles on self: prepared state must stay picklable
         # for CompilePool forward_metadata serialization.
-        load_sm89_hexint_functions(device)
-        self.workspace_nbytes = int(
-            hx8_linear_workspace_bytes(query.max_tokens, query.in_features, query.out_features)
+        _load_hexint_functions(self.device)
+        self.workspace_nbytes = _call_workspace_bytes(
+            hx8_linear_workspace_bytes,
+            query.max_tokens,
+            query.in_features,
+            query.out_features,
+            device=descriptor,
         )
 
 
 class _HexInt6MoeState:
     implementation = "sm89_hexint6"
 
-    def __init__(self, device: torch.device, query: HexInt6MoeQuery):
-        from b12x.quantization.hexint import (
-            hx6_moe_workspace_bytes,
-            load_sm89_hexint_functions,
-            prepare_sm89_hexint_program,
-        )
+    def __init__(self, device: torch.device, query: HexInt6MoeQuery, *, detected: object = None):
+        from b12x.quantization.hexint import hx6_moe_workspace_bytes
 
-        self.device = device
+        self.device = torch.device(device)
         self.query = query
-        self.program = prepare_sm89_hexint_program(device)
+        descriptor = self.device if detected is None else detected
+        self.arch = hexint_arch_tag(descriptor)
+        self.implementation = f"{self.arch}_hexint6"
+        self.program = _prepare_hexint_program(descriptor)
         # Pre-load outside CUDA graph capture without retaining unpicklable CUfunction handles.
-        load_sm89_hexint_functions(device)
-        self.workspace_nbytes = int(
-            hx6_moe_workspace_bytes(
-                query.max_tokens,
-                query.hidden_size,
-                query.intermediate_size,
-                query.num_experts,
-                query.top_k,
-            )
+        _load_hexint_functions(self.device)
+        self.workspace_nbytes = _call_workspace_bytes(
+            hx6_moe_workspace_bytes,
+            query.max_tokens,
+            query.hidden_size,
+            query.intermediate_size,
+            query.num_experts,
+            query.top_k,
+            device=descriptor,
         )
 
 
 def plan_hx8_linear(max_tokens: int, in_features: int, out_features: int, device):
-    """Declare one exact-shape SM89 HexInt8 linear operator."""
+    """Declare one exact-shape HexInt8 (SM89/SM120/SM121) linear operator."""
     from b12x.quantization.hexint import hx8_linear_workspace_bytes
 
     query = HexInt8LinearQuery(int(max_tokens), int(in_features), int(out_features))
-    nbytes = int(hx8_linear_workspace_bytes(query.max_tokens, query.in_features, query.out_features))
     dev = torch.device(device)
-    return native_plan(
+
+    def memory(_config, detected):
+        nbytes = _call_workspace_bytes(
+            hx8_linear_workspace_bytes,
+            query.max_tokens,
+            query.in_features,
+            query.out_features,
+            device=detected,
+        )
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    HX8_LINEAR_CONTRACT.component_id,
+                    nbytes=nbytes,
+                    device=torch.device("cuda", detected.ordinal),
+                ),
+            )
+        )
+
+    return custom_plan(
         contract=HX8_LINEAR_CONTRACT,
         query=query,
+        compile_jobs=lambda _config, _detected: (),
+        memory_requirements=memory,
+        materialize=lambda _selection, detected: _HexInt8LinearState(
+            torch.device("cuda", detected.ordinal) if dev.type == "cuda" else dev,
+            query,
+            detected=detected,
+        ),
         device=dev,
-        scratch_bytes=lambda _tactic: nbytes,
-        materialize=lambda _tactic: _HexInt8LinearState(dev, query),
     )
 
 
@@ -392,7 +534,7 @@ def plan_hx6_moe(
     top_k: int,
     device,
 ):
-    """Declare one exact-shape SM89 HexInt6 routed-expert operator."""
+    """Declare one exact-shape HexInt6 (SM89/SM120/SM121) routed-expert operator."""
     from b12x.quantization.hexint import hx6_moe_workspace_bytes
 
     query = HexInt6MoeQuery(
@@ -402,22 +544,39 @@ def plan_hx6_moe(
         int(intermediate_size),
         int(top_k),
     )
-    nbytes = int(
-        hx6_moe_workspace_bytes(
+    dev = torch.device(device)
+
+    def memory(_config, detected):
+        nbytes = _call_workspace_bytes(
+            hx6_moe_workspace_bytes,
             query.max_tokens,
             query.hidden_size,
             query.intermediate_size,
             query.num_experts,
             query.top_k,
+            device=detected,
         )
-    )
-    dev = torch.device(device)
-    return native_plan(
+        return MemoryRequirements(
+            scratch=(
+                scratch_buffer_spec(
+                    HX6_MOE_CONTRACT.component_id,
+                    nbytes=nbytes,
+                    device=torch.device("cuda", detected.ordinal),
+                ),
+            )
+        )
+
+    return custom_plan(
         contract=HX6_MOE_CONTRACT,
         query=query,
+        compile_jobs=lambda _config, _detected: (),
+        memory_requirements=memory,
+        materialize=lambda _selection, detected: _HexInt6MoeState(
+            torch.device("cuda", detected.ordinal) if dev.type == "cuda" else dev,
+            query,
+            detected=detected,
+        ),
         device=dev,
-        scratch_bytes=lambda _tactic: nbytes,
-        materialize=lambda _tactic: _HexInt6MoeState(dev, query),
     )
 
 
@@ -489,7 +648,7 @@ def _validate_hx6_experts(experts: HexInt6Experts, device: torch.device) -> None
 
 
 class HexInt8Projection:
-    """Prepared SM89 HexInt8 projection with bound or forward-local storage."""
+    """Prepared HexInt8 (SM89/SM120/SM121) projection with bound or forward-local storage."""
 
     def __init__(
         self,
@@ -828,7 +987,7 @@ class _HexInt6Binding:
 
 
 class HexInt6RoutedExperts:
-    """Prepared SM89 HexInt6 routed SwiGLU experts matching ``PreparedRoutedExperts``."""
+    """Prepared HexInt6 (SM89/SM120/SM121) routed SwiGLU experts matching ``PreparedRoutedExperts``."""
 
     reduces_into_shared: bool = False
     grouped_output: bool = False
@@ -917,7 +1076,9 @@ class HexInt6RoutedExperts:
         self.preparation_arena = workspace if isinstance(workspace, ScratchArena) else None
         self.workspace = workspace
         self.workspace_nbytes: Optional[int] = None
-        self.binding: Optional[_HexInt6Binding] = _HexInt6Binding()
+        self.binding: Optional[_HexInt6Binding] = _HexInt6Binding(
+            implementation=f"{hexint_arch_tag(source.device)}_hexint6"
+        )
 
         self.plan = plan_hx6_moe(
             tokens,
@@ -1044,6 +1205,8 @@ class HexInt6RoutedExperts:
 
 
 __all__ = [
+    "HEXINT6_MOE_COMPONENT",
+    "HEXINT8_LINEAR_COMPONENT",
     "HX6_MOE_COMPONENT",
     "HX6_MOE_CONTRACT",
     "HX8_LINEAR_COMPONENT",
@@ -1056,7 +1219,12 @@ __all__ = [
     "HexInt8Projection",
     "HexInt8Weight",
     "PreparedFusedHx8SwiGLUDown",
+    "SUPPORTED_HEXINT_CAPABILITIES",
+    "compile_hexint",
     "compile_sm89_hexint",
+    "hexint_arch_tag",
+    "hexint_capability_for_device",
+    "hexint_tactics_for_device",
     "hx8_prefill_bm128_enabled",
     "plan_hx6_moe",
     "plan_hx8_linear",

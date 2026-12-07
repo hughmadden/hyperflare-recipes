@@ -1466,7 +1466,7 @@ class DirectWeightLoader:
         rht_seed_gu: int,
         rht_seed_dn: int,
     ):
-        """Load stacked 3D HexInt6 routed experts and pack into persistent SM89 storage."""
+        """Load stacked 3D HexInt6 routed experts and pack into persistent HexInt6 (SM89/SM120/SM121) storage."""
         import torch
         from b12x.quantization.hexint import pack_rht_signs_u32, prepare_hx6_moe_weights
         from hyperflare_recipes.components.hexint import HexInt6Experts

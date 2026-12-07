@@ -70,12 +70,22 @@ _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 = {1: 27_430_912, 2: 13_733_888, 4: 6_950_9
 _LOOP_EXTRA_PASS_PAGE_BYTES = {1: 4 * 69_632, 2: 4 * 36_864, 4: 4 * 36_864}
 _LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
 _LOOP_SIDECAR_WEIGHT_BYTES = 72 << 20
-_B12X_ENVIRONMENT = MappingProxyType({
-    "B12X_HX6_MOE_PREFILL_THRESHOLD": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
-    "B12X_HX6_MOE_W6A8_VERIFY_MIN_M": os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M") or "auto",
-    "B12X_SM89_GDN_PRELOAD": os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
-    "B12X_SM89_PIGEONHOLE_TOPK": os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
-})
+def _build_b12x_environment() -> MappingProxyType[str, str]:
+    env = {
+        "B12X_HX6_MOE_PREFILL_THRESHOLD": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
+        "B12X_HX6_MOE_W6A8_VERIFY_MIN_M": os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M") or "auto",
+        "B12X_SM89_GDN_PRELOAD": os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
+        "B12X_SM89_PIGEONHOLE_TOPK": os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
+    }
+    for key, value in os.environ.items():
+        if not value:
+            continue
+        if key.startswith(("B12X_HX6_", "B12X_HX8_")) or key == "B12X_SM89_CUBIN_CACHE":
+            env[key] = value
+    return MappingProxyType(env)
+
+
+_B12X_ENVIRONMENT = _build_b12x_environment()
 
 
 def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
@@ -383,6 +393,31 @@ class Qwen38Parameters(RecipeParameters):
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
+        if isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.is_hexint:
+            from hyperflare_recipes.components.hexint import SUPPORTED_HEXINT_CAPABILITIES
+
+            unsupported = [
+                gpu.capability for gpu in context.gpus
+                if gpu.capability not in SUPPORTED_HEXINT_CAPABILITIES
+            ]
+            if unsupported:
+                caps = ", ".join(f"SM{major}{minor}" for major, minor in unsupported)
+                raise UsageError(
+                    f"HEXINT6/HEXINT8 (HX6/HX8) checkpoints require SM89, SM120, or SM121 GPUs; got {caps}"
+                )
+            if self.force_moe_decode_a16:
+                raise UsageError("--force-moe-decode-a16 is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--tiered-moe-offload is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
+            if (
+                self.speculation is not None
+                and self.speculation.method == "mtp"
+                and any(gpu.capability < (10, 0) for gpu in context.gpus)
+            ):
+                raise UsageError(
+                    "classic MTP speculation is not supported on SM89 (capability < 10.0) for "
+                    "HEXINT6/HEXINT8 checkpoints; pass --speculative-method dflash2 or --no-mtp"
+                )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
