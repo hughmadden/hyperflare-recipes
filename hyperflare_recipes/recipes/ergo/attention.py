@@ -381,6 +381,34 @@ class PreparedAttention(torch.nn.Module):
             cu_seqlens_q=None,
         )
 
+    def write_kv_only(self, hidden: torch.Tensor, metadata) -> None:
+        """Project QKV, apply QK-norm + RoPE, and write K/V into the cache without running attention or o_proj.
+
+        Used on the final layer of non-terminal prefill graphs (``sample=False, scoring=None``)
+        where the KV cache write is the layer's sole observable output.
+        """
+        m, a = metadata, self.geometry
+        qkv = self.qkv_proj(hidden)
+        _q, k, v = self.qk_norm_rope(qkv, m.positions)
+        if a.window < 0:
+            columns = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+            rows = torch.arange(m.positions.numel(), device=m.positions.device)
+            pages = m.token_page_table[rows, columns]
+            slots = torch.where((m.positions >= 0) & (pages >= 0), pages.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS), -1)
+            self.writer(k, v, slots)
+        elif self.mode == "decode":
+            slots = torch.where(
+                m.positions >= 0,
+                m.state_rows[m.requests] * self.window_row_stride * PAGE_TOKENS + m.positions.remainder(a.window),
+                -1,
+            )
+            self.writer(k, v, slots)
+        elif self.mode == "prefill":
+            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
+            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
+        else:
+            raise RuntimeError(f"write_kv_only is unsupported for windowed mode={self.mode!r}")
+
     def forward_local(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Compute local attention + o_proj before AllReduce (allows overlapping EP H2D staging)."""
         m, a = metadata, self.geometry

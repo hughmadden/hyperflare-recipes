@@ -710,6 +710,10 @@ def _ergo_exl3_ep_dyn_prefetch_all_op(
             raise RuntimeError(f"stage_buf capacity {eff_cap} < stage_cap {stage_cap}")
         copy_cu, copy_ext = get_ep_copy_stream(dev)
         copy_ext.wait_stream(main_stream)
+        # Lifetime of plan_buf & stage_buf across copy_ext is enforced by passing both in
+        # mutates_args of flare::ergo_exl3_ep_prefetch_join (which executes main_stream.wait_stream(copy_ext)).
+        # Do NOT call .record_stream(copy_ext) here: under Ignition CoreStorage.transient(), auxiliary-stream
+        # record_stream pins the entire Inductor scratch slab as active_pending_free at transient() exit.
         for host_t, stage_t, u4 in ((host_w_up, stage_up, u4_up), (host_w_dn, stage_dn, u4_dn)):
             _launch(
                 fns["ep_sm_copy_coalesced"],
@@ -734,14 +738,15 @@ def _fake_ergo_exl3_ep_dyn_prefetch_all_op(*args, **kwargs) -> None:
 
 @torch.library.custom_op(
     "flare::ergo_exl3_ep_prefetch_join",
-    mutates_args=("dep", "tok", "stage_buf"),
+    mutates_args=("dep", "tok", "stage_buf", "plan_buf"),
 )
 def _ergo_exl3_ep_prefetch_join_op(
     dep: torch.Tensor,
     tok: torch.Tensor,
     stage_buf: torch.Tensor,
+    plan_buf: torch.Tensor,
 ) -> None:
-    del tok, stage_buf
+    del tok, stage_buf, plan_buf
     dev = dep.device
     main_stream = torch.cuda.current_stream(dev)
     _, copy_ext = get_ep_copy_stream(dev)
@@ -749,13 +754,18 @@ def _ergo_exl3_ep_prefetch_join_op(
 
 
 @_ergo_exl3_ep_prefetch_join_op.register_fake
-def _fake_ergo_exl3_ep_prefetch_join_op(dep, tok, stage_buf) -> None:
+def _fake_ergo_exl3_ep_prefetch_join_op(dep, tok, stage_buf, plan_buf) -> None:
     return None
 
 
-def ep_prefetch_join(dep: torch.Tensor, tok: torch.Tensor, stage_buf: torch.Tensor) -> None:
+def ep_prefetch_join(
+    dep: torch.Tensor,
+    tok: torch.Tensor,
+    stage_buf: torch.Tensor,
+    plan_buf: torch.Tensor,
+) -> None:
     """Join the async H2D copy_stream onto the main stream before MoE / P2P AllReduce."""
-    _ergo_exl3_ep_prefetch_join_op(dep, tok, stage_buf)
+    _ergo_exl3_ep_prefetch_join_op(dep, tok, stage_buf, plan_buf)
 
 
 # ---------------------------------------------------------------------------
@@ -1634,11 +1644,18 @@ class PreparedExl3EpRoutedExperts:
         self,
         dep: torch.Tensor,
         stage_buf: torch.Tensor,
+        plan_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Plan dynamic Elastic staging and async H2D-copy cold experts into dual-view ``stage_buf``."""
         ex = self.experts
         stage_cap = self._dyn_stage_cap(stage_buf)
-        plan_buf = torch.empty((PLAN_BUF_ELEMS,), dtype=torch.int32, device=dep.device)
+        if plan_buf is None:
+            plan_buf = torch.empty((PLAN_BUF_ELEMS,), dtype=torch.int32, device=dep.device)
+        elif plan_buf.dtype != torch.int32 or plan_buf.numel() < PLAN_BUF_ELEMS:
+            raise ValueError(
+                f"plan_buf must be int32 with >= {PLAN_BUF_ELEMS} elems, "
+                f"got dtype={plan_buf.dtype} shape={tuple(plan_buf.shape)}"
+            )
         tok = torch.empty((1,), dtype=torch.int32, device=dep.device)
         _ergo_exl3_ep_dyn_prefetch_all_op(
             dep,

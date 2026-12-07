@@ -18,7 +18,7 @@ from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import PreparedAttention, rotary_inv_freq
-from .ergo_exl3_ep import ep_prefetch_join
+from .ergo_exl3_ep import PLAN_BUF_ELEMS, ep_prefetch_join
 from .exl3_loader import Exl3RoutedExpertsWeights, resolve_exl3_stage_slots
 from .moe import PreparedDenseMLP, PreparedMoE
 from .residual import PreparedInitialRMSNorm, PreparedResidualBoundary
@@ -167,11 +167,19 @@ class PreparedLayer(torch.nn.Module):
         accum_d2d_freq: bool = False,
         run_d2d_install: bool = False,
         stage_buf: torch.Tensor | None = None,
+        plan_buf: torch.Tensor | None = None,
+        kv_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        if kv_only:
+            self.attention.write_kv_only(hidden, metadata)
+            return residual, hidden, None
+
         if self._ep_prefetch and stage_buf is not None:
-            dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(hidden, stage_buf)
+            dyn_plan_buf, tok_all = self.feed_forward.experts.start_dyn_prefetch_all(
+                hidden, stage_buf, plan_buf=plan_buf
+            )
             partial, retained = self.attention.forward_local(hidden, metadata)
-            ep_prefetch_join(partial, tok_all, stage_buf)
+            ep_prefetch_join(partial, tok_all, stage_buf, dyn_plan_buf)
             attn_out = self.attention.reduce(partial)
             residual, ffn_input = self.post_attention(attn_out, residual)
             routed, shared = self.feed_forward(
@@ -393,7 +401,20 @@ class PreparedDecoder:
             if self._exl3_dynamic_stage_bytes > 0
             else None
         )
+        dyn_plan_buf = (
+            torch.empty((PLAN_BUF_ELEMS,), dtype=torch.int32, device=residual.device)
+            if dyn_stage_buf is not None
+            else None
+        )
+        last_layer = len(self.layers) - 1
         for index, layer in enumerate(self.layers):
+            kv_only = (
+                is_prefill
+                and not self.sample
+                and self.scoring is None
+                and index == last_layer
+                and index not in self.auxiliary_projections
+            )
             residual, hidden, retained = layer(
                 residual,
                 hidden,
@@ -401,6 +422,8 @@ class PreparedDecoder:
                 accum_d2d_freq=is_prefill,
                 run_d2d_install=run_d2d,
                 stage_buf=dyn_stage_buf,
+                plan_buf=dyn_plan_buf,
+                kv_only=kv_only,
             )
             if self.mode == "verify":
                 records.append(retained)

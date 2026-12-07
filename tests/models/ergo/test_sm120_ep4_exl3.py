@@ -1307,3 +1307,394 @@ def test_cuda_pdl_singlecopy_lfu_and_sm_copy_cudagraph(monkeypatch):
     g_moe.replay()
     torch.cuda.synchronize(dev)
     torch.testing.assert_close(out_graph, out_eager_s64, atol=0.0, rtol=0.0)
+
+
+def test_decoder_nonterminal_final_layer_kv_only_gate():
+    """Wave 2.2: non-terminal prefill enables kv_only strictly on the final layer and shares one dyn_plan_buf."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.ergo.decoder import PreparedDecoder, PreparedLayer
+
+    def _run_case(*, mode: str, sample: bool, has_scoring: bool, aux_on_last: bool, with_stage: bool = True):
+        calls: list[dict] = []
+        n_layers = 4
+
+        class _FakeLayer:
+            def __init__(self, idx: int):
+                self.idx = idx
+
+            def __call__(
+                self,
+                residual,
+                hidden,
+                metadata,
+                *,
+                accum_d2d_freq=False,
+                run_d2d_install=False,
+                stage_buf=None,
+                plan_buf=None,
+                kv_only=False,
+            ):
+                calls.append(
+                    {
+                        "idx": self.idx,
+                        "accum_d2d_freq": accum_d2d_freq,
+                        "run_d2d_install": run_d2d_install,
+                        "stage_buf": stage_buf,
+                        "plan_buf": plan_buf,
+                        "kv_only": kv_only,
+                    }
+                )
+                return residual, hidden, ("ret", self.idx)
+
+        dec = object.__new__(PreparedDecoder)
+        dec.mode = mode
+        dec.sample = sample
+        dec.compact_logits = False
+        dec.vocabulary_parallel = False
+        dec._exl3_dynamic_stage_bytes = 256 if with_stage else 0
+        dec.embedding = lambda token_ids, num_rows: torch.zeros((4, 8), dtype=torch.float32)
+        dec.initial_norm = lambda residual: torch.zeros((4, 8), dtype=torch.bfloat16)
+        dec.layers = [_FakeLayer(i) for i in range(n_layers)]
+        dec.auxiliary_projections = {n_layers - 1: (lambda x: x)} if aux_on_last else {}
+        scored = []
+        dec.scoring = (lambda h: scored.append(h)) if has_scoring else None
+        dec.head = (lambda h: torch.zeros((1, 4), dtype=torch.float32)) if sample else None
+
+        meta = SimpleNamespace(
+            token_ids=torch.zeros((4,), dtype=torch.int32),
+            live_counts=torch.tensor([4], dtype=torch.int32),
+            sample_indices=torch.tensor([0], dtype=torch.int64),
+        )
+        out = dec(meta)
+        return calls, scored, out
+
+    # 1. Non-terminal prefill without scoring or last-layer aux -> ONLY last layer gets kv_only=True.
+    calls, _, out = _run_case(mode="prefill", sample=False, has_scoring=False, aux_on_last=False)
+    assert [c["kv_only"] for c in calls] == [False, False, False, True]
+    assert out[0] is None and out[1] is None
+    # Single shared dyn_plan_buf and dyn_stage_buf allocated once across all layers.
+    plan_ids = {id(c["plan_buf"]) for c in calls}
+    stage_ids = {id(c["stage_buf"]) for c in calls}
+    assert len(plan_ids) == 1 and calls[0]["plan_buf"] is not None
+    assert calls[0]["plan_buf"].dtype == torch.int32
+    assert calls[0]["plan_buf"].shape == (ergo_exl3_ep.PLAN_BUF_ELEMS,)
+    assert len(stage_ids) == 1 and calls[0]["stage_buf"] is not None
+
+    # 2. Terminal prefill (sample=True) -> kv_only=False everywhere.
+    calls, _, _ = _run_case(mode="prefill", sample=True, has_scoring=False, aux_on_last=False)
+    assert [c["kv_only"] for c in calls] == [False, False, False, False]
+
+    # 3. Scored non-terminal prefill -> kv_only=False everywhere.
+    calls, scored, _ = _run_case(mode="prefill", sample=False, has_scoring=True, aux_on_last=False)
+    assert [c["kv_only"] for c in calls] == [False, False, False, False]
+    assert len(scored) == 1
+
+    # 4. Non-terminal prefill with aux projection on final layer -> kv_only=False everywhere.
+    calls, _, _ = _run_case(mode="prefill", sample=False, has_scoring=False, aux_on_last=True)
+    assert [c["kv_only"] for c in calls] == [False, False, False, False]
+
+    # 5. Decode / verify modes -> kv_only=False everywhere.
+    for mode in ("decode", "verify"):
+        calls, _, _ = _run_case(mode=mode, sample=True, has_scoring=False, aux_on_last=False, with_stage=False)
+        assert [c["kv_only"] for c in calls] == [False, False, False, False]
+
+    # 6. PreparedLayer.forward(kv_only=True) invokes ONLY attention.write_kv_only and skips prefetch/FFN.
+    events: list[str] = []
+    layer = object.__new__(PreparedLayer)
+    layer._ep_prefetch = True
+    layer.is_moe = True
+    layer.attention = SimpleNamespace(
+        write_kv_only=lambda h, m: events.append("write_kv_only"),
+        forward_local=lambda *a, **kw: events.append("forward_local"),
+        reduce=lambda *a, **kw: events.append("reduce"),
+    )
+    layer.feed_forward = SimpleNamespace(
+        experts=SimpleNamespace(start_dyn_prefetch_all=lambda *a, **kw: events.append("prefetch"))
+    )
+    res = torch.zeros((4, 8), dtype=torch.float32)
+    hid = torch.zeros((4, 8), dtype=torch.bfloat16)
+    out_res, out_hid, out_ret = PreparedLayer.forward(
+        layer, res, hid, SimpleNamespace(), stage_buf=torch.empty((64,), dtype=torch.uint8), kv_only=True
+    )
+    assert events == ["write_kv_only"]
+    assert out_res is res and out_hid is hid and out_ret is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_ep_prefetch_join_preserves_plan_buf_under_inductor_dce(monkeypatch):
+    """Wave 2.2: torch.compile + CUDAGraph must keep plan_buf live past ep_prefetch_join even when FFN is DCE'd."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    e_local, max_slots, num_global, stage_slots = 64, 64, 256, 8
+    # Use 512 KiB / 768 KiB synthetic slots (10 MiB total staged per replay) so copy_stream stays
+    # genuinely busy over PCIe while main_stream allocates and writes poisoned 6 KiB tensors.
+    up_bytes, dn_bytes = 512 * 1024, 768 * 1024
+
+    host_w_up = torch.empty((e_local, up_bytes), dtype=torch.uint8).pin_memory()
+    host_w_dn = torch.empty((e_local, dn_bytes), dtype=torch.uint8).pin_memory()
+    for le in range(e_local):
+        host_w_up[le].fill_((le * 3 + 11) & 0xFF)
+        host_w_dn[le].fill_((le * 5 + 37) & 0xFF)
+
+    w_up = torch.zeros((max_slots, up_bytes), dtype=torch.uint8, device=dev)
+    w_dn = torch.zeros((max_slots, dn_bytes), dtype=torch.uint8, device=dev)
+    g2l = torch.full((num_global,), -1, dtype=torch.int32, device=dev)
+    g2l[:e_local] = torch.arange(e_local, dtype=torch.int32, device=dev)
+
+    # Simulate Elastic VMM shrink S=53 (<64): experts 53..63 are evicted (11 misses -> 8 staged).
+    active_slots = torch.tensor([53], dtype=torch.int32, device=dev)
+    e2s = torch.arange(e_local, dtype=torch.int32, device=dev)
+    e2s[53:] = -1
+    s2e = torch.arange(max_slots, dtype=torch.int32, device=dev)
+    s2e[53:] = -1
+    slot_stamp = torch.ones((max_slots,), dtype=torch.int64, device=dev)
+    slot_stamp[53:] = 0
+    lru_clock = torch.zeros((1,), dtype=torch.int64, device=dev)
+
+    prep = object.__new__(ergo_exl3_ep.PreparedExl3EpRoutedExperts)
+    prep.experts = SimpleNamespace(
+        global_to_local=g2l,
+        active_slots=active_slots,
+        w_up=w_up,
+        w_dn=w_dn,
+        host_w_up=host_w_up,
+        host_w_dn=host_w_dn,
+        expert_to_slot=e2s,
+        slot_to_expert=s2e,
+        slot_stamp=slot_stamp,
+        lru_clock=lru_clock,
+        num_global_experts=num_global,
+    )
+    prep.e_local = e_local
+    prep.max_slots = max_slots
+    prep.up_bytes = up_bytes
+    prep.dn_bytes = dn_bytes
+    prep.k_spare = 0
+
+    # Validate caller-owned plan_buf error checks.
+    stage_buf = torch.zeros((stage_slots * (up_bytes + dn_bytes),), dtype=torch.uint8, device=dev)
+    hidden = torch.randn((16, 128), dtype=torch.bfloat16, device=dev)
+    with pytest.raises(ValueError, match="plan_buf must be int32"):
+        prep.start_dyn_prefetch_all(hidden, stage_buf, plan_buf=torch.empty((16,), dtype=torch.int32, device=dev))
+    with pytest.raises(ValueError, match="plan_buf must be int32"):
+        prep.start_dyn_prefetch_all(
+            hidden, stage_buf, plan_buf=torch.empty((ergo_exl3_ep.PLAN_BUF_ELEMS,), dtype=torch.float32, device=dev)
+        )
+
+    # Spy custom op placed strictly between start_dyn_prefetch_all and ep_prefetch_join to verify
+    # TorchInductor's memory planner NEVER aliases concurrent main_stream buffers with plan_buf.
+    recorded_ptrs: dict[str, list[int]] = {"plan": [], "poison": []}
+
+    @torch.library.custom_op("flare_test::record_ptr_wave22", mutates_args=("t",))
+    def _record_ptr_op(t: torch.Tensor, tag: str) -> None:
+        recorded_ptrs[tag].append(int(t.data_ptr()))
+
+    @_record_ptr_op.register_fake
+    def _fake_record_ptr_op(t: torch.Tensor, tag: str) -> None:
+        return None
+
+    # Model the exact Layer-63 DCE pattern: plan_buf has ZERO consumers after ep_prefetch_join!
+    def dce_prefetch_step(x: torch.Tensor, st_buf: torch.Tensor) -> torch.Tensor:
+        dyn_plan_buf, tok_all = prep.start_dyn_prefetch_all(x, st_buf)
+        _record_ptr_op(dyn_plan_buf, "plan")
+        # Allocate several exact PLAN_BUF_ELEMS-sized & larger buffers on main_stream and write the
+        # exact poisoned positive int32 pattern (0x6959e75c) that caused Xid 31 in Run 2!
+        poison_a = torch.full((ergo_exl3_ep.PLAN_BUF_ELEMS,), 0x6959E75C, dtype=torch.int32, device=x.device)
+        poison_b = torch.full((ergo_exl3_ep.PLAN_BUF_ELEMS * 4,), 0x6BD355D3, dtype=torch.int32, device=x.device)
+        _record_ptr_op(poison_a, "poison")
+        _record_ptr_op(poison_b, "poison")
+        partial = x + (poison_a[:128].to(torch.bfloat16) * 0.0) + (poison_b[:128].to(torch.bfloat16) * 0.0)
+        ergo_exl3_ep.ep_prefetch_join(partial, tok_all, st_buf, dyn_plan_buf)
+        # Note: dyn_plan_buf is intentionally NOT returned or used downstream (mirrors Layer-63 DCE).
+        return partial
+
+    compiled_step = torch.compile(dce_prefetch_step, fullgraph=True)
+
+    # Warmup + capture in a CUDA Graph (exact Ignition capture path).
+    cap_stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(cap_stream):
+        out_warm = compiled_step(hidden, stage_buf)
+    cap_stream.synchronize()
+    assert out_warm.shape == hidden.shape
+
+    recorded_ptrs["plan"].clear()
+    recorded_ptrs["poison"].clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=cap_stream):
+        out_graph = compiled_step(hidden, stage_buf)
+    cap_stream.synchronize()
+
+    # 1. Prove ZERO memory aliasing between plan_buf and concurrent main_stream poison buffers!
+    assert len(recorded_ptrs["plan"]) == 1
+    assert len(recorded_ptrs["poison"]) == 2
+    pbase = recorded_ptrs["plan"][0]
+    p_end = pbase + ergo_exl3_ep.PLAN_BUF_ELEMS * 4
+    for p_ptr, p_bytes in zip(
+        recorded_ptrs["poison"],
+        (ergo_exl3_ep.PLAN_BUF_ELEMS * 4, ergo_exl3_ep.PLAN_BUF_ELEMS * 16),
+    ):
+        assert p_ptr + p_bytes <= pbase or p_ptr >= p_end, (
+            f"plan_buf [0x{pbase:x}..0x{p_end:x}) aliased with concurrent buffer [0x{p_ptr:x}..0x{p_ptr+p_bytes:x})"
+        )
+
+    # 2. Replay 10x at S=53 and verify zero illegal addresses + byte-exact staged weights for experts 53..60.
+    for _ in range(10):
+        stage_buf.zero_()
+        graph.replay()
+    torch.cuda.synchronize(dev)
+
+    stage_up, stage_dn, eff_cap = ergo_exl3_ep._split_dual_stage_buf(stage_buf, up_bytes, dn_bytes)
+    assert eff_cap == stage_slots
+    for st_slot in range(stage_slots):
+        le = 53 + st_slot
+        assert torch.equal(stage_up[st_slot].cpu(), host_w_up[le]), f"stage_up[{st_slot}] != host_w_up[{le}]"
+        assert torch.equal(stage_dn[st_slot].cpu(), host_w_dn[le]), f"stage_dn[{st_slot}] != host_w_dn[{le}]"
+
+    # 3. Verify caller-owned shared plan_buf reuse across layers keeps the exact same device pointer.
+    shared_plan = torch.empty((ergo_exl3_ep.PLAN_BUF_ELEMS,), dtype=torch.int32, device=dev)
+    p0, t0 = prep.start_dyn_prefetch_all(hidden, stage_buf, plan_buf=shared_plan)
+    ergo_exl3_ep.ep_prefetch_join(hidden, t0, stage_buf, p0)
+    p1, t1 = prep.start_dyn_prefetch_all(hidden, stage_buf, plan_buf=shared_plan)
+    ergo_exl3_ep.ep_prefetch_join(hidden, t1, stage_buf, p1)
+    torch.cuda.synchronize(dev)
+    assert p0.data_ptr() == shared_plan.data_ptr() == p1.data_ptr()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("window", [-1, 512])
+def test_cuda_attention_write_kv_only_parity(window: int):
+    """Wave 2.2: PreparedAttention.write_kv_only matches forward_local KV cache bit-for-bit without attention/o_proj."""
+    from types import SimpleNamespace
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.paged_attention import PreparedPagedKVWriter
+    from hyperflare_recipes.recipes.ergo.attention import (
+        PreparedAttention,
+        PreparedQKNormRoPE,
+        rotary_inv_freq,
+    )
+    from hyperflare_recipes.recipes.ergo.pool import KV_DTYPE, PAGE_TOKENS
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(2026 + (0 if window < 0 else window))
+
+    tokens = 192
+    q_heads, kv_heads, head_dim = 8, 2, 128
+    hidden_dim = 512
+    qkv_dim = (q_heads + 2 * kv_heads) * head_dim
+
+    hidden = torch.randn((tokens, hidden_dim), dtype=torch.bfloat16, device=dev)
+    w_qkv = (torch.randn((qkv_dim, hidden_dim), dtype=torch.bfloat16, device=dev) * 0.02).contiguous()
+    q_norm = (1.0 + 0.1 * torch.randn((head_dim,), dtype=torch.float32, device=dev)).contiguous()
+    k_norm = (1.0 + 0.1 * torch.randn((head_dim,), dtype=torch.float32, device=dev)).contiguous()
+    inv_freq = rotary_inv_freq(head_dim, 1_000_000.0, dev) if window > 0 else None
+    unit_scale = torch.ones((1,), dtype=torch.float32, device=dev)
+
+    # Build positions with both valid tokens (0..179) and padded negative positions (180..191).
+    start_pos = 320
+    n_valid = 180
+    positions = torch.full((tokens,), -1, dtype=torch.int32, device=dev)
+    positions[:n_valid] = torch.arange(start_pos, start_pos + n_valid, dtype=torch.int32, device=dev)
+
+    num_pages = 8
+    page_table = torch.tensor([[3, 1, 6, 0, 5, 2, 4, 7]], dtype=torch.int32, device=dev)
+    token_page_table = page_table.expand(tokens, num_pages).contiguous()
+    metadata = SimpleNamespace(
+        positions=positions,
+        token_page_table=token_page_table,
+        page_table=page_table,
+        starts=torch.tensor([start_pos], dtype=torch.int32, device=dev),
+        lengths=torch.tensor([n_valid], dtype=torch.int32, device=dev),
+        state_rows=torch.tensor([1], dtype=torch.int32, device=dev),
+        requests=torch.zeros((tokens,), dtype=torch.int64, device=dev),
+        query_start_loc=torch.tensor([0, n_valid], dtype=torch.int32, device=dev),
+    )
+
+    if window < 0:
+        cache_shape = (num_pages, PAGE_TOKENS, kv_heads, head_dim)
+    else:
+        cache_shape = (2, window, kv_heads, head_dim)
+
+    def _make_attn(
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        *,
+        forbid_attn: bool,
+        session,
+    ) -> PreparedAttention:
+        attn = object.__new__(PreparedAttention)
+        attn.mode = "prefill"
+        attn.geometry = SimpleNamespace(window=window)
+        attn.heads = q_heads
+        attn.kv_heads = kv_heads
+        attn.dim = head_dim
+        attn.tokens = tokens
+        attn.key_cache = key_cache
+        attn.value_cache = value_cache
+        attn.qkv_proj = lambda h: torch.nn.functional.linear(h, w_qkv)
+        qkv_ex = torch.empty((tokens, qkv_dim), dtype=torch.bfloat16, device=dev)
+        attn.qk_norm_rope = PreparedQKNormRoPE(
+            qkv_ex,
+            q_norm,
+            k_norm,
+            positions,
+            num_q_heads=q_heads,
+            num_kv_heads=kv_heads,
+            head_dim=head_dim,
+            eps=1e-12,
+            inv_freq=inv_freq,
+            global_attention_scale=None,
+        )
+        attn.window_pages_shape = (
+            ((tokens + window + PAGE_TOKENS - 1) // PAGE_TOKENS, PAGE_TOKENS, kv_heads, head_dim)
+            if window > 0
+            else None
+        )
+        if window < 0:
+            k_ex = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            v_ex = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=dev)
+            slots_ex = torch.empty((tokens,), dtype=torch.int64, device=dev)
+            attn.writer = PreparedPagedKVWriter(
+                k_ex,
+                v_ex,
+                key_cache,
+                value_cache,
+                slots_ex,
+                session=session,
+                name="test.write_kv_only.cache_write",
+                k_scale=unit_scale,
+                v_scale=unit_scale,
+                caller_owned_placeholders=True,
+            ).functional()
+        else:
+            attn.writer = None
+
+        if forbid_attn:
+            def _boom(*args, **kwargs):
+                raise AssertionError("write_kv_only must not invoke attention / o_proj / reduce")
+            attn.attention = _boom
+            attn.o_proj = _boom
+            attn.reduce = _boom
+        else:
+            attn.attention = lambda q, **kw: torch.zeros_like(q)
+            attn.o_proj = lambda x: torch.zeros((tokens, hidden_dim), dtype=torch.bfloat16, device=dev)
+            attn.reduce = lambda x: x
+        return attn
+
+    # Reference cache via forward_local vs candidate cache via write_kv_only.
+    k_ref = torch.full(cache_shape, 0.25, dtype=KV_DTYPE, device=dev)
+    v_ref = torch.full(cache_shape, -0.5, dtype=KV_DTYPE, device=dev)
+    k_got = k_ref.clone()
+    v_got = v_ref.clone()
+
+    with torch.inference_mode(), PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        attn_ref = _make_attn(k_ref, v_ref, forbid_attn=False, session=session)
+        attn_got = _make_attn(k_got, v_got, forbid_attn=True, session=session)
+
+        attn_ref.forward_local(hidden, metadata)
+        attn_got.write_kv_only(hidden, metadata)
+        torch.cuda.synchronize(dev)
+
+    assert torch.equal(k_got, k_ref), f"key_cache mismatch for window={window}"
+    assert torch.equal(v_got, v_ref), f"value_cache mismatch for window={window}"
+    # Verify non-trivial writes actually landed in the caches (not untouched sentinels).
+    assert not torch.equal(k_got, torch.full(cache_shape, 0.25, dtype=KV_DTYPE, device=dev))
+    assert not torch.equal(v_got, torch.full(cache_shape, -0.5, dtype=KV_DTYPE, device=dev))
