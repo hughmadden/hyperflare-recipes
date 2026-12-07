@@ -183,6 +183,8 @@ class PreparedUngatedMLP:
                 max_tokens=source.shape[0], hidden_size=projected.shape[1]), invocation={"operation": "relu2"})
             declare(session, (self.activation_plan.request(name=name + ".relu2", prepare_call=lambda state:
                 PreparedCall(run=lambda: state.launch(projected, projected, intermediate))),))
+        else:
+            self.activation_plan = None
 
     def functional(self, *, session):
         """Keep the prepared arithmetic while allocating intermediate storage locally."""
@@ -200,6 +202,10 @@ class PreparedUngatedMLP:
         if intermediate is None:
             shape, stride, dtype = self.intermediate_layout
             intermediate = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        intermediate.copy_(torch.relu(value).square() if self.activation == "relu2"
-                           else torch.nn.functional.silu(value))
+        activation_plan = getattr(self, "activation_plan", None)
+        if self.activation == "relu2" and activation_plan is not None:
+            hyperconnection.run_relu2(value, out=intermediate, plan=activation_plan)
+        else:
+            intermediate.copy_(torch.relu(value).square() if self.activation == "relu2"
+                               else torch.nn.functional.silu(value))
         return self.down_projection(intermediate)

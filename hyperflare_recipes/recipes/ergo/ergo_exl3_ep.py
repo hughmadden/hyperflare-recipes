@@ -312,14 +312,20 @@ def _accepts_kwarg(fn: Any, kw: str) -> bool:
 
 
 def ep_default_prefill_r_cap(max_tokens: int, top_k: int, *, ep_size: int = 4) -> int:
-    """EP-generalized prefill route capacity (3.0x mean 1/ep_size load: 0.75 at EP4, 0.375 at EP8)."""
-    if _accepts_kwarg(_fi_default_prefill_r_cap, "ep_size"):
-        return int(_fi_default_prefill_r_cap(max_tokens, top_k, ep_size=ep_size))
+    """EP-generalized prefill route capacity (1.0 at EP<=4, min(1.0, 3.0 / ep_size) at EP>4)."""
+    eff_ep = int(ep_size)
+    if eff_ep <= 0:
+        raise ValueError(f"ep_size must be positive, got {ep_size}")
     full = int(max_tokens) * int(top_k)
+    raw = os.environ.get("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", "").strip()
+    if _accepts_kwarg(_fi_default_prefill_r_cap, "ep_size"):
+        if eff_ep <= 4 and not raw:
+            return full
+        return int(_fi_default_prefill_r_cap(max_tokens, top_k, ep_size=eff_ep))
     if max_tokens <= 128:
         return full
-    raw = os.environ.get("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", "").strip()
-    frac = float(raw) if raw else min(1.0, 3.0 / float(max(1, ep_size)))
+    default_frac = 1.0 if eff_ep <= 4 else min(1.0, 3.0 / float(eff_ep))
+    frac = float(raw) if raw else default_frac
     if frac >= 1.0:
         return full
     cap = int((full * frac) + 63) // 64 * 64

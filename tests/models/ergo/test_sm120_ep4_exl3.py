@@ -253,6 +253,9 @@ def test_plan_buf_64_stride_layout_zero_overlap_and_cu_parity():
 
     # Verify zero-tax All-VRAM fast exit is present in all three hot planners.
     assert cu_text.count("__syncthreads_or(local_missing)") >= 3
+    # B-09: ep_decode_lru_plan must index host_W_packed[E_local, slot_bytes] directly by `le`, not `le - static_hot`.
+    assert "miss_cold_idx[n_miss] = static_cast<int32_t>(le);" in cu_text
+    assert "le - static_hot" not in cu_text
 
 
 def test_resolve_exl3_elastic_and_stage_slots_ep4_and_ep8(monkeypatch):
@@ -311,7 +314,7 @@ def test_has_cold_prefetch_at_ep4_s64_and_is_ep_generalization(monkeypatch):
     assert prep_ep4.is_elastic_ep is True
     assert prep_ep4.has_cold_prefetch is True
     assert prep_ep4.eff_mode == "prefill_f32acc"
-    assert prep_ep4.r_cap == 24576  # 4096 * 8 * 0.75 for EP4!
+    assert prep_ep4.r_cap == 32768  # 4096 * 8 * 1.0 for EP4 (B-03)!
 
     # EP8 Elastic: is_ep=True AND r_cap uses 0.375 for EP8!
     ex_ep8_elastic = _make_fake_exl3_experts(ep_size=8, tp_size=1, max_slots=30, elastic_min_slots=12)
@@ -323,6 +326,15 @@ def test_has_cold_prefetch_at_ep4_s64_and_is_ep_generalization(monkeypatch):
     assert prep_ep8.is_elastic_ep is True
     assert prep_ep8.has_cold_prefetch is True
     assert prep_ep8.r_cap == 12288  # 4096 * 8 * 0.375 for EP8!
+
+    # B-03: Fallback formula (when flashinfer helper lacks ep_size) and env override must match exactly.
+    monkeypatch.setattr(ergo_exl3_ep, "_fi_default_prefill_r_cap", lambda max_tokens, top_k: max_tokens * top_k)
+    assert ergo_exl3_ep.ep_default_prefill_r_cap(4096, 8, ep_size=4) == 32768
+    assert ergo_exl3_ep.ep_default_prefill_r_cap(4096, 8, ep_size=2) == 32768
+    assert ergo_exl3_ep.ep_default_prefill_r_cap(4096, 8, ep_size=8) == 12288
+    monkeypatch.setenv("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", "0.75")
+    assert ergo_exl3_ep.ep_default_prefill_r_cap(4096, 8, ep_size=4) == 24576
+    monkeypatch.delenv("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", raising=False)
 
     # Static All-VRAM (no elastic_min_slots, no host backing): has_cold_prefetch is False.
     ex_static = _make_fake_exl3_experts(ep_size=4, tp_size=1, max_slots=64, elastic_min_slots=None)
@@ -669,3 +681,178 @@ def test_synthetic_exl3_loader_ep4_repack_and_shard(tmp_path):
     )
     mw.reset_expert_caches_for_export()
     assert len(mw.expert_cache_zero_ranges()) == 2
+
+
+def test_fused_router_threads_num_valid_tokens_and_masks_fallback(monkeypatch):
+    """B-04: Thread live_count (num_valid_tokens) through PreparedMoE._route -> PreparedFusedSigmoidRouter."""
+    from b12x.moe import _fused_sigmoid_router as fi_fr
+    from hyperflare_recipes.recipes.ergo import fused_router as ergo_fr
+    from hyperflare_recipes.recipes.ergo.moe import PreparedMoE
+
+    monkeypatch.setattr(ergo_fr, "_RUNNER_CACHE", {})
+    monkeypatch.setattr(ergo_fr, "persistent_copy", lambda t: t)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # Case 1: Runner accepts num_valid_tokens and compile_fused_sigmoid_router accepts has_valid_tokens.
+    seen_compile: list[dict] = []
+    seen_calls: list[torch.Tensor | None] = []
+
+    def fake_compile_modern(
+        *,
+        device,
+        hidden,
+        experts,
+        top_k,
+        max_rows,
+        split_k,
+        has_correction_bias,
+        renormalize,
+        routed_scaling_factor,
+        has_valid_tokens=False,
+    ):
+        seen_compile.append({"has_valid_tokens": has_valid_tokens, "max_rows": max_rows})
+
+        def run(
+            source,
+            weight,
+            correction_bias,
+            logits,
+            scratch,
+            flags,
+            selected,
+            ids,
+            weights,
+            *,
+            num_valid_tokens=None,
+        ):
+            seen_calls.append(num_valid_tokens)
+            n_valid = source.shape[0] if num_valid_tokens is None else int(num_valid_tokens.item())
+            ids.fill_(-1)
+            weights.zero_()
+            selected.zero_()
+            if n_valid > 0:
+                ids[:n_valid] = torch.arange(top_k, dtype=torch.int32).unsqueeze(0)
+                weights[:n_valid] = 0.25
+
+        return run
+
+    monkeypatch.setattr(fi_fr, "compile_fused_sigmoid_router", fake_compile_modern)
+    src = torch.zeros((4, 64), dtype=torch.bfloat16)
+    w = torch.zeros((32, 64), dtype=torch.bfloat16)
+    bias = torch.zeros((32,), dtype=torch.float32)
+    live = torch.tensor([2], dtype=torch.int32)
+
+    router = ergo_fr.PreparedFusedSigmoidRouter(
+        src, w, bias, top_k=4, routed_scaling_factor=1.0, split_k=1, has_valid_tokens=True
+    )
+    assert seen_compile[-1]["has_valid_tokens"] is True
+
+    # Verify PreparedMoE._route forwards live_count into self.fused_router.
+    fake_moe = PreparedMoE.__new__(PreparedMoE)
+    torch.nn.Module.__init__(fake_moe)
+    fake_moe.fused_router = router
+    out = fake_moe._route(src, live)
+    assert seen_calls[-1] is live
+    assert out.ids[:2].tolist() == [[0, 1, 2, 3], [0, 1, 2, 3]]
+    assert out.ids[2:].tolist() == [[-1, -1, -1, -1], [-1, -1, -1, -1]]
+    assert torch.all(out.weights[:2] == 0.25)
+    assert torch.all(out.weights[2:] == 0.0)
+
+    # Case 2: Legacy runner without num_valid_tokens kwarg still masks padded rows safely.
+    monkeypatch.setattr(ergo_fr, "_RUNNER_CACHE", {})
+
+    def fake_compile_legacy(
+        *,
+        device,
+        hidden,
+        experts,
+        top_k,
+        max_rows,
+        split_k,
+        has_correction_bias,
+        renormalize,
+        routed_scaling_factor,
+    ):
+        def run(source, weight, correction_bias, logits, scratch, flags, selected, ids, weights):
+            ids.fill_(7)
+            weights.fill_(0.5)
+            selected.fill_(1.0)
+
+        return run
+
+    monkeypatch.setattr(fi_fr, "compile_fused_sigmoid_router", fake_compile_legacy)
+    router_legacy = ergo_fr.PreparedFusedSigmoidRouter(
+        src, w, bias, top_k=4, routed_scaling_factor=1.0, split_k=1, has_valid_tokens=True
+    )
+    out_legacy = router_legacy(src, num_valid_tokens=live)
+    assert out_legacy.ids[:2].tolist() == [[7, 7, 7, 7], [7, 7, 7, 7]]
+    assert out_legacy.ids[2:].tolist() == [[-1, -1, -1, -1], [-1, -1, -1, -1]]
+    assert torch.all(out_legacy.weights[:2] == 0.5)
+    assert torch.all(out_legacy.weights[2:] == 0.0)
+
+
+def test_prepared_ungated_mlp_uses_hyperconnection_run_relu2(monkeypatch):
+    """B-06: PreparedUngatedMLP.__call__ invokes hyperconnection.run_relu2 in bound & functional modes."""
+    from hyperflare_recipes.components import mlp as mlp_mod
+
+    class _Proj:
+        def __init__(self, weight: torch.Tensor):
+            self.weight = weight
+            self.output = torch.empty((2, weight.shape[0]), dtype=torch.bfloat16)
+
+        def functional(self, *, session):
+            self.output = None
+            return self
+
+        def __call__(self, x: torch.Tensor) -> torch.Tensor:
+            y = x @ self.weight.T
+            return y if self.output is None else self.output.copy_(y)
+
+    calls: list[tuple[torch.Tensor, torch.Tensor, object]] = []
+
+    def fake_run_relu2(source, *, out, plan):
+        calls.append((source, out, plan))
+        out.copy_(torch.relu(source).square())
+        return out
+
+    monkeypatch.setattr(mlp_mod.hyperconnection, "run_relu2", fake_run_relu2)
+
+    fake_plan = SimpleNamespace(handle=42)
+    owner = mlp_mod.PreparedUngatedMLP.__new__(mlp_mod.PreparedUngatedMLP)
+    owner.activation = "relu2"
+    owner.activation_plan = fake_plan
+    owner.intermediate = torch.empty((2, 16), dtype=torch.bfloat16)
+    w_up = torch.randn((16, 8), dtype=torch.bfloat16)
+    w_dn = torch.randn((8, 16), dtype=torch.bfloat16)
+    owner.up_projection = _Proj(w_up)
+    owner.down_projection = _Proj(w_dn)
+
+    x = torch.randn((2, 8), dtype=torch.bfloat16)
+    ref = torch.relu(x @ w_up.T).square() @ w_dn.T
+
+    # Bound mode invokes hyperconnection.run_relu2 with disjoint source/out and prepared plan.
+    y_bound = owner(x).clone()
+    assert len(calls) == 1
+    assert calls[0][2] is fake_plan
+    assert calls[0][0].data_ptr() != calls[0][1].data_ptr()
+    torch.testing.assert_close(y_bound, ref, atol=0, rtol=0)
+
+    # Functional mode allocates local intermediate and still invokes hyperconnection.run_relu2.
+    owner.functional(session=None)
+    assert owner.intermediate is None
+    y_func = owner(x)
+    assert len(calls) == 2
+    assert calls[1][2] is fake_plan
+    assert calls[1][0].data_ptr() != calls[1][1].data_ptr()
+    torch.testing.assert_close(y_func, ref, atol=0, rtol=0)
+
+    # SiLU path never calls run_relu2.
+    owner_silu = mlp_mod.PreparedUngatedMLP.__new__(mlp_mod.PreparedUngatedMLP)
+    owner_silu.activation = "silu"
+    owner_silu.activation_plan = None
+    owner_silu.intermediate = torch.empty((2, 16), dtype=torch.bfloat16)
+    owner_silu.up_projection = _Proj(w_up)
+    owner_silu.down_projection = _Proj(w_dn)
+    y_silu = owner_silu(x)
+    assert len(calls) == 2
+    torch.testing.assert_close(y_silu, torch.nn.functional.silu(x @ w_up.T) @ w_dn.T, atol=0, rtol=0)

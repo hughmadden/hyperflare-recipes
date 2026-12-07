@@ -12,6 +12,7 @@ for decode/verify shapes ``1 <= tokens <= 16``, with automatic fallback to
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import os
 
 import torch
@@ -19,7 +20,16 @@ import torch
 from hyperflare_recipes.components.moe import RouterScratch
 from ignition.preparation.persistent import persistent_copy
 
-_RUNNER_CACHE: dict[tuple, object] = {}
+_RUNNER_CACHE: dict[tuple, tuple[object, bool]] = {}
+
+
+def _accepts_kwarg(fn: object, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return kw in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def is_fused_router_enabled() -> bool:
@@ -96,13 +106,24 @@ def _get_runner(
     split_k: int,
     has_bias: bool,
     routed_scaling_factor: float,
-):
-    key = (ordinal, hidden, experts, top_k, max_rows, split_k, has_bias, float(routed_scaling_factor))
-    runner = _RUNNER_CACHE.get(key)
-    if runner is None:
+    has_valid_tokens: bool = False,
+) -> tuple[object, bool]:
+    key = (
+        ordinal,
+        hidden,
+        experts,
+        top_k,
+        max_rows,
+        split_k,
+        has_bias,
+        float(routed_scaling_factor),
+        bool(has_valid_tokens),
+    )
+    entry = _RUNNER_CACHE.get(key)
+    if entry is None:
         from b12x.moe._fused_sigmoid_router import compile_fused_sigmoid_router
 
-        runner = compile_fused_sigmoid_router(
+        compile_kwargs = dict(
             device=torch.device("cuda", ordinal),
             hidden=hidden,
             experts=experts,
@@ -113,8 +134,12 @@ def _get_runner(
             renormalize=True,
             routed_scaling_factor=float(routed_scaling_factor),
         )
-        _RUNNER_CACHE[key] = runner
-    return runner
+        if _accepts_kwarg(compile_fused_sigmoid_router, "has_valid_tokens"):
+            compile_kwargs["has_valid_tokens"] = bool(has_valid_tokens)
+        runner = compile_fused_sigmoid_router(**compile_kwargs)
+        entry = (runner, _accepts_kwarg(runner, "num_valid_tokens"))
+        _RUNNER_CACHE[key] = entry
+    return entry
 
 
 @torch.library.custom_op(
@@ -125,6 +150,7 @@ def _ergo_fused_sigmoid_router_op(
     source: torch.Tensor,
     weight: torch.Tensor,
     correction_bias: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
     logits: torch.Tensor,
     scratch: torch.Tensor,
     flags: torch.Tensor,
@@ -138,7 +164,7 @@ def _ergo_fused_sigmoid_router_op(
     routed_scaling_factor: float,
 ) -> None:
     ordinal = source.device.index if source.device.index is not None else torch.cuda.current_device()
-    runner = _get_runner(
+    runner, accepts_valid_tokens = _get_runner(
         ordinal,
         int(hidden),
         int(experts),
@@ -147,8 +173,28 @@ def _ergo_fused_sigmoid_router_op(
         int(split_k),
         correction_bias is not None,
         float(routed_scaling_factor),
+        num_valid_tokens is not None,
     )
-    runner(source, weight, correction_bias, logits, scratch, flags, selected, ids, weights)
+    if accepts_valid_tokens:
+        runner(
+            source,
+            weight,
+            correction_bias,
+            logits,
+            scratch,
+            flags,
+            selected,
+            ids,
+            weights,
+            num_valid_tokens=num_valid_tokens,
+        )
+    else:
+        runner(source, weight, correction_bias, logits, scratch, flags, selected, ids, weights)
+        if num_valid_tokens is not None:
+            rows = torch.arange(source.shape[0], device=source.device, dtype=num_valid_tokens.dtype)
+            invalid = (rows >= num_valid_tokens.reshape(())).unsqueeze(1)
+            ids.masked_fill_(invalid, -1)
+            weights.masked_fill_(invalid, 0.0)
 
 
 @_ergo_fused_sigmoid_router_op.register_fake
@@ -168,6 +214,7 @@ class PreparedFusedSigmoidRouter(torch.nn.Module):
         top_k: int,
         routed_scaling_factor: float,
         split_k: int | None = None,
+        has_valid_tokens: bool = False,
     ):
         super().__init__()
         from b12x.moe._fused_sigmoid_router import fused_router_scratch_shape
@@ -178,6 +225,7 @@ class PreparedFusedSigmoidRouter(torch.nn.Module):
         self.top_k = int(top_k)
         self.routed_scaling_factor = float(routed_scaling_factor)
         self.split_k = fused_router_split_k(self.hidden) if split_k is None else int(split_k)
+        self.has_valid_tokens = bool(has_valid_tokens)
         self.weight = weight
         self.correction_bias = correction_bias
 
@@ -197,9 +245,14 @@ class PreparedFusedSigmoidRouter(torch.nn.Module):
             self.split_k,
             correction_bias is not None,
             self.routed_scaling_factor,
+            self.has_valid_tokens,
         )
 
-    def forward(self, source: torch.Tensor) -> RouterScratch:
+    def forward(
+        self,
+        source: torch.Tensor,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> RouterScratch:
         dev = source.device
         logits = torch.empty((self.tokens, self.experts), dtype=torch.float32, device=dev)
         scratch = torch.empty((self.sc_elems,), dtype=torch.float32, device=dev)
@@ -210,6 +263,7 @@ class PreparedFusedSigmoidRouter(torch.nn.Module):
             source,
             self.weight,
             self.correction_bias,
+            num_valid_tokens,
             logits,
             scratch,
             self.flags,

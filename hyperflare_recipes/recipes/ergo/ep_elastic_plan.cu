@@ -1220,7 +1220,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep_decode_lru_plan(
             } else {
                 slot_stamp[best_s] = clk;
             }
-            miss_cold_idx[n_miss] = static_cast<int32_t>(le - static_hot);
+            // host_W_packed is [num_local_experts, slot_bytes]; index directly by local expert id `le`.
+            miss_cold_idx[n_miss] = static_cast<int32_t>(le);
             miss_dst_slot[n_miss] = best_s;
             n_miss++;
         }
@@ -1251,6 +1252,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ep_decode_lru_gather(
         const uint32_t m = cid / chunks_per_e;
         const uint32_t c = cid - m * chunks_per_e;
         const uint64_t base = static_cast<uint64_t>(c) * CHUNK_U4;
+        // miss_cold_idx[m] holds the full local expert index `le` into host_W_packed[E_local, slot_bytes].
         const uint4* src = host_W_packed + static_cast<uint64_t>(miss_cold_idx[m]) * u4_per_expert + base;
         uint4* dst       = vram_W_packed + static_cast<uint64_t>(miss_dst_slot[m]) * u4_per_expert + base;
 

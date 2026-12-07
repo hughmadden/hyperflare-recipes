@@ -154,6 +154,7 @@ class PreparedMoE(torch.nn.Module):
                 weights.router_bias,
                 top_k=top_k,
                 routed_scaling_factor=config.routed_scaling_factor,
+                has_valid_tokens=True,
             )
             self.router_proj = None
             self.router = None
@@ -308,7 +309,7 @@ class PreparedMoE(torch.nn.Module):
 
     def _route(self, hidden: torch.Tensor, live_count: torch.Tensor) -> RouterScratch:
         if self.fused_router is not None:
-            return self.fused_router(hidden)
+            return self.fused_router(hidden, num_valid_tokens=live_count)
         router_logits = self.router_proj(hidden)
         return self.router(router_logits, num_valid_tokens=live_count)
 
