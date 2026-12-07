@@ -1474,22 +1474,40 @@ def test_hexint_multiarch_capability_tactics_and_sm121_workspace_sizing(monkeypa
         with pytest.raises(ValueError, match="SM89, SM120, or SM121"):
             contract.validate_query(query, dev_sm103)
 
-    # Real b12x workspace sizing receives `device=detected` and respects GB10's 48 SMs vs SM89's 114 SMs.
+    # Real b12x workspace sizing receives `device=detected` and respects capability + SM count:
+    # - At M=16, K=2048, N=12352 (in_proj_qkvzba), GB10 uses W8A16 FP16 decode activations (larger input
+    #   buffer than SM89 W8A8), so assert exact per-device equality.
+    # - At split-K shapes (HX8 o_proj/out_proj M=16 K=4096 N=2048 and HX6 routed MoE T=1/16 H=2048 I=512),
+    #   GB10's 48 SMs allocates strictly smaller split-K scratch than SM89's 114 SMs.
     real_hx8_ws = real_hexint_mod.hx8_linear_workspace_bytes
     real_hx6_ws = real_hexint_mod.hx6_moe_workspace_bytes
     plan8 = plan_hx8_linear(16, 2048, 12352, torch.device("cpu"))
+    plan8_splitk = plan_hx8_linear(16, 4096, 2048, torch.device("cpu"))
     plan6 = plan_hx6_moe(16, 256, 2048, 512, 8, torch.device("cpu"))
+    plan6_t1 = plan_hx6_moe(1, 256, 2048, 512, 8, torch.device("cpu"))
     mem8_sm121 = plan8._memory_requirements(NativeConfig("sm121_cubin"), dev_sm121)
     mem8_sm89 = plan8._memory_requirements(NativeConfig("sm89_cubin"), dev_sm89)
     assert mem8_sm121.scratch_nbytes == real_hx8_ws(16, 2048, 12352, device=dev_sm121)
     assert mem8_sm89.scratch_nbytes == real_hx8_ws(16, 2048, 12352, device=dev_sm89)
-    assert mem8_sm121.scratch_nbytes <= mem8_sm89.scratch_nbytes
+    assert mem8_sm121.scratch_nbytes > 0 and mem8_sm89.scratch_nbytes > 0
+
+    mem8_sk_sm121 = plan8_splitk._memory_requirements(NativeConfig("sm121_cubin"), dev_sm121)
+    mem8_sk_sm89 = plan8_splitk._memory_requirements(NativeConfig("sm89_cubin"), dev_sm89)
+    assert mem8_sk_sm121.scratch_nbytes == real_hx8_ws(16, 4096, 2048, device=dev_sm121)
+    assert mem8_sk_sm89.scratch_nbytes == real_hx8_ws(16, 4096, 2048, device=dev_sm89)
+    assert mem8_sk_sm121.scratch_nbytes < mem8_sk_sm89.scratch_nbytes
 
     mem6_sm121 = plan6._memory_requirements(NativeConfig("sm121_cubin"), dev_sm121)
     mem6_sm89 = plan6._memory_requirements(NativeConfig("sm89_cubin"), dev_sm89)
     assert mem6_sm121.scratch_nbytes == real_hx6_ws(16, 2048, 512, 256, 8, device=dev_sm121)
     assert mem6_sm89.scratch_nbytes == real_hx6_ws(16, 2048, 512, 256, 8, device=dev_sm89)
-    assert mem6_sm121.scratch_nbytes > 0
+    assert mem6_sm121.scratch_nbytes < mem6_sm89.scratch_nbytes
+
+    mem6_t1_sm121 = plan6_t1._memory_requirements(NativeConfig("sm121_cubin"), dev_sm121)
+    mem6_t1_sm89 = plan6_t1._memory_requirements(NativeConfig("sm89_cubin"), dev_sm89)
+    assert mem6_t1_sm121.scratch_nbytes == real_hx6_ws(1, 2048, 512, 256, 8, device=dev_sm121)
+    assert mem6_t1_sm89.scratch_nbytes == real_hx6_ws(1, 2048, 512, 256, 8, device=dev_sm89)
+    assert mem6_t1_sm121.scratch_nbytes < mem6_t1_sm89.scratch_nbytes
 
     # Materialize SM121 states with mocked cubin load (real workspace_bytes preserved) & pickle round-trip.
     seen_prepare: list[object] = []
