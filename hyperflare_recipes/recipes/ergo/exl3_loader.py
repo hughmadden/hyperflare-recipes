@@ -341,8 +341,17 @@ def load_exl3_mcg_layer_experts(
     if not exp_path.is_file():
         raise FileNotFoundError(f"missing Mia-AiLab EXL3 expert shard: {exp_path}")
 
-    raw_up_np = np.empty((e_local, up_slot_bytes), dtype=np.uint8)
-    raw_dn_np = np.empty((e_local, down_slot_bytes), dtype=np.uint8)
+    use_elastic = elastic_min_slots is not None or max_slots < e_local
+    hv_up = hv_dn = None
+    host_w_up = host_w_dn = None
+    if use_elastic and host_arena is not None:
+        hv_up, host_w_up = host_arena.allocate((e_local, up_slot_bytes), torch.uint8, alignment=4096)
+        hv_dn, host_w_dn = host_arena.allocate((e_local, down_slot_bytes), torch.uint8, alignment=4096)
+        raw_up_np = hv_up.numpy()
+        raw_dn_np = hv_dn.numpy()
+    else:
+        raw_up_np = np.empty((e_local, up_slot_bytes), dtype=np.uint8)
+        raw_dn_np = np.empty((e_local, down_slot_bytes), dtype=np.uint8)
     svh_up_np = np.empty((e_local, inter), dtype=np.float16)
     suh_dn_np = np.empty((e_local, inter), dtype=np.float16)
     svh_dn_np = np.empty((e_local, hidden), dtype=np.float16)
@@ -389,11 +398,10 @@ def load_exl3_mcg_layer_experts(
 
     assert suh_in_np is not None
 
-    host_w_up = host_w_dn = None
     expert_to_slot = slot_to_expert = slot_stamp = active_slots = None
     lru_clock = freq_table = last_seen = slot_born = cooldown = lfu_meta = layer_epoch = prefill_freq = None
 
-    if elastic_min_slots is not None or max_slots < e_local:
+    if use_elastic:
         if (
             dev.type == "cuda"
             and core_storage is not None
@@ -409,18 +417,15 @@ def load_exl3_mcg_layer_experts(
         else:
             w_up = _alloc_tensor((max_slots, up_slot_bytes), torch.uint8, dev, persistent=True)
             w_dn = _alloc_tensor((max_slots, down_slot_bytes), torch.uint8, dev, persistent=True)
-        w_up.copy_(torch.from_numpy(raw_up_np[:max_slots]), non_blocking=False)
-        w_dn.copy_(torch.from_numpy(raw_dn_np[:max_slots]), non_blocking=False)
+        src_up = hv_up[:max_slots] if hv_up is not None else torch.from_numpy(raw_up_np[:max_slots])
+        src_dn = hv_dn[:max_slots] if hv_dn is not None else torch.from_numpy(raw_dn_np[:max_slots])
+        w_up.copy_(src_up, non_blocking=False)
+        w_dn.copy_(src_dn, non_blocking=False)
         if dev.type == "cuda":
             record_numeric_tensor(w_up)
             record_numeric_tensor(w_dn)
 
-        if host_arena is not None:
-            hv_up, host_w_up = host_arena.allocate((e_local, up_slot_bytes), torch.uint8, alignment=4096)
-            hv_dn, host_w_dn = host_arena.allocate((e_local, down_slot_bytes), torch.uint8, alignment=4096)
-            hv_up.copy_(torch.from_numpy(raw_up_np))
-            hv_dn.copy_(torch.from_numpy(raw_dn_np))
-        else:
+        if host_arena is None:
             host_w_up = torch.from_numpy(raw_up_np.copy())
             host_w_dn = torch.from_numpy(raw_dn_np.copy())
             if dev.type == "cuda":

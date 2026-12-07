@@ -359,11 +359,16 @@ class ModelWeights:
                     post_ffn_norm = _copy_f32(_open_shard(f"{pfx}.post_ffn_norm.weight").get_tensor(f"{pfx}.post_ffn_norm.weight"))
 
                     pa_b, pa_r = residual_coefficients(
-                        _open_shard(f"{pfx}.post_attention_residual.scale").get_tensor(f"{pfx}.post_attention_residual.scale").to(device=dev)
+                        _open_shard(f"{pfx}.post_attention_residual.scale").get_tensor(f"{pfx}.post_attention_residual.scale")
                     )
                     pf_b, pf_r = residual_coefficients(
-                        _open_shard(f"{pfx}.post_ffn_residual.scale").get_tensor(f"{pfx}.post_ffn_residual.scale").to(device=dev)
+                        _open_shard(f"{pfx}.post_ffn_residual.scale").get_tensor(f"{pfx}.post_ffn_residual.scale")
                     )
+                    pa_b_dev = _copy_f32(pa_b)
+                    pa_r_dev = _copy_f32(pa_r)
+                    pf_b_dev = _copy_f32(pf_b)
+                    pf_r_dev = _copy_f32(pf_r)
+                    del pa_b, pa_r, pf_b, pf_r
 
                     if not config.is_moe_layer(layer_idx):
                         d0, d1 = shard.partition(config.first_dense_intermediate_size, alignment=64)
@@ -376,10 +381,13 @@ class ModelWeights:
                     else:
                         # gate_kernel, shared_up_proj, and shared_down_proj are stored [in, out] in Ergo checkpoints.
                         gate_raw = _open_shard(f"{pfx}.feed_forward.gate_kernel").get_tensor(f"{pfx}.feed_forward.gate_kernel")
-                        router_t = gate_raw.t().contiguous().to(device=dev)
+                        router_tmp = gate_raw.t().contiguous().to(device=dev)
                         if dev.type == "cuda":
-                            router_t = persistent_copy(router_t)
+                            router_t = persistent_copy(router_tmp)
                             record_numeric_tensor(router_t)
+                            del router_tmp
+                        else:
+                            router_t = router_tmp
                         router_bias = _copy_f32(_open_shard(f"{pfx}.feed_forward.router_bias").get_tensor(f"{pfx}.feed_forward.router_bias"))
 
                         s0, s1 = shard.partition(config.shared_intermediate_size, alignment=64)
@@ -427,12 +435,12 @@ class ModelWeights:
                             feed_forward=ffn,
                             attention_norm=attn_norm,
                             post_attention_norm=post_attn_norm,
-                            post_attention_branch_coef=_copy_f32(pa_b),
-                            post_attention_residual_coef=_copy_f32(pa_r),
+                            post_attention_branch_coef=pa_b_dev,
+                            post_attention_residual_coef=pa_r_dev,
                             ffn_norm=ffn_norm,
                             post_ffn_norm=post_ffn_norm,
-                            post_ffn_branch_coef=_copy_f32(pf_b),
-                            post_ffn_residual_coef=_copy_f32(pf_r),
+                            post_ffn_branch_coef=pf_b_dev,
+                            post_ffn_residual_coef=pf_r_dev,
                         )
                     )
         finally:
