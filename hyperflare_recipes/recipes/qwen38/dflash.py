@@ -4,20 +4,884 @@
 """Qwen hyperconnection features and target state for shared DFlash2 rounds."""
 
 from dataclasses import dataclass
+from functools import partial
+import os
 from types import SimpleNamespace
 
 import torch
+import torch.nn.functional as F
 
-from hyperflare_recipes.components.dflash2 import PreparedContext
+from b12x.norm import hyperconnection
+from b12x.preparation import PreparedCall
+from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
+from hyperflare_recipes.components.dflash2 import (
+    PAGE_TOKENS,
+    PreparedContext,
+    _conv_geometry,
+    _inverse,
+    _norm,
+    _rotary,
+)
 from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
+from hyperflare_recipes.components.dflash2_weights import (
+    has_plain8_weights,
+    quantize_draft_weights_plain8,
+    resolve_dflash_quantization,
+)
+from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords, PreparedGDNCommit
+from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+from hyperflare_recipes.components.paged_batch import rotary_positions
 from hyperflare_recipes.components.recurrent import DeltaMetadata
 from hyperflare_recipes.components.token_state import PreparedTokenState
+from hyperflare_recipes.components.vocabulary import (
+    Plain8Projection,
+    Plain8VocabularyShortlist,
+    Plain8Weight,
+    PreparedVocabularyProjection,
+    is_sm89_device,
+    plain8_draft_head,
+    replace_lm_head_with_plain8,
+)
+from hyperflare_recipes.components.window_staging import PreparedWindowStaging
+from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tuning import declare
 
 from .attention import QSAMetadata
 from .decoder import PreparedDecoder
 from .loop_sidecar import active_gdn_layers
 from .ple import PLEMetadata
+
+
+def resolve_lm_head_quantization(
+    *,
+    lm_head_quantization: str | None = None,
+    draft_head_quantization: str | None = None,
+    device: torch.device | str | int | None = None,
+    vocabulary_runtime=None,
+    plain8_group_size: int | str = 128,
+) -> tuple[str, int]:
+    """Resolve effective SM89 Plain8 head quantization mode and group size.
+
+    Returns ``(mode, group_size)`` where ``mode`` is one of:
+      - ``'bf16'``: keep BF16 target and draft head untouched.
+      - ``'plain8_shared'``: replace ``weights.tree.lm_head`` in-place with one
+        shared ``Plain8Weight`` used by BOTH target ``PreparedVocabularyProjection``
+        and DFlash2 ``Plain8VocabularyShortlist`` (requires ``vocabulary_runtime``
+        so target logits route through ``PreparedVocabularyProjection``; saves
+        +508 MB across TP2/TP4 ranks).
+      - ``'plain8_draft'``: quantize only the DFlash2 proposal head to
+        ``Plain8Weight`` while leaving target ``lm_head`` in BF16.
+    """
+    from b12x.quantization.hexint._sm89_lmhead_dflash import normalize_plain8_group_size
+
+    gs = normalize_plain8_group_size(plain8_group_size)
+    if lm_head_quantization is not None:
+        raw = str(lm_head_quantization).strip().lower()
+        if raw in ("bf16", "none", "off", "0", "false"):
+            return "bf16", gs
+        if raw in ("plain8", "int8", "shared", "plain8_g128", "plain8_shared"):
+            return ("plain8_shared" if vocabulary_runtime is not None else "plain8_draft"), gs
+        if raw in ("plain8_row", "plain8-row", "per_row", "row", "shared_row"):
+            return ("plain8_shared" if vocabulary_runtime is not None else "plain8_draft"), -1
+        if raw in ("draft", "plain8_draft", "draft_g128"):
+            return "plain8_draft", gs
+        if raw in ("draft_row", "plain8_draft_row"):
+            return "plain8_draft", -1
+        raise ValueError(
+            f"unsupported lm_head_quantization {lm_head_quantization!r}; "
+            "expected None, 'bf16', 'plain8', 'plain8_row', 'draft', or 'draft_row'"
+        )
+    if draft_head_quantization is not None:
+        raw = str(draft_head_quantization).strip().lower()
+        if raw in ("bf16", "none", "off", "0", "false"):
+            return "bf16", gs
+        if raw in ("plain8", "int8", "plain8_g128", "draft"):
+            return "plain8_draft", gs
+        if raw in ("plain8_row", "plain8-row", "per_row", "row", "draft_row"):
+            return "plain8_draft", -1
+        if raw in ("shared", "plain8_shared"):
+            return ("plain8_shared" if vocabulary_runtime is not None else "plain8_draft"), gs
+        if raw in ("shared_row", "plain8_shared_row"):
+            return ("plain8_shared" if vocabulary_runtime is not None else "plain8_draft"), -1
+        raise ValueError(
+            f"unsupported draft_head_quantization {draft_head_quantization!r}; "
+            "expected None, 'bf16', 'plain8', or 'plain8_row'"
+        )
+    env = os.environ.get("FLARE_SM89_PLAIN8_LMHEAD", "").strip().lower()
+    if env and is_sm89_device(device):
+        if env in ("0", "false", "off", "none", "bf16"):
+            return "bf16", gs
+        if env in ("1", "true", "on", "plain8", "int8", "shared", "plain8_g128", "plain8_shared"):
+            return ("plain8_shared" if vocabulary_runtime is not None else "plain8_draft"), gs
+        if env in ("row", "per_row", "plain8_row", "plain8-row", "shared_row"):
+            return ("plain8_shared" if vocabulary_runtime is not None else "plain8_draft"), -1
+        if env in ("draft", "plain8_draft"):
+            return "plain8_draft", gs
+        if env in ("draft_row", "plain8_draft_row"):
+            return "plain8_draft", -1
+        raise ValueError(f"unsupported FLARE_SM89_PLAIN8_LMHEAD={env!r}")
+    return "bf16", gs
+
+
+def _prepare_draft_projection(source, weight, output, *, session, name, workspace):
+    if isinstance(weight, Plain8Weight):
+        return Plain8Projection(
+            source, weight, output, session=session, name=name, workspace=workspace
+        )
+    return prepare_projection(
+        source, weight, output, session=session, name=name, workspace=workspace
+    )
+
+
+class Plain8PreparedMLP:
+    """SwiGLU MLP supporting ``Plain8Weight`` (unrotated SM89 INT8) alongside BF16/MXFP8."""
+
+    def __init__(
+        self,
+        source,
+        weights,
+        gate_up,
+        intermediate,
+        output,
+        *,
+        session,
+        name,
+        workspace,
+        swiglu_limit=float("inf"),
+        round_silu=True,
+    ):
+        self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
+        self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
+        if source.ndim != 2 or intermediate.ndim != 2:
+            raise ValueError("Plain8 MLP input and intermediate must be matrices")
+        tokens, hidden = source.shape
+        width = intermediate.shape[1]
+        for tensor, shape in (
+            (source, (tokens, hidden)),
+            (gate_up, (tokens, 2 * width)),
+            (intermediate, (tokens, width)),
+            (output, (tokens, hidden)),
+        ):
+            if (
+                tensor.dtype != torch.bfloat16
+                or tensor.shape != shape
+                or tensor.device != source.device
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError("Plain8 MLP buffers require contiguous BF16 storage with matching geometry and device")
+        self.up_projection = _prepare_draft_projection(
+            source, weights.gate_up, gate_up, session=session, name=f"{name}.gate_up", workspace=workspace
+        )
+        self.down_projection = _prepare_draft_projection(
+            intermediate, weights.down, output, session=session, name=f"{name}.down", workspace=workspace
+        )
+        if source.device.type == "cuda" and session is not None:
+            self.activation_plan = hyperconnection.plan(
+                hyperconnection.Caps(device=source.device, max_tokens=tokens, hidden_size=width),
+                invocation={
+                    "operation": "swiglu",
+                    "limit": swiglu_limit,
+                    "round_silu": round_silu,
+                    "clamp_after_silu": False,
+                    "swiglu_alpha": 1.0,
+                    "swiglu_beta": 0.0,
+                },
+            )
+            declare(
+                session,
+                (
+                    self.activation_plan.request(
+                        name=f"{name}.swiglu",
+                        prepare_call=lambda state: PreparedCall(
+                            run=lambda: state.launch(gate_up, gate_up, intermediate),
+                        ),
+                    ),
+                ),
+            )
+        else:
+            self.activation_plan = None
+        self._functional_layout = None
+
+    def functional(self, *, session):
+        if self._functional_layout is None:
+            self._functional_layout = (
+                tuple(self.gate_up.shape),
+                self.gate_up.stride(),
+                self.gate_up.dtype,
+                tuple(self.intermediate.shape),
+                self.intermediate.stride(),
+                self.intermediate.dtype,
+                tuple(self.output.shape),
+                self.output.stride(),
+                self.output.dtype,
+            )
+            self.up_projection.functional(session=session)
+            self.down_projection.functional(session=session)
+            self.gate_up = self.intermediate = self.output = None
+        return self
+
+    def _run_swiglu(self, gate_up: torch.Tensor, intermediate: torch.Tensor) -> None:
+        if self.activation_plan is not None:
+            hyperconnection.run_swiglu(
+                gate_up,
+                limit=self.swiglu_limit,
+                round_silu=self.round_silu,
+                out=intermediate,
+                plan=self.activation_plan,
+            )
+            return
+        gate, up = gate_up.chunk(2, dim=-1)
+        g = F.silu(gate.float())
+        if self.round_silu:
+            g = g.to(torch.bfloat16).float()
+        if self.swiglu_limit != float("inf"):
+            g = g.clamp(max=self.swiglu_limit)
+            up = up.clamp(-self.swiglu_limit, self.swiglu_limit)
+        intermediate.copy_((g * up.float()).to(torch.bfloat16))
+
+    def __call__(self, source, *, residual=None):
+        if self._functional_layout is not None:
+            _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
+            gate_up = self.up_projection(source)
+            intermediate = torch.empty_strided(
+                intermediate_shape, intermediate_stride, dtype=intermediate_dtype, device=source.device
+            )
+            self._run_swiglu(gate_up, intermediate)
+            result = self.down_projection(intermediate)
+            return result if residual is None else result + residual
+        self.up_projection(source)
+        self._run_swiglu(self.gate_up, self.intermediate)
+        result = self.down_projection(self.intermediate)
+        return result if residual is None else result + residual
+
+
+class Plain8DraftAttention:
+    """DFlash2 GQA attention using ``Plain8Projection`` for fused QKV and output projections."""
+
+    def __init__(
+        self,
+        index,
+        weights,
+        source,
+        config,
+        shard,
+        scratch,
+        metadata,
+        pool,
+        *,
+        runtime,
+        coordinator,
+        session,
+        name,
+        workspace,
+    ):
+        a, self.window = config.attention, config.attention.window
+        self.block_size = scratch.block_size
+        self.qkv = _prepare_draft_projection(
+            source, weights.qkv, scratch.qkv, session=session, name=name + ".qkv", workspace=workspace
+        ).functional(session=session)
+        self.q_norm = _norm(weights.query_norm, config.text["rms_norm_eps"])
+        self.k_norm = _norm(weights.key_norm, config.text["rms_norm_eps"])
+        self.inverse = _inverse(a, source.device)
+        self.history_key, self.history_value = (
+            pool.reserved_region(f"draft{index}.{kind}") for kind in ("key", "value")
+        )
+        rows = metadata.lengths.numel()
+        count = (a.window + self.block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
+        self.staging = PreparedWindowStaging(
+            self.history_key,
+            self.history_value,
+            scratch.key,
+            scratch.value,
+            scratch.window_key[: rows * count],
+            scratch.window_value[: rows * count],
+            metadata,
+            session=session,
+            name=name + ".staging",
+        ).functional(session=session)
+        self.pages = persistent_copy(
+            torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count)
+        )
+        staged_key = scratch.window_key[: rows * count]
+        staged_value = scratch.window_value[: rows * count]
+        self.attention = PreparedPagedAttention(
+            scratch.query,
+            staged_key,
+            staged_value,
+            self.pages,
+            metadata.lengths,
+            metadata.query_start_loc,
+            scratch.attended,
+            mode="verify",
+            width=self.block_size,
+            window=a.window - 1,
+            causal=bool(getattr(config, "is_causal", False)),
+            session=session,
+            workspace=workspace,
+            name=name + ".attention",
+            caller_owned_placeholders=True,
+        ).functional(
+            session=session,
+            k_cache=None,
+            v_cache=None,
+            cache_seqlens=None,
+            cu_seqlens_q=None,
+        )
+        self.output = _prepare_draft_projection(
+            scratch.attended.flatten(1),
+            weights.output,
+            scratch.partial,
+            session=session,
+            name=name + ".output",
+            workspace=workspace,
+        ).functional(session=session)
+        self.reduce = PreparedAllReduce(
+            scratch.partial,
+            scratch.output,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=name + ".reduce",
+        ).functional(session=session)
+        self.hidden_size = config.text["hidden_size"]
+        self.query_shape = tuple(scratch.query.shape)
+        self.key_shape = tuple(scratch.key.shape)
+        self.value_shape = tuple(scratch.value.shape)
+
+    def functional(self):
+        return self
+
+    def project(self, source, metadata):
+        m = metadata
+        q_width = self.query_shape[1] * self.query_shape[2]
+        kv_width = self.key_shape[1] * self.key_shape[2]
+        projected = self.qkv(source)
+        q, k, v = projected.split((q_width, kv_width, self.value_shape[1] * self.value_shape[2]), -1)
+        query = _rotary(self.q_norm(q.view(self.query_shape)), rotary_positions(m), self.inverse)
+        key = _rotary(self.k_norm(k.view(self.key_shape)), rotary_positions(m), self.inverse)
+        value = v.view(self.value_shape).contiguous()
+        return projected, query, key, value
+
+    def attend(self, query, key, value, metadata):
+        m = metadata
+        staged_key, staged_value = self.staging(key, value, metadata=m)
+        lengths = torch.where(m.lengths > 0, m.starts.clamp(max=self.window) + m.lengths, 0).int()
+        return self.attention(
+            query,
+            k_cache=staged_key,
+            v_cache=staged_value,
+            cache_seqlens=lengths,
+            cu_seqlens_q=m.query_start_loc,
+        )
+
+    def __call__(self, source, metadata):
+        _, query, key, value = self.project(source, metadata)
+        attended = self.attend(query, key, value, metadata)
+        return self.reduce(self.output(attended.flatten(1)))
+
+
+class Plain8PreparedContext:
+    """DFlash2 context writer supporting ``Plain8Weight`` for ``fc`` and fused 5L ``context_kv``."""
+
+    def __init__(
+        self,
+        weights,
+        auxiliary,
+        metadata,
+        pool,
+        *,
+        session,
+        name,
+        workspace,
+        runtime,
+        coordinator,
+        compact_prefill=False,
+        examples=None,
+    ):
+        c, a = weights.config.draft, weights.config.draft.attention
+        self.window = a.window
+        tokens, hidden = auxiliary.shape[0], c.text["hidden_size"]
+        compact = compact_prefill and metadata.starts.numel() == 1 and metadata.positions.numel() > self.window
+        if compact and tokens != self.window:
+            raise ValueError("compact prefill context requires one retained window of auxiliary rows")
+        self.compact = compact
+        _, kv_heads = a.local(weights.shard)
+        self.kv_heads, self.key_dim, self.value_dim = kv_heads, a.key_dim, a.value_dim
+        self.inverse = _inverse(a, auxiliary.device)
+        local = declaration_tensor(
+            examples,
+            "dflash.context.local",
+            (tokens, hidden // weights.shard.world_size),
+            torch.bfloat16,
+            auxiliary.device,
+        )
+        projected = declaration_tensor(
+            examples, "dflash.context.projected", (tokens, hidden), torch.bfloat16, auxiliary.device
+        )
+        self.project = _prepare_draft_projection(
+            auxiliary,
+            weights.draft.projection,
+            local,
+            session=session,
+            name=name + ".project",
+            workspace=workspace,
+        ).functional(session=session)
+        self.gather = PreparedChunkedAllGather(
+            local, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
+        )
+        self.gather.functional(session=session)
+        self.norm = _norm(weights.draft.hidden_norm, c.text["rms_norm_eps"])
+        kv_shape = (tokens, c.layers * kv_heads * (a.key_dim + a.value_dim))
+        kv = declaration_tensor(examples, "dflash.context.kv", kv_shape, torch.bfloat16, auxiliary.device)
+        self.project_kv = _prepare_draft_projection(
+            projected,
+            weights.draft.context_kv,
+            kv,
+            session=session,
+            name=name + ".kv",
+            workspace=workspace,
+        ).functional(session=session)
+        self.layers = []
+        for index, layer in enumerate(weights.draft.layers):
+            norm = _norm(layer.key_norm, c.text["rms_norm_eps"])
+            key = declaration_tensor(
+                examples, "dflash.context.key", (tokens, kv_heads, a.key_dim), torch.bfloat16, auxiliary.device
+            )
+            value = declaration_tensor(
+                examples, "dflash.context.value", (tokens, kv_heads, a.value_dim), torch.bfloat16, auxiliary.device
+            )
+            slots = torch.full((tokens,), -1, dtype=torch.int64, device=auxiliary.device)
+            writer = PreparedPagedKVWriter(
+                key,
+                value,
+                pool.reserved_region(f"draft{index}.key"),
+                pool.reserved_region(f"draft{index}.value"),
+                slots,
+                session=session,
+                name=f"{name}.{index}.write",
+                caller_owned_placeholders=True,
+            ).functional()
+            self.layers.append((norm, writer))
+
+    def functional(self):
+        return self
+
+    def __call__(self, auxiliary, counts, metadata):
+        m = metadata
+        if not self.compact:
+            positions = m.positions
+            offset = positions - m.starts[m.requests]
+            count = counts[m.requests]
+            valid = (positions >= 0) & (offset >= 0) & (offset < count)
+            valid &= offset >= (count - self.window).clamp_min(0)
+            states = m.state_rows[m.requests]
+        else:
+            count = counts[0].long()
+            kept = count.clamp(max=self.window)
+            offsets = torch.arange(auxiliary.shape[0], device=auxiliary.device)
+            indices = (m.query_start_loc[0] + count - kept + offsets).clamp(0, m.positions.numel() - 1)
+            positions = m.positions[indices]
+            valid = (offsets < kept) & (positions >= 0)
+            states = m.state_rows[0]
+        rope, axes = positions, rotary_positions(m)
+        if axes is not m.positions:
+            rope = axes[indices] if self.compact else axes
+        slots = torch.where(valid, states * self.window + positions.remainder(self.window), -1)
+        projected = self.norm(self.gather(self.project(auxiliary)))
+        kv = self.project_kv(projected)
+        key_shape = (auxiliary.shape[0], self.kv_heads, self.key_dim)
+        width = self.kv_heads * self.key_dim
+        chunks = kv.view(auxiliary.shape[0], len(self.layers), width + self.kv_heads * self.value_dim)
+        for index, (norm, writer) in enumerate(self.layers):
+            key = _rotary(norm(chunks[:, index, :width].view(key_shape)), rope, self.inverse)
+            value = chunks[:, index, width:].view(auxiliary.shape[0], self.kv_heads, self.value_dim).contiguous()
+            writer(key, value, slots)
+
+    def scratch_tensors(self):
+        return ()
+
+
+def _plain8_draft_templates(config, shard, scratch, device, *, examples=None, allocate_logits=True):
+    attention, text = config.attention, config.text
+    tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
+    conv_taps, conv_group = _conv_geometry(config)
+    heads, kv_heads = attention.local(shard)
+    rows = tokens // block
+    pages = rows * ((attention.window + block + PAGE_TOKENS - 1) // PAGE_TOKENS)
+
+    def empty(role, shape, dtype=torch.bfloat16):
+        return declaration_tensor(examples, "dflash.draft." + role, shape, dtype, device)
+
+    return SimpleNamespace(
+        block_size=block,
+        local_embedding=empty("local_embedding", (tokens, scratch.local_hidden_size)),
+        embedding=empty("embedding", (tokens, hidden)),
+        normalized=empty("normalized", (tokens, hidden)),
+        qkv=empty("qkv", (tokens, heads * attention.key_dim + kv_heads * (attention.key_dim + attention.value_dim))),
+        query=empty("query", (tokens, heads, attention.key_dim)),
+        key=empty("key", (tokens, kv_heads, attention.key_dim)),
+        value=empty("value", (tokens, kv_heads, attention.value_dim)),
+        attended=empty("attended", (tokens, heads, attention.value_dim)),
+        partial=empty("partial", (tokens, hidden)),
+        output=empty("output", (tokens, hidden)),
+        window_key=empty("window_key", (pages, PAGE_TOKENS, kv_heads, attention.key_dim), torch.float8_e4m3fn),
+        window_value=empty("window_value", (pages, PAGE_TOKENS, kv_heads, attention.value_dim), torch.float8_e4m3fn),
+        mlp=SimpleNamespace(
+            gate_up=empty("mlp.gate_up", (tokens, 2 * text["intermediate_size"] // shard.world_size)),
+            intermediate=empty("mlp.intermediate", (tokens, text["intermediate_size"] // shard.world_size)),
+            output=empty("mlp.output", (tokens, hidden)),
+        ),
+        hidden=empty("hidden", (tokens, hidden)),
+        local_logits=empty("local_logits", (tokens, scratch.local_vocabulary_size)) if allocate_logits else None,
+        gathered_logits=(
+            empty("gathered_logits", (tokens, scratch.local_vocabulary_size * shard.world_size))
+            if allocate_logits
+            else None
+        ),
+        convolution={
+            "coefficients": empty("convolution.coefficients", (tokens, 2 * conv_taps * hidden // conv_group)),
+            "before": empty("convolution.before", (tokens, hidden)),
+            "after": empty("convolution.after", (tokens, hidden)),
+        },
+    )
+
+
+class Plain8PreparedDraft:
+    """DFlash2 draft forward with unrotated Plain8 projections and fused ``lm_head -> top-16`` shortlist.
+
+    When ``shortlist_only=True``, ``isinstance(head, Plain8Weight)``, and
+    ``selector_top_k == 16``, uses ``Plain8VocabularyShortlist`` (register-direct
+    ``hx_plain8_lmhead_topk16_sm89``) to bypass allocating and writing the full
+    ``[tokens, N_shard]`` BF16 logit tensor to HBM. Candidate-selector codebooks
+    (242.5 MiB), grouped convolutions, and RMSNorms stay exact BF16.
+    """
+
+    def __init__(
+        self,
+        weights,
+        scratch,
+        metadata,
+        pool,
+        *,
+        runtime,
+        vocabulary_runtime,
+        embedding_runtime,
+        coordinator,
+        session,
+        name,
+        workspace,
+        embedding,
+        head,
+        output_multiplier,
+        final_logit_softcapping,
+        examples=None,
+        convolution_runtime=None,
+        templates=None,
+        attention_factory=Plain8DraftAttention,
+        shortlist_only=False,
+        shortlist_runtime=None,
+        fused_shortlist=True,
+    ):
+        self.logit_shape = scratch.logit_shape
+        self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
+        self.local_logit_shape = (scratch.tokens, scratch.local_vocabulary_size)
+        c = weights.config.draft
+        self.top_k = c.text["dflash_config"]["selector_top_k"]
+        self.world_size = weights.shard.world_size
+        self.shortlist_output = bool(shortlist_only)
+        self.fused_plain8_shortlist = bool(
+            self.shortlist_output
+            and fused_shortlist
+            and isinstance(head, Plain8Weight)
+            and self.top_k == 16
+        )
+        s = (
+            _plain8_draft_templates(
+                c,
+                weights.shard,
+                scratch,
+                embedding.device,
+                examples=examples,
+                allocate_logits=not self.fused_plain8_shortlist,
+            )
+            if templates is None
+            else templates
+        )
+        self.embedding = PreparedShardedEmbedding(
+            embedding,
+            metadata.token_ids,
+            s.local_embedding,
+            s.embedding,
+            runtime=embedding_runtime,
+            coordinator=coordinator,
+            session=session,
+            name=name + ".embedding",
+            num_rows=metadata.live_counts[:1],
+        ).functional(session=session, dynamic_inputs=True)
+        self.layers = []
+        _, conv_group = _conv_geometry(c)
+        for index, layer in enumerate(weights.draft.layers):
+            prefix = f"{name}.layer{index}"
+            attention_source, mlp_source = s.convolution["before"], s.convolution["before"]
+            conv = {
+                kind: PreparedGroupedConvolution(
+                    s.normalized,
+                    getattr(layer, kind),
+                    block_size=scratch.block_size,
+                    group_size=conv_group,
+                    session=session,
+                    name=prefix + "." + kind,
+                    buffers=s.convolution,
+                    token_capacity=s.convolution["before"].shape[0],
+                    runtime=convolution_runtime,
+                    coordinator=coordinator,
+                )
+                for kind in ("attention_conv", "mlp_conv")
+            }
+            for operation in conv.values():
+                operation.functional(session=session)
+            attention = attention_factory(
+                index,
+                layer,
+                attention_source,
+                c,
+                weights.shard,
+                s,
+                metadata,
+                pool,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=prefix + ".attention",
+                workspace=workspace,
+            )
+            mlp = Plain8PreparedMLP(
+                mlp_source,
+                layer.mlp,
+                s.mlp.gate_up,
+                s.mlp.intermediate,
+                s.mlp.output,
+                session=session,
+                name=prefix + ".mlp",
+                workspace=workspace,
+            ).functional(session=session)
+            reduction = PreparedAllReduce(
+                s.mlp.output,
+                s.output,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=prefix + ".mlp.reduce",
+            ).functional(session=session)
+            self.layers.append(
+                (
+                    _norm(layer.input_norm, c.text["rms_norm_eps"]),
+                    conv["attention_conv"],
+                    attention,
+                    _norm(layer.post_attention_norm, c.text["rms_norm_eps"]),
+                    conv["mlp_conv"],
+                    mlp,
+                    reduction,
+                )
+            )
+        self.norm = _norm(weights.draft.norm, c.text["rms_norm_eps"])
+        if self.shortlist_output:
+            if self.world_size > 1 and shortlist_runtime is None:
+                raise ValueError("distributed DFlash2 shortlist selection requires shortlist_runtime")
+            self.vocab_offset = persistent_copy(
+                torch.tensor(
+                    weights.shard.rank * scratch.local_vocabulary_size,
+                    dtype=torch.int32,
+                    device=embedding.device,
+                )
+            )
+            if self.fused_plain8_shortlist:
+                self.head = Plain8VocabularyShortlist(
+                    s.hidden,
+                    head,
+                    self.vocab_offset,
+                    vocab_size=scratch.vocabulary_size,
+                    multiplier=output_multiplier,
+                    softcap=final_logit_softcapping,
+                    session=session,
+                    name=name + ".head",
+                    workspace=workspace,
+                ).functional(session=session)
+            else:
+                self.head = PreparedVocabularyProjection(
+                    s.hidden,
+                    head,
+                    s.local_logits,
+                    s.local_logits,
+                    runtime=None,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".head",
+                    activation_mode="a16",
+                    workspace=workspace,
+                    gather=False,
+                ).functional(session=session)
+            if self.world_size > 1:
+                self.shortlist_cols = ((self.top_k * 4 + 63) // 64) * 64
+                send = declaration_tensor(
+                    examples,
+                    "dflash.draft.shortlist_send",
+                    (scratch.tokens, self.shortlist_cols),
+                    torch.bfloat16,
+                    embedding.device,
+                )
+                gathered = declaration_tensor(
+                    examples,
+                    "dflash.draft.shortlist_gathered",
+                    (scratch.tokens, self.shortlist_cols * self.world_size),
+                    torch.bfloat16,
+                    embedding.device,
+                )
+                self.shortlist_gather = PreparedAllGather(
+                    send,
+                    gathered,
+                    runtime=shortlist_runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".shortlist_gather",
+                ).functional(session=session)
+            else:
+                self.shortlist_cols = 0
+                self.shortlist_gather = None
+        else:
+            self.head = PreparedVocabularyProjection(
+                s.hidden,
+                head,
+                s.local_logits,
+                s.gathered_logits,
+                runtime=vocabulary_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".head",
+                activation_mode="a16",
+                workspace=workspace,
+            ).functional(session=session)
+            self.vocab_offset = None
+            self.shortlist_cols = 0
+            self.shortlist_gather = None
+        self.selector = PreparedCandidateSelector(
+            s.hidden.view(-1, scratch.block_size, s.hidden.shape[-1]),
+            weights.draft.selector,
+            top_k=self.top_k,
+            session=session,
+            name=name + ".selector",
+        ).functional(session=session)
+        self.block_size = scratch.block_size
+        self.hidden_size = scratch.hidden_size
+        self.vocabulary_size = scratch.vocabulary_size
+        self.multiplier = output_multiplier
+        self.softcap = final_logit_softcapping
+
+    def release_outputs(self):
+        return self
+
+    def _merge_local_shortlist(
+        self, unary: torch.Tensor, ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.shortlist_gather is not None:
+            words_per_rank = self.shortlist_cols // 2
+            if words_per_rank == 2 * self.top_k:
+                packet = torch.cat((unary.view(torch.int32), ids), dim=-1).view(torch.bfloat16)
+            else:
+                pad = torch.zeros(
+                    (unary.shape[0], words_per_rank - 2 * self.top_k),
+                    dtype=torch.int32,
+                    device=unary.device,
+                )
+                packet = torch.cat((unary.view(torch.int32), ids, pad), dim=-1).view(torch.bfloat16)
+            gathered = self.shortlist_gather(packet)
+            g_words = gathered.view(torch.int32).view(unary.shape[0], self.world_size, words_per_rank)
+            all_vals = g_words[:, :, : self.top_k].reshape(
+                unary.shape[0], self.world_size * self.top_k
+            ).view(torch.float32)
+            all_ids = g_words[:, :, self.top_k : 2 * self.top_k].reshape(
+                unary.shape[0], self.world_size * self.top_k
+            )
+            # Deterministic cross-rank tie-breaking by lowest global token ID:
+            # pack order-preserving signed IEEE-754 float32 bits in upper 32 bits
+            # and inverted non-negative token ID in lower 31 bits (fits signed int64).
+            raw_bits = torch.where(all_vals == 0, torch.zeros_like(all_ids), all_vals.view(torch.int32))
+            ord_val = torch.where(raw_bits >= 0, raw_bits, raw_bits ^ 0x7FFFFFFF).to(torch.int64)
+            inv_id = (0x7FFFFFFF - all_ids.to(torch.int64)) & 0x7FFFFFFF
+            composite = (ord_val << 31) | inv_id
+            _, best = composite.topk(self.top_k, dim=-1, sorted=True)
+            unary = all_vals.gather(-1, best)
+            ids = all_ids.gather(-1, best)
+        return unary.view(-1, self.block_size, self.top_k), ids.long().view(-1, self.block_size, self.top_k)
+
+    def _shortlist_from_local_logits(self, local_logits):
+        local_vocab = local_logits.shape[-1]
+        padded = local_vocab * self.world_size != self.vocabulary_size
+        valid_col = None
+        if padded:
+            col_ids = torch.arange(local_vocab, device=local_logits.device, dtype=torch.int32) + self.vocab_offset
+            valid_col = col_ids < self.vocabulary_size
+        monotonic = self.multiplier > 0 and (self.softcap is None or self.softcap > 0)
+        if monotonic:
+            if padded:
+                local_logits = torch.where(valid_col[None, :], local_logits, -torch.inf)
+            local_vals, local_pos = local_logits.topk(self.top_k, dim=-1, sorted=False)
+            ids = local_pos.to(torch.int32) + self.vocab_offset
+            unary = local_vals.float() * self.multiplier
+            if self.softcap is not None:
+                unary = (unary / self.softcap).tanh() * self.softcap
+                if padded:
+                    unary = torch.where(ids < self.vocabulary_size, unary, -torch.inf)
+        else:
+            scores = local_logits.float() * self.multiplier
+            if self.softcap is not None:
+                scores = (scores / self.softcap).tanh() * self.softcap
+            if padded:
+                scores = torch.where(valid_col[None, :], scores, -torch.inf)
+            unary, local_pos = scores.topk(self.top_k, dim=-1, sorted=False)
+            ids = local_pos.to(torch.int32) + self.vocab_offset
+        return self._merge_local_shortlist(unary, ids)
+
+    def forward(self, metadata):
+        m = metadata
+        embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
+        for norm, conv, attention, post_norm, mlp_conv, mlp, reduce in self.layers:
+            normalized = norm(embedding)
+            attention_input, attention_coefficients = conv.prepare(normalized)
+            attention_output = attention(attention_input, metadata=m)
+            embedding = embedding + conv.finish(attention_output, attention_coefficients)
+            normalized = post_norm(embedding)
+            mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
+            mlp_output = reduce(mlp(mlp_input))
+            embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
+        hidden = self.norm(embedding[m.sample_indices])
+        if self.fused_plain8_shortlist:
+            local_vals, local_ids = self.head(hidden)
+            shortlist = self._merge_local_shortlist(local_vals, local_ids)
+            selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+            return hidden, shortlist, selector_features
+        if self.shortlist_output:
+            local_logits = self.head(hidden)
+            shortlist = self._shortlist_from_local_logits(local_logits)
+            selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+            return hidden, shortlist, selector_features
+        logits = self.head(hidden)
+        unary = logits[:, : self.vocabulary_size].float() * self.multiplier
+        logits = unary if self.softcap is None else (unary / self.softcap).tanh() * self.softcap
+        selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+        return hidden, logits, selector_features
+
+    def __call__(self, metadata):
+        _, logits, selector_features = self.forward(metadata)
+        return logits, selector_features
+
+    def scratch_tensors(self):
+        return ()
 
 
 @dataclass
@@ -233,7 +1097,9 @@ class SpeculativePreparation(DFlash2Preparation):
                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
                  block_proposal_broadcast=False, shortlist_only=False,
-                 loop_sidecar=None, loop_cd_omega=None, loop_depths=(1,)):
+                 loop_sidecar=None, loop_cd_omega=None, loop_depths=(1,),
+                 lm_head_quantization=None, draft_head_quantization=None,
+                 dflash_quantization=None, plain8_group_size=128):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
@@ -244,6 +1110,43 @@ class SpeculativePreparation(DFlash2Preparation):
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.draft_tables = None
+
+        # Item 3: Optional online Plain8 (rot_in=1, symmetric INT8) conversion for
+        # 5-layer DFlash2 drafter linear projections (242.5 MiB codebooks stay BF16).
+        if not has_plain8_weights(draft_weights):
+            dflash_mode, dflash_gs = resolve_dflash_quantization(
+                dflash_quantization=dflash_quantization,
+                device=device,
+                plain8_group_size=plain8_group_size,
+            )
+            if dflash_mode == "plain8":
+                draft_weights = quantize_draft_weights_plain8(draft_weights, group_size=dflash_gs)
+        self.draft_weights = draft_weights
+
+        # Item 2: Optional SM89 Plain8 lm_head (shared in-place or draft-only) for
+        # +508 MB VRAM savings (shared TP2/TP4) and fused register-direct top-16.
+        if draft_head is None:
+            head_mode, head_gs = resolve_lm_head_quantization(
+                lm_head_quantization=lm_head_quantization,
+                draft_head_quantization=draft_head_quantization,
+                device=device,
+                vocabulary_runtime=vocabulary_runtime,
+                plain8_group_size=plain8_group_size,
+            )
+            if head_mode == "plain8_shared":
+                effective_head = replace_lm_head_with_plain8(weights.tree, group_size=head_gs)
+            elif head_mode == "plain8_draft":
+                effective_head = plain8_draft_head(weights.tree.lm_head.weight, group_size=head_gs)
+            else:
+                effective_head = weights.tree.lm_head.weight
+                if isinstance(effective_head, Plain8Weight):
+                    head_mode = "plain8_shared"
+        else:
+            head_mode = "plain8_draft" if isinstance(draft_head, Plain8Weight) else "custom"
+            effective_head = draft_head
+        self.lm_head_quantization_mode = head_mode
+        self.draft_head = effective_head
+
         g = weights.geometry
         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
         key_heads = g.linear_num_key_heads // weights.shard.world_size
@@ -264,13 +1167,35 @@ class SpeculativePreparation(DFlash2Preparation):
 
         super().__init__(facade, pool, requests, inputs, scratch, decoder=decoder,
             embedding=draft_embedding,
-            head=weights.tree.lm_head.weight if draft_head is None else draft_head,
+            head=effective_head,
             page_tokens=64, completion=completion, frame=frame, sequence=sequence,
             session=session, workspace=workspaces, verification_width=verification_width,
             runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
             block_size=draft_config.block_size, gather_runtime=gather_runtime,
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
             block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only)
+
+        self._use_plain8_context = has_plain8_weights(draft_weights)
+        self._use_plain8_draft = self._use_plain8_context or isinstance(effective_head, Plain8Weight)
+        if self._use_plain8_context:
+            self.forwards.context = partial(
+                Plain8PreparedContext,
+                runtime=gather_runtime,
+                coordinator=coordinator,
+                examples=self.examples,
+            )
+        if self._use_plain8_draft:
+            self.forwards.draft = partial(
+                Plain8PreparedDraft,
+                embedding=draft_embedding,
+                head=effective_head,
+                output_multiplier=1.0,
+                final_logit_softcapping=None,
+                embedding_runtime=gather_runtime,
+                examples=self.examples,
+                shortlist_only=shortlist_only,
+                shortlist_runtime=shortlist_runtime,
+            )
 
     def records_for_depth(self, loop_passes: int):
         if self.records_by_depth is not None and loop_passes in self.records_by_depth:
@@ -313,7 +1238,8 @@ class SpeculativePreparation(DFlash2Preparation):
             rotary_positions=s.qsa.rope_positions)
         decoder.capture_context(metadata, self.weights.config.draft,
             compact_prefill=True)
-        context = PreparedContext(self.weights, decoder.auxiliary, metadata, self.pool,
+        context_cls = Plain8PreparedContext if getattr(self, "_use_plain8_context", False) else PreparedContext
+        context = context_cls(self.weights, decoder.auxiliary, metadata, self.pool,
             session=self.session, name=name + ".context", workspace=self.workspace,
             runtime=self.gather_runtime, coordinator=self.collectives["coordinator"],
             compact_prefill=True)

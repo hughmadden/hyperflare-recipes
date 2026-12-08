@@ -217,10 +217,13 @@ class PreparedPromptScoring:
         logits = zeros((rows, local), logits_dtype)
         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+        from .vocabulary import Plain8Projection, Plain8Weight
 
         self.parts = []
         if isinstance(weight, torch.Tensor):
             projection_type, options = UnquantizedProjection, {}
+        elif isinstance(weight, Plain8Weight):
+            projection_type, options = Plain8Projection, {}
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         else:

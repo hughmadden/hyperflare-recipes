@@ -244,10 +244,15 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("force_moe_decode_a16 requires separate prefill and decode graphs")
             if (self.geometry.moe_intermediate_size // len(self.devices or (self.device,))) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
-        if self.shard_hyperconnections and len(self.devices or (self.device,)) < 2:
-            raise ValueError("--shard-hyperconnections requires tensor parallelism")
-        if self.steering_sidecar is not None and self.shard_hyperconnections:
-            raise ValueError("--steering-sidecar cannot accompany --shard-hyperconnections")
+        if self.shard_hyperconnections:
+            hc_world_size = len(self.devices or (self.device,))
+            if hc_world_size < 2:
+                raise ValueError("--shard-hyperconnections requires tensor parallelism")
+            if self.geometry.hc_lowrank % (16 * hc_world_size) != 0:
+                raise ValueError(
+                    f"--shard-hyperconnections requires hc_lowrank ({self.geometry.hc_lowrank}) "
+                    f"divisible by 16 * world_size ({16 * hc_world_size})"
+                )
         request_capacity(self.max_active)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -361,10 +366,19 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None,
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:
+        from .hyperconnection import sm89_hc_fusion_cache_key
+
+        lm_head_env = os.environ.get("FLARE_SM89_PLAIN8_LMHEAD", "").strip().lower() or "bf16"
+        dflash_env = os.environ.get("FLARE_SM89_PLAIN8_DFLASH", "").strip().lower() or "bf16"
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
             shard_hyperconnections=config.shard_hyperconnections,
-            moe_prefill_threshold=os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto")
+            moe_prefill_threshold=os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
+            moe_w6a8_verify_min_m=os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M") or "auto",
+            sm89_gdn_preload=os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
+            sm89_pigeonhole_topk=os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
+            lm_head_quantization=lm_head_env,
+            sm89_hc_fusion=sm89_hc_fusion_cache_key())
         if config.tiered_moe_offload.enabled:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -372,7 +386,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None,
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
-                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization)
+                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
+                dflash_quantization=dflash_env)
             if draft_config is not None:
                 spec = draft_spec(geometry)
                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
@@ -390,12 +405,20 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None,
 
 def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, tiered_fields=None,
                       loop_sidecar_sha256: str | None = None, steering_sha256: str | None = None) -> dict:
+    from .hyperconnection import sm89_hc_fusion_cache_key
+
     namespace = {
         "config": manifest.metadata_sha256["config.json"],
         "headers": manifest.headers_sha256,
         "world_size": world_size,
         "shard_hyperconnections": config.shard_hyperconnections,
         "moe_prefill_threshold": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
+        "moe_w6a8_verify_min_m": os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M") or "auto",
+        "sm89_gdn_preload": os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
+        "sm89_pigeonhole_topk": os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
+        "lm_head_quantization": os.environ.get("FLARE_SM89_PLAIN8_LMHEAD", "").strip().lower() or "bf16",
+        "dflash_quantization": os.environ.get("FLARE_SM89_PLAIN8_DFLASH", "").strip().lower() or "bf16",
+        "sm89_hc_fusion": sm89_hc_fusion_cache_key(),
         "force_moe_decode_a16": config.force_moe_decode_a16,
         "speculative_method": config.speculative_method,
         "online_mxfp8": config.online_mxfp8,

@@ -145,10 +145,20 @@ def _linear(prefix, rows, columns, quant=None, *, quantization=None):
                 "mxfp4": "MXFP4",
                 "nvfp4": quantization[prefix]["quant_algo"],
                 "hx8": "HEXINT8",
+                "plain8": "PLAIN8",
             }[linear_format(quantization, prefix)]
         else:
             quant = None
-    if quant == "HEXINT8":
+    if quant == "PLAIN8":
+        if rows % 16 or columns % 128:
+            raise ValueError(
+                f"{prefix}: PLAIN8 requires 16-aligned rows and 128-aligned columns, got {(rows, columns)}"
+            )
+        gs = quantization[prefix].get("group_size", 128) if quantization is not None and prefix in quantization else 128
+        scale_cols = 1 if gs == -1 else columns // 128
+        yield f"{prefix}.weight", "I8", (rows, columns)
+        yield f"{prefix}.weight_scale", "F16", (rows, scale_cols)
+    elif quant == "HEXINT8":
         if rows % 16 or columns % 128:
             raise ValueError(
                 f"{prefix}: HEXINT8 requires 16-aligned rows and 128-aligned columns, got {(rows, columns)}"
@@ -272,7 +282,7 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
     """Yield every required stored tensor; None marks the CSF exception count."""
     hidden = geometry.hidden_size
     residual = geometry.residual_width
-    yield from _linear("lm_head", geometry.vocab_size, hidden)
+    yield from _linear("lm_head", geometry.vocab_size, hidden, quantization=quantization)
     yield from _linear(f"{TEXT_PREFIX}.embed_tokens", geometry.vocab_size, hidden)
     yield from _hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer", geometry, block=False)
     for i in range(geometry.num_hidden_layers):

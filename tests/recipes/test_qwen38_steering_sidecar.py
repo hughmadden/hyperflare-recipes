@@ -161,12 +161,13 @@ def test_steering_sidecar_parameter_validation(tmp_path):
     with pytest.raises(UsageError, match="does not exist"):
         missing.validate(ParameterContext(world_size=1))
 
-    conflict = Qwen38Parameters(steering_sidecar=str(sidecar), shard_hyperconnections=True)
-    with pytest.raises(UsageError, match="cannot accompany --shard-hyperconnections"):
-        conflict.validate(ParameterContext(world_size=2))
-
-    with pytest.raises(ValueError, match="cannot accompany --shard-hyperconnections"):
-        PreparationConfig(devices=(0, 1), parameters=conflict)
+    sharded = Qwen38Parameters(steering_sidecar=str(sidecar), shard_hyperconnections=True)
+    sharded.validate(ParameterContext(world_size=2))
+    sharded.validate(ParameterContext(world_size=4))
+    assert PreparationConfig(devices=(0, 1), parameters=sharded).parameters.shard_hyperconnections
+    assert PreparationConfig(devices=(0, 1, 2, 3), parameters=sharded).parameters.shard_hyperconnections
+    with pytest.raises(UsageError, match="requires tensor parallelism"):
+        sharded.validate(ParameterContext(world_size=1))
 
 
 @pytest.mark.parametrize("kv_heads,expected_page_enc", [

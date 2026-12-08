@@ -113,5 +113,16 @@ class SteeringSidecar:
 def steer_attention(
     output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
 ) -> torch.Tensor:
-    """Apply scaled rank-2 subspace removal to replicated attention output."""
+    """Apply scaled rank-2 subspace removal to replicated attention output.
+
+    Operates exclusively on the post-AllReduce replicated ``[tokens, hidden_size]``
+    attention output before hyper-connection residual injection, so steering is
+    algebraically invariant to ``shard_hyperconnections`` across TP1, TP2, and TP4
+    (``hc_lowrank // world_size``) and bit-identical when ``steering_scale == 0.0``.
+    """
+    if output.shape[-1] != steering.basis.shape[-1]:
+        raise ValueError(
+            f"steer_attention requires replicated hidden width {steering.basis.shape[-1]}, "
+            f"got {output.shape[-1]}"
+        )
     return project_subspace_steering(output, steering.basis, steering.strength, token_scale)

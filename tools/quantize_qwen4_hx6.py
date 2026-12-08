@@ -148,8 +148,37 @@ def dense_l0_3_prefixes() -> set[str]:
     return prefixes
 
 
-def build_quantization_config(num_layers: int = NUM_LAYERS) -> dict[str, Any]:
-    """Build canonical `quantization_config` with all 320 quantized_layers entries."""
+def normalize_lm_head_quantization(mode: str | None) -> str:
+    """Normalize optional offline ``lm_head`` Plain8 quantization mode.
+
+    Supported modes:
+      - ``'none'`` (default): preserve BF16 ``lm_head.weight`` verbatim (320 quantized layers).
+      - ``'plain8'``: unrotated (``rht_block_size=1``) block-128 symmetric INT8 + FP16 scales
+        (``[248320, 2048] I8`` + ``[248320, 16] F16`` = 516.5 MB, saves 500.6 MB vs BF16).
+      - ``'plain8_row'``: unrotated (``rht_block_size=1``) per-row symmetric INT8 + FP16 scales
+        (``[248320, 2048] I8`` + ``[248320, 1] F16`` = 509.1 MB, saves 508.1 MB vs BF16).
+    """
+    if mode is None:
+        return "none"
+    raw = str(mode).strip().lower()
+    if raw in ("", "none", "bf16", "off", "0", "false"):
+        return "none"
+    if raw in ("plain8", "plain8_g128", "int8"):
+        return "plain8"
+    if raw in ("plain8_row", "plain8-row", "per_row", "row"):
+        return "plain8_row"
+    raise ValueError(
+        f"unsupported lm_head_quantization {mode!r}; expected 'none', 'plain8', or 'plain8_row'"
+    )
+
+
+def build_quantization_config(
+    num_layers: int = NUM_LAYERS,
+    *,
+    lm_head_quantization: str = "none",
+) -> dict[str, Any]:
+    """Build canonical `quantization_config` (320 entries, or 321 with optional Plain8 `lm_head`)."""
+    lm_head_mode = normalize_lm_head_quantization(lm_head_quantization)
     quantized_layers: dict[str, dict[str, Any]] = {}
     for layer in range(num_layers):
         seed_gu, seed_dn = expert_seeds(layer)
@@ -172,6 +201,12 @@ def build_quantization_config(num_layers: int = NUM_LAYERS) -> dict[str, Any]:
     quantized_layers[f"{PLE_PREFIX}.ngram_embedding"] = {
         "quant_algo": "FP8",
     }
+    if lm_head_mode != "none":
+        quantized_layers["lm_head"] = {
+            "quant_algo": "PLAIN8",
+            "group_size": QUANT_GROUP_SIZE if lm_head_mode == "plain8" else -1,
+            "rht_block_size": 1,
+        }
     return {
         "quant_method": "modelopt_mixed",
         "quant_algo": "MIXED_PRECISION",
@@ -515,6 +550,38 @@ def quantize_hx8_tensor(
     return q_int8.cpu(), scales_fp16.cpu(), sig, err
 
 
+def quantize_plain8_tensor(
+    w_bf16: torch.Tensor,
+    *,
+    group_size: int = QUANT_GROUP_SIZE,
+    mse_grid: bool = True,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, float, float]:
+    """Quantize [N, K] weight to unrotated Plain8 (``rht_block_size=1``) int8 + FP16 scales.
+
+    Supports block-128 (``group_size=128``, scales ``[N, K // 128]``) and per-row
+    (``group_size=-1``, scales ``[N, 1]``). Zero Hadamard rotation is applied.
+    Returns ``(q_int8_cpu, scales_fp16_cpu, signal_power_f64, error_power_f64)``.
+    """
+    if w_bf16.ndim != 2:
+        raise ValueError(f"quantize_plain8_tensor expects a 2D [N, K] matrix, got {tuple(w_bf16.shape)}")
+    k = int(w_bf16.shape[1])
+    if group_size == -1:
+        eff_gs = k
+    elif group_size > 0 and k % group_size == 0:
+        eff_gs = int(group_size)
+    else:
+        raise ValueError(f"group_size must be -1 or a positive divisor of K={k}, got {group_size}")
+    w_dev = w_bf16.to(device=device, dtype=torch.float32, non_blocking=False)
+    ratios = MSE_CLIP_RATIOS if mse_grid else (1.0,)
+    q_int8, scales_fp16 = quantize_int_mse_grid(w_dev, bits=8, group_size=eff_gs, ratios=ratios)
+    deq = dequantize_int_block(q_int8, scales_fp16, group_size=eff_gs)
+    sig = float(torch.sum(w_dev.to(torch.float64) ** 2).item())
+    diff = w_dev.to(torch.float64) - deq.to(torch.float64)
+    err = float(torch.sum(diff * diff).item())
+    return q_int8.cpu(), scales_fp16.cpu(), sig, err
+
+
 def quantize_ple_shard_fp8(
     shard_bf16: torch.Tensor,
     global_scale: float,
@@ -681,11 +748,17 @@ def _copy_frontend_and_metadata(source_dir: Path, output_dir: Path) -> None:
         shutil.copy2(src, output_dir / fname)
 
 
-def _write_config_json(source_dir: Path, output_dir: Path) -> dict[str, Any]:
+def _write_config_json(
+    source_dir: Path,
+    output_dir: Path,
+    *,
+    lm_head_quantization: str = "none",
+) -> dict[str, Any]:
     config = json.loads((source_dir / "config.json").read_text())
     config["text_config"]["ple_embedding_dtype"] = "fp8"
     config["quantization_config"] = build_quantization_config(
-        num_layers=int(config["text_config"]["num_hidden_layers"])
+        num_layers=int(config["text_config"]["num_hidden_layers"]),
+        lm_head_quantization=lm_head_quantization,
     )
     (output_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     return config
@@ -701,10 +774,13 @@ def quantize_checkpoint(
     device: torch.device,
     verify: bool = True,
     report_path: Path | None = None,
+    lm_head_quantization: str = "none",
+    lm_head_mse_grid: bool = True,
 ) -> dict[str, Any]:
-    """Quantize the full BF16 Qwen4-35B-A3B checkpoint into HX6/HX8 + FP8 PLE."""
+    """Quantize the full BF16 Qwen4-35B-A3B checkpoint into HX6/HX8 + FP8 PLE (+ optional Plain8 lm_head)."""
     t_start = time.perf_counter()
     configure_ieee_fp32()
+    lm_head_mode = normalize_lm_head_quantization(lm_head_quantization)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     dense_hx8 = dense_hx8_seed_map(NUM_LAYERS)
@@ -720,6 +796,8 @@ def quantize_checkpoint(
         "hx8_dense_all": SQNRAccumulator(),
         "ple_fp8": SQNRAccumulator(),
     }
+    if lm_head_mode != "none":
+        sqnr_stats["lm_head_plain8"] = SQNRAccumulator()
     weight_map: dict[str, str] = {}
     total_payload_bytes = 0
     handled_source_keys: set[str] = set()
@@ -841,6 +919,18 @@ def quantize_checkpoint(
             elif key.startswith("mtp."):
                 handled_source_keys.add(key)
                 mtp_tensors[key] = reader.get(key)
+            elif key == "lm_head.weight" and lm_head_mode != "none":
+                handled_source_keys.add(key)
+                lm_gs = QUANT_GROUP_SIZE if lm_head_mode == "plain8" else -1
+                q_i8, s_f16, sig, err = quantize_plain8_tensor(
+                    reader.get(key),
+                    group_size=lm_gs,
+                    mse_grid=lm_head_mse_grid,
+                    device=device,
+                )
+                _record_sqnr(sqnr_stats["lm_head_plain8"], sig, err, "lm_head")
+                kept_0["lm_head.weight"] = q_i8
+                kept_0["lm_head.weight_scale"] = s_f16
             elif (
                 key in ("lm_head.weight", f"{TEXT_PREFIX}.embed_tokens.weight")
                 or key.startswith("model.visual.")
@@ -937,7 +1027,7 @@ def quantize_checkpoint(
     (output_dir / "model.safetensors.index.json").write_text(
         json.dumps(index_obj, indent=2) + "\n"
     )
-    _write_config_json(source_dir, output_dir)
+    _write_config_json(source_dir, output_dir, lm_head_quantization=lm_head_mode)
     _copy_frontend_and_metadata(source_dir, output_dir)
 
     t_quant_total = time.perf_counter() - t_start
@@ -945,6 +1035,7 @@ def quantize_checkpoint(
         "source_dir": str(source_dir),
         "output_dir": str(output_dir),
         "device": str(device),
+        "lm_head_quantization": lm_head_mode,
         "total_tensors": len(weight_map),
         "total_shards": len(set(weight_map.values())),
         "total_payload_bytes": total_payload_bytes,
@@ -1012,7 +1103,21 @@ def verify_output_checkpoint(
 
     ql = qc.get("quantized_layers", {})
     algo_counts = Counter(v.get("quant_algo") for v in ql.values())
-    if len(ql) != 320 or algo_counts != Counter({"HEXINT6": 40, "HEXINT8": 279, "FP8": 1}):
+    has_plain8_lm_head = "lm_head" in ql
+    if has_plain8_lm_head:
+        expected_counts = Counter({"HEXINT6": 40, "HEXINT8": 279, "FP8": 1, "PLAIN8": 1})
+        expected_len = 321
+        lm_cfg = ql["lm_head"]
+        if (
+            lm_cfg.get("quant_algo") != "PLAIN8"
+            or lm_cfg.get("rht_block_size") != 1
+            or lm_cfg.get("group_size") not in (QUANT_GROUP_SIZE, -1)
+        ):
+            raise ValueError(f"Invalid Plain8 lm_head config: {lm_cfg!r}")
+    else:
+        expected_counts = Counter({"HEXINT6": 40, "HEXINT8": 279, "FP8": 1})
+        expected_len = 320
+    if len(ql) != expected_len or algo_counts != expected_counts:
         raise ValueError(f"Unexpected quantized_layers breakdown: len={len(ql)}, counts={dict(algo_counts)}")
 
     # Verify required frontend assets
@@ -1101,6 +1206,14 @@ def verify_output_checkpoint(
         sdt, ssh, _, _ = tensors_meta[f"{prefix}.weight_scale"]
         if dt != "I8" or sdt != "F16" or len(sh) != 2 or ssh != (sh[0], sh[1] // 128):
             raise ValueError(f"{prefix}: bad HX8 shapes/dtypes ({dt} {sh}, {sdt} {ssh})")
+
+    if has_plain8_lm_head:
+        lm_gs = ql["lm_head"]["group_size"]
+        dt, sh, _, _ = tensors_meta["lm_head.weight"]
+        sdt, ssh, _, _ = tensors_meta["lm_head.weight_scale"]
+        expected_scale_cols = 1 if lm_gs == -1 else sh[1] // lm_gs
+        if dt != "I8" or sdt != "F16" or len(sh) != 2 or ssh != (sh[0], expected_scale_cols):
+            raise ValueError(f"lm_head: bad PLAIN8 shapes/dtypes ({dt} {sh}, {sdt} {ssh})")
 
     ws_dt, ws_sh, _, _ = tensors_meta[f"{PLE_PREFIX}.ngram_embedding.weight_scale"]
     if ws_dt != "F32" or ws_sh != (1,):
@@ -1216,6 +1329,21 @@ def _parse_args() -> argparse.Namespace:
         help="Skip full value verification pass after quantization.",
     )
     parser.add_argument(
+        "--quantize-lm-head",
+        type=str,
+        choices=("none", "plain8", "plain8_row"),
+        default="none",
+        help=(
+            "Optional offline unrotated Plain8 (INT8) quantization for lm_head "
+            "('none' keeps BF16, 'plain8' uses block-128, 'plain8_row' uses per-row)."
+        ),
+    )
+    parser.add_argument(
+        "--lm-head-amax",
+        action="store_true",
+        help="Use fast amax scaling instead of 8-point mse_grid when --quantize-lm-head is enabled.",
+    )
+    parser.add_argument(
         "--verify-gate-up-against-mxfp8",
         type=Path,
         default=None,
@@ -1242,6 +1370,8 @@ def main() -> None:
         device=device,
         verify=not args.no_verify,
         report_path=args.report_json,
+        lm_head_quantization=args.quantize_lm_head,
+        lm_head_mse_grid=not args.lm_head_amax,
     )
     print(json.dumps(res, indent=2), flush=True)
 

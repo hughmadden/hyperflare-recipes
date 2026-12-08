@@ -66,6 +66,9 @@ _LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
 _LOOP_SIDECAR_WEIGHT_BYTES = 72 << 20
 _B12X_ENVIRONMENT = MappingProxyType({
     "B12X_HX6_MOE_PREFILL_THRESHOLD": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
+    "B12X_HX6_MOE_W6A8_VERIFY_MIN_M": os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M") or "auto",
+    "B12X_SM89_GDN_PRELOAD": os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
+    "B12X_SM89_PIGEONHOLE_TOPK": os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
 })
 
 
@@ -320,12 +323,19 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if (
+            self.shard_hyperconnections
+            and context.world_size is not None
+            and geometry.hc_lowrank % (16 * context.world_size) != 0
+        ):
+            raise UsageError(
+                f"--shard-hyperconnections requires hc_lowrank ({geometry.hc_lowrank}) "
+                f"divisible by 16 * world_size ({16 * context.world_size})"
+            )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if self.shard_hyperconnections:
-                raise UsageError("--steering-sidecar cannot accompany --shard-hyperconnections")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None

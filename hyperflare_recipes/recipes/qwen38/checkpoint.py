@@ -227,6 +227,14 @@ def _validate_config(config: dict) -> QwenGeometry:
     except ValueError as exc:
         raise CheckpointError(str(exc)) from exc
     extra = actual.keys() - expected.keys()
+    if "lm_head" in extra:
+        try:
+            fmt = linear_format(actual, "lm_head")
+        except ValueError as exc:
+            raise CheckpointError(str(exc)) from exc
+        if fmt != "plain8":
+            raise CheckpointError(f"lm_head: unsupported optional quantization {fmt!r}")
+        extra = extra - {"lm_head"}
     if extra:
         raise CheckpointError(f"unmapped quantization entry: {min(extra)}")
     return geometry

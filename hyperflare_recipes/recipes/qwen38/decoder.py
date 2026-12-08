@@ -172,8 +172,50 @@ class ModelWeights:
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
-            parameters((f"{TEXT_PREFIX}.embed_tokens.weight", "lm_head.weight"),
-                       (None, slice(*shard.partition(g.vocab_size))))
+            parameters((f"{TEXT_PREFIX}.embed_tokens.weight",), (None,))
+            vocab_extent = slice(*shard.partition(g.vocab_size))
+            lm_head_quant = (manifest.quantization or {}).get("lm_head")
+            if isinstance(lm_head_quant, dict) and lm_head_quant.get("quant_algo") == "PLAIN8":
+                from b12x.quantization.hexint._sm89_lmhead_dflash import prepare_plain8_linear_weight
+                from hyperflare_recipes.components.vocabulary import Plain8LinearModule, Plain8Weight
+                from ignition.preparation.persistent import persistent_empty
+
+                w_q, w_s = loader.load_tensors(
+                    ("lm_head.weight", "lm_head.weight_scale"),
+                    extents=(vocab_extent, vocab_extent),
+                    temporary=True,
+                )
+                w_packed, s_packed = prepare_plain8_linear_weight(w_q, w_s, allocate=persistent_empty)
+                gs = int(lm_head_quant.get("group_size", 128))
+                tree.lm_head = Plain8LinearModule(
+                    Plain8Weight(
+                        w_packed=w_packed,
+                        s_packed=s_packed,
+                        in_features=int(w_q.shape[1]),
+                        out_features=int(w_q.shape[0]),
+                        group_size=gs,
+                    )
+                )
+            else:
+                from .dflash import resolve_lm_head_quantization
+
+                head_mode, head_gs = resolve_lm_head_quantization(
+                    device=device,
+                    vocabulary_runtime=True if shard.world_size > 1 else None,
+                )
+                if head_mode == "plain8_shared":
+                    from hyperflare_recipes.components.vocabulary import Plain8LinearModule, plain8_draft_head
+
+                    (w_bf16,) = loader.load_tensors(
+                        ("lm_head.weight",),
+                        extents=(vocab_extent,),
+                        temporary=True,
+                    )
+                    plain8 = plain8_draft_head(w_bf16, group_size=head_gs)
+                    tree.lm_head = Plain8LinearModule(plain8)
+                    del w_bf16
+                else:
+                    parameters(("lm_head.weight",), (vocab_extent,))
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
             for layer in range(g.num_hidden_layers):
                 prefix = f"{TEXT_PREFIX}.layers.{layer}"
@@ -327,7 +369,7 @@ def _non_none(*plans) -> tuple:
 
 
 def _hc_plans(hc) -> tuple:
-    return _non_none(*hc.plans.values(), hc.down.plan, getattr(hc.gate, "plan", None))
+    return _non_none(*hc.plans.values(), getattr(getattr(hc, "down", None), "plan", None), getattr(hc.gate, "plan", None))
 
 
 def _attention_plans(attention, *, is_qsa: bool) -> tuple:
@@ -1030,8 +1072,15 @@ class PreparedDecoder:
                 self.final_res_gather_b = PreparedChunkedGatherShards(
                     shard_scratch.residual, layer_scratch.residual, runtime=runtime, session=session,
                     coordinator=coordinator, name=f"{name}.final_res_gather.b")
+        from .hyperconnection import sm89_hc_combine_norm_enabled
+        from b12x.quantization.hexint._sm89_hc_fusion import supports_sm89_combine_norm
+
         allow_triton_combine_norm = state.mode == "prefill" and not verification
         allow_combine_mix = allow_triton_combine_norm and not self.pipelined_prefill and not self.row_shard_dma
+        allow_sm89_combine_norm = (
+            sm89_hc_combine_norm_enabled()
+            and supports_sm89_combine_norm(layer_scratch.residual.shape[0], g.hidden_size, layer_scratch.residual.device, streams=4)
+        )
         for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
@@ -1045,22 +1094,24 @@ class PreparedDecoder:
                 session=session, name=f"{name}.layer{index}.attn_combine_norm",
                 allow_triton_combine_norm=allow_triton_combine_norm,
                 allow_combine_mix=allow_combine_mix)
+            can_fuse_mlp = (
+                not self.pipelined_prefill
+                and not self.row_shard_dma
+                and not self.reductions
+                and moe is not None
+                and not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)
+            )
             if (index != 0
                     and not (self.loop_passes > 1 and index in (LOOP_CORE_START - 1, LOOP_CORE_END - 1))
                     and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers))):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
-                fuse_mlp = (
-                    allow_triton_combine_norm
-                    and not self.pipelined_prefill
-                    and not self.row_shard_dma
-                    and not self.reductions
-                    and moe is not None
-                    and not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)
-                )
+                fuse_mlp = can_fuse_mlp and (allow_triton_combine_norm or allow_sm89_combine_norm)
                 mlp_hc.prepare_combine_norm(following, priming_state=hc_scratch.residual,
                     session=session, name=f"{name}.layer{index}.mlp_combine_norm",
                     fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm,
                     allow_combine_mix=allow_combine_mix)
+            if can_fuse_mlp and allow_sm89_combine_norm and hasattr(mlp_hc, "prepare_combine_mlp"):
+                mlp_hc.prepare_combine_mlp(allow_sm89_combine_norm=True)
         if self.row_shard_dma:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 if index == 0:
@@ -1176,8 +1227,14 @@ class PreparedDecoder:
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
-            self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.logits, session=session, name=f"{name}.lm_head")
+            from hyperflare_recipes.components.vocabulary import Plain8Projection, Plain8Weight
+
+            if isinstance(weights.tree.lm_head.weight, Plain8Weight):
+                self.lm_head = Plain8Projection(scratch.sample_hidden, weights.tree.lm_head.weight,
+                    scratch.logits, session=session, name=f"{name}.lm_head")
+            else:
+                self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
+                    scratch.logits, session=session, name=f"{name}.lm_head")
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -2432,11 +2489,21 @@ class PreparedDecoder:
             prefetched_mix = (next_mixed, next_inj)
         elif (not self.reductions
                 and not mlp_uses_combine_only
-                and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
+                and (getattr(mlp_hc, "has_combine_norm_mlp", False)
+                     or getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None)):
             routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
             residual, normalized = mlp_hc.combine_norm_mlp_runtime(
                 residual, routed, shared_projected, shared_gate, injection
             )
+        elif (not self.reductions
+                and mlp_uses_combine_only
+                and getattr(mlp_hc, "has_combine_mlp", False)):
+            routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+            residual = mlp_hc.combine_mlp_runtime(
+                residual, routed, shared_projected, shared_gate, injection
+            )
+            normalized = None
+            prefetched_mix = None
         else:
             if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
                     and not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)):
@@ -2668,11 +2735,20 @@ class PreparedDecoder:
                     prefetched_mix = (next_mixed, next_inj)
                 elif (not self.reductions
                         and not mlp_uses_combine_only
-                        and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
+                        and (getattr(mlp_hc, "has_combine_norm_mlp", False)
+                             or getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None)):
                     routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
                     residual, normalized = mlp_hc.combine_norm_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
+                elif (not self.reductions
+                        and mlp_uses_combine_only
+                        and getattr(mlp_hc, "has_combine_mlp", False)):
+                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    residual = mlp_hc.combine_mlp_runtime(
+                        residual, routed, shared_projected, shared_gate, injection
+                    )
+                    normalized = None
                 else:
                     if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
                             and not getattr(moe.experts, "reduces_into_shared", False)):

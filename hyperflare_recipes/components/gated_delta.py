@@ -429,6 +429,7 @@ class PreparedGDN:
         self.fused_verify = None
         self._fused_verify_examples = None
         self._bound_records = None
+        self._use_sm89_gdn_preload = False
         use_b12x_fused_verify = (
             mode == "decode"
             and records is not None
@@ -444,6 +445,8 @@ class PreparedGDN:
         )
         self.conv_binding = None
         if use_b12x_fused_verify:
+            from b12x.sequence import _sm89_gdn_preload as sm89_gdn_preload
+
             gdn_query = gdn_decode.GdnQuery(
                 gate_activation=module.norm.activation,
                 qk_l2norm=True,
@@ -460,16 +463,46 @@ class PreparedGDN:
                 norm_weight_dtype=str(module.norm.weight.dtype).removeprefix("torch."),
                 state_indices_dtype=str(metadata.state_indices.dtype).removeprefix("torch."),
             )
-            self.fused_verify_plan = gdn_decode.plan_kda_fused_verify(
-                gdn_query,
-                self.conv_plan,
-                conv_weight=self.conv_weight,
-                norm_weight=module.norm.weight,
-                conv_state=state.convolution,
-                decay_mode="scalar_gdn",
-                round_normalized=True,
+            self._use_sm89_gdn_preload = sm89_gdn_preload.is_supported(
+                self.device,
+                key_heads=self.key_heads,
+                value_heads=self.value_heads,
+                columns=columns,
                 record_width=records.delta.shape[2],
+                speculative_tokens=self.speculative_tokens,
+                gate_activation=module.norm.activation,
+                state_dtype="float32",
+                state_stride=state.recurrent.stride(0),
+                state_ptr=(
+                    None
+                    if (
+                        state.recurrent.is_meta
+                        or getattr(state.recurrent, "fake_mode", None) is not None
+                    )
+                    else state.recurrent.data_ptr()
+                ),
             )
+            if self._use_sm89_gdn_preload:
+                self.fused_verify_plan = sm89_gdn_preload.plan_sm89_gdn_preload(
+                    gdn_query,
+                    self.conv_plan,
+                    conv_weight=self.conv_weight,
+                    norm_weight=module.norm.weight,
+                    conv_state=state.convolution,
+                    round_normalized=True,
+                    record_width=records.delta.shape[2],
+                )
+            else:
+                self.fused_verify_plan = gdn_decode.plan_kda_fused_verify(
+                    gdn_query,
+                    self.conv_plan,
+                    conv_weight=self.conv_weight,
+                    norm_weight=module.norm.weight,
+                    conv_state=state.convolution,
+                    decay_mode="scalar_gdn",
+                    round_normalized=True,
+                    record_width=records.delta.shape[2],
+                )
             declare(
                 session,
                 (
@@ -683,14 +716,25 @@ class PreparedGDN:
     def _finalize_fused_verify(self):
         if self.fused_verify_plan is not None and self._fused_verify_examples is not None:
             binding_ns, conv_ns = self._fused_verify_examples
-            self.fused_verify = gdn_decode.prepare_kda_fused_verify(
-                binding_ns,
-                conv_ns,
-                retain_examples=False,
-                plan=self.fused_verify_plan,
-                decay_mode="scalar_gdn",
-                round_normalized=True,
-            )
+            if getattr(self, "_use_sm89_gdn_preload", False):
+                from b12x.sequence import _sm89_gdn_preload as sm89_gdn_preload
+
+                self.fused_verify = sm89_gdn_preload.prepare_sm89_gdn_preload(
+                    binding_ns,
+                    conv_ns,
+                    retain_examples=False,
+                    plan=self.fused_verify_plan,
+                    round_normalized=True,
+                )
+            else:
+                self.fused_verify = gdn_decode.prepare_kda_fused_verify(
+                    binding_ns,
+                    conv_ns,
+                    retain_examples=False,
+                    plan=self.fused_verify_plan,
+                    decay_mode="scalar_gdn",
+                    round_normalized=True,
+                )
             self._fused_verify_examples = None
 
     def run_fused_verify(self, reads, recurrent_state, output, delta, keys, decay, convolution_state):
