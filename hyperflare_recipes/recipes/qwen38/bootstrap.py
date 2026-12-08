@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -362,7 +363,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None,
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
-            shard_hyperconnections=config.shard_hyperconnections)
+            shard_hyperconnections=config.shard_hyperconnections,
+            moe_prefill_threshold=os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto")
         if config.tiered_moe_offload.enabled:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -393,6 +395,7 @@ def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, t
         "headers": manifest.headers_sha256,
         "world_size": world_size,
         "shard_hyperconnections": config.shard_hyperconnections,
+        "moe_prefill_threshold": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
         "force_moe_decode_a16": config.force_moe_decode_a16,
         "speculative_method": config.speculative_method,
         "online_mxfp8": config.online_mxfp8,

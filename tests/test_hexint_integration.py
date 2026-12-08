@@ -1083,7 +1083,7 @@ def test_qwen38_recipes_propagate_hx6_prefill_threshold_env():
 
     for recipe in (RECIPE, QWEN4_35B_RECIPE):
         val = recipe.b12x_environment.get("B12X_HX6_MOE_PREFILL_THRESHOLD")
-        assert isinstance(val, str) and int(val) > 0
+        assert isinstance(val, str) and (val == "auto" or int(val) > 0)
 
 
 def test_direct_weight_loader_hx8_tp4_concatenated_row_alignment(monkeypatch):
