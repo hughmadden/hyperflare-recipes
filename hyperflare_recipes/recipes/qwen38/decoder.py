@@ -174,7 +174,16 @@ class ModelWeights:
 
             parameters((f"{TEXT_PREFIX}.embed_tokens.weight",), (None,))
             vocab_extent = slice(*shard.partition(g.vocab_size))
-            lm_head_quant = (manifest.quantization or {}).get("lm_head")
+            lm_head_quant = None
+            if "lm_head.weight_scale" in manifest.tensors:
+                from ignition.preparation.checkpoint import _parse_json
+                from ignition.preparation.quantization import quantized_layers
+
+                cfg_path = manifest.snapshot / "config.json"
+                if cfg_path.is_file():
+                    lm_head_quant = quantized_layers(
+                        _parse_json(cfg_path.read_bytes(), "config.json")
+                    ).get("lm_head")
             if isinstance(lm_head_quant, dict) and lm_head_quant.get("quant_algo") == "PLAIN8":
                 from b12x.quantization.hexint._sm89_lmhead_dflash import prepare_plain8_linear_weight
                 from hyperflare_recipes.components.vocabulary import Plain8LinearModule, Plain8Weight

@@ -743,7 +743,11 @@ def test_sm89_prepared_hyperconnection_cuda() -> None:
 
     m0, m1 = _make_hc_mod(True), _make_hc_mod(False)
     with torch.inference_mode(), RecordedPreparationSession(
-        device=dev, checkpoint="sm89-hc-fusion-test", autotune_effort="off"
+        device=dev,
+        checkpoint="sm89-hc-fusion-test",
+        workload_schema="test",
+        numerical_policy="test",
+        autotune_effort="off",
     ) as session:
         priming = torch.zeros((tokens, w), dtype=torch.bfloat16, device=dev)
         scratch = HyperconnectionScratch.allocate(tokens, dev, lowrank=lr, hidden_size=h, full_lowrank=lr)
