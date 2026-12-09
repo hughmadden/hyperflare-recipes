@@ -201,8 +201,9 @@ class PreparedGdnPrefill:
                                            num_stages=_ZERO_CONFIG.num_stages, BLOCK=_ZERO_BLOCK)
 
     def _run_chunked(self):
+        exec_indices = torch.where(self.indices == 0, torch.full_like(self.indices, -1), self.indices)
         self.chunked.run(self.q, self.k, self.v, self.g, self.beta, self.state, self.metadata.query_start_loc,
-                         self.indices, self.output)
+                         exec_indices, self.output)
 
     def functional(self, *, session, dynamic_metadata=False):
         if getattr(self, "_functional_requested", False):
@@ -250,8 +251,9 @@ class PreparedGdnPrefill:
             if metadata is None:
                 raise ValueError("functional SM103 GDN requires metadata at invocation")
             launch_triton(_zero_fresh_rows, self.zero_compiled, zero_args, self.zero_grid, BLOCK=_ZERO_BLOCK)
+            exec_indices = torch.where(indices == 0, torch.full_like(indices, -1), indices)
             torch.ops.flare.sm103_gdn_prefill(q, k, v, g, beta, self.state,
-                metadata.query_start_loc, indices, output, self.plan._handle)
+                metadata.query_start_loc, exec_indices, output, self.plan._handle)
             return output
         for target, source in zip((self.q, self.k, self.v), self.sources):
             target.copy_(source)
@@ -262,8 +264,9 @@ class PreparedGdnPrefill:
         self.beta.copy_(torch.sigmoid(self.b.float()).to(torch.bfloat16).float())
         launch_triton(_zero_fresh_rows, self.zero_compiled, self.zero_args, self.zero_grid, BLOCK=_ZERO_BLOCK)
         if _tracing():
+            exec_indices = torch.where(self.indices == 0, torch.full_like(self.indices, -1), self.indices)
             torch.ops.flare.sm103_gdn_prefill(self.q, self.k, self.v, self.g, self.beta, self.state,
-                                              self.metadata.query_start_loc, self.indices, self.output,
+                                              self.metadata.query_start_loc, exec_indices, self.output,
                                               self.plan._handle)
         else:
             self._run_chunked()
