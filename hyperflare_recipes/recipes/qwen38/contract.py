@@ -6,6 +6,11 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.photon import (
+    PHOTON_PARAMETER,
+    PhotonMode,
+    bind_photon_contract,
+)
 from hyperflare_recipes.components.steering import (
     STEERING_PARAMETER,
     TEXT_FORWARD_GRAPH_KINDS,
@@ -37,20 +42,38 @@ FRONTEND = frontend(vision=True)
 
 
 def checkpoint_encoding(name, dtype, shape):
-    """Lossless KV codec encoding for one contiguous Qwen3.8 checkpoint field."""
-    if name.endswith((".main_k_cache", ".main_v_cache")) and str(dtype) == "torch.float8_e4m3fn" and tuple(shape) == (64, 2, 256):
-        return c.CodecEncoding.FP8_PAGE_512
+    """Lossless KV codec encoding for one contiguous Qwen3.8/Qwen4 checkpoint field.
+
+    Selene's ``FP8_PAGE_512`` (kind 42) requires ``block_bytes == 32_768`` (64 rows x 512 cols).
+    TP1 ``(64, 2, 256)`` (32,768 B) and any 3D FP8 KV plane whose page bytes are a positive
+    multiple of ``FP8_PAGE_512.block_bytes`` (32,768 B) with ``shape[2] == 256`` use
+    ``FP8_PAGE_512``. Sub-32 KiB planes such as TP2 ``(64, 1, 256)`` (16,384 B) and 4:1
+    PHOTON HybridDiag far pages ``(16, 1, 256)`` (4,096 B) / ``(16, 2, 256)`` (8,192 B)
+    safely fall back to ``default_field_encoding`` (``BYTES``) so ``ignition.codec_layout``
+    and Selene ``Plan::new`` never reject them at export or restore time (F-13 hardened).
+    """
+    if (
+        name.endswith((".main_k_cache", ".main_v_cache"))
+        and str(dtype) == "torch.float8_e4m3fn"
+        and len(shape) == 3
+        and int(shape[2]) == 256
+    ):
+        total = int(shape[0]) * int(shape[1]) * int(shape[2])
+        if total > 0 and total % c.CodecEncoding.FP8_PAGE_512.block_bytes == 0:
+            return c.CodecEncoding.FP8_PAGE_512
     return c.default_field_encoding(name, dtype, shape)
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False, core_parameters=()):
+            regions=(), steering=False, photon=False, photon_max_mode=PhotonMode.FULL, core_parameters=()):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     steering_parameters = bind_steering_contract(inputs, enabled=steering)
+    photon_parameters = bind_photon_contract(inputs, enabled=photon, max_mode=photon_max_mode)
+    reserved = {STEERING_PARAMETER, PHOTON_PARAMETER}
     extra_parameters = tuple(
-        parameter for parameter in core_parameters if parameter["name"] != STEERING_PARAMETER
+        parameter for parameter in core_parameters if parameter["name"] not in reserved
     )
-    all_core_parameters = (*steering_parameters, *extra_parameters)
+    all_core_parameters = (*steering_parameters, *photon_parameters, *extra_parameters)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

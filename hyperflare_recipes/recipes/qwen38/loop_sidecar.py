@@ -28,6 +28,7 @@ from types import MappingProxyType
 import torch
 import torch.nn.functional as F
 
+from hyperflare_recipes.components.photon import PHOTON_PARAMETER, PhotonMode
 from hyperflare_recipes.components.steering import STEERING_PARAMETER
 from ignition.preparation import contract as _contract
 from ignition.preparation.rebuild_manifest import weight_container
@@ -1339,6 +1340,58 @@ def build_loop_model_variants(
     return variants
 
 
+def build_photon_model_variants(
+    base_variants: Sequence[dict],
+    *,
+    photon_mode: PhotonMode,
+    photon_sidecar_bytes: int = 0,
+) -> list[dict]:
+    """Augment unified OpenAI model variants with selectable Flare-PHOTON variants.
+
+    Stock variants explicitly bind ``photon_mode = 0.0`` (guaranteed 0-ULP bypass);
+    each primary stem (Official, Looped, WARMIND, WARMIND-Looped) gets a companion
+    ``<name>-Photon`` variant:
+      - ``T=1`` variants (``graph_variant == ""``) keep all 10 QSA layers 1:1 exact,
+        so when ``photon_mode`` is ``HYBRID_KV`` or ``FULL`` in a unified T=1+T=3
+        deployment, ``T=1`` ``-Photon`` variants truthfully bind ``PhotonMode.INDEX``
+        (``1.0``, BVH indexer only) rather than falsely declaring HybridDiag far-KV.
+      - Looped ``T>=2`` variants (``graph_variant != ""``) bind ``float(photon_mode)``
+        and include any loaded ``photon_sidecar_bytes`` in ``decode_weight_bytes``.
+    """
+    if photon_mode == PhotonMode.OFF:
+        return [dict(v) for v in base_variants]
+    out: list[dict] = []
+    for variant in base_variants:
+        base_defaults = dict(variant.get("default_core_parameters") or {})
+        stock_defaults = {**base_defaults, PHOTON_PARAMETER: float(PhotonMode.OFF)}
+        out.append({**variant, "default_core_parameters": stock_defaults})
+
+        model_name = str(variant["model_name"])
+        if model_name.endswith("-CD"):
+            continue
+        is_looped_variant = bool(str(variant.get("graph_variant") or ""))
+        effective_mode = (
+            photon_mode
+            if is_looped_variant or photon_mode == PhotonMode.INDEX
+            else PhotonMode.INDEX
+        )
+        photon_defaults = {**base_defaults, PHOTON_PARAMETER: float(effective_mode)}
+        photon_aliases = tuple(f"{alias}-Photon" for alias in (variant.get("aliases") or ()))
+        photon_entry = {
+            **variant,
+            "model_name": f"{model_name}-Photon",
+            "default_core_parameters": photon_defaults,
+        }
+        if is_looped_variant and photon_sidecar_bytes > 0 and photon_entry.get("decode_weight_bytes"):
+            photon_entry["decode_weight_bytes"] = int(photon_entry["decode_weight_bytes"]) + int(photon_sidecar_bytes)
+        if photon_aliases:
+            photon_entry["aliases"] = list(photon_aliases)
+        else:
+            photon_entry.pop("aliases", None)
+        out.append(photon_entry)
+    return out
+
+
 __all__ = [
     "LOOP4HC_V30_QUERY_DIM",
     "LOOP4HC_V30_SIDECAR_WEIGHT_BYTES",
@@ -1361,6 +1414,7 @@ __all__ = [
     "active_gdn_layers",
     "active_qsa_layers",
     "build_loop_model_variants",
+    "build_photon_model_variants",
     "cache_buffer_prefix",
     "clamp_pass_slot",
     "core_gdn_layers",

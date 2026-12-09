@@ -37,6 +37,13 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.components.photon import (
+    PHOTON_PARAMETER,
+    PhotonMode,
+    VALID_KV_RATIOS,
+    VALID_PHOTON_MODES,
+    partition_qwen4_qsa_layers,
+)
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
@@ -76,6 +83,19 @@ _B12X_ENVIRONMENT = MappingProxyType({
     "B12X_SM89_GDN_PRELOAD": os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
     "B12X_SM89_PIGEONHOLE_TOPK": os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
 })
+
+# Flare-PHOTON per-page accounting constants (aligned with b12x.attention.qsa.photon_bvh & Helios PhotonPageBudget):
+# - L2 BVH outward-rounded BF16 page summary (3*128*2 B BF16 + 12 B radius/max_norm/valid) = 780 B per QSA page.
+# - Compressible FP8 main_k + main_v bytes per 64-token QSA page per rank:
+#     TP1 (kv_heads=2): 2 * 64 * 2 * 256 = 65,536 B (plus 4,096 B already-4:1 compressed_k_cache = 69,632 B total)
+#     TP2/TP4 (kv_heads=1): 2 * 64 * 1 * 256 = 32,768 B (plus 4,096 B already-4:1 compressed_k_cache = 36,864 B total)
+#   HybridDiag compresses ONLY main_k + main_v, NEVER double-compressing compressed_k_cache (F-03).
+_PHOTON_BVH_BYTES_PER_QSA_PAGE = 780
+_PHOTON_QSA_MAIN_KV_BYTES_PER_LAYER = {1: 65_536, 2: 32_768, 4: 32_768}
+_PHOTON_SINK_TOKENS = 256
+_PHOTON_NEAR_WINDOW = 1024
+_PHOTON_PAGE_TOKENS = 64
+_PHOTON_SIDECAR_WEIGHT_BYTES = 8 << 20
 
 
 def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
@@ -236,6 +256,241 @@ class LoopParameters(ParameterGroup):
         return [f"looped T={depths}{suffix}"]
 
 
+@dataclass(frozen=True)
+class PhotonParameters(ParameterGroup):
+    """Flare-PHOTON adaptive hierarchical QSA index, HybridDiag looped KV, and guarded prefill."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    mode: str = param(
+        "off",
+        flag="--photon-mode",
+        metavar="MODE",
+        choices=VALID_PHOTON_MODES,
+        manifest_key="photon_mode",
+        dict_key="photon_mode",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="Flare-PHOTON execution mode: off (0-ULP stock), index (PHOTON-BVH L2 QSA index), "
+             "hybrid-kv (BVH + norm-calibrated 4:1 looped far-KV), or full (+ guarded salience prefill)",
+    )
+    bvh_budget: int = param(
+        256,
+        flag="--photon-bvh-budget",
+        metavar="PAGES",
+        value_type=int,
+        manifest_key="photon_bvh_budget",
+        dict_key="photon_bvh_budget",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="256",
+        help="PHOTON-BVH max coarse pages per query (0 = exact branch-and-bound; >=32 = static CUDA-graph budget)",
+    )
+    kv_ratio: int = param(
+        4,
+        flag="--photon-kv-ratio",
+        metavar="RATIO",
+        value_type=int,
+        choices=VALID_KV_RATIOS,
+        manifest_key="photon_kv_ratio",
+        dict_key="photon_kv_ratio",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="4",
+        help="HybridDiag far-KV block compression ratio on intermediate looped core QSA layers (2, 4, or 8)",
+    )
+    prefill_guard_head: int = param(
+        4096,
+        flag="--photon-prefill-guard-head",
+        metavar="TOKENS",
+        value_type=int,
+        manifest_key="photon_prefill_guard_head",
+        dict_key="photon_prefill_guard_head",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="4096",
+        help="leading prompt tokens permanently kept 1:1 exact during guarded salience prefill",
+    )
+    prefill_guard_tail: int = param(
+        4096,
+        flag="--photon-prefill-guard-tail",
+        metavar="TOKENS",
+        value_type=int,
+        manifest_key="photon_prefill_guard_tail",
+        dict_key="photon_prefill_guard_tail",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="4096",
+        help="trailing prompt tokens permanently kept 1:1 exact during guarded salience prefill",
+    )
+    preserve_t1_exact: bool = param(
+        True,
+        negated_flag="--no-photon-preserve-t1-exact",
+        manifest_key="photon_preserve_t1_exact",
+        dict_key="photon_preserve_t1_exact",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="keep pass-0 core QSA buffers 1:1 exact when sharing one static pool with stock T=1 "
+             "(disable for dedicated T>=2 or per-variant Elastic VMM far pools to unlock full 1.50x KV)",
+    )
+    sidecar: str | None = param(
+        None,
+        flag="--photon-sidecar",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="photon_sidecar",
+        dict_key="photon_sidecar",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="optional safetensors path containing trained FP32 head-isolated HybridDiag PHOTON weights",
+    )
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "off"
+
+    def parsed_mode(self) -> PhotonMode:
+        return PhotonMode.from_name(self.mode)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled:
+            if (
+                self.bvh_budget != 256
+                or self.kv_ratio != 4
+                or self.prefill_guard_head != 4096
+                or self.prefill_guard_tail != 4096
+                or not self.preserve_t1_exact
+                or self.sidecar is not None
+            ):
+                raise UsageError("PHOTON tuning flags and --photon-sidecar require --photon-mode != off")
+            return
+        if self.bvh_budget < 0 or (0 < self.bvh_budget < 32):
+            raise UsageError("--photon-bvh-budget must be 0 (exact branch-and-bound) or >= 32 pages")
+        if self.prefill_guard_head < 0 or self.prefill_guard_tail < 0:
+            raise UsageError("--photon-prefill-guard-head and --photon-prefill-guard-tail must be non-negative")
+        if self.sidecar is not None:
+            sidecar_path = Path(self.sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--photon-sidecar file does not exist: {sidecar_path}")
+        root = context.root
+        has_loop = root is not None and getattr(root, "loop", None) is not None and root.loop.sidecar is not None
+        if not self.preserve_t1_exact and not has_loop:
+            raise UsageError("--no-photon-preserve-t1-exact requires --loop-sidecar (T>=2)")
+        if self.mode == "hybrid-kv":
+            if not has_loop:
+                raise UsageError(
+                    "--photon-mode hybrid-kv on Qwen4 requires --loop-sidecar (T>=2) so anchor T=1 QSA layers stay exact; "
+                    "use --photon-mode index or full for T=1"
+                )
+            if self.preserve_t1_exact and max(root.loop.parsed_depths()) < 3:
+                raise UsageError(
+                    "--photon-mode hybrid-kv with --photon-preserve-t1-exact requires max loop depth >= 3 "
+                    "(or pass --no-photon-preserve-t1-exact for per-variant Elastic VMM far-pool compression on T=2)"
+                )
+        if self.mode == "full" and has_loop and self.preserve_t1_exact and max(root.loop.parsed_depths()) < 3:
+            raise UsageError(
+                "--photon-mode full with --loop-sidecar and --photon-preserve-t1-exact requires max loop depth >= 3 "
+                "(or pass --no-photon-preserve-t1-exact for per-variant Elastic VMM far-pool compression on T=2)"
+            )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if not self.enabled or self.sidecar is None:
+            return weights_bytes
+        return weights_bytes + _PHOTON_SIDECAR_WEIGHT_BYTES
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        if not self.enabled or context.world_size is None:
+            return costs
+        ws = context.world_size
+        if ws not in _PHOTON_QSA_MAIN_KV_BYTES_PER_LAYER:
+            return costs
+        geometry = _geometry_for_context(context)
+        root = context.root
+        loop_group = None if root is None else getattr(root, "loop", None)
+        max_depth = max(loop_group.parsed_depths()) if (loop_group is not None and loop_group.sidecar is not None) else 1
+
+        partition = partition_qwen4_qsa_layers(
+            geometry.qsa_layers,
+            loop_passes=max_depth,
+            block_size=self.kv_ratio,
+            preserve_t1_p0_exact=self.preserve_t1_exact,
+        )
+        # Level-2 BVH outward-rounded BF16 page summary metadata per active QSA layer (780 B/page).
+        bvh_overhead = partition.total_layers * _PHOTON_BVH_BYTES_PER_QSA_PAGE
+
+        # HybridDiag compresses ONLY main_k + main_v (32,768 B TP2 / 65,536 B TP1); QSA's 4,096 B
+        # Level-1 compressed_k_cache is already 4:1 and NEVER double-compressed (F-03).
+        kv_savings = 0
+        ring_state_bytes = 0
+        if self.mode in ("hybrid-kv", "full") and partition.compressed_far_layers:
+            main_kv_bytes = _PHOTON_QSA_MAIN_KV_BYTES_PER_LAYER[ws]
+            compressed_layers = len(partition.compressed_far_layers)
+            kv_savings = (compressed_layers * main_kv_bytes * (self.kv_ratio - 1)) // self.kv_ratio
+            # Exact 1:1 Sink + Near ring per concurrent active request row (2.5 MiB for 4L / 5.0 MiB for 8L on TP2).
+            bytes_per_tok_layer = main_kv_bytes // _PHOTON_PAGE_TOKENS
+            ring_state_bytes = (_PHOTON_SINK_TOKENS + _PHOTON_NEAR_WINDOW) * compressed_layers * bytes_per_tok_layer
+
+        adjusted_page_bytes = max(1, costs.page_bytes + bvh_overhead - kv_savings)
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes + ring_state_bytes,
+            page_bytes=adjusted_page_bytes,
+        )
+
+    def manifest_parameters(self, context: ParameterContext):
+        if not self.enabled:
+            return []
+        items = [
+            ("photon_mode", ParameterScope.DEPLOYMENT, self.mode),
+            ("photon_bvh_budget", ParameterScope.DEPLOYMENT, int(self.bvh_budget)),
+            ("photon_kv_ratio", ParameterScope.DEPLOYMENT, int(self.kv_ratio)),
+            ("photon_prefill_guard_head", ParameterScope.DEPLOYMENT, int(self.prefill_guard_head)),
+            ("photon_prefill_guard_tail", ParameterScope.DEPLOYMENT, int(self.prefill_guard_tail)),
+            ("photon_preserve_t1_exact", ParameterScope.DEPLOYMENT, bool(self.preserve_t1_exact)),
+        ]
+        if self.sidecar is not None:
+            items.append(("photon_sidecar", ParameterScope.TARGET_WEIGHT, self.sidecar))
+        return items
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        args = ["--photon-mode", self.mode]
+        if self.bvh_budget != 256:
+            args.extend(["--photon-bvh-budget", str(self.bvh_budget)])
+        if self.kv_ratio != 4:
+            args.extend(["--photon-kv-ratio", str(self.kv_ratio)])
+        if self.prefill_guard_head != 4096:
+            args.extend(["--photon-prefill-guard-head", str(self.prefill_guard_head)])
+        if self.prefill_guard_tail != 4096:
+            args.extend(["--photon-prefill-guard-tail", str(self.prefill_guard_tail)])
+        if not self.preserve_t1_exact:
+            args.append("--no-photon-preserve-t1-exact")
+        if self.sidecar is not None:
+            args.extend(["--photon-sidecar", self.sidecar])
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict:
+        if not self.enabled:
+            return {}
+        result = {
+            "photon_mode": self.mode,
+            "photon_bvh_budget": int(self.bvh_budget),
+            "photon_kv_ratio": int(self.kv_ratio),
+            "photon_prefill_guard_head": int(self.prefill_guard_head),
+            "photon_prefill_guard_tail": int(self.prefill_guard_tail),
+            "photon_preserve_t1_exact": bool(self.preserve_t1_exact),
+        }
+        if self.sidecar is not None:
+            result["photon_sidecar"] = self.sidecar
+        return result
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not self.enabled:
+            return []
+        bvh_label = "exact-BVH" if self.bvh_budget == 0 else f"BVH@{self.bvh_budget}"
+        root = context.root
+        has_loop = root is not None and getattr(root, "loop", None) is not None and root.loop.sidecar is not None
+        kv_label = f"{self.kv_ratio}:1" if (self.mode in ("hybrid-kv", "full") and has_loop) else "exact-KV"
+        return [f"PHOTON={self.mode} ({bvh_label}, {kv_label})"]
+
+
 def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS):
     layers = target_layers + int(speculating)
     return RankCosts(state_row_bytes, layers * page_layer_bytes, graph_bytes)
@@ -273,6 +528,7 @@ class Qwen38Parameters(RecipeParameters):
         default_predictor_model="qwen38",
     )
     loop: LoopParameters = LoopParameters()
+    photon: PhotonParameters = PhotonParameters()
     force_moe_decode_a16: bool = param(
         False,
         flag="--force-moe-decode-a16",
