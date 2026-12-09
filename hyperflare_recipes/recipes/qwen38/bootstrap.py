@@ -512,6 +512,8 @@ def _tuning_namespace(manifest, config, world_size: int, *, draft_config=None, t
     if config.loop_sidecar is not None:
         namespace["loop_depths"] = list(config.loop_depths)
         namespace["loop_cd"] = config.loop_cd
+        if not config.loop_cd_variants:
+            namespace["loop_cd_variants"] = False
         namespace["loop_sidecar_sha256"] = loop_sidecar_sha256 or config.loop_sidecar
     return namespace
 

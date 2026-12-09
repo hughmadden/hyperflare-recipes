@@ -158,10 +158,14 @@ def _ensure_rebased_gdn_state(attention) -> None:
             if rebased_conv is not conv_ops[1]:
                 recovered.convolution_operands = (conv_ops[0], rebased_conv, *conv_ops[2:])
     chunked = getattr(attention, "chunked", None)
-    if chunked is not None and hasattr(chunked, "state"):
+    if chunked is not None and getattr(chunked, "state", None) is not None:
         rebased_chunked = rebase_view(chunked.state)
         if rebased_chunked is not chunked.state:
             chunked.state = rebased_chunked
+    if chunked is not None and getattr(chunked, "conv_state", None) is not None:
+        rebased_conv = rebase_view(chunked.conv_state)
+        if rebased_conv is not chunked.conv_state:
+            chunked.conv_state = rebased_conv
 
 
 def _moe_produces_pred(moe, tiered_moe) -> bool:

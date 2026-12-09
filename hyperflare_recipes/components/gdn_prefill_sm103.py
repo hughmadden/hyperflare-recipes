@@ -110,29 +110,36 @@ def _build_gdn_slot_indices(
     NumSeqs,
     ReadIdx,
     WriteIdx,
-    SEQ_BLOCK: tl.constexpr,
+    SanitizedQSL,
+    QSL_BLOCK: tl.constexpr,
     MAX_SEQS: tl.constexpr,
 ):
-    """Map Helios state metadata to FlashInfer slot_mode ``(state_indices, output_state_indices)``.
+    """Map Helios state metadata to FlashInfer slot_mode ``(state_indices, output_state_indices, cu_seqlens)``.
 
     Uses ``-1`` as FlashInfer's native null/zero sentinel so fresh sequences skip DRAM
     state zeroing, copy-on-write forks (``init != final``) avoid 2 MiB state copies,
     empty/inactive sequences never alias live slots, and null slot 0 stays immutable.
+    Sanitizes ``SanitizedQSL[n_seqs+1 .. MAX_SEQS] = QSL[n_seqs]`` in the same 1-warp
+    pass so FlashInfer ``chunk_gated_delta_rule`` never sees negative/OOB tail lengths.
     """
-    s = tl.arange(0, SEQ_BLOCK)
-    in_bounds = s < MAX_SEQS
-    n_seqs = tl.load(NumSeqs)
-    live = s < n_seqs
-    q0 = tl.load(QSL + s, mask=in_bounds, other=0)
-    q1 = tl.load(QSL + s + 1, mask=in_bounds, other=0)
-    non_empty = live & (q1 > q0)
-    fresh = tl.load(Fresh + s, mask=in_bounds, other=1).to(tl.int1)
-    init_s = tl.load(Init + s, mask=in_bounds, other=0).to(tl.int32)
-    final_s = tl.load(Final + s, mask=in_bounds, other=0).to(tl.int32)
+    k = tl.arange(0, QSL_BLOCK)
+    in_qsl = k <= MAX_SEQS
+    in_seq = k < MAX_SEQS
+    n_seqs = tl.minimum(tl.maximum(tl.load(NumSeqs), 0), MAX_SEQS)
+    total_live = tl.load(QSL + n_seqs)
+    q_cur = tl.load(QSL + k, mask=in_qsl, other=0)
+    q_san = tl.where(k <= n_seqs, q_cur, total_live)
+    tl.store(SanitizedQSL + k, q_san, mask=in_qsl)
+
+    q1 = tl.load(QSL + k + 1, mask=in_seq & (k < n_seqs), other=total_live)
+    non_empty = (k < n_seqs) & (q1 > q_san)
+    fresh = tl.load(Fresh + k, mask=in_seq, other=1).to(tl.int1)
+    init_s = tl.load(Init + k, mask=in_seq, other=0).to(tl.int32)
+    final_s = tl.load(Final + k, mask=in_seq, other=0).to(tl.int32)
     r_idx = tl.where(non_empty & (~fresh) & (init_s > 0), init_s, -1)
     w_idx = tl.where(non_empty & (final_s > 0), final_s, -1)
-    tl.store(ReadIdx + s, r_idx, mask=in_bounds)
-    tl.store(WriteIdx + s, w_idx, mask=in_bounds)
+    tl.store(ReadIdx + k, r_idx, mask=in_seq)
+    tl.store(WriteIdx + k, w_idx, mask=in_seq)
 
 
 @triton.autotune(configs=[_ZERO_CONFIG], key=[])
@@ -434,7 +441,8 @@ class PreparedGdnPrefill:
     def __init__(self, *, mixed_qkv, a, b, A_log, dt_bias, state, metadata, output, key_heads: int,
                  value_heads: int, session, name: str, buffers: PrefillBuffers | None = None,
                  conv_weight: torch.Tensor | None = None, conv_state: torch.Tensor | None = None,
-                 max_speculative: int = 0, use_qk_l2norm: bool = True):
+                 max_speculative: int = 0, use_qk_l2norm: bool = True,
+                 zero_padded_output: bool = True):
         tokens = mixed_qkv.shape[0]
         sequences = metadata.query_start_loc.numel() - 1
         if (state.ndim != 4 or state.shape[1:] != (value_heads, 128, 128) or state.dtype != torch.float32
@@ -452,6 +460,7 @@ class PreparedGdnPrefill:
         self.conv_state = conv_state
         self.max_speculative = int(max_speculative)
         self.use_qk_l2norm = bool(use_qk_l2norm)
+        self.zero_padded_output = bool(zero_padded_output)
         # Views of the convolved projection; traced forwards only copy them when not fused_conv.
         if not self.fused_conv:
             q, k, v = mixed_qkv.split((key_heads * 128, key_heads * 128, value_heads * 128), dim=-1)
@@ -469,7 +478,8 @@ class PreparedGdnPrefill:
         self.q, self.k, self.v, self.g, self.beta = buffers.query, buffers.key, buffers.value, buffers.decay, buffers.beta
         self._read_idx = torch.full((sequences,), -1, dtype=torch.int32, device=device)
         self._write_idx = torch.full((sequences,), -1, dtype=torch.int32, device=device)
-        self._seq_block = triton.next_power_of_2(max(1, sequences))
+        self._cu_seqlens = torch.zeros((sequences + 1,), dtype=torch.int32, device=device)
+        self._qsl_block = triton.next_power_of_2(max(2, sequences + 1))
         query = GdnPrefillQuery(tokens, sequences, key_heads, value_heads, use_qk_l2norm=self.use_qk_l2norm)
         self.plan = native_plan(contract=CONTRACT, query=query, device=device, scratch_bytes=lambda tactic: 16,
                                 materialize=lambda tactic: _ChunkedState(query))
@@ -529,17 +539,17 @@ class PreparedGdnPrefill:
             )
         self.slot_args = (
             metadata.fresh, metadata.initial_state_indices, metadata.final_state_indices,
-            metadata.query_start_loc, metadata.num_seqs, self._read_idx, self._write_idx,
+            metadata.query_start_loc, metadata.num_seqs, self._read_idx, self._write_idx, self._cu_seqlens,
         )
         self.slot_compiled = warmup_triton(
             _build_gdn_slot_indices.fn, self.slot_args, self.slot_grid,
             num_warps=_ZERO_CONFIG.num_warps, num_stages=_ZERO_CONFIG.num_stages,
-            SEQ_BLOCK=self._seq_block, MAX_SEQS=sequences,
+            QSL_BLOCK=self._qsl_block, MAX_SEQS=sequences,
         )
 
     def _run_chunked(self):
         self.chunked.run(
-            self.q, self.k, self.v, self.g, self.beta, self.state, self.metadata.query_start_loc,
+            self.q, self.k, self.v, self.g, self.beta, self.state, self._cu_seqlens,
             self._read_idx, self._write_idx, self.output,
         )
 
@@ -559,10 +569,10 @@ class PreparedGdnPrefill:
         self.q = self.k = self.v = self.g = self.beta = None
         if self._dynamic_metadata:
             self.metadata = None
-            self.slot_args = (None, None, None, None, None, None, None)
+            self.slot_args = (None, None, None, None, None, None, None, None)
         self._functional_ready = True
 
-    def _launch_fused_prep(self, projected, a, b, q, k, v, g, beta, read_idx, write_idx, metadata):
+    def _launch_fused_prep(self, projected, a, b, q, k, v, g, beta, read_idx, write_idx, cu_out, metadata):
         launch_triton(
             _sm121_short_conv_split_qkv_l2norm, self._conv_compiled,
             (
@@ -595,11 +605,11 @@ class PreparedGdnPrefill:
         )
         slot_args = (
             metadata.fresh, metadata.initial_state_indices, metadata.final_state_indices,
-            metadata.query_start_loc, metadata.num_seqs, read_idx, write_idx,
+            metadata.query_start_loc, metadata.num_seqs, read_idx, write_idx, cu_out,
         )
         launch_triton(
             _build_gdn_slot_indices, self.slot_compiled, slot_args, self.slot_grid,
-            SEQ_BLOCK=self._seq_block, MAX_SEQS=self.sequences,
+            QSL_BLOCK=self._qsl_block, MAX_SEQS=self.sequences,
         )
 
     def __call__(self, mixed_qkv=None, a=None, b=None, *, metadata=None):
@@ -613,18 +623,20 @@ class PreparedGdnPrefill:
                 metadata = self.metadata
             if metadata is None:
                 raise ValueError("functional SM103/SM121 GDN requires metadata at invocation")
-            output = torch.zeros(self.output_shape, dtype=torch.bfloat16, device=mixed_qkv.device)
+            alloc = torch.zeros if self.zero_padded_output else torch.empty
+            output = alloc(self.output_shape, dtype=torch.bfloat16, device=mixed_qkv.device)
             read_idx = torch.empty((self.sequences,), dtype=torch.int32, device=mixed_qkv.device)
             write_idx = torch.empty((self.sequences,), dtype=torch.int32, device=mixed_qkv.device)
+            cu_out = torch.empty((self.sequences + 1,), dtype=torch.int32, device=mixed_qkv.device)
             if self.fused_conv:
                 q = torch.empty((tokens, self.key_heads, 128), dtype=torch.bfloat16, device=mixed_qkv.device)
                 k = torch.empty((tokens, self.key_heads, 128), dtype=torch.bfloat16, device=mixed_qkv.device)
                 v = torch.empty((tokens, self.value_heads, 128), dtype=torch.bfloat16, device=mixed_qkv.device)
                 g = torch.empty((tokens, self.value_heads), dtype=torch.float32, device=mixed_qkv.device)
                 beta = torch.empty((tokens, self.value_heads), dtype=torch.float32, device=mixed_qkv.device)
-                self._launch_fused_prep(mixed_qkv, a, b, q, k, v, g, beta, read_idx, write_idx, metadata)
+                self._launch_fused_prep(mixed_qkv, a, b, q, k, v, g, beta, read_idx, write_idx, cu_out, metadata)
                 torch.ops.flare.sm103_gdn_prefill(
-                    q, k, v, g, beta, self.state, metadata.query_start_loc, read_idx, write_idx,
+                    q, k, v, g, beta, self.state, cu_out, read_idx, write_idx,
                     output, self.plan._handle,
                 )
                 return output
@@ -639,21 +651,21 @@ class PreparedGdnPrefill:
             beta.copy_(torch.sigmoid(b.float()).to(torch.bfloat16).float())
             slot_args = (
                 metadata.fresh, metadata.initial_state_indices, metadata.final_state_indices,
-                metadata.query_start_loc, metadata.num_seqs, read_idx, write_idx,
+                metadata.query_start_loc, metadata.num_seqs, read_idx, write_idx, cu_out,
             )
             launch_triton(
                 _build_gdn_slot_indices, self.slot_compiled, slot_args, self.slot_grid,
-                SEQ_BLOCK=self._seq_block, MAX_SEQS=self.sequences,
+                QSL_BLOCK=self._qsl_block, MAX_SEQS=self.sequences,
             )
             torch.ops.flare.sm103_gdn_prefill(
-                q, k, v, g, beta, self.state, metadata.query_start_loc, read_idx, write_idx,
+                q, k, v, g, beta, self.state, cu_out, read_idx, write_idx,
                 output, self.plan._handle,
             )
             return output
         if self.fused_conv:
             self._launch_fused_prep(
                 self.mixed, self.a, self.b, self.q, self.k, self.v, self.g, self.beta,
-                self._read_idx, self._write_idx, self.metadata,
+                self._read_idx, self._write_idx, self._cu_seqlens, self.metadata,
             )
         else:
             for target, source in zip((self.q, self.k, self.v), self.sources):
@@ -665,11 +677,11 @@ class PreparedGdnPrefill:
             self.beta.copy_(torch.sigmoid(self.b.float()).to(torch.bfloat16).float())
             launch_triton(
                 _build_gdn_slot_indices, self.slot_compiled, self.slot_args, self.slot_grid,
-                SEQ_BLOCK=self._seq_block, MAX_SEQS=self.sequences,
+                QSL_BLOCK=self._qsl_block, MAX_SEQS=self.sequences,
             )
         if _tracing():
             torch.ops.flare.sm103_gdn_prefill(
-                self.q, self.k, self.v, self.g, self.beta, self.state, self.metadata.query_start_loc,
+                self.q, self.k, self.v, self.g, self.beta, self.state, self._cu_seqlens,
                 self._read_idx, self._write_idx, self.output, self.plan._handle,
             )
         else:

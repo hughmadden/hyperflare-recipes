@@ -753,7 +753,8 @@ class PreparedGDN:
                 conv_weight=self.conv_weight if use_sm121_chunked_prefill else None,
                 conv_state=state.convolution if use_sm121_chunked_prefill else None,
                 max_speculative=self.speculative_tokens if use_sm121_chunked_prefill else 0,
-                use_qk_l2norm=not use_sm121_chunked_prefill)
+                use_qk_l2norm=not use_sm121_chunked_prefill,
+                zero_padded_output=False)
         else:
             from b12x.sequence import _sm89_gdn_prefill_wy as sm89_gdn_prefill_wy
 

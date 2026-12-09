@@ -80,7 +80,7 @@ def _build_b12x_environment() -> MappingProxyType[str, str]:
     for key, value in os.environ.items():
         if not value:
             continue
-        if key.startswith(("B12X_HX6_", "B12X_HX8_")) or key == "B12X_SM89_CUBIN_CACHE":
+        if key.startswith(("B12X_HX6_", "B12X_HX8_")) or key in ("B12X_SM89_CUBIN_CACHE", "B12X_GDN_PREFILL_WY_CS32"):
             env[key] = value
     return MappingProxyType(env)
 
@@ -407,17 +407,6 @@ class Qwen38Parameters(RecipeParameters):
                 )
             if self.force_moe_decode_a16:
                 raise UsageError("--force-moe-decode-a16 is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
-            if self.tiered_moe_offload.enabled:
-                raise UsageError("--tiered-moe-offload is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
-            if (
-                self.speculation is not None
-                and self.speculation.method == "mtp"
-                and any(gpu.capability < (10, 0) for gpu in context.gpus)
-            ):
-                raise UsageError(
-                    "classic MTP speculation is not supported on SM89 (capability < 10.0) for "
-                    "HEXINT6/HEXINT8 checkpoints; pass --speculative-method dflash2 or --no-mtp"
-                )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -683,14 +672,34 @@ QWEN4_35B_RECIPE = Recipe(
     checkpoints=(
         Checkpoint(
             alias="qwen4-35b-a3b",
-            repository="/data/models/Qwen4-35B-A3B-NVFP4",
-            revision="local",
+            repository="local-inference-lab/Qwen4-35B-A3B-NVFP4",
+            revision="42496ec4a707b56858943534cf3cd5b5aab93f15",
             architecture=QWEN4_35B_GEOMETRY.architecture,
             stored_bytes=34_996_217_972,
             device_bytes=23_475_959_640,
             draft_bytes=559_624_704,
             expansion_bytes=904_761_704,
             scale_compressed_device_bytes={"csf": 23_475_959_640 - 904_761_704},
+        ),
+        Checkpoint(
+            alias="qwen4-35b-a3b-mxfp8",
+            repository="eidonix/Qwen4-35B-A3B-MXFP8",
+            revision="f1feaf4809b74ff9cb0e1db87f6946a115f4b3d5",
+            architecture=QWEN4_35B_GEOMETRY.architecture,
+            stored_bytes=60_740_793_778,
+            device_bytes=40_260_335_026,
+            draft_bytes=1_717_249_536,
+            expansion_bytes=0,
+        ),
+        Checkpoint(
+            alias="qwen4-35b-a3b-hybrid",
+            repository="eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid",
+            revision="4590c68c1b492faeb5385458e517aa9746225192",
+            architecture=QWEN4_35B_GEOMETRY.architecture,
+            stored_bytes=41_216_665_708,
+            device_bytes=29_696_407_660,
+            draft_bytes=1_717_249_536,
+            expansion_bytes=0,
         ),
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,

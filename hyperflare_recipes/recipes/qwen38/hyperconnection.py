@@ -74,12 +74,15 @@ def sm89_hc_prefill_fusion_enabled() -> bool:
 
 def sm89_hc_fusion_cache_key() -> str:
     """Stable cache key for export identity and tuning namespace separation."""
+    sm121_flag = os.environ.get("FLARE_SM121_HC_FUSION", "").strip().lower()
+    sm121_on = sm121_flag in ("1", "true", "on", "yes")
     if all(
         os.environ.get(name) is None
         for name in ("FLARE_SM89_HC_FUSION", "FLARE_SM89_HC_DOWN_ACT", "FLARE_SM89_HC_COMBINE_NORM")
     ):
-        return "auto"
-    return f"down={int(sm89_hc_down_act_enabled())},combine={int(sm89_hc_combine_norm_enabled())}"
+        return "auto,sm121=1" if sm121_on else "auto"
+    key = f"down={int(sm89_hc_down_act_enabled())},combine={int(sm89_hc_combine_norm_enabled())}"
+    return f"{key},sm121=1" if sm121_on else key
 
 
 def _sm89_down_flags(module: torch.nn.Module, min_count: int, device: torch.device) -> torch.Tensor:
@@ -415,6 +418,39 @@ class PreparedHyperconnection:
             if allow_sm89_combine_norm is None
             else bool(allow_sm89_combine_norm)
         )
+        if (
+            allow_combine_mix
+            and not following.emit_mxfp8
+            and following.down is not None
+            and isinstance(following.gate, PreparedHyperconnectionGate)
+            and supports_l2chunk_combine_mix(
+                self.tokens,
+                following.tokens,
+                following.lowrank,
+                following.down.weight,
+                following.gate.weight,
+                device,
+                hidden=self.hidden_size,
+                has_next_injection=following.injection is not None,
+            )
+        ):
+            spec = warmup_l2chunk_combine_mix(
+                priming_state[:combine_tokens],
+                self.scratch.block_input[:combine_tokens],
+                self.scratch.injection_logits[:combine_tokens],
+                following.norm_gain,
+                following.down.weight,
+                following.gate.weight,
+                eps=following.eps,
+                lowrank=following.lowrank,
+                has_next_injection=following.injection is not None,
+                fuse_mlp=fuse_mlp,
+            )
+            if fuse_mlp:
+                self._sm121_l2chunk_combine_mix_mlp = spec
+            else:
+                self._sm121_l2chunk_combine_mix = spec
+            return
         if sm89_toggle:
             from b12x.quantization.hexint._sm89_hc_fusion import (
                 load_sm89_hc_fusion_functions,
@@ -456,39 +492,6 @@ class PreparedHyperconnection:
                 self._pdl_decode_combine_mix_mlp = spec
             else:
                 self._pdl_decode_combine_mix = spec
-            return
-        if (
-            allow_combine_mix
-            and not following.emit_mxfp8
-            and following.down is not None
-            and isinstance(following.gate, PreparedHyperconnectionGate)
-            and supports_l2chunk_combine_mix(
-                self.tokens,
-                following.tokens,
-                following.lowrank,
-                following.down.weight,
-                following.gate.weight,
-                device,
-                hidden=self.hidden_size,
-                has_next_injection=following.injection is not None,
-            )
-        ):
-            spec = warmup_l2chunk_combine_mix(
-                priming_state[:combine_tokens],
-                self.scratch.block_input[:combine_tokens],
-                self.scratch.injection_logits[:combine_tokens],
-                following.norm_gain,
-                following.down.weight,
-                following.gate.weight,
-                eps=following.eps,
-                lowrank=following.lowrank,
-                has_next_injection=following.injection is not None,
-                fuse_mlp=fuse_mlp,
-            )
-            if fuse_mlp:
-                self._sm121_l2chunk_combine_mix_mlp = spec
-            else:
-                self._sm121_l2chunk_combine_mix = spec
             return
         if (
             allow_combine_mix

@@ -972,7 +972,7 @@ def supports_l2chunk_combine_mix(
         return False
     min_down_rows = following_lowrank + (streams if has_next_injection else 0)
     return (
-        tokens >= 1024
+        tokens >= 512
         and following_tokens == tokens
         and streams == 4
         and hidden > 0

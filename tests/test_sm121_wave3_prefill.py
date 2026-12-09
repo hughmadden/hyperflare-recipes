@@ -274,7 +274,30 @@ def test_p2_sm121_fused_chunked_gdn_prefill_edge_cases_and_parity() -> None:
         cos_s, rel_s = _cosine_and_rel(rec_state_new[s_id], rec_state_ref[s_id])
         assert cos_s > 0.9999 and rel_s < 0.015, f"state[{s_id}] drift: cos={cos_s:.6f} rel={rel_s:.6f}"
 
-    # 5. Deterministic CUDA Graph capture + replay (zero state corruption)
+    # 5. Unpadded/dirty query_start_loc tail beyond num_seqs (Carbon-High P1-1 regression test)
+    dirty_qsl = query_start_loc.clone()
+    dirty_qsl[int(num_seqs.item()) + 1 :] = 0  # would give negative seq_len = 0 - live_tokens without sanitization!
+    dirty_meta = SimpleNamespace(
+        query_start_loc=dirty_qsl,
+        convolution_slots=conv_slots,
+        fresh=fresh,
+        accepted_tokens=accepted,
+        initial_state_indices=init_idx,
+        final_state_indices=final_idx,
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+    )
+    conv_state_dirty = conv_state_init.clone()
+    rec_state_dirty = rec_state_init.clone()
+    prefill_op.conv_state = conv_state_dirty
+    prefill_op.state = rec_state_dirty
+    out_dirty = prefill_op(projected_qkv, a, b, metadata=dirty_meta)
+    torch.cuda.synchronize(dev)
+    assert torch.equal(out_dirty[:live_tokens], out_func[:live_tokens])
+    assert torch.equal(conv_state_dirty, conv_state_ref)
+    assert torch.all(rec_state_dirty[0] == 42.0)
+
+    # 6. Deterministic CUDA Graph capture + replay (zero state corruption)
     conv_state_g = conv_state_init.clone()
     rec_state_g = rec_state_init.clone()
     prefill_op.conv_state = conv_state_g
@@ -301,7 +324,7 @@ def test_p2_sm121_fused_chunked_gdn_prefill_edge_cases_and_parity() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tokens", [1024, 1100, 4096])
+@pytest.mark.parametrize("tokens", [512, 1024, 1100, 4096])
 @pytest.mark.parametrize("has_next_inj", [True, False])
 @pytest.mark.parametrize("fuse_mlp", [False, True])
 def test_p3_sm121_l2chunk_hc_parity_and_cuda_graph(
@@ -431,3 +454,26 @@ def test_p3_sm121_l2chunk_hc_parity_and_cuda_graph(
         assert torch.equal(m_g, mix_got)
         if has_next_inj:
             assert torch.equal(i_g, inj_got)
+
+
+def test_p0_ensure_rebased_gdn_state_rebases_chunked_conv_state_cuda() -> None:
+    """Carbon-High P0-1 regression test: _ensure_rebased_gdn_state must rebase chunked.conv_state to offset 0."""
+    from hyperflare_recipes.components.gated_delta import GDNState
+    from hyperflare_recipes.recipes.qwen38.staged import _ensure_rebased_gdn_state
+
+    dev = _require_sm121()
+    # Simulate HybridStatePool slicing 2 layers out of a single backing uint8 pool at non-zero offsets
+    pool = torch.zeros((4, 1 << 20), dtype=torch.uint8, device=dev)
+    conv_l1 = pool[:, 4096 : 4096 + 8192 * 11 * 2].view(torch.bfloat16).view(4, 8192, 11)
+    rec_l1 = pool[:, 262144 : 262144 + 4 * 128 * 128 * 4].view(torch.float32).view(4, 4, 128, 128)
+    assert conv_l1.storage_offset() != 0 and rec_l1.storage_offset() != 0
+
+    fake_chunked = SimpleNamespace(state=rec_l1, conv_state=conv_l1)
+    fake_attn = SimpleNamespace(state=GDNState(conv_l1, rec_l1), recovered=None, chunked=fake_chunked)
+    _ensure_rebased_gdn_state(fake_attn)
+    assert fake_attn.state.convolution.storage_offset() == 0
+    assert fake_attn.state.recurrent.storage_offset() == 0
+    assert fake_chunked.state.storage_offset() == 0
+    assert fake_chunked.conv_state.storage_offset() == 0
+    assert fake_chunked.conv_state.data_ptr() == conv_l1.data_ptr()
+    assert fake_chunked.state.data_ptr() == rec_l1.data_ptr()
