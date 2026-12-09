@@ -191,7 +191,15 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
     reduces_into = bool(getattr(exp, "reduces_into_shared", False))
     if not is_tiered:
         binding_impl = getattr(getattr(exp, "binding", None), "implementation", None)
-        return ("resident", has_concurrent, conc_defer, reduces_into, binding_impl)
+        shared_types = (
+            (
+                type(getattr(moe.shared, "up_projection", None)).__name__,
+                type(getattr(moe.shared, "down_projection", None)).__name__,
+            )
+            if moe.shared is not None
+            else ()
+        )
+        return ("resident", type(exp).__name__, shared_types, has_concurrent, conc_defer, reduces_into, binding_impl)
     pred_shapes = tuple(None if t is None else tuple(t.shape) for t in exp._pred_weights_list)
     return (
         "tiered",
@@ -214,7 +222,10 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
 def _layer_exit_kind(mlp_hc, has_reductions: bool) -> str:
     if not has_reductions and mlp_hc.has_combine_mix_mlp:
         return "mix"
-    if not has_reductions and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None:
+    if not has_reductions and (
+        getattr(mlp_hc, "has_combine_norm_mlp", False)
+        or getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None
+    ):
         return "norm"
     if mlp_hc.has_combine_mix:
         return "mix"
@@ -226,20 +237,31 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
         attn_hc.has_combine_mix,
         getattr(attn_hc, "_pdl_decode_combine_mix", None) is not None,
         getattr(attn_hc, "_triton_combine_norm", None) is not None,
+        getattr(attn_hc, "_sm89_down_act", False),
+        getattr(attn_hc, "_sm89_combine_norm", False),
         mlp_hc.has_combine_mix,
         mlp_hc.has_combine_mix_mlp,
         getattr(mlp_hc, "_pdl_decode_combine_mix", None) is not None,
         getattr(mlp_hc, "_pdl_decode_combine_mix_mlp", None) is not None,
         getattr(mlp_hc, "_triton_combine_norm", None) is not None,
         getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None,
+        getattr(mlp_hc, "_sm89_down_act", False),
+        getattr(mlp_hc, "_sm89_combine_norm", False),
+        getattr(mlp_hc, "_sm89_combine_norm_mlp", False),
+        getattr(mlp_hc, "_sm89_combine_mlp", False),
     )
 
 
 def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
+    proj_types = tuple(
+        (key, type(proj).__name__)
+        for key, proj in sorted(getattr(attention, "projections", {}).items())
+    )
     if is_qsa:
         sharded_mode = None if attention.sharded is None else (attention.sharded.mode, attention.sharded.overlap)
         return (
             "qsa",
+            proj_types,
             attention.cache_only,
             attention.concurrent is not None,
             attention.sparse is not None,
@@ -248,8 +270,10 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
         )
     return (
         "gdn",
+        proj_types,
         attention.mode,
         getattr(attention, "fused_verify", None) is not None,
+        getattr(attention, "_use_sm89_gdn_preload", False),
         attention.recovered is not None,
         attention.chunked is not None,
         attention.conv_plan is not None,
@@ -414,7 +438,10 @@ def _run_layer_body(
             residual, routed, shared_projected, shared_gate, injection,
         )
         carry_out = (residual, next_mixed, next_inj)
-    elif reductions_pair is None and not use_combine_only and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None:
+    elif reductions_pair is None and not use_combine_only and (
+        getattr(mlp_hc, "has_combine_norm_mlp", False)
+        or getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None
+    ):
         routed, shared_projected, shared_gate = moe.parts_runtime(
             mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
         )
@@ -423,6 +450,14 @@ def _run_layer_body(
             out_combined=out_res, out_normalized=out_norm,
         )
         carry_out = (residual, normalized)
+    elif reductions_pair is None and use_combine_only and getattr(mlp_hc, "has_combine_mlp", False):
+        routed, shared_projected, shared_gate = moe.parts_runtime(
+            mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+        )
+        residual = mlp_hc.combine_mlp_runtime(
+            residual, routed, shared_projected, shared_gate, injection,
+        )
+        carry_out = (residual,)
     else:
         if (
             reductions_pair is not None
@@ -1151,6 +1186,7 @@ def _decoder_can_stage(decoder) -> bool:
         and getattr(decoder.state, "ple_partitions", None) is None
         and getattr(decoder.state, "inputs", None) is not None
         and decoder.weights.steering is None
+        and getattr(decoder, "loop_passes", 1) == 1
         and len(decoder.layers) >= 4
     )
 

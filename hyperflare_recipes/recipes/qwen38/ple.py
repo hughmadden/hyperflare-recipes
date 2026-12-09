@@ -673,9 +673,9 @@ class PLETable:
         config, layout = table_layout(manifest, device, raw_config=raw_config)
         if fp8:
             scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
-            if scale.dtype != torch.bfloat16 or scale.shape not in ((), (1,)) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
-                raise ValueError("FP8 PLE global scale must be a finite positive BF16 scalar")
-            scale = scale.reshape(1)
+            if scale.dtype not in (torch.bfloat16, torch.float32) or scale.shape not in ((), (1,)) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
+                raise ValueError("FP8 PLE global scale must be a finite positive BF16/FP32 scalar")
+            scale = scale.to(torch.bfloat16).reshape(1)
             plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
             weight_cols = g.ple_embedding_width
             table_bytes = g.ple_fp8_bytes

@@ -343,6 +343,9 @@ class PreparedParallelDraftRound:
                                                   session=o.session, name=name + ".markov")
         self.shortlisted_selector = (self.selector if self.markov is None
             and callable(getattr(self.selector, "prepare_shortlists", None)) else None)
+        self.fused_plain8_shortlist = bool(getattr(self.draft, "fused_plain8_shortlist", False))
+        if self.fused_plain8_shortlist and self.vocabulary_parallel:
+            raise ValueError("fused Plain8 shortlist draft output cannot be combined with vocabulary-parallel sampling")
         pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
         selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
         if selector_pre_sliced and not pre_sliced:
@@ -351,6 +354,7 @@ class PreparedParallelDraftRound:
             ((self.selector is not None or self.shortlisted_selector is not None) and not selector_pre_sliced)
             or (getattr(self.draft, "shortlist_output", False)
                 and (self.shortlisted_selector is None or not selector_pre_sliced))
+            or (self.fused_plain8_shortlist and (self.shortlisted_selector is None or not selector_pre_sliced))
         ):
             raise ValueError("pre-sliced draft logits cannot be combined with unsliced proposal selectors or shortlists")
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
@@ -458,6 +462,8 @@ class PreparedParallelDraftRound:
             if getattr(self.draft, "shortlist_output", False):
                 if not direct_shortlist or fuse_markov:
                     raise ValueError("shortlist-only draft output requires direct shortlist proposal scoring")
+            elif getattr(self.draft, "fused_plain8_shortlist", False):
+                raise ValueError("fused Plain8 shortlist draft output requires shortlist_output=True")
             else:
                 draft_logits_example = torch.empty(self.draft.logit_shape, dtype=self.draft.logit_dtype,
                                                    device=self.owner.requests.histogram.device)

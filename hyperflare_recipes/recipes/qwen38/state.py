@@ -19,6 +19,13 @@ from ignition.components.state import StateLayout, StateStorage
 
 from hyperflare_recipes.components.gated_delta import GDNState
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
+from .loop_sidecar import (
+    LOOP_CORE_END,
+    active_gdn_layers,
+    active_qsa_layers,
+    gdn_region_prefix,
+    qsa_region_prefix,
+)
 
 GDN_LAYERS = tuple(layer for layer in range(48) if layer % 4 != 3)
 QSA_LAYERS = tuple(range(3, 48, 4))
@@ -34,6 +41,15 @@ class HybridStateLayout(StateLayout):
     speculative_tokens: int = 0
     draft_ring_capacity: int = 0
     geometry: QwenGeometry = QWEN38_GEOMETRY
+    loop_passes: int = 1
+
+    @property
+    def gdn_layer_ids(self) -> tuple[int, ...]:
+        return active_gdn_layers(self.geometry, self.loop_passes)
+
+    @property
+    def qsa_layer_ids(self) -> tuple[int, ...]:
+        return active_qsa_layers(self.geometry, self.loop_passes)
 
     @classmethod
     def build(
@@ -43,9 +59,14 @@ class HybridStateLayout(StateLayout):
         world_size: int = 1,
         draft_config=None,
         geometry: QwenGeometry = QWEN38_GEOMETRY,
+        loop_passes: int = 1,
     ) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
+        if type(loop_passes) is not int or not 1 <= loop_passes <= 8:
+            raise ValueError("hybrid state loop_passes must be an integer in [1, 8]")
+        if loop_passes > 1 and geometry.num_hidden_layers <= LOOP_CORE_END:
+            raise ValueError(f"loop_passes > 1 requires at least {LOOP_CORE_END + 1} layers")
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
         TensorParallelShard(0, world_size)
@@ -55,9 +76,10 @@ class HybridStateLayout(StateLayout):
             specifications.append((name, shape, dtype))
 
         g = geometry
-        for layer in g.gdn_layers:
-            add(f"gdn.{layer}.recurrent", (g.linear_num_value_heads // world_size, 128, 128), torch.float32)
-            add(f"gdn.{layer}.convolution", (g.gdn_conv_dim // world_size, 3 + speculative_tokens), torch.bfloat16)
+        for layer in active_gdn_layers(g, loop_passes):
+            prefix = gdn_region_prefix(layer)
+            add(f"{prefix}recurrent", (g.linear_num_value_heads // world_size, 128, 128), torch.float32)
+            add(f"{prefix}convolution", (g.gdn_conv_dim // world_size, 3 + speculative_tokens), torch.bfloat16)
         add("ple_convolution", (g.residual_width, 9 + speculative_tokens), torch.bfloat16)
         add("last_hidden", (g.hidden_size,), torch.bfloat16)
         add("consumed_tokens", (1,), torch.int64)
@@ -69,14 +91,15 @@ class HybridStateLayout(StateLayout):
             main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
             max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
         )
-        for layer in g.qsa_layers:
-            add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
-            add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
-            add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
-            add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
-            add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+        for layer in active_qsa_layers(g, loop_passes):
+            prefix = qsa_region_prefix(layer)
+            add(f"{prefix}raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
+            add(f"{prefix}raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
+            add(f"{prefix}raw_rope", qsa_geometry.raw_rope_positions_shape, torch.int64)
+            add(f"{prefix}raw_anchor", (1,), torch.int64)
+            add(f"{prefix}boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+            add(f"{prefix}boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            add(f"{prefix}boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
         ring = 0
         if speculative_tokens and draft_config is None:
             ring = qsa_geometry.raw_ring_capacity
@@ -97,7 +120,7 @@ class HybridStateLayout(StateLayout):
 
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
         layout = StateLayout.from_specs(specifications, rotary_region="rope_delta")
-        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g,
+        return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g, loop_passes,
                    rotary_region=layout.rotary_region)
 
 
@@ -128,7 +151,7 @@ class HybridStatePool(StateStorage):
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
                  storage=None, backed_slots: int | None = None, draft_config=None,
-                 geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
+                 geometry: QwenGeometry = QWEN38_GEOMETRY, loop_passes: int = 1) -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -138,7 +161,7 @@ class HybridStatePool(StateStorage):
             raise ValueError("partial state backing requires core storage")
         layout = HybridStateLayout.build(
             speculative_tokens=speculative_tokens, world_size=world_size,
-            draft_config=draft_config, geometry=geometry,
+            draft_config=draft_config, geometry=geometry, loop_passes=loop_passes,
         )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate("continuations", (slots, layout.row_bytes), torch.uint8, group="STATE_ROWS",
@@ -163,9 +186,10 @@ class HybridStatePool(StateStorage):
         gdn = MappingProxyType(
             {
                 layer: GDNState(
-                    view(f"gdn.{layer}.convolution"), view(f"gdn.{layer}.recurrent")
+                    view(f"{gdn_region_prefix(layer)}convolution"),
+                    view(f"{gdn_region_prefix(layer)}recurrent"),
                 )
-                for layer in layout.geometry.gdn_layers
+                for layer in layout.gdn_layer_ids
             }
         )
         history = view("ple_history")
@@ -687,8 +711,9 @@ class PreparedCheckpointCaches:
             if region.name.endswith((".recurrent", ".convolution")) or region.name == "ple_convolution":
                 self.copy_block = gcd(self.copy_block, region.offset, region.nbytes)
         self.copy_layout = checkpoint_copy_layout(pool.layout, self.copy_block).to(pool.backing.device)
-        if len(self.states) != len(g.qsa_layers):
-            raise ValueError(f"exact checkpoints require all {len(g.qsa_layers)} target QSA states")
+        qsa_layer_ids = pool.layout.qsa_layer_ids
+        if len(self.states) != len(qsa_layer_ids):
+            raise ValueError(f"exact checkpoints require all {len(qsa_layer_ids)} target QSA states")
         if tables.ndim != 2 or slots <= 0 or tables.shape[1] == 0 or tables.dtype != torch.int32 or not tables.is_contiguous():
             raise ValueError("checkpoint page tables must be contiguous int32[capacity,pages]")
         if tables.device != pool.backing.device:
@@ -705,7 +730,7 @@ class PreparedCheckpointCaches:
                     or previous.device != pool.backing.device or not previous.is_contiguous()):
                 raise ValueError("speculative checkpoints require an accepted count per live slot")
         self.operations, self.pointers = [], []
-        groups = [(self.states, tuple(f"qsa.{layer}." for layer in g.qsa_layers), False)]
+        groups = [(self.states, tuple(qsa_region_prefix(layer) for layer in qsa_layer_ids), False)]
         if self.draft is not None:
             groups.append(((self.draft,), ("draft_",), True))
         for states, prefixes, draft in groups:

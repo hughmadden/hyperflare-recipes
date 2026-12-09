@@ -16,8 +16,13 @@ from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from safetensors.torch import load as load_safetensors
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only environments without Triton
+    triton = None
+    tl = None
 
 T = TypeVar("T")
 
@@ -112,71 +117,72 @@ def load_sidecar_layers(
     return MappingProxyType(layers), digest
 
 
-@triton.jit
-def _project_subspace_steering_kernel(
-    InPtr,
-    OutPtr,
-    BasisPtr,
-    GainPtr,
-    ScalePtr,
-    strength,
-    in_row_stride,
-    out_row_stride,
-    basis_row_stride,
-    scale_row_stride,
-    HIDDEN: tl.constexpr,
-    RANK: tl.constexpr,
-    HAS_STRENGTH: tl.constexpr,
-    HAS_GAIN: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
-    in_base = InPtr + row * in_row_stride
-    out_base = OutPtr + row * out_row_stride
+if triton is not None:
+    @triton.jit
+    def _project_subspace_steering_kernel(
+        InPtr,
+        OutPtr,
+        BasisPtr,
+        GainPtr,
+        ScalePtr,
+        strength,
+        in_row_stride,
+        out_row_stride,
+        basis_row_stride,
+        scale_row_stride,
+        HIDDEN: tl.constexpr,
+        RANK: tl.constexpr,
+        HAS_STRENGTH: tl.constexpr,
+        HAS_GAIN: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
+        in_base = InPtr + row * in_row_stride
+        out_base = OutPtr + row * out_row_stride
 
-    if s == 0.0:
-        # Bit-exact BF16 copy (preserves -0.0 and NaN payloads) without reading Basis or GainPtr.
-        in_bits = in_base.to(tl.pointer_type(tl.uint16))
-        out_bits = out_base.to(tl.pointer_type(tl.uint16))
-        for start in tl.static_range(0, HIDDEN, BLOCK_D):
-            cols = start + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN
-            raw = tl.load(in_bits + cols, mask=mask, other=0)
-            tl.store(out_bits + cols, raw, mask=mask)
-    else:
-        c0 = tl.full((), 0.0, tl.float32)
-        c1 = tl.full((), 0.0, tl.float32)
-        if HAS_STRENGTH:
+        if s == 0.0:
+            # Bit-exact BF16 copy (preserves -0.0 and NaN payloads) without reading Basis or GainPtr.
+            in_bits = in_base.to(tl.pointer_type(tl.uint16))
+            out_bits = out_base.to(tl.pointer_type(tl.uint16))
+            for start in tl.static_range(0, HIDDEN, BLOCK_D):
+                cols = start + tl.arange(0, BLOCK_D)
+                mask = cols < HIDDEN
+                raw = tl.load(in_bits + cols, mask=mask, other=0)
+                tl.store(out_bits + cols, raw, mask=mask)
+        else:
+            c0 = tl.full((), 0.0, tl.float32)
+            c1 = tl.full((), 0.0, tl.float32)
+            if HAS_STRENGTH:
+                for start in tl.static_range(0, HIDDEN, BLOCK_D):
+                    cols = start + tl.arange(0, BLOCK_D)
+                    mask = cols < HIDDEN
+                    x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
+                    b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
+                    c0 += tl.sum(x * b0, axis=0)
+                    if RANK == 2:
+                        b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+                        c1 += tl.sum(x * b1, axis=0)
+
+            # Keep arithmetic strictly FP32 under whole-forward compilation (which may pass Python floats as FP64).
+            s_strength = s * tl.cast(strength, tl.float32)
+            coeff0 = s_strength * c0
+            coeff1 = s_strength * c1
+
             for start in tl.static_range(0, HIDDEN, BLOCK_D):
                 cols = start + tl.arange(0, BLOCK_D)
                 mask = cols < HIDDEN
                 x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
-                b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
-                c0 += tl.sum(x * b0, axis=0)
-                if RANK == 2:
-                    b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-                    c1 += tl.sum(x * b1, axis=0)
-
-        # Keep arithmetic strictly FP32 under whole-forward compilation (which may pass Python floats as FP64).
-        s_strength = s * tl.cast(strength, tl.float32)
-        coeff0 = s_strength * c0
-        coeff1 = s_strength * c1
-
-        for start in tl.static_range(0, HIDDEN, BLOCK_D):
-            cols = start + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN
-            x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
-            if HAS_STRENGTH:
-                b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
-                x = x - coeff0 * b0
-                if RANK == 2:
-                    b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-                    x = x - coeff1 * b1
-            if HAS_GAIN:
-                gd = tl.load(GainPtr + cols, mask=mask, other=0.0).to(tl.float32)
-                x = x * (1.0 + s * gd)
-            tl.store(out_base + cols, x.to(tl.bfloat16), mask=mask)
+                if HAS_STRENGTH:
+                    b0 = tl.load(BasisPtr + cols, mask=mask, other=0.0).to(tl.float32)
+                    x = x - coeff0 * b0
+                    if RANK == 2:
+                        b1 = tl.load(BasisPtr + basis_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+                        x = x - coeff1 * b1
+                if HAS_GAIN:
+                    gd = tl.load(GainPtr + cols, mask=mask, other=0.0).to(tl.float32)
+                    x = x * (1.0 + s * gd)
+                tl.store(out_base + cols, x.to(tl.bfloat16), mask=mask)
 
 
 def _project_subspace_steering_torch(
@@ -224,7 +230,8 @@ def project_subspace_steering(
     ):
         raise ValueError("subspace steering operands must reside on the same device as output")
     if (
-        output.is_cuda
+        triton is not None
+        and output.is_cuda
         and output.dtype == torch.bfloat16
         and output.ndim == 2
         and output.stride(-1) == 1

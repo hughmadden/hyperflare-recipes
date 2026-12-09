@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+import os
 
 import torch
 from b12x.norm.hyperconnection import api as hc
@@ -29,8 +30,51 @@ from hyperflare_recipes.components.hyperconnection_decode_pdl import (
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
+
+
+def _parse_env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def sm89_hc_fusion_enabled() -> bool:
+    """Master toggle for SM89 fused HyperConnection kernels (default on for SM89)."""
+    return _parse_env_flag("FLARE_SM89_HC_FUSION", True)
+
+
+def sm89_hc_down_act_enabled() -> bool:
+    """Toggle for SM89 direct-register fused ``hc.down`` + ``ScaledSiLU`` (M=1..64)."""
+    return _parse_env_flag("FLARE_SM89_HC_DOWN_ACT", sm89_hc_fusion_enabled())
+
+
+def sm89_hc_combine_norm_enabled() -> bool:
+    """Toggle for SM89 fused MoE mix + HC residual writeback + next-boundary RMSNorm."""
+    return _parse_env_flag("FLARE_SM89_HC_COMBINE_NORM", sm89_hc_fusion_enabled())
+
+
+def sm89_hc_fusion_cache_key() -> str:
+    """Stable cache key for export identity and tuning namespace separation."""
+    if all(
+        os.environ.get(name) is None
+        for name in ("FLARE_SM89_HC_FUSION", "FLARE_SM89_HC_DOWN_ACT", "FLARE_SM89_HC_COMBINE_NORM")
+    ):
+        return "auto"
+    return f"down={int(sm89_hc_down_act_enabled())},combine={int(sm89_hc_combine_norm_enabled())}"
+
+
+def _sm89_down_flags(module: torch.nn.Module, min_count: int, device: torch.device) -> torch.Tensor:
+    """Retain one persistent zero-initialized split-K flag buffer per mixer module."""
+    size = max(256, int(min_count))
+    flags = getattr(module, "_flare_sm89_down_flags", None)
+    if flags is None or flags.device != device or flags.numel() < size:
+        flags = persistent_zeros((size,), dtype=torch.int32, device=device)
+        module._flare_sm89_down_flags = flags
+    return flags
 
 
 def hyperconnection_extents(shard, sharded: bool, *, full_lowrank: int = 320):
@@ -161,6 +205,7 @@ class PreparedHyperconnection:
         emit_mxfp8: bool = False,
         mxfp8_pack_bf16_cols: int = 0,
         emit_bf16_with_mxfp8: bool = False,
+        allow_sm89_hc_fusion: bool | None = None,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -187,15 +232,57 @@ class PreparedHyperconnection:
         if emit_mxfp8 and sharded:
             raise ValueError("sharded hyperconnections do not support MXFP8-packed gate output")
         self.emit_mxfp8 = bool(emit_mxfp8)
+        packed_down = packed_down_projection(module)
+        has_inj = module.block_inject_weight is not None
+        down_toggle = (
+            sm89_hc_down_act_enabled()
+            if allow_sm89_hc_fusion is None
+            else bool(allow_sm89_hc_fusion)
+        )
+        self._sm89_down_act = False
+        self._sm89_hc_program = None
+        self._sm89_down_flags = None
+        self._sm89_down_weight = None
+        self._sm89_combine_norm = False
+        self._sm89_combine_norm_mlp = False
+        self._sm89_combine_mlp = False
+        if down_toggle:
+            from b12x.quantization.hexint._sm89_hc_fusion import (
+                hx_hc_down_act_flags_count,
+                load_sm89_hc_fusion_functions,
+                prepare_sm89_hc_fusion_program,
+                supports_sm89_hc_down_act,
+            )
+
+            if supports_sm89_hc_down_act(
+                self.tokens,
+                self.residual_width,
+                self.lowrank,
+                packed_down,
+                device,
+                has_injection=has_inj,
+                streams=4,
+            ):
+                self._sm89_down_act = True
+                record_numeric_tensor(packed_down)
+                self._sm89_hc_program = prepare_sm89_hc_fusion_program(device)
+                load_sm89_hc_fusion_functions(device)
+                flags_count = hx_hc_down_act_flags_count(
+                    self.tokens, self.lowrank, has_injection=has_inj
+                )
+                self._sm89_down_flags = _sm89_down_flags(module, flags_count, device)
+                self._sm89_down_weight = packed_down
+
         caps = hc.Caps(device=device, max_tokens=self.tokens, hidden_size=self.hidden_size, streams=4, lowrank=self.lowrank)
         self.plans = {}
         self.bindings = {}
         priming_arguments = scratch.priming_arguments(priming_state, self.norm_gain)
         invocations = {
             "grouped_rmsnorm": {"eps": self.eps, "zero_centered": False, "weight_dtype": "float32"},
-            "scaled_silu": {},
         }
-        if module.block_inject_weight is not None:
+        if not self._sm89_down_act:
+            invocations["scaled_silu"] = {}
+        if has_inj:
             invocations["combine"] = {"output_mode": "provided"}
         for operation, options in invocations.items():
             plan = hc.plan(caps, invocation=FrozenMapping({"operation": operation, **options}))
@@ -217,10 +304,13 @@ class PreparedHyperconnection:
 
             register_finalizer(session, finalize)
 
-        self.injection = None if module.block_inject_weight is None else scratch.injection_logits
+        self.injection = None if not has_inj else scratch.injection_logits
         down_output = scratch.projected_down if self.injection is None else scratch.down_and_injection
-        self.down = UnquantizedProjection(scratch.normalized, packed_down_projection(module),
-            down_output, session=session, name=f"{name}.down")
+        if self._sm89_down_act:
+            self.down = None
+        else:
+            self.down = UnquantizedProjection(scratch.normalized, packed_down,
+                down_output, session=session, name=f"{name}.down")
         if sharded:
             self.gate = PreparedShardedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace, scratch.gate_logits,
@@ -236,7 +326,8 @@ class PreparedHyperconnection:
                              priming_state: torch.Tensor, session: PreparationSession,
                              name: str, fuse_mlp: bool = False,
                              allow_triton_combine_norm: bool = False,
-                             allow_combine_mix: bool = False) -> None:
+                             allow_combine_mix: bool = False,
+                             allow_sm89_combine_norm: bool | None = None) -> None:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
@@ -248,8 +339,29 @@ class PreparedHyperconnection:
         self._triton_tiled_combine_down_mlp = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
+        self._sm89_combine_norm = False
+        self._sm89_combine_norm_mlp = False
+        sm89_toggle = (
+            sm89_hc_combine_norm_enabled()
+            if allow_sm89_combine_norm is None
+            else bool(allow_sm89_combine_norm)
+        )
+        if sm89_toggle:
+            from b12x.quantization.hexint._sm89_hc_fusion import (
+                load_sm89_hc_fusion_functions,
+                prepare_sm89_hc_fusion_program,
+                supports_sm89_combine_norm,
+            )
+
+            if supports_sm89_combine_norm(combine_tokens, self.hidden_size, device, streams=4):
+                self._sm89_hc_program = prepare_sm89_hc_fusion_program(device)
+                load_sm89_hc_fusion_functions(device)
+                self._sm89_combine_norm = True
+                self._sm89_combine_norm_mlp = bool(fuse_mlp)
+                return
         if (
             allow_combine_mix
+            and following.down is not None
             and isinstance(following.gate, PreparedHyperconnectionGate)
             and supports_decode_combine_mix_pdl(
                 self.tokens,
@@ -278,6 +390,7 @@ class PreparedHyperconnection:
             return
         if (
             allow_combine_mix
+            and following.down is not None
             and supports_tiled_combine_down(
                 self.tokens,
                 following.tokens,
@@ -340,9 +453,34 @@ class PreparedHyperconnection:
                                    arguments=arguments, kwargs=kwargs)),))
         self.plans["combine_norm"] = plan
 
+    def prepare_combine_mlp(self, *, allow_sm89_combine_norm: bool | None = None) -> bool:
+        """Enable SM89 fused MoE routed+shared combine-only writeback when eligible."""
+        if self.injection is None:
+            raise ValueError("the final hyperconnection mixer has no residual injection")
+        device = self.scratch.normalized.device
+        sm89_toggle = (
+            sm89_hc_combine_norm_enabled()
+            if allow_sm89_combine_norm is None
+            else bool(allow_sm89_combine_norm)
+        )
+        self._sm89_combine_mlp = False
+        if sm89_toggle:
+            from b12x.quantization.hexint._sm89_hc_fusion import (
+                load_sm89_hc_fusion_functions,
+                prepare_sm89_hc_fusion_program,
+                supports_sm89_combine_norm,
+            )
+
+            if supports_sm89_combine_norm(self.tokens, self.hidden_size, device, streams=4):
+                self._sm89_hc_program = prepare_sm89_hc_fusion_program(device)
+                load_sm89_hc_fusion_functions(device)
+                self._sm89_combine_mlp = True
+        return self._sm89_combine_mlp
+
     def functional(self, *, session):
         self.has_injection = self.injection is not None
-        self.down.functional(session=session)
+        if self.down is not None:
+            self.down.functional(session=session)
         self.gate.functional(session=session)
         register_finalizer(session, self._finalize_functional)
         return self
@@ -357,6 +495,18 @@ class PreparedHyperconnection:
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
                 residual, self.norm_gain, normalized, float(self.eps),
                 self.plans["grouped_rmsnorm"].handle, False)
+        if getattr(self, "_sm89_down_act", False):
+            from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_hc_down_act
+
+            bottleneck, injection = launch_sm89_hc_down_act(
+                normalized,
+                self._sm89_down_weight,
+                self._sm89_down_flags,
+                lowrank=self.lowrank,
+                has_injection=self.has_injection,
+                streams=4,
+            )
+            return self.gate(bottleneck, normalized), injection
         projected = self.down(normalized)
         injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
         bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
@@ -377,6 +527,21 @@ class PreparedHyperconnection:
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
                 residual, self.norm_gain, normalized, float(self.eps),
                 self.plans["grouped_rmsnorm"].handle, False)
+        if getattr(self, "_sm89_down_act", False):
+            from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_hc_down_act
+
+            bottleneck, injection = launch_sm89_hc_down_act(
+                normalized,
+                self._sm89_down_weight,
+                self._sm89_down_flags,
+                lowrank=self.lowrank,
+                has_injection=self.has_injection,
+                streams=4,
+            )
+            mixed, packed = self.gate.call_mxfp8_packed(
+                bottleneck, normalized, pack_bf16_cols=pack_bf16_cols
+            )
+            return mixed, injection, packed
         projected = self.down(normalized)
         injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
         bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
@@ -391,8 +556,55 @@ class PreparedHyperconnection:
         combined = torch.empty_like(residual)
         return hc.run_combine(residual, block_output, injection, plan=self.plans["combine"], out=combined)
 
+    def combine_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_moe_mix_hc_writeback_norm
+
+        return launch_sm89_moe_mix_hc_writeback_norm(
+            residual,
+            routed,
+            injection,
+            None,
+            streams=4,
+            shared_projected=shared_projected,
+            shared_gate=shared_gate,
+        )
+
     def combine_norm_runtime(self, residual, block_output, injection, *,
                              out_combined=None, out_normalized=None):
+        if getattr(self, "_sm89_combine_norm", False):
+            from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_moe_mix_hc_writeback_norm
+
+            if out_combined is None and out_normalized is None:
+                return launch_sm89_moe_mix_hc_writeback_norm(
+                    residual,
+                    block_output,
+                    injection,
+                    self.following.norm_gain,
+                    eps=float(self.following.eps),
+                    streams=4,
+                )
+            combined = (
+                torch.empty_like(residual)
+                if out_combined is None or out_combined is residual
+                else out_combined
+            )
+            normalized = torch.empty_like(residual) if out_normalized is None else out_normalized
+            torch.ops.b12x.sm89_moe_mix_hc_writeback_norm(
+                residual,
+                block_output,
+                None,
+                None,
+                injection,
+                self.following.norm_gain,
+                combined,
+                normalized,
+                float(self.following.eps),
+                4,
+            )
+            if out_combined is residual:
+                out_combined.copy_(combined)
+                combined = out_combined
+            return combined, normalized
         triton_cn = getattr(self, "_triton_combine_norm", None)
         if triton_cn is not None:
             grid, options = triton_cn
@@ -409,6 +621,42 @@ class PreparedHyperconnection:
 
     def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection, *,
                                  out_combined=None, out_normalized=None):
+        if getattr(self, "_sm89_combine_norm_mlp", False):
+            from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_moe_mix_hc_writeback_norm
+
+            if out_combined is None and out_normalized is None:
+                return launch_sm89_moe_mix_hc_writeback_norm(
+                    residual,
+                    routed,
+                    injection,
+                    self.following.norm_gain,
+                    eps=float(self.following.eps),
+                    streams=4,
+                    shared_projected=shared_projected,
+                    shared_gate=shared_gate,
+                )
+            combined = (
+                torch.empty_like(residual)
+                if out_combined is None or out_combined is residual
+                else out_combined
+            )
+            normalized = torch.empty_like(residual) if out_normalized is None else out_normalized
+            torch.ops.b12x.sm89_moe_mix_hc_writeback_norm(
+                residual,
+                routed,
+                shared_projected,
+                shared_gate,
+                injection,
+                self.following.norm_gain,
+                combined,
+                normalized,
+                float(self.following.eps),
+                4,
+            )
+            if out_combined is residual:
+                out_combined.copy_(combined)
+                combined = out_combined
+            return combined, normalized
         grid, options = self._triton_combine_norm_mlp
         return launch_combine_norm(
             residual, routed, injection, self.following.norm_gain,
@@ -416,6 +664,17 @@ class PreparedHyperconnection:
             shared_projected=shared_projected, shared_gate=shared_gate,
             out_combined=out_combined, out_normalized=out_normalized,
         )
+
+    @property
+    def has_combine_norm_mlp(self) -> bool:
+        return bool(
+            getattr(self, "_sm89_combine_norm_mlp", False)
+            or getattr(self, "_triton_combine_norm_mlp", None) is not None
+        )
+
+    @property
+    def has_combine_mlp(self) -> bool:
+        return bool(getattr(self, "_sm89_combine_mlp", False))
 
     @property
     def has_combine_mix(self) -> bool:

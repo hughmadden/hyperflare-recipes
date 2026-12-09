@@ -64,11 +64,17 @@ class PreparedMLP:
 
         def projection(input, weight, out, suffix, bias, *, preencoded=None):
             from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight
+            from hyperflare_recipes.components.hexint import HexInt8Projection, HexInt8Weight
 
             if isinstance(weight, BlockFP8Weight):
                 if bias is not None or preencoded is not None:
                     raise ValueError("block-FP8 MLP projections do not support bias or preencoded MXFP8 inputs")
                 return BlockFP8Projection(input, weight, out, session=session, name=f"{name}.{suffix}")
+            if isinstance(weight, HexInt8Weight):
+                if bias is not None or preencoded is not None:
+                    raise ValueError("HexInt8 MLP projections do not support bias or preencoded MXFP8 inputs")
+                return HexInt8Projection(input, weight, out, session=session, name=f"{name}.{suffix}",
+                                         workspace=workspace)
             if isinstance(weight, torch.Tensor):
                 if preencoded is not None:
                     raise ValueError("unquantized MLP projections do not support preencoded MXFP8 inputs")
@@ -165,12 +171,17 @@ class PreparedUngatedMLP:
         self.activation, self.intermediate = activation, intermediate
 
         def projection(x, weight, y, suffix, bias):
+            from hyperflare_recipes.components.hexint import HexInt8Projection, HexInt8Weight
             from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
             if isinstance(weight, TensorFP8Weight):
                 if bias is not None:
                     raise ValueError("tensor-FP8 MLP projections do not support bias")
                 return TensorFP8Projection(x, weight, y, session=session, name=name + suffix)
+            if isinstance(weight, HexInt8Weight):
+                if bias is not None:
+                    raise ValueError("HexInt8 MLP projections do not support bias")
+                return HexInt8Projection(x, weight, y, session=session, name=name + suffix, workspace=workspace)
             kwargs = dict(session=session, name=name + suffix, bias=bias)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(x, weight, y, **kwargs)

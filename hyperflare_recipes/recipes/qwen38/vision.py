@@ -138,8 +138,9 @@ class _Linear(torch.nn.Module):
 class _TorchFlashAttention:
     scratch = None
 
-    def __init__(self, capacity):
+    def __init__(self, capacity, output_buffer: torch.Tensor):
         self.capacity = capacity
+        self.output = output_buffer
 
     def functional(self, *, session):
         return self
@@ -148,9 +149,10 @@ class _TorchFlashAttention:
         from torch.nn.attention.varlen import varlen_attn_out
 
         # Inactive rows are outside the cumulative lengths and need defined output.
-        output = torch.zeros_like(query)
-        varlen_attn_out(output, query, key, value, cu_seqlens, cu_seqlens, self.capacity, self.capacity)
-        return output
+        # Use pre-allocated scratch so Vision graphs stay 100% zero-allocation under CUDA graph capture.
+        self.output.zero_()
+        varlen_attn_out(self.output, query, key, value, cu_seqlens, cu_seqlens, self.capacity, self.capacity)
+        return self.output
 
 
 class _Attention(torch.nn.Module):
@@ -167,7 +169,7 @@ class _Attention(torch.nn.Module):
         if shared is not None:
             self.attention = shared.attention
         elif attention_math_mode == "torch_flash":
-            self.attention = _TorchFlashAttention(scratch.query.shape[0])
+            self.attention = _TorchFlashAttention(scratch.query.shape[0], scratch.attention.view_as(scratch.query))
         else:
             self.attention = PreparedVarlenAttention(
                 scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,

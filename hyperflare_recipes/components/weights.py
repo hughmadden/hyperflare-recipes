@@ -681,9 +681,11 @@ class DirectWeightLoader:
         for prefix, rows in zip(prefixes, ranges, strict=True):
             fmt = self.linear_format(prefix)
             if groups and groups[-1][0] == fmt and (
-                fmt not in ("nvfp4", "tensor_fp8")
+                fmt not in ("nvfp4", "tensor_fp8", "hx8")
                 or (fmt == "tensor_fp8"
                     and self._tensor_fp8_calibration(prefix) == self._tensor_fp8_calibration(groups[-1][1][0]))
+                or (fmt == "hx8"
+                    and self.quantization[prefix]["rht_seed"] == self.quantization[groups[-1][1][0]]["rht_seed"])
             ):
                 groups[-1][1].append(prefix)
                 groups[-1][2].append(rows)
@@ -1028,8 +1030,8 @@ class DirectWeightLoader:
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
-        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4"):
-            raise ValueError("row_alignment is only supported for MXFP8 and MXFP4 linear groups")
+        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "hx8", "bfloat16"):
+            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, HEXINT8, and BF16 linear groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1064,7 +1066,8 @@ class DirectWeightLoader:
             if any(source.shape[1] != sources[0].shape[1] for source in sources):
                 raise ValueError("packed projections must share input width")
             rows, columns = sum(source.shape[0] for source in sources), sources[0].shape[1]
-            values = empty((rows, columns), dtype=dtype, device=self.device)
+            padded_rows = ((rows + row_alignment - 1) // row_alignment) * row_alignment if row_alignment > 1 else rows
+            values = (zeros if padded_rows != rows else empty)((padded_rows, columns), dtype=dtype, device=self.device)
             scales = (empty((rows // 128, columns // 128), dtype=torch.float32, device=self.device)
                       if scale_sources else None)
             offset = 0
@@ -1088,6 +1091,86 @@ class DirectWeightLoader:
                                                temporary=temporary)
         if fmt == "nvfp4":
             return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
+        if fmt == "hx8":
+            from b12x.quantization.hexint import pack_rht_signs_u32, prepare_hx8_linear_weight
+            from hyperflare_recipes.components.hexint import HexInt8Weight
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            seeds = {self.quantization[prefix]["rht_seed"] for prefix in prefixes}
+            if len(seeds) != 1:
+                raise ValueError("fused HEXINT8 projections must share the same rht_seed")
+            rht_seed = seeds.pop()
+            weights_slices, scale_slices = [], []
+            full_k = None
+            col_slice = None
+            for prefix, row_range in zip(prefixes, row_ranges, strict=True):
+                source = self._sources[f"{prefix}.weight"]
+                scale = self._sources[f"{prefix}.{scale_name}"]
+                if source.ndim != 2 or source.dtype != torch.int8:
+                    raise ValueError(f"{prefix}: HEXINT8 weight must be an int8 matrix")
+                n, k = source.shape
+                if k % 128:
+                    raise ValueError(f"{prefix}: HEXINT8 weight requires 128-aligned columns")
+                if scale.ndim != 2 or scale.dtype != torch.float16 or scale.shape != (n, k // 128):
+                    raise ValueError(f"{prefix}: HEXINT8 scale must be float16 [{n}, {k // 128}]")
+                r0, r1 = _aligned_range(row_range, n, 1)
+                c0, c1 = _aligned_range(column_range, k, 128)
+                if full_k is None:
+                    full_k = k
+                    col_slice = (c0, c1)
+                elif k != full_k or (c0, c1) != col_slice:
+                    raise ValueError("fused HEXINT8 projections must share full input width and column slice")
+                weights_slices.append(source[r0:r1, c0:c1])
+                scale_slices.append(scale[r0:r1, c0 // 128:c1 // 128])
+            c0, c1 = col_slice
+            local_k = c1 - c0
+            total_rows = sum(part.shape[0] for part in weights_slices)
+            padded_rows = (
+                ((total_rows + row_alignment - 1) // row_alignment) * row_alignment
+                if row_alignment > 1
+                else total_rows
+            )
+            if padded_rows <= 0 or padded_rows % 16:
+                raise ValueError(
+                    f"HEXINT8 projection group requires 16-aligned concatenated rows; got {padded_rows}"
+                )
+            w_i8 = (
+                torch.zeros((padded_rows, local_k), dtype=torch.int8, device=self.device)
+                if padded_rows != total_rows
+                else torch.empty((total_rows, local_k), dtype=torch.int8, device=self.device)
+            )
+            s_f16 = (
+                torch.zeros((padded_rows, local_k // 128), dtype=torch.float16, device=self.device)
+                if padded_rows != total_rows
+                else torch.empty((total_rows, local_k // 128), dtype=torch.float16, device=self.device)
+            )
+            offset = 0
+            for w_part, s_part in zip(weights_slices, scale_slices, strict=True):
+                end = offset + w_part.shape[0]
+                self._copy(w_i8[offset:end], w_part)
+                self._copy(s_f16[offset:end], s_part)
+                offset = end
+            self._session.flush()
+            sign_bits = pack_rht_signs_u32(
+                rht_seed,
+                full_k,
+                col_start=c0,
+                col_end=c1,
+                device=self.device,
+                allocate=allocate,
+            )
+            w_packed, s_packed, sign_bits = prepare_hx8_linear_weight(
+                w_i8, s_f16, sign_bits, allocate=allocate
+            )
+            for tensor in (w_packed, s_packed, sign_bits):
+                record_numeric_tensor(tensor)
+            return HexInt8Weight(
+                w_packed=w_packed,
+                s_packed=s_packed,
+                sign_bits=sign_bits,
+                in_features=local_k,
+                out_features=padded_rows,
+            )
         if fmt in ("iq2_xxs", "q8_0"):
             from b12x.quantization import block_codec
 
@@ -1371,6 +1454,123 @@ class DirectWeightLoader:
         return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
+
+    def load_hx6_experts(
+        self,
+        prefix: str,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        intermediate_range=None,
+        expert_ids: Sequence[int] | None = None,
+        rht_seed_gu: int,
+        rht_seed_dn: int,
+    ):
+        """Load stacked 3D HexInt6 routed experts and pack into persistent SM89 storage."""
+        import torch
+        from b12x.quantization.hexint import pack_rht_signs_u32, prepare_hx6_moe_weights
+        from hyperflare_recipes.components.hexint import HexInt6Experts
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        self._require_open()
+        if hidden_size <= 0 or hidden_size % 128 or intermediate_size <= 0 or intermediate_size % 128:
+            raise ValueError("HEXINT6 experts require positive 128-aligned hidden and intermediate widths")
+        up_w = self._sources[f"{prefix}.up_proj.weight"]
+        up_s = self._sources[f"{prefix}.up_proj.weight_scale"]
+        gate_w = self._sources[f"{prefix}.gate_proj.weight"]
+        gate_s = self._sources[f"{prefix}.gate_proj.weight_scale"]
+        down_w = self._sources[f"{prefix}.down_proj.weight"]
+        down_s = self._sources[f"{prefix}.down_proj.weight_scale"]
+        if up_w.ndim != 3:
+            raise ValueError(f"{prefix}.up_proj.weight: expected 3D stacked HEXINT6 tensor")
+        total_experts = int(up_w.shape[0])
+        expected_shapes = (
+            ("up_proj.weight", up_w, torch.uint32, (total_experts, intermediate_size, (hidden_size // 16) * 3)),
+            ("up_proj.weight_scale", up_s, torch.float16, (total_experts, intermediate_size, hidden_size // 128)),
+            ("gate_proj.weight", gate_w, torch.uint32, (total_experts, intermediate_size, (hidden_size // 16) * 3)),
+            ("gate_proj.weight_scale", gate_s, torch.float16, (total_experts, intermediate_size, hidden_size // 128)),
+            ("down_proj.weight", down_w, torch.uint32, (total_experts, hidden_size, (intermediate_size // 16) * 3)),
+            ("down_proj.weight_scale", down_s, torch.float16, (total_experts, hidden_size, intermediate_size // 128)),
+        )
+        for suffix, tensor, dtype, shape in expected_shapes:
+            if tensor.dtype != dtype or tuple(tensor.shape) != shape:
+                raise ValueError(
+                    f"{prefix}.{suffix}: expected {dtype} {shape}, got {tensor.dtype} {tuple(tensor.shape)}"
+                )
+        first, last = _aligned_range(intermediate_range, intermediate_size, 128)
+        local = last - first
+        if expert_ids is None:
+            ids = tuple(range(total_experts))
+        else:
+            ids = tuple(expert_ids)
+            if not ids or any(type(i) is not int or not 0 <= i < total_experts for i in ids):
+                raise ValueError(f"{prefix}: expert_ids must be nonempty integers in [0, {total_experts})")
+        count = len(ids)
+        full_order = ids == tuple(range(total_experts))
+
+        # Temporary staging buffers; prepare_hx6_moe_weights allocates persistent packed outputs.
+        w13_u32 = torch.empty((count, 2 * local, (hidden_size // 16) * 3), dtype=torch.uint32, device=self.device)
+        s13_f16 = torch.empty((count, 2 * local, hidden_size // 128), dtype=torch.float16, device=self.device)
+        w2_u32 = torch.empty((count, hidden_size, (local // 16) * 3), dtype=torch.uint32, device=self.device)
+        s2_f16 = torch.empty((count, hidden_size, local // 128), dtype=torch.float16, device=self.device)
+
+        dw_col0, dw_col1 = (first // 16) * 3, (last // 16) * 3
+        ds_col0, ds_col1 = first // 128, last // 128
+        if full_order:
+            self._copy(w13_u32[:, :local, :], up_w[:, first:last, :])
+            self._copy(w13_u32[:, local:, :], gate_w[:, first:last, :])
+            self._copy(s13_f16[:, :local, :], up_s[:, first:last, :])
+            self._copy(s13_f16[:, local:, :], gate_s[:, first:last, :])
+            self._copy(w2_u32, down_w[:, :, dw_col0:dw_col1])
+            self._copy(s2_f16, down_s[:, :, ds_col0:ds_col1])
+        else:
+            for dst_idx, src_idx in enumerate(ids):
+                self._copy(w13_u32[dst_idx, :local, :], up_w[src_idx, first:last, :])
+                self._copy(w13_u32[dst_idx, local:, :], gate_w[src_idx, first:last, :])
+                self._copy(s13_f16[dst_idx, :local, :], up_s[src_idx, first:last, :])
+                self._copy(s13_f16[dst_idx, local:, :], gate_s[src_idx, first:last, :])
+                self._copy(w2_u32[dst_idx], down_w[src_idx, :, dw_col0:dw_col1])
+                self._copy(s2_f16[dst_idx], down_s[src_idx, :, ds_col0:ds_col1])
+        self._session.flush()
+
+        sign_gu = pack_rht_signs_u32(
+            rht_seed_gu,
+            hidden_size,
+            col_start=0,
+            col_end=hidden_size,
+            device=self.device,
+            allocate=persistent_empty,
+        )
+        sign_dn = pack_rht_signs_u32(
+            rht_seed_dn,
+            intermediate_size,
+            col_start=first,
+            col_end=last,
+            device=self.device,
+            allocate=persistent_empty,
+        )
+        w13_packed, s13_packed, w2_packed, s2_packed, sign_gu, sign_dn = prepare_hx6_moe_weights(
+            w13_u32,
+            s13_f16,
+            w2_u32,
+            s2_f16,
+            sign_gu,
+            sign_dn,
+            allocate=persistent_empty,
+        )
+        for tensor in (w13_packed, s13_packed, w2_packed, s2_packed, sign_gu, sign_dn):
+            record_numeric_tensor(tensor)
+        return HexInt6Experts(
+            w13_packed=w13_packed,
+            s13_packed=s13_packed,
+            w2_packed=w2_packed,
+            s2_packed=s2_packed,
+            sign_gu=sign_gu,
+            sign_dn=sign_dn,
+            num_experts=count,
+            hidden_size=hidden_size,
+            intermediate_size=local,
+        )
 
     @cached_property
     def exl3_manifest(self):

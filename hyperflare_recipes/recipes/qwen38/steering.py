@@ -15,22 +15,30 @@ import torch
 
 from hyperflare_recipes.components.steering import load_sidecar_layers, project_subspace_steering
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+DEFAULT_HIDDEN_SIZE = 2560
 SUBSPACE_RANK = 2
 _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(strength|basis)$")
 
 
+@weight_container(("basis",))
 @dataclass(frozen=True)
 class LayerSteering:
     strength: float
     basis: torch.Tensor
 
 
+@weight_container(("layers",))
 @dataclass(frozen=True)
 class SteeringSidecar:
     layers: Mapping[int, LayerSteering]
     sha256: bytes
+
+    @property
+    def allocated_bytes(self) -> int:
+        return sum(layer.basis.numel() * layer.basis.element_size() for layer in self.layers.values())
 
     @classmethod
     def load(
@@ -90,5 +98,16 @@ class SteeringSidecar:
 def steer_attention(
     output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
 ) -> torch.Tensor:
-    """Apply scaled rank-2 subspace removal to replicated attention output."""
+    """Apply scaled rank-2 subspace removal to replicated attention output.
+
+    Operates exclusively on the post-AllReduce replicated ``[tokens, hidden_size]``
+    attention output before hyper-connection residual injection, so steering is
+    algebraically invariant to ``shard_hyperconnections`` across TP1, TP2, and TP4
+    (``hc_lowrank // world_size``) and bit-identical when ``steering_scale == 0.0``.
+    """
+    if output.shape[-1] != steering.basis.shape[-1]:
+        raise ValueError(
+            f"steer_attention requires replicated hidden width {steering.basis.shape[-1]}, "
+            f"got {output.shape[-1]}"
+        )
     return project_subspace_steering(output, steering.basis, steering.strength, token_scale)

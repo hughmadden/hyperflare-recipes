@@ -121,6 +121,21 @@ def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
     return entries
 
 
+def ple_quant_mode(quantization=None) -> str:
+    """Resolve the b12x PLE storage mode from checkpoint quantization metadata."""
+    if quantization is None:
+        return "nvfp4_group16"
+    entry = quantization.get(f"{PLE_PREFIX}.ngram_embedding")
+    if entry is None:
+        return "bf16"
+    algo = entry.get("quant_algo")
+    if algo == "NVFP4" and entry.get("group_size") == 16 and entry.get("weight_scale_encoding") is None:
+        return "nvfp4_group16"
+    if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
+        return "fp8_e4m3_per_tensor"
+    raise ValueError(f"quantized_layers.{PLE_PREFIX}.ngram_embedding: unsupported PLE quantization {entry!r}")
+
+
 def _is_compressed_tensors_map(quantization) -> bool:
     return quantization is not None and any(
         isinstance(entry, Mapping) and entry.get("storage") == "compressed_tensors"
@@ -142,10 +157,32 @@ def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unqua
                     else "COMPRESSED_NVFP4"
                 )
             else:
-                quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": entry["quant_algo"]}[fmt]
+                quant = {
+                    "mxfp8": "MXFP8",
+                    "mxfp4": "MXFP4",
+                    "nvfp4": entry["quant_algo"],
+                    "hx8": "HEXINT8",
+                    "plain8": "PLAIN8",
+                }[fmt]
         elif allow_unquantized:
             quant = None
-    if quant == "MXFP4":
+    if quant == "PLAIN8":
+        if rows % 16 or columns % 128:
+            raise ValueError(
+                f"{prefix}: PLAIN8 requires 16-aligned rows and 128-aligned columns, got {(rows, columns)}"
+            )
+        gs = quantization[prefix].get("group_size", 128) if quantization is not None and prefix in quantization else 128
+        scale_cols = 1 if gs == -1 else columns // 128
+        yield f"{prefix}.weight", "I8", (rows, columns)
+        yield f"{prefix}.weight_scale", "F16", (rows, scale_cols)
+    elif quant == "HEXINT8":
+        if rows % 16 or columns % 128:
+            raise ValueError(
+                f"{prefix}: HEXINT8 requires 16-aligned rows and 128-aligned columns, got {(rows, columns)}"
+            )
+        yield f"{prefix}.weight", "I8", (rows, columns)
+        yield f"{prefix}.weight_scale", "F16", (rows, columns // 128)
+    elif quant == "MXFP4":
         yield f"{prefix}.weight", "U8", (rows, columns // 2)
         yield f"{prefix}.weight_scale", "U8", (rows, columns // 32)
     elif quant == "MXFP8":
@@ -237,17 +274,22 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
         mtp and allow_bf16 and quantization is not None and f"{prefix}.experts" not in quantization
     )
     expert_quant = "W4A16_NVFP4" if mtp else "CSF"
+    is_hx6 = False
     if quantization is not None and not fused_bf16_mtp:
         from ignition.preparation.quantization import expert_format
 
         entry = quantization[f"{prefix}.experts"]
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
-        if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
+        if fmt == "hx6":
+            is_hx6 = True
+        elif fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
             expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
         else:
             expert_quant = (
                 ("CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF")
                 if fmt == "nvfp4_csf"
+                else "MXFP8"
+                if fmt == "mxfp8"
                 else "MXFP4"
                 if fmt == "mxfp4"
                 else "W4A16_NVFP4"
@@ -261,6 +303,19 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     ):
         yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
                            quantization=quantization, allow_unquantized=allow_bf16)
+    if is_hx6:
+        if hidden % 128 or intermediate % 128:
+            raise ValueError(
+                f"{prefix}.experts: HEXINT6 experts require 128-aligned hidden and intermediate widths"
+            )
+        for proj, rows, columns in (
+            ("up_proj", intermediate, hidden),
+            ("gate_proj", intermediate, hidden),
+            ("down_proj", hidden, intermediate),
+        ):
+            yield f"{prefix}.experts.{proj}.weight", "U32", (geometry.num_experts, rows, (columns // 16) * 3)
+            yield f"{prefix}.experts.{proj}.weight_scale", "F16", (geometry.num_experts, rows, columns // 128)
+        return
     if fused_bf16_mtp:
         yield f"{prefix}.experts.gate_up_proj", "BF16", (geometry.num_experts, 2 * intermediate, hidden)
         yield f"{prefix}.experts.down_proj", "BF16", (geometry.num_experts, hidden, intermediate)
@@ -280,7 +335,7 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
     residual = geometry.residual_width
     compressed = _is_compressed_tensors_map(quantization)
     allow_bf16 = not geometry.strict_frontend_hashes or compressed
-    yield from _linear("lm_head", geometry.vocab_size, hidden)
+    yield from _linear("lm_head", geometry.vocab_size, hidden, quantization=quantization, allow_unquantized=True)
     yield from _linear(f"{TEXT_PREFIX}.embed_tokens", geometry.vocab_size, hidden)
     yield from _hyperconnection(
         f"{TEXT_PREFIX}.hyper_connection_mixer", geometry, block=False, allow_bf16_norm=compressed
@@ -324,7 +379,7 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
         and quantization.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
     )
     if ple_fp8:
-        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", "BF16", (1,)
+        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", ("BF16", "F32"), (1,)
         for i in range(geometry.ple_table_planes):
             prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
             yield f"{prefix}.weight", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)

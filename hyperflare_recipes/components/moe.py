@@ -217,8 +217,11 @@ class PreparedRoutedExperts:
         # offloaded NVFP4 scales execute through the shared tiered staging runtime.
         # Unpickling, as compiler workers do with a forward's metadata, creates the
         # instance without arguments.
+        from hyperflare_recipes.components.hexint import HexInt6Experts, HexInt6RoutedExperts
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
 
+        if isinstance(experts, HexInt6Experts):
+            return HexInt6RoutedExperts(source, experts, *args, **kwargs)
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):

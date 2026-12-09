@@ -180,7 +180,8 @@ class MTPWeights:
         g = manifest.geometry
         for label, tensor in (("embedding", embedding_weight), ("lm_head", lm_head_weight)):
             rows = g.vocab_size if label == "embedding" else g.vocab_size // shard.world_size
-            if (tensor.shape != (rows, g.hidden_size) or tensor.dtype != torch.bfloat16
+            if (not isinstance(tensor, torch.Tensor)
+                    or tensor.shape != (rows, g.hidden_size) or tensor.dtype != torch.bfloat16
                     or tensor.device != device or not tensor.is_contiguous()):
                 raise ValueError(f"shared MTP {label} must be contiguous BF16 [{rows},{g.hidden_size}] on {device}")
         stored = sum(t.nbytes for t in manifest.tensors.values() if t.component == "mtp")

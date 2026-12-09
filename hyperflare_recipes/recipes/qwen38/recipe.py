@@ -9,8 +9,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 import json
+import os
 from pathlib import Path
 from types import MappingProxyType
+from typing import ClassVar
 
 from ignition.declaration import (
     Checkpoint,
@@ -25,6 +27,7 @@ from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
+    ParameterGroup,
     ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
@@ -60,6 +63,178 @@ _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
 
+# Measured per-extra-pass continuation state bytes and KV page bytes for Looped-Qwen4-35B-A3B
+# (12 core GDN + 4 core QSA layers per extra pass; verified against HybridStateLayout.build).
+_LOOP_EXTRA_PASS_STATE_BYTES_PLAIN = {1: 26_041_344, 2: 13_032_448, 4: 6_593_536}
+_LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 = {1: 27_430_912, 2: 13_733_888, 4: 6_950_912}
+_LOOP_EXTRA_PASS_PAGE_BYTES = {1: 4 * 69_632, 2: 4 * 36_864, 4: 4 * 36_864}
+_LOOP_EXTRA_DEPTH_GRAPH_BYTES = 512 << 20
+_LOOP_SIDECAR_WEIGHT_BYTES = 72 << 20
+_B12X_ENVIRONMENT = MappingProxyType({
+    "B12X_HX6_MOE_PREFILL_THRESHOLD": os.environ.get("B12X_HX6_MOE_PREFILL_THRESHOLD") or "auto",
+    "B12X_HX6_MOE_W6A8_VERIFY_MIN_M": os.environ.get("B12X_HX6_MOE_W6A8_VERIFY_MIN_M") or "auto",
+    "B12X_SM89_GDN_PRELOAD": os.environ.get("B12X_SM89_GDN_PRELOAD") or "1",
+    "B12X_SM89_PIGEONHOLE_TOPK": os.environ.get("B12X_SM89_PIGEONHOLE_TOPK") or "1",
+})
+
+
+def _parse_loop_depths_pure(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise UsageError("--loop-depths must be a non-empty comma-separated list of integers in 1..8")
+    values: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as error:
+            raise UsageError(f"--loop-depths contains invalid integer {part!r}") from error
+        if not 1 <= value <= 8:
+            raise UsageError(f"--loop-depths values must lie in 1..8; got {value}")
+        values.append(value)
+    if len(set(values)) != len(values):
+        raise UsageError(f"--loop-depths must not contain duplicate depths: {raw!r}")
+    return tuple(sorted(values))
+
+
+@dataclass(frozen=True)
+class LoopParameters(ParameterGroup):
+    """Multi-depth looped core execution sharing base Qwen4-35B-A3B weights."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    sidecar: str | None = param(
+        None,
+        flag="--loop-sidecar",
+        metavar="PATH",
+        value_type=str,
+        manifest_key="loop_sidecar",
+        dict_key="loop_sidecar",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="path to a Looped-Qwen4-35B-A3B sidecar checkpoint (.safetensors or directory) enabling "
+             "shared-weight T=1/T=2/T=3 serving variants",
+    )
+    depths: str = param(
+        "1,2,3",
+        flag="--loop-depths",
+        metavar="LIST",
+        value_type=str,
+        manifest_key="loop_depths",
+        dict_key="loop_depths",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1,2,3",
+        help="comma-separated pass depths to prepare with --loop-sidecar (must include 1 and a depth >= 2)",
+    )
+    loop_cd: bool = param(
+        True,
+        negated_flag="--no-loop-cd",
+        manifest_key="loop_cd",
+        dict_key="loop_cd",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="disable LoopCD-Hidden per-request core parameter and -CD model variants",
+    )
+    loop_cd_variants: bool = param(
+        True,
+        negated_flag="--no-loop-cd-variants",
+        manifest_key="loop_cd_variants",
+        dict_key="loop_cd_variants",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="enabled",
+        help="suppress separate -CD model variants while keeping the loop_cd_omega core parameter active",
+    )
+
+    def parsed_depths(self) -> tuple[int, ...]:
+        if self.sidecar is None:
+            return (1,)
+        return _parse_loop_depths_pure(self.depths)
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.sidecar is None:
+            if self.depths != "1,2,3" or not self.loop_cd or not self.loop_cd_variants:
+                raise UsageError("--loop-depths, --no-loop-cd, and --no-loop-cd-variants require --loop-sidecar")
+            return
+        if _geometry_for_context(context) is not QWEN4_35B_GEOMETRY:
+            raise UsageError("--loop-sidecar is supported only for qwen4_35b")
+        depths = self.parsed_depths()
+        if 1 not in depths or max(depths) < 2:
+            raise UsageError("--loop-depths must include 1 (stock non-looped) and at least one depth >= 2")
+        root = context.root
+        if root is not None:
+            if root.mixed_prefill is not None and root.mixed_prefill.enabled:
+                raise UsageError("--loop-sidecar cannot accompany --mixed-prefill")
+            if root.speculation is not None and root.speculation.method != "dflash2":
+                raise UsageError("--loop-sidecar supports plain serving or --speculative-method dflash2, not classic mtp")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        if self.sidecar is None:
+            return weights_bytes
+        return weights_bytes + _LOOP_SIDECAR_WEIGHT_BYTES
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        if self.sidecar is None or context.world_size is None:
+            return costs
+        depths = self.parsed_depths()
+        extra_passes = max(depths) - 1
+        extra_depths = len(depths) - 1
+        spec = None if context.root is None else context.root.speculation
+        is_dflash2 = spec is not None and spec.method == "dflash2"
+        state_table = _LOOP_EXTRA_PASS_STATE_BYTES_DFLASH2 if is_dflash2 else _LOOP_EXTRA_PASS_STATE_BYTES_PLAIN
+        ws = context.world_size
+        if ws not in state_table:
+            return costs
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes + extra_passes * state_table[ws],
+            page_bytes=costs.page_bytes + extra_passes * _LOOP_EXTRA_PASS_PAGE_BYTES[ws],
+            graph_bytes=costs.graph_bytes + extra_depths * _LOOP_EXTRA_DEPTH_GRAPH_BYTES,
+        )
+
+    def manifest_parameters(self, context: ParameterContext):
+        if self.sidecar is None:
+            return []
+        depths = self.parsed_depths()
+        items = [
+            ("loop_sidecar", ParameterScope.TARGET_WEIGHT, self.sidecar),
+            ("loop_depths", ParameterScope.DEPLOYMENT, ",".join(str(d) for d in depths)),
+            ("loop_cd", ParameterScope.DEPLOYMENT, bool(self.loop_cd)),
+        ]
+        if not self.loop_cd_variants:
+            items.append(("loop_cd_variants", ParameterScope.DEPLOYMENT, False))
+        return items
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if self.sidecar is None:
+            return []
+        depths = self.parsed_depths()
+        args = ["--loop-sidecar", self.sidecar]
+        if depths != (1, 2, 3):
+            args.extend(["--loop-depths", ",".join(str(d) for d in depths)])
+        if not self.loop_cd:
+            args.append("--no-loop-cd")
+        if not self.loop_cd_variants:
+            args.append("--no-loop-cd-variants")
+        return args
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict:
+        if self.sidecar is None:
+            return {}
+        result = {
+            "loop_sidecar": self.sidecar,
+            "loop_depths": list(self.parsed_depths()),
+            "loop_cd": bool(self.loop_cd),
+        }
+        if not self.loop_cd_variants:
+            result["loop_cd_variants"] = False
+        return result
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if self.sidecar is None:
+            return []
+        depths = ",".join(str(d) for d in self.parsed_depths())
+        suffix = " + LoopCD" if self.loop_cd else ""
+        return [f"looped T={depths}{suffix}"]
+
 
 def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS):
     layers = target_layers + int(speculating)
@@ -79,6 +254,7 @@ class Qwen38Checkpoint(Checkpoint):
 
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
+    is_hexint: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +272,7 @@ class Qwen38Parameters(RecipeParameters):
         offloaded_expert_bytes=67_947_724_800,
         default_predictor_model="qwen38",
     )
+    loop: LoopParameters = LoopParameters()
     force_moe_decode_a16: bool = param(
         False,
         flag="--force-moe-decode-a16",
@@ -139,6 +316,18 @@ class Qwen38Parameters(RecipeParameters):
     )
 
     def validate(self, context: ParameterContext) -> None:
+        if isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.is_hexint:
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--tiered-moe-offload is not supported for HEXINT6/HEXINT8 (HX6/HX8) checkpoints")
+            if (
+                self.speculation is not None
+                and self.speculation.method == "mtp"
+                and any(gpu.capability < (10, 0) for gpu in context.gpus)
+            ):
+                raise UsageError(
+                    "classic MTP speculation is not supported on SM89 (capability < 10.0) for "
+                    "HEXINT6/HEXINT8 checkpoints; pass --speculative-method dflash2 or --no-mtp"
+                )
         super().validate(context)
         geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
@@ -172,12 +361,19 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if (
+            self.shard_hyperconnections
+            and context.world_size is not None
+            and geometry.hc_lowrank % (16 * context.world_size) != 0
+        ):
+            raise UsageError(
+                f"--shard-hyperconnections requires hc_lowrank ({geometry.hc_lowrank}) "
+                f"divisible by 16 * world_size ({16 * context.world_size})"
+            )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if self.shard_hyperconnections:
-                raise UsageError("--steering-sidecar cannot accompany --shard-hyperconnections")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None
@@ -238,13 +434,17 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     speculation = plan.speculation
     draft_snapshot = None
     if speculation is not None and speculation.method == "dflash2":
-        from huggingface_hub import snapshot_download
-        spec = draft_spec(geometry)
-        draft_repo, draft_rev = spec.repository, spec.revision
-        draft_snapshot = Path(snapshot_download(
-            draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
-        ))
+        local_draft = os.environ.get("FLARE_DFLASH_SNAPSHOT", "").strip()
+        if local_draft:
+            draft_snapshot = Path(local_draft)
+        else:
+            from huggingface_hub import snapshot_download
+            spec = draft_spec(geometry)
+            draft_repo, draft_rev = spec.repository, spec.revision
+            draft_snapshot = Path(snapshot_download(
+                draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
+                allow_patterns=("config.json", "model.safetensors"),
+            ))
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -306,6 +506,10 @@ def inspect_replacement(metadata, replacement):
             raise UsageError(str(error)) from error
     else:
         qlayers = qcfg.get("quantized_layers") or {}
+    is_hexint = any(
+        isinstance(entry, dict) and entry.get("quant_algo") in ("HEXINT6", "HEXINT8")
+        for entry in qlayers.values()
+    )
     ple_fp8 = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
     layer_experts = tuple(
         qlayers.get(f"model.language_model.layers.{layer}.mlp.experts") or {}
@@ -347,12 +551,13 @@ def inspect_replacement(metadata, replacement):
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})
-    if values == original and not bf16_mtp_experts:
+    if values == original and not bf16_mtp_experts and not is_hexint:
         return None
     return Qwen38Checkpoint(
         **values,
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
+        is_hexint=is_hexint,
     )
 
 
@@ -426,6 +631,7 @@ RECIPE = Recipe(
     }),
     max_images=4,
     image_bytes=32 << 20,
+    b12x_environment=_B12X_ENVIRONMENT,
 )
 
 QWEN4_35B_RECIPE = Recipe(
@@ -493,4 +699,5 @@ QWEN4_35B_RECIPE = Recipe(
     }),
     max_images=4,
     image_bytes=32 << 20,
+    b12x_environment=_B12X_ENVIRONMENT,
 )

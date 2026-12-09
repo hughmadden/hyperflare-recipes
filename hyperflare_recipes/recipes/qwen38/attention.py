@@ -61,6 +61,25 @@ def _slice_linear_weight_rows(weight, row_start: int, row_end: int):
         if sliced.device.type == "cuda" and sliced.data_ptr() % 16:
             return None
         return sliced
+    from hyperflare_recipes.components.hexint import HexInt8Weight
+
+    if isinstance(weight, HexInt8Weight):
+        if (
+            row_start % 16 != 0
+            or row_end % 16 != 0
+            or row_end > weight.out_features
+            or not weight.w_packed.is_contiguous()
+            or not weight.s_packed.is_contiguous()
+        ):
+            return None
+        t0, t1 = row_start // 16, row_end // 16
+        return HexInt8Weight(
+            w_packed=weight.w_packed[t0:t1],
+            s_packed=weight.s_packed[t0:t1],
+            sign_bits=weight.sign_bits,
+            in_features=weight.in_features,
+            out_features=row_end - row_start,
+        )
     from b12x.gemm import blockscaled
     from b12x.quantization import mxfp8
 
@@ -517,8 +536,13 @@ class PreparedAttention:
         self.all_inputs_encoded = len(self._input_encoded_keys) == 2
 
         def projection(source, weight, output, key):
+            from hyperflare_recipes.components.hexint import HexInt8Projection, HexInt8Weight
+
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(source, weight, output, session=session, name=f"{name}.{key}")
+            if isinstance(weight, HexInt8Weight):
+                return HexInt8Projection(source, weight, output, session=session,
+                                         name=f"{name}.{key}", workspace=projection_workspace)
             return QuantizedProjection(source, weight, output, session=session,
                                        name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace,
                                        encoded=input_encoded if key in self._input_encoded_keys else None)

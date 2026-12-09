@@ -65,6 +65,10 @@ def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_
             from hyperflare_recipes.components.block_fp8 import _project
 
             output.copy_(_project(value, weights[index], scales[index], plan_from_handle(plans[index])))
+        elif scale_kinds[index] == 4:
+            from b12x.quantization.hexint import hx8_linear_out
+
+            hx8_linear_out(value, weights[index], scales[index], gains[index], output, workspace)
         else:
             packed_out_workspace(
                 value, weights[index], scales[index], gains[index], activation_scales[index], output,
@@ -173,6 +177,7 @@ class ConcurrentSharedExpert:
                  gate_projection=None, defer_launch=False):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
+        from hyperflare_recipes.components.hexint import HexInt8Projection
 
         if not isinstance(workspace, ScratchArena) or not parallel_plans:
             raise ValueError("shared-expert overlap requires an arena and concurrent main-stream plans")
@@ -207,13 +212,18 @@ class ConcurrentSharedExpert:
             elif isinstance(projection, BlockFP8Projection):
                 values, scales = projection.weight.values, projection.weight.scales
                 gain, activation_scale, kind = None, None, "block_fp8"
+            elif isinstance(projection, HexInt8Projection):
+                values = projection.weight.w_packed
+                scales = projection.weight.s_packed
+                gain = projection.weight.sign_bits
+                activation_scale, kind = None, "hexint8"
             else:
                 values, scales, gain, activation_scale, kind = projection.weight, None, None, None, "none"
             self.weights.append(values)
             self.scales.append(scales)
             self.gains.append(gain)
             self.activation_scales.append(activation_scale)
-            self.scale_kinds.append(("none", "multiplier", "reciprocal", "block_fp8").index(kind))
+            self.scale_kinds.append(("none", "multiplier", "reciprocal", "block_fp8", "hexint8").index(kind))
             self.encoding_offsets.append(len(self.bound_encoded))
             for main_plan in self.parallel_plans:
                 workspace.register_parallel(main_plan, projection.plan)

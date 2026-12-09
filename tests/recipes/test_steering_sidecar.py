@@ -484,8 +484,12 @@ def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: 
 
     ctx = ParameterContext(gpus=(), world_size=4, checkpoint=None, root=None)
     Qwen38Parameters(steering_sidecar=str(syn)).validate(ctx)
-    with pytest.raises(UsageError, match="cannot accompany --shard-hyperconnections"):
-        Qwen38Parameters(steering_sidecar=str(syn), shard_hyperconnections=True).validate(ctx)
+    # Wave 3+: --steering-sidecar + --shard-hyperconnections is supported when
+    # hc_lowrank is divisible by 16 * world_size (replicated attn_out steering).
+    Qwen38Parameters(steering_sidecar=str(syn), shard_hyperconnections=True).validate(ctx)
+    ctx_tp1 = ParameterContext(gpus=(), world_size=1, checkpoint=None, root=None)
+    with pytest.raises(UsageError, match="requires tensor parallelism"):
+        Qwen38Parameters(steering_sidecar=str(syn), shard_hyperconnections=True).validate(ctx_tp1)
 
 
 def _build_deepseek_bootstrap_signatures(steering: bool) -> tuple[dict[str, SimpleNamespace], dict[str, torch.Tensor]]:
