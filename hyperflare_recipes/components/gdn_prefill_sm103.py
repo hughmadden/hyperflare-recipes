@@ -16,6 +16,7 @@ null row instead, which is the same initial state.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import torch
 import torch.nn.functional as F
@@ -27,10 +28,29 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 from ignition.preparation.triton import launch_triton, warmup_triton
 from ignition.preparation.tuning import declare, register_finalizer
 
+from . import sm103
 from .native_operator import native_contract, native_plan
 
 _ZERO_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
 _ZERO_BLOCK = 2048
+
+
+def sm89_chunked_gdn_prefill_enabled(device=None) -> bool:
+    """True when SM89 should use FlashInfer's CuTe-DSL ``chunk_gated_delta_rule_sm80`` (9.98-10.71x faster than b12x sequential_k1)."""
+    raw = os.environ.get("FLARE_SM89_GDN_CHUNKED_PREFILL", "").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if device is None:
+        return True
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(dev) == (8, 9)
+
+
+def uses_chunked_gdn_prefill(device) -> bool:
+    """True when ``device`` uses FlashInfer's chunked GDN prefill path (SM103 or SM89)."""
+    return sm103.is_sm103(device) or sm89_chunked_gdn_prefill_enabled(device)
 
 
 @dataclass(frozen=True)
@@ -47,14 +67,22 @@ CONTRACT = native_contract(component_id="flare.sm103_gdn_prefill", query_type=Gd
 
 @triton.autotune(configs=[_ZERO_CONFIG], key=[])
 @triton.jit
-def _zero_fresh_rows(State, Fresh, Final, NumSeqs, state_stride, BLOCK: tl.constexpr):
+def _zero_fresh_rows(State, Fresh, Init, Final, NumSeqs, state_stride, BLOCK: tl.constexpr):
     sequence, head = tl.program_id(0), tl.program_id(1)
     if sequence < tl.load(NumSeqs):
-        slot = tl.load(Final + sequence).to(tl.int64)
-        if tl.load(Fresh + sequence) & (slot != 0):
-            base = State + slot * state_stride + head * (128 * 128)
-            for start in range(0, 128 * 128, BLOCK):
-                tl.store(base + start + tl.arange(0, BLOCK), tl.zeros((BLOCK,), tl.float32))
+        final_slot = tl.load(Final + sequence).to(tl.int64)
+        if final_slot != 0:
+            init_slot = tl.load(Init + sequence).to(tl.int64)
+            is_fresh = tl.load(Fresh + sequence) != 0
+            dst_base = State + final_slot * state_stride + head * (128 * 128)
+            if is_fresh | (init_slot == 0):
+                for start in range(0, 128 * 128, BLOCK):
+                    tl.store(dst_base + start + tl.arange(0, BLOCK), tl.zeros((BLOCK,), tl.float32))
+            elif init_slot != final_slot:
+                src_base = State + init_slot * state_stride + head * (128 * 128)
+                for start in range(0, 128 * 128, BLOCK):
+                    offs = start + tl.arange(0, BLOCK)
+                    tl.store(dst_base + offs, tl.load(src_base + offs))
 
 
 class _ChunkedState:
@@ -165,7 +193,8 @@ class PreparedGdnPrefill:
             self.chunked = require_prepared(plan, plan.component_id, device)
 
         register_finalizer(session, finalize)
-        self.zero_args = (state, metadata.fresh, metadata.final_state_indices, metadata.num_seqs, state.stride(0))
+        self.zero_args = (state, metadata.fresh, metadata.initial_state_indices, metadata.final_state_indices,
+                          metadata.num_seqs, state.stride(0))
         self.zero_grid = (sequences, value_heads, 1)
         self.zero_compiled = warmup_triton(_zero_fresh_rows.fn, self.zero_args, self.zero_grid,
                                            num_warps=_ZERO_CONFIG.num_warps,
@@ -191,7 +220,7 @@ class PreparedGdnPrefill:
         self.q = self.k = self.v = self.g = self.beta = None
         if self._dynamic_metadata:
             self.metadata = self.indices = None
-            self.zero_args = (self.state, None, None, None, self.state.stride(0))
+            self.zero_args = (self.state, None, None, None, None, self.state.stride(0))
         self._functional_ready = True
 
     def __call__(self, mixed_qkv=None, a=None, b=None, *, metadata=None):
@@ -215,7 +244,7 @@ class PreparedGdnPrefill:
                 metadata = self.metadata
                 zero_args, indices = self.zero_args, self.indices
             else:
-                zero_args = (self.state, metadata.fresh, metadata.final_state_indices,
+                zero_args = (self.state, metadata.fresh, metadata.initial_state_indices, metadata.final_state_indices,
                              metadata.num_seqs, self.state.stride(0))
                 indices = metadata.final_state_indices
             if metadata is None:

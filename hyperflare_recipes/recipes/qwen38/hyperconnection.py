@@ -60,10 +60,10 @@ def sm89_hc_combine_norm_enabled() -> bool:
 def sm89_hc_prefill_fusion_enabled() -> bool:
     """Toggle for Wave 4 Upgrade P3 large-M (M > 64) fused BF16 HC prefill path.
 
-    Default on whenever master ``FLARE_SM89_HC_FUSION=1`` and ``FLARE_SM89_HC_DOWN_ACT=1``.
-    Set ``FLARE_HC_PREFILL_FUSION=0`` to bisect back to M <= 64 decode-only HC fusion.
+    Default off on AD102 (cuBLAS beats hc_down_act on pre-normalized combine_norm blocks).
+    Set ``FLARE_HC_PREFILL_FUSION=1`` (with master ``FLARE_SM89_HC_FUSION=1``) to enable explicitly.
     """
-    return sm89_hc_down_act_enabled() and _parse_env_flag("FLARE_HC_PREFILL_FUSION", True)
+    return sm89_hc_down_act_enabled() and _parse_env_flag("FLARE_HC_PREFILL_FUSION", False)
 
 
 def sm89_hc_fusion_cache_key() -> str:
@@ -251,7 +251,7 @@ class PreparedHyperconnection:
         prefill_toggle = (
             sm89_hc_prefill_fusion_enabled()
             if allow_sm89_hc_fusion is None
-            else (bool(allow_sm89_hc_fusion) and _parse_env_flag("FLARE_HC_PREFILL_FUSION", True))
+            else (bool(allow_sm89_hc_fusion) and _parse_env_flag("FLARE_HC_PREFILL_FUSION", False))
         )
         self._sm89_down_act = False
         self._sm89_prefill_down_act = False

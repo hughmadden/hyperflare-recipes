@@ -32,7 +32,11 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.gdn_prefill_sm103 import PreparedGdnPrefill, PrefillBuffers
+from hyperflare_recipes.components.gdn_prefill_sm103 import (
+    PreparedGdnPrefill,
+    PrefillBuffers,
+    uses_chunked_gdn_prefill,
+)
 
 from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
 
@@ -160,7 +164,7 @@ class GDNScratch:
             zeros(width)
             for width in (conv_dim, v_dim, v_dim))
         output = zeros(hidden_size) if output is None else output
-        prefill = PrefillBuffers.allocate(tokens if sm103.is_sm103(device) else 0, device,
+        prefill = PrefillBuffers.allocate(tokens if uses_chunked_gdn_prefill(device) else 0, device,
                                          key_heads=local_k, value_heads=local_v,
                                          buffers=buffers)
         return cls(qkvz[:, :conv_dim], convolved, qkvz[:, conv_dim:], ba[:, local_v:], ba[:, :local_v],
@@ -722,8 +726,9 @@ class PreparedGDN:
                 invocation=gdn_decode.invocation_from_tensors(caps, **args),
             )
             operation = gdn_decode
-        elif sm103.is_sm103(self.device) and not checkpoint_export:
-            # FlashInfer's chunked delta rule replaces b12x's token-sequential prefill on SM103.
+        elif uses_chunked_gdn_prefill(self.device) and not checkpoint_export:
+            # FlashInfer's chunked delta rule replaces b12x's token-sequential prefill on SM103 and SM89
+            # (9.98x faster TP2 / 10.71x faster TP4 on live RTX 4090 D silicon).
             self.chunked = PreparedGdnPrefill(
                 mixed_qkv=scratch.convolved_qkv, a=scratch.a, b=scratch.b, A_log=module.A_log,
                 dt_bias=module.dt_bias, state=state.recurrent, metadata=metadata,

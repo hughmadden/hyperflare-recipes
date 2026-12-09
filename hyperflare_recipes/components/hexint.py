@@ -196,10 +196,17 @@ def prequantize_hx8_int8(
 
 
 def hx8_prefill_bm128_enabled() -> bool:
-    """Return True when Wave 4 P1 BM=128 HX8 prefill & fused SwiGLU+RHT-128 are enabled."""
+    """Return True when Wave 4 P1 BM=128 HX8 dense prefill is enabled (default off on AD102)."""
     from b12x.quantization.hexint._sm89_hexint import _hx8_prefill_bm128_enabled
 
     return _hx8_prefill_bm128_enabled()
+
+
+def hx8_swiglu_fusion_enabled() -> bool:
+    """Return True when Wave 4 P1b fused SwiGLU+RHT-128+INT8 -> HX8 down is enabled (default on)."""
+    from b12x.quantization.hexint._sm89_hexint import hx8_swiglu_fusion_enabled as _b12x_swiglu_enabled
+
+    return _b12x_swiglu_enabled()
 
 
 def supports_fused_hx8_swiglu_down(
@@ -213,9 +220,9 @@ def supports_fused_hx8_swiglu_down(
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
 ) -> bool:
-    """True when ``PreparedMLP`` should fuse ``SwiGLU + RHT-128 + INT8 -> HX8 down`` (Wave 4 P1)."""
+    """True when ``PreparedMLP`` should fuse ``SwiGLU + RHT-128 + INT8 -> HX8 down`` (Wave 4 P1b)."""
     return (
-        hx8_prefill_bm128_enabled()
+        hx8_swiglu_fusion_enabled()
         and isinstance(gate_up_weight, HexInt8Weight)
         and isinstance(down_weight, HexInt8Weight)
         and int(tokens) >= 256

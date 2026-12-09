@@ -855,38 +855,41 @@ def test_wave4_prefill_toggles_cache_isolation_in_identity_and_tuning_namespace(
     )
 
     toggle_specs = (
-        ("B12X_HX8_PREFILL_BM128", "hx8_prefill_bm128"),
-        ("B12X_GDN_PREFILL_WY_CS32", "gdn_prefill_wy_cs32"),
-        ("FLARE_HC_PREFILL_FUSION", "hc_prefill_fusion"),
+        ("B12X_HX8_PREFILL_BM128", "hx8_prefill_bm128", "0"),
+        ("B12X_HX8_SWIGLU_FUSION", "hx8_swiglu_fusion", "1"),
+        ("FLARE_SM89_GDN_CHUNKED_PREFILL", "sm89_gdn_chunked_prefill", "1"),
+        ("B12X_GDN_PREFILL_WY_CS32", "gdn_prefill_wy_cs32", "1"),
+        ("FLARE_HC_PREFILL_FUSION", "hc_prefill_fusion", "0"),
     )
-    for env_name, _ in toggle_specs:
+    for env_name, _, _ in toggle_specs:
         monkeypatch.delenv(env_name, raising=False)
 
     id_default = _identity(manifest, 2, config=cfg, steering_sha256="22" * 32)
     ns_default = _tuning_namespace(manifest, cfg, 2, steering_sha256="22" * 32)
-    for _, key_name in toggle_specs:
-        assert ns_default[key_name] == "1"
+    for _, key_name, default_val in toggle_specs:
+        assert ns_default[key_name] == default_val
 
-    # Explicitly setting all three to "1" matches unset default exactly
-    for env_name, _ in toggle_specs:
-        monkeypatch.setenv(env_name, "1")
+    # Explicitly setting all toggles to their defaults matches unset default exactly
+    for env_name, _, default_val in toggle_specs:
+        monkeypatch.setenv(env_name, default_val)
     assert _identity(manifest, 2, config=cfg, steering_sha256="22" * 32) == id_default
     assert _tuning_namespace(manifest, cfg, 2, steering_sha256="22" * 32) == ns_default
 
-    # Toggling each one individually to "0" must change both _identity and _tuning_namespace
+    # Flipping each one individually must change both _identity and _tuning_namespace
     seen_ids = {id_default}
-    for env_name, key_name in toggle_specs:
-        for e, _ in toggle_specs:
-            monkeypatch.setenv(e, "1")
-        monkeypatch.setenv(env_name, "0")
+    for env_name, key_name, default_val in toggle_specs:
+        for e, _, dv in toggle_specs:
+            monkeypatch.setenv(e, dv)
+        flipped = "1" if default_val == "0" else "0"
+        monkeypatch.setenv(env_name, flipped)
         cur_id = _identity(manifest, 2, config=cfg, steering_sha256="22" * 32)
         cur_ns = _tuning_namespace(manifest, cfg, 2, steering_sha256="22" * 32)
-        assert cur_id not in seen_ids, f"toggling {env_name}=0 did not change _identity"
+        assert cur_id not in seen_ids, f"flipping {env_name}={flipped} did not change _identity"
         seen_ids.add(cur_id)
-        assert cur_ns[key_name] == "0"
-        for _, other_key in toggle_specs:
+        assert cur_ns[key_name] == flipped
+        for _, other_key, other_dv in toggle_specs:
             if other_key != key_name:
-                assert cur_ns[other_key] == "1"
+                assert cur_ns[other_key] == other_dv
 
 
 def test_wave4_p3_hc_prefill_env_and_structural_tag_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -896,11 +899,11 @@ def test_wave4_p3_hc_prefill_env_and_structural_tag_cpu(monkeypatch: pytest.Monk
     monkeypatch.delenv("FLARE_SM89_HC_FUSION", raising=False)
     monkeypatch.delenv("FLARE_SM89_HC_DOWN_ACT", raising=False)
     monkeypatch.delenv("FLARE_HC_PREFILL_FUSION", raising=False)
-    assert sm89_hc_prefill_fusion_enabled() is True
-
-    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "0")
-    assert sm89_hc_down_act_enabled() is True
     assert sm89_hc_prefill_fusion_enabled() is False
+
+    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "1")
+    assert sm89_hc_down_act_enabled() is True
+    assert sm89_hc_prefill_fusion_enabled() is True
     # Backward-compatible sm89_hc_fusion_cache_key remains "auto"
     assert sm89_hc_fusion_cache_key() == "auto"
 
@@ -959,7 +962,8 @@ def test_wave4_p1_hx8_swiglu_down_eligibility_and_fake_tensor_cpu(
     dn_w = _hx8_w(256, 2048)
     bf16_w = torch.empty((2048, 256), dtype=torch.bfloat16)
 
-    monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
+    monkeypatch.delenv("B12X_HX8_SWIGLU_FUSION", raising=False)
+    monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "0")
     assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w) is True
     assert supports_fused_hx8_swiglu_down(4096, gu_w, dn_w) is True
     # Rejects decode/small M, L0..3 BF16 weights, narrow N<=64, bias, non-default SwiGLU params
@@ -973,9 +977,9 @@ def test_wave4_p1_hx8_swiglu_down_eligibility_and_fake_tensor_cpu(
     assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, swiglu_alpha=1.5) is False
     assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, swiglu_beta=1.0) is False
 
-    monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "0")
+    monkeypatch.setenv("B12X_HX8_SWIGLU_FUSION", "0")
     assert supports_fused_hx8_swiglu_down(4096, gu_w, dn_w) is False
-    monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
+    monkeypatch.delenv("B12X_HX8_SWIGLU_FUSION", raising=False)
 
     # Custom ops registered and FakeTensor-safe
     for op_name in ("hx8_prep_rht128_int8", "hx8_linear_prequant_out", "hx8_swiglu_down_out"):
@@ -997,10 +1001,11 @@ def test_wave4_p1_hx8_swiglu_down_eligibility_and_fake_tensor_cpu(
         torch.ops.flare.hx8_swiglu_down_out(gu, wp, sp, sb, out, ws, True)
 
 
-def test_wave4_p3_sm89_prepared_hyperconnection_prefill_cuda() -> None:
+def test_wave4_p3_sm89_prepared_hyperconnection_prefill_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
     """SM89 CUDA end-to-end test of PreparedHyperconnection at prefill M=256 (fused norm+down+act)."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (8, 9):
         pytest.skip("SM89 GPU required for live PreparedHyperconnection P3 prefill test")
+    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "1")
 
     from b12x.quantization.hexint._sm89_hc_fusion import hc_norm_down_act_reference
     from hyperflare_recipes.recipes.qwen38.hyperconnection import PreparedHyperconnection
