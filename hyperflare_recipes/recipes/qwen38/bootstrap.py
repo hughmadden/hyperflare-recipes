@@ -806,7 +806,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
-        transient.enter_context(core_storage.transient())
+        transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(
@@ -1229,14 +1229,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         if config.mixed_shapes and speculation is None:
             mixed_owner.scratch = mixed_owner.sampling_workspace = None
         session.register_scratch(workspaces)
-        with phase(progress, "Prepare and tune kernels") as stage, transient:
-            tuning = session.tune(show_progress=progress is not None, console=stage.console)
-        workspaces.release_preparation()
-        scratch = s = None
-        vision_scratch.clear()
-        if config.mixed_shapes:
-            owners.remove(mixed_scratch)
-            mixed_scratch = None
+        with transient:
+            with phase(progress, "Prepare and tune kernels") as stage:
+                tuning = session.tune(show_progress=progress is not None, console=stage.console)
+            workspaces.release_preparation()
+            scratch = s = None
+            vision_scratch.clear()
+            if config.mixed_shapes:
+                owners.remove(mixed_scratch)
+                mixed_scratch = None
         report(f"selected prepared kernels: {tuning['selection_counts']}")
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id

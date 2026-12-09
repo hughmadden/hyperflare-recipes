@@ -70,7 +70,8 @@ from hyperflare_recipes.components.vocabulary import (
 )
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.examples import declaration_tensor
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_empty
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .attention import QSAMetadata
@@ -1337,11 +1338,17 @@ def draft_embedding(embedding, shard):
 
     Tensor-parallel ranks bind one compiled forward whose input bindings include storage
     offsets. A column view of the replicated target table starts at a rank-dependent offset,
-    so tensor-parallel ranks receive a contiguous copy of their columns. One rank uses the
-    target table directly.
+    so tensor-parallel ranks receive a contiguous copy of their columns in persistent core
+    storage. One rank uses the target table directly.
     """
     first, last = shard.partition(embedding.shape[1], alignment=64)
-    return embedding[:, first:last].contiguous()
+    sliced = embedding[:, first:last]
+    if shard.world_size == 1 and sliced.is_contiguous():
+        return sliced
+    target = persistent_empty(sliced.shape, sliced.dtype, sliced.device)
+    target.copy_(sliced)
+    record_numeric_tensor(target)
+    return target
 
 
 class PreparedTargetState:
