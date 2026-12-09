@@ -477,3 +477,68 @@ def test_p0_ensure_rebased_gdn_state_rebases_chunked_conv_state_cuda() -> None:
     assert fake_chunked.conv_state.storage_offset() == 0
     assert fake_chunked.conv_state.data_ptr() == conv_l1.data_ptr()
     assert fake_chunked.state.data_ptr() == rec_l1.data_ptr()
+
+
+def test_sm121_gdn_prefill_no_pinned_transient_pool_leak() -> None:
+    """delta_rule_sm120 tensormaps scratch must not pin transient MemPools or fail graph capture."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("SM120/SM121 CUDA GPU required")
+    import gc
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+    dev = torch.device("cuda")
+    t_tok, hk, hv, d = 128, 16, 32, 128
+    q = torch.randn((t_tok, hk, d), dtype=torch.bfloat16, device=dev) * 0.1
+    k = torch.randn((t_tok, hk, d), dtype=torch.bfloat16, device=dev) * 0.1
+    v = torch.randn((t_tok, hv, d), dtype=torch.bfloat16, device=dev) * 0.1
+    g = torch.full((t_tok, hv), 0.9, dtype=torch.float32, device=dev)
+    beta = torch.full((t_tok, hv), 0.2, dtype=torch.float32, device=dev)
+    state = torch.zeros((4, hv, d, d), dtype=torch.float32, device=dev)
+    out = torch.empty((t_tok, hv, d), dtype=torch.bfloat16, device=dev)
+    cu = torch.tensor([0, 77, 128], dtype=torch.int32, device=dev)  # non-64 tail exercises TMA tensormap
+    ridx = torch.tensor([-1, -1], dtype=torch.int32, device=dev)
+    widx = torch.tensor([1, 2], dtype=torch.int32, device=dev)
+
+    # First call outside MemPool to finish CuTe-DSL JIT compile cleanly.
+    chunk_gated_delta_rule(
+        q, k, v, g=g, beta=beta, initial_state=state, output_final_state=True,
+        cu_seqlens=cu, use_qk_l2norm_in_kernel=False, output=out, output_state=state,
+        state_indices=ridx, output_state_indices=widx, use_cp=False, max_seqlen=t_tok,
+    )
+    torch.cuda.synchronize()
+
+    pool = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(pool):
+        chunk_gated_delta_rule(
+            q, k, v, g=g, beta=beta, initial_state=state, output_final_state=True,
+            cu_seqlens=cu, use_qk_l2norm_in_kernel=False, output=out, output_state=state,
+            state_indices=ridx, output_state_indices=widx, use_cp=False, max_seqlen=t_tok,
+        )
+    gc.collect()
+    torch.cuda.synchronize()
+    active = [
+        blk
+        for seg in torch.cuda.memory_snapshot()
+        if tuple(seg["segment_pool_id"]) == tuple(pool.id)
+        for blk in seg["blocks"]
+        if blk["state"] != "inactive"
+    ]
+    assert active == [], f"delta_rule_sm120 pinned transient MemPool blocks: {active}"
+
+    # Verify CUDA graph capture + replay produces finite exact match.
+    ref_out = out.clone()
+    ref_state = state.clone()
+    state.zero_()
+    out.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        chunk_gated_delta_rule(
+            q, k, v, g=g, beta=beta, initial_state=state, output_final_state=True,
+            cu_seqlens=cu, use_qk_l2norm_in_kernel=False, output=out, output_state=state,
+            state_indices=ridx, output_state_indices=widx, use_cp=False, max_seqlen=t_tok,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, ref_out)
+    assert torch.equal(state, ref_state)
+
