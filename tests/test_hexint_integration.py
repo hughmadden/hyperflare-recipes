@@ -1640,7 +1640,7 @@ def test_qwen4_35b_tp1_full_hx6_hx8_shapes_and_alignments(monkeypatch):
     assert (dn_call["full_k"], dn_call["col_start"], dn_call["col_end"]) == (512, 0, 512)
 
     # DecoderScratch at TP=1 with pack_ba=True gives exact contiguous 12352 width
-    dec_scratch = DecoderScratch.allocate(8, "cpu", sample_rows=2, world_size=1, geometry=g, pack_ba=True)
+    dec_scratch = DecoderScratch.allocate(8, "cpu", sample_rows=2, world_size=1, geometry=g, pack_gdn_ba=True)
     assert dec_scratch.gdn.projected_qkvz.shape == (8, 12288)
     assert dec_scratch.gdn.projected_ba.shape == (8, 64)
     assert dec_scratch.gdn.projected_qkvz.stride(0) == 12352
@@ -1667,7 +1667,15 @@ def test_single_spark_sm121_uma_tp1_planning_vision_looped_warmind_dflash2_and_g
     loop_file = tmp_path / "loop4hc_v3.safetensors"
     loop_file.write_bytes(b"\x00" * 64)
 
-    mxfp8_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == "qwen4-35b-a3b-mxfp8")
+    base_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == "qwen4-35b-a3b")
+    mxfp8_ckpt = replace(
+        base_ckpt,
+        alias="qwen4-35b-a3b-mxfp8",
+        stored_bytes=60_765_000_000,
+        device_bytes=60_765_000_000 - QWEN4_35B_GEOMETRY.ple_fp8_bytes,
+        expansion_bytes=0,
+        scale_compressed_device_bytes={},
+    )
     hx6_stored = 52_155_756_028
     hx6_repl = inspect_replacement(tmp_path, replace(mxfp8_ckpt, repository="local/hx6", revision="local", stored_bytes=hx6_stored))
     assert isinstance(hx6_repl, Qwen38Checkpoint)

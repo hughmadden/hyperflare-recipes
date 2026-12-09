@@ -16,10 +16,16 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
     launch_combine_norm,
+    launch_l2chunk_combine_mix,
+    launch_l2chunk_mix,
     launch_tiled_combine_down,
+    supports_l2chunk_combine_mix,
+    supports_l2chunk_mix,
     supports_tiled_combine_down,
     supports_triton_combine_norm,
     warmup_combine_norm,
+    warmup_l2chunk_combine_mix,
+    warmup_l2chunk_mix,
     warmup_tiled_combine_down,
 )
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
@@ -60,10 +66,10 @@ def sm89_hc_combine_norm_enabled() -> bool:
 def sm89_hc_prefill_fusion_enabled() -> bool:
     """Toggle for Wave 4 Upgrade P3 large-M (M > 64) fused BF16 HC prefill path.
 
-    Default on whenever master ``FLARE_SM89_HC_FUSION=1`` and ``FLARE_SM89_HC_DOWN_ACT=1``.
-    Set ``FLARE_HC_PREFILL_FUSION=0`` to bisect back to M <= 64 decode-only HC fusion.
+    Default off on AD102 (cuBLAS beats hc_down_act on pre-normalized combine_norm blocks).
+    Set ``FLARE_HC_PREFILL_FUSION=1`` (with master ``FLARE_SM89_HC_FUSION=1``) to enable explicitly.
     """
-    return sm89_hc_down_act_enabled() and _parse_env_flag("FLARE_HC_PREFILL_FUSION", True)
+    return sm89_hc_down_act_enabled() and _parse_env_flag("FLARE_HC_PREFILL_FUSION", False)
 
 
 def sm89_hc_fusion_cache_key() -> str:
@@ -251,7 +257,7 @@ class PreparedHyperconnection:
         prefill_toggle = (
             sm89_hc_prefill_fusion_enabled()
             if allow_sm89_hc_fusion is None
-            else (bool(allow_sm89_hc_fusion) and _parse_env_flag("FLARE_HC_PREFILL_FUSION", True))
+            else (bool(allow_sm89_hc_fusion) and _parse_env_flag("FLARE_HC_PREFILL_FUSION", False))
         )
         self._sm89_down_act = False
         self._sm89_prefill_down_act = False
@@ -358,6 +364,30 @@ class PreparedHyperconnection:
                 session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=self.emit_mxfp8, mxfp8_pack_bf16_cols=mxfp8_pack_bf16_cols,
                 emit_bf16_with_mxfp8=emit_bf16_with_mxfp8)
+        self._sm121_l2chunk_mix = None
+        if (
+            not self.emit_mxfp8
+            and self.down is not None
+            and isinstance(self.gate, PreparedHyperconnectionGate)
+            and supports_l2chunk_mix(
+                self.tokens,
+                self.lowrank,
+                self.down.weight,
+                self.gate.weight,
+                device,
+                hidden=self.hidden_size,
+                has_injection=has_inj,
+            )
+        ):
+            self._sm121_l2chunk_mix = warmup_l2chunk_mix(
+                priming_state[:self.tokens],
+                self.norm_gain,
+                self.down.weight,
+                self.gate.weight,
+                eps=self.eps,
+                lowrank=self.lowrank,
+                has_injection=has_inj,
+            )
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
@@ -376,6 +406,8 @@ class PreparedHyperconnection:
         self._triton_tiled_combine_down_mlp = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
+        self._sm121_l2chunk_combine_mix = None
+        self._sm121_l2chunk_combine_mix_mlp = None
         self._sm89_combine_norm = False
         self._sm89_combine_norm_mlp = False
         sm89_toggle = (
@@ -424,6 +456,39 @@ class PreparedHyperconnection:
                 self._pdl_decode_combine_mix_mlp = spec
             else:
                 self._pdl_decode_combine_mix = spec
+            return
+        if (
+            allow_combine_mix
+            and not following.emit_mxfp8
+            and following.down is not None
+            and isinstance(following.gate, PreparedHyperconnectionGate)
+            and supports_l2chunk_combine_mix(
+                self.tokens,
+                following.tokens,
+                following.lowrank,
+                following.down.weight,
+                following.gate.weight,
+                device,
+                hidden=self.hidden_size,
+                has_next_injection=following.injection is not None,
+            )
+        ):
+            spec = warmup_l2chunk_combine_mix(
+                priming_state[:combine_tokens],
+                self.scratch.block_input[:combine_tokens],
+                self.scratch.injection_logits[:combine_tokens],
+                following.norm_gain,
+                following.down.weight,
+                following.gate.weight,
+                eps=following.eps,
+                lowrank=following.lowrank,
+                has_next_injection=following.injection is not None,
+                fuse_mlp=fuse_mlp,
+            )
+            if fuse_mlp:
+                self._sm121_l2chunk_combine_mix_mlp = spec
+            else:
+                self._sm121_l2chunk_combine_mix = spec
             return
         if (
             allow_combine_mix
@@ -527,6 +592,16 @@ class PreparedHyperconnection:
         self.scratch = self.injection = None
 
     def mix_runtime(self, residual, normalized=None):
+        if normalized is None:
+            l2_spec = getattr(self, "_sm121_l2chunk_mix", None)
+            if l2_spec is not None:
+                return launch_l2chunk_mix(
+                    residual,
+                    self.norm_gain,
+                    self.down.weight,
+                    self.gate.weight,
+                    spec=l2_spec,
+                )
         if normalized is None and getattr(self, "_sm89_norm_down_act", False):
             from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_hc_norm_down_act
 
@@ -749,6 +824,7 @@ class PreparedHyperconnection:
         return (
             getattr(self, "_triton_tiled_combine_down", None) is not None
             or getattr(self, "_pdl_decode_combine_mix", None) is not None
+            or getattr(self, "_sm121_l2chunk_combine_mix", None) is not None
         )
 
     @property
@@ -756,6 +832,7 @@ class PreparedHyperconnection:
         return (
             getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
             or getattr(self, "_pdl_decode_combine_mix_mlp", None) is not None
+            or getattr(self, "_sm121_l2chunk_combine_mix_mlp", None) is not None
         )
 
     def combine_mix_runtime(self, residual, block_output, injection):
@@ -769,6 +846,17 @@ class PreparedHyperconnection:
                 self.following.down.weight,
                 self.following.gate.weight,
                 spec=pdl_spec,
+            )
+        l2_spec = getattr(self, "_sm121_l2chunk_combine_mix", None)
+        if l2_spec is not None:
+            return launch_l2chunk_combine_mix(
+                residual,
+                block_output,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                self.following.gate.weight,
+                spec=l2_spec,
             )
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
             residual,
@@ -791,6 +879,19 @@ class PreparedHyperconnection:
                 self.following.down.weight,
                 self.following.gate.weight,
                 spec=pdl_spec,
+                shared_projected=shared_projected,
+                shared_gate=shared_gate,
+            )
+        l2_spec = getattr(self, "_sm121_l2chunk_combine_mix_mlp", None)
+        if l2_spec is not None:
+            return launch_l2chunk_combine_mix(
+                residual,
+                routed,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                self.following.gate.weight,
+                spec=l2_spec,
                 shared_projected=shared_projected,
                 shared_gate=shared_gate,
             )

@@ -236,6 +236,8 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
     return (
         attn_hc.has_combine_mix,
         getattr(attn_hc, "_pdl_decode_combine_mix", None) is not None,
+        getattr(attn_hc, "_sm121_l2chunk_combine_mix", None) is not None,
+        getattr(attn_hc, "_sm121_l2chunk_mix", None) is not None,
         getattr(attn_hc, "_triton_combine_norm", None) is not None,
         getattr(attn_hc, "_sm89_down_act", False),
         getattr(attn_hc, "_sm89_prefill_down_act", False),
@@ -245,6 +247,9 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
         mlp_hc.has_combine_mix_mlp,
         getattr(mlp_hc, "_pdl_decode_combine_mix", None) is not None,
         getattr(mlp_hc, "_pdl_decode_combine_mix_mlp", None) is not None,
+        getattr(mlp_hc, "_sm121_l2chunk_combine_mix", None) is not None,
+        getattr(mlp_hc, "_sm121_l2chunk_combine_mix_mlp", None) is not None,
+        getattr(mlp_hc, "_sm121_l2chunk_mix", None) is not None,
         getattr(mlp_hc, "_triton_combine_norm", None) is not None,
         getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None,
         getattr(mlp_hc, "_sm89_down_act", False),
@@ -280,6 +285,8 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
         getattr(attention, "_use_sm89_gdn_preload", False),
         attention.recovered is not None,
         attention.chunked is not None,
+        getattr(attention.chunked, "fused_conv", False) if attention.chunked is not None else False,
+        getattr(attention, "_fuse_hx8_gated_rmsnorm", False),
         attention.conv_plan is not None,
         bool(attention.encoding_layout),
         attention.fused_qkvzba,
@@ -1476,6 +1483,7 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
             getattr(decoder.final_mixer, "_sm89_down_act", False),
             getattr(decoder.final_mixer, "_sm89_prefill_down_act", False),
             getattr(decoder.final_mixer, "_sm89_norm_down_act", False),
+            getattr(decoder.final_mixer, "_sm121_l2chunk_mix", None) is not None,
         ),
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
     )
@@ -1606,6 +1614,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
             getattr(decoder.final_mixer, "_sm89_down_act", False),
             getattr(decoder.final_mixer, "_sm89_prefill_down_act", False),
             getattr(decoder.final_mixer, "_sm89_norm_down_act", False),
+            getattr(decoder.final_mixer, "_sm121_l2chunk_mix", None) is not None,
         ),
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
     )

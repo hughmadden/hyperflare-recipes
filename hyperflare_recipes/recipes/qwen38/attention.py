@@ -340,12 +340,19 @@ def _can_fuse_output_gate(
     tokens: int,
     q_heads: int,
 ) -> bool:
+    from hyperflare_recipes.components.hexint import HexInt8Projection
+
     unbiased_supported = (
-        type(o_proj) is UnquantizedProjection and o_proj.bias is None
-    ) or (
-        type(o_proj) is QuantizedProjection
-        and o_proj.bias is None
-        and type(o_proj.weight) is MXFP8LinearWeight
+        (type(o_proj) is UnquantizedProjection and o_proj.bias is None)
+        or (
+            type(o_proj) is QuantizedProjection
+            and o_proj.bias is None
+            and type(o_proj.weight) is MXFP8LinearWeight
+        )
+        or (
+            isinstance(o_proj, HexInt8Projection)
+            and getattr(o_proj, "bias", None) is None
+        )
     )
     return (
         unbiased_supported
@@ -894,6 +901,22 @@ class PreparedAttention:
             tokens=self.tokens,
             q_heads=self.q_heads,
         ):
+            from hyperflare_recipes.components.hexint import (
+                HexInt8Projection,
+                hx8_epilogue_fusion_enabled,
+            )
+
+            if (
+                isinstance(o_proj, HexInt8Projection)
+                and self.tokens >= 64
+                and hx8_epilogue_fusion_enabled()
+                and o_proj.weight is not None
+                and o_proj.weight.out_features > 64
+                and (attended.stride(0) % 8) == 0
+                and (attended.stride(1) % 8) == 0
+                and (projected_qkv.stride(0) % 8) == 0
+            ):
+                return o_proj.forward_qsa_gate(attended, projected_qkv, req_ids)
             gated = qsa_gate_mask(attended, projected_qkv, req_ids, q_heads=self.q_heads)
             return o_proj(gated)
         q_width = self.q_heads * 512

@@ -253,6 +253,99 @@ def _fake_hx8_swiglu_down_out(
     pass
 
 
+@torch.library.custom_op("flare::hx8_gated_rmsnorm_down_out", mutates_args=("output", "workspace"))
+def _hx8_gated_rmsnorm_down_out(
+    hidden: torch.Tensor,
+    gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    live: Optional[torch.Tensor],
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    eps: float = 1e-6,
+    round_normalized: bool = True,
+    silu_gate: bool = True,
+    norm_before_gate: bool = True,
+) -> None:
+    from b12x.quantization.hexint._sm89_hexint import hx8_gated_rmsnorm_down_out
+
+    hx8_gated_rmsnorm_down_out(
+        hidden,
+        gate,
+        norm_weight,
+        live,
+        w_packed,
+        s_packed,
+        sign_bits,
+        output,
+        workspace,
+        eps=float(eps),
+        round_normalized=bool(round_normalized),
+        activation="silu" if silu_gate else "sigmoid",
+        norm_before_gate=bool(norm_before_gate),
+    )
+
+
+@_hx8_gated_rmsnorm_down_out.register_fake
+def _fake_hx8_gated_rmsnorm_down_out(
+    hidden: torch.Tensor,
+    gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    live: Optional[torch.Tensor],
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    eps: float = 1e-6,
+    round_normalized: bool = True,
+    silu_gate: bool = True,
+    norm_before_gate: bool = True,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::hx8_qsa_gate_o_proj_out", mutates_args=("output", "workspace"))
+def _hx8_qsa_gate_o_proj_out(
+    attended: torch.Tensor,
+    projected_qkv: torch.Tensor,
+    request_ids: torch.Tensor,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    from b12x.quantization.hexint._sm89_hexint import hx8_qsa_gate_o_proj_out
+
+    hx8_qsa_gate_o_proj_out(
+        attended,
+        projected_qkv,
+        request_ids,
+        w_packed,
+        s_packed,
+        sign_bits,
+        output,
+        workspace,
+    )
+
+
+@_hx8_qsa_gate_o_proj_out.register_fake
+def _fake_hx8_qsa_gate_o_proj_out(
+    attended: torch.Tensor,
+    projected_qkv: torch.Tensor,
+    request_ids: torch.Tensor,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    pass
+
+
 @dataclass(frozen=True)
 class HexInt8PrequantizedActivation:
     """Shared per-block RHT-128 + dynamic INT8 pre-quantized activation for HX8 dense prefill."""
@@ -281,10 +374,24 @@ def prequantize_hx8_int8(
 
 
 def hx8_prefill_bm128_enabled() -> bool:
-    """Return True when Wave 4 P1 BM=128 HX8 prefill & fused SwiGLU+RHT-128 are enabled."""
+    """Return True when Wave 4 P1 BM=128 HX8 dense prefill is enabled (default off on AD102)."""
     from b12x.quantization.hexint._sm89_hexint import _hx8_prefill_bm128_enabled
 
     return _hx8_prefill_bm128_enabled()
+
+
+def hx8_swiglu_fusion_enabled() -> bool:
+    """Return True when Wave 4 P1b fused SwiGLU+RHT-128+INT8 -> HX8 down is enabled (default on)."""
+    from b12x.quantization.hexint._sm89_hexint import hx8_swiglu_fusion_enabled as _b12x_swiglu_enabled
+
+    return _b12x_swiglu_enabled()
+
+
+def hx8_epilogue_fusion_enabled() -> bool:
+    """Return True when fused GatedRMSNorm/QSA-gate + RHT-128+INT8 -> HX8 projection is enabled (default on)."""
+    from b12x.quantization.hexint._sm89_hexint import hx8_epilogue_fusion_enabled as _b12x_epilogue_enabled
+
+    return _b12x_epilogue_enabled()
 
 
 def supports_fused_hx8_swiglu_down(
@@ -298,9 +405,9 @@ def supports_fused_hx8_swiglu_down(
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
 ) -> bool:
-    """True when ``PreparedMLP`` should fuse ``SwiGLU + RHT-128 + INT8 -> HX8 down`` (Wave 4 P1)."""
+    """True when ``PreparedMLP`` should fuse ``SwiGLU + RHT-128 + INT8 -> HX8 down`` (Wave 4 P1b)."""
     return (
-        hx8_prefill_bm128_enabled()
+        hx8_swiglu_fusion_enabled()
         and isinstance(gate_up_weight, HexInt8Weight)
         and isinstance(down_weight, HexInt8Weight)
         and int(tokens) >= 256
@@ -825,6 +932,107 @@ class HexInt8Projection:
             return target
         staged = torch.empty(target.shape, dtype=target.dtype, device=x_q.device)
         _hx8_linear_prequant_out(x_q, x_s, rhs.w_packed, rhs.s_packed, staged, workspace)
+        target.copy_(staged)
+        return target
+
+    def _resolve_target_and_workspace(
+        self,
+        tokens: int,
+        rhs: HexInt8Weight,
+        device: torch.device,
+        output: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.output is None:
+            if self.workspace_nbytes is None:
+                raise RuntimeError("functional HexInt8 projection requires preparation before execution")
+            if output is not None:
+                target = output
+            elif self.output_layout is not None:
+                shape, stride, dtype = self.output_layout
+                target = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+            else:
+                target = torch.empty((tokens, rhs.out_features), dtype=torch.bfloat16, device=device)
+            workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=device)
+            return target, workspace
+        if output is not None and output is not self.output:
+            raise ValueError("bound HexInt8 projection output cannot be overridden")
+        target = self.output
+        workspace = self.workspace
+        if workspace is None:
+            if self.workspace_nbytes is None:
+                raise RuntimeError("HexInt8 projection requires preparation before execution")
+            workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=device)
+        return target, workspace
+
+    def forward_gated_rmsnorm(
+        self,
+        hidden: torch.Tensor,
+        gate: torch.Tensor,
+        norm_weight: torch.Tensor,
+        live: Optional[torch.Tensor],
+        *,
+        eps: float = 1e-6,
+        round_normalized: bool = True,
+        activation: str = "silu",
+        norm_before_gate: bool = True,
+        output: Optional[torch.Tensor] = None,
+        weight: Optional[HexInt8Weight] = None,
+    ) -> torch.Tensor:
+        """Execute fused ``GatedRMSNorm + RHT-128 + INT8 -> HX8 W8A8 out_proj``."""
+        rhs = self.weight if weight is None else weight
+        if rhs is None:
+            raise RuntimeError("HexInt8 projection requires weights")
+        if rhs.out_features <= 64:
+            raise ValueError(f"forward_gated_rmsnorm requires N > 64 (W8A8 regime), got N={rhs.out_features}")
+        if not hidden.is_contiguous():
+            hidden = hidden.contiguous()
+        target, workspace = self._resolve_target_and_workspace(
+            int(hidden.shape[0]), rhs, hidden.device, output
+        )
+        silu_gate = activation == "silu"
+        if target.is_contiguous():
+            _hx8_gated_rmsnorm_down_out(
+                hidden, gate, norm_weight, live, rhs.w_packed, rhs.s_packed, rhs.sign_bits,
+                target, workspace, float(eps), bool(round_normalized), silu_gate, bool(norm_before_gate),
+            )
+            return target
+        staged = torch.empty(target.shape, dtype=target.dtype, device=hidden.device)
+        _hx8_gated_rmsnorm_down_out(
+            hidden, gate, norm_weight, live, rhs.w_packed, rhs.s_packed, rhs.sign_bits,
+            staged, workspace, float(eps), bool(round_normalized), silu_gate, bool(norm_before_gate),
+        )
+        target.copy_(staged)
+        return target
+
+    def forward_qsa_gate(
+        self,
+        attended: torch.Tensor,
+        projected_qkv: torch.Tensor,
+        request_ids: torch.Tensor,
+        *,
+        output: Optional[torch.Tensor] = None,
+        weight: Optional[HexInt8Weight] = None,
+    ) -> torch.Tensor:
+        """Execute fused QSA ``gate_mask + RHT-128 + INT8 -> HX8 W8A8 o_proj``."""
+        rhs = self.weight if weight is None else weight
+        if rhs is None:
+            raise RuntimeError("HexInt8 projection requires weights")
+        if rhs.out_features <= 64:
+            raise ValueError(f"forward_qsa_gate requires N > 64 (W8A8 regime), got N={rhs.out_features}")
+        target, workspace = self._resolve_target_and_workspace(
+            int(attended.shape[0]), rhs, attended.device, output
+        )
+        if target.is_contiguous():
+            _hx8_qsa_gate_o_proj_out(
+                attended, projected_qkv, request_ids, rhs.w_packed, rhs.s_packed, rhs.sign_bits,
+                target, workspace,
+            )
+            return target
+        staged = torch.empty(target.shape, dtype=target.dtype, device=attended.device)
+        _hx8_qsa_gate_o_proj_out(
+            attended, projected_qkv, request_ids, rhs.w_packed, rhs.s_packed, rhs.sign_bits,
+            staged, workspace,
+        )
         target.copy_(staged)
         return target
 

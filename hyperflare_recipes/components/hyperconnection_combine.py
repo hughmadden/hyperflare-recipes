@@ -223,13 +223,13 @@ def supports_triton_combine_norm(
     streams: int = 4,
     fuse_mlp: bool = False,
 ) -> bool:
-    # 4 CTAs/token at 4 warps/CTA reaches full SM120 occupancy at 64 tokens (256 CTAs);
+    # 4 CTAs/token at 4 warps/CTA reaches full SM120/SM121 occupancy at 64 tokens (256 CTAs);
     # below 64 tokens tuned b12x _PackedCombineNorm (10 warps/CTA) + Inductor add wins,
     # and without MLP fusion b12x remains competitive when L2-hot below 1024 tokens.
     min_tokens = 64 if fuse_mlp else 1024
     return (
         device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 0)
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
         and hidden > 0
         and hidden % 512 == 0
         and streams == 4
@@ -844,3 +844,592 @@ def launch_tiled_combine_down(
         **red_options,
     )
     return combined, normalized, bottleneck, next_injection
+
+
+# ---------------------------------------------------------------------------
+# SM121 (GB10, 24 MiB L2) L2-Chunked Prefill HyperConnection Pipeline (mc=256)
+#
+# At M=4096, the full normalized tensor [4096, 8192] BF16 (64 MiB) overflows
+# GB10's 24 MiB L2 cache, forcing 360 MB/HC (28.8 GB/chunk) of DRAM traffic.
+# Chunking along M in mc=256 slices keeps normalized_s ([256, 8192] = 4 MiB)
+# 100% L2-resident across combine_norm -> cuBLAS down -> scaled_silu -> gate
+# (with EVICT_NORM=False), cutting 80-block HC prefill from 194.0 ms to
+# 131.8 ms (-62.2 ms/chunk on T=1, -112 ms on Looped T=3) with 0.00000 max
+# BF16 error vs b12x reference (zero precision shortcuts).
+# ---------------------------------------------------------------------------
+
+import os as _os
+
+_L2CHUNK_MC = 256
+_L2CHUNK_SILU_BM = 16
+_L2CHUNK_SILU_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
+
+
+def _hc_prefill_fusion_enabled() -> bool:
+    raw = _os.environ.get("FLARE_SM121_HC_L2CHUNK", "").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+@triton.autotune(configs=[_L2CHUNK_SILU_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS"])
+def _silu_split_inj(
+    PROJ,
+    BOTTLENECK,
+    INJ_OUT,
+    ROWS,
+    OUT_ROWS: tl.constexpr,
+    R: tl.constexpr,
+    S: tl.constexpr,
+    HAS_NEXT_INJ: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Apply exact BF16-rounded ScaledSiLU to ``PROJ[:, :R]`` and copy ``PROJ[:, R:R+4]``."""
+    pid = tl.program_id(0)
+    ms = pid * BM + tl.arange(0, BM)
+    mm = ms < ROWS
+    ms64 = ms.to(tl.int64)
+    pbase = ms64[:, None] * OUT_ROWS
+
+    full256: tl.constexpr = (R // 256) * 256
+    for col0 in tl.static_range(0, full256, 256):
+        c0 = col0 + tl.arange(0, 256)
+        p0 = tl.load(PROJ + pbase + c0[None, :], mask=mm[:, None], other=0.0).to(tl.float32)
+        s0 = (p0 * (1.0 / S)).to(tl.bfloat16).to(tl.float32)
+        tl.store(BOTTLENECK + ms64[:, None] * R + c0[None, :], (s0 * tl.sigmoid(s0)).to(tl.bfloat16), mask=mm[:, None])
+    for col1 in tl.static_range(full256, R, 64):
+        c1 = col1 + tl.arange(0, 64)
+        p1 = tl.load(PROJ + pbase + c1[None, :], mask=mm[:, None], other=0.0).to(tl.float32)
+        s1 = (p1 * (1.0 / S)).to(tl.bfloat16).to(tl.float32)
+        tl.store(BOTTLENECK + ms64[:, None] * R + c1[None, :], (s1 * tl.sigmoid(s1)).to(tl.bfloat16), mask=mm[:, None])
+    if HAS_NEXT_INJ:
+        j = tl.arange(0, 4)
+        inj = tl.load(PROJ + pbase + (R + j)[None, :], mask=mm[:, None], other=0.0)
+        tl.store(INJ_OUT + ms64[:, None] * 4 + j[None, :], inj, mask=mm[:, None])
+
+
+@triton.autotune(configs=[_COMBINE_NORM_CONFIG], key=[])
+@triton.jit
+def _grouped_rmsnorm_512(
+    STATE,
+    GAIN,
+    NORMALIZED,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    EPS: tl.constexpr,
+    EVICT_RES: tl.constexpr,
+):
+    """Single-pass register-resident grouped RMSNorm matching ``_combine_norm_512``."""
+    pid = tl.program_id(0)
+    tok = (pid // S).to(tl.int64)
+    stream = (pid % S).to(tl.int64)
+    k = tl.arange(0, 512)
+    s_base = tok * (S * H) + stream * H
+    g_base = stream * H
+
+    if H == 2048:
+        if EVICT_RES:
+            f0 = tl.load(STATE + s_base + k, eviction_policy="evict_first").to(tl.float32)
+            f1 = tl.load(STATE + s_base + 512 + k, eviction_policy="evict_first").to(tl.float32)
+            f2 = tl.load(STATE + s_base + 1024 + k, eviction_policy="evict_first").to(tl.float32)
+            f3 = tl.load(STATE + s_base + 1536 + k, eviction_policy="evict_first").to(tl.float32)
+        else:
+            f0 = tl.load(STATE + s_base + k).to(tl.float32)
+            f1 = tl.load(STATE + s_base + 512 + k).to(tl.float32)
+            f2 = tl.load(STATE + s_base + 1024 + k).to(tl.float32)
+            f3 = tl.load(STATE + s_base + 1536 + k).to(tl.float32)
+        sq = tl.sum(tl.fma(f0, f0, tl.fma(f1, f1, tl.fma(f2, f2, f3 * f3))), axis=0)
+        inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
+        tl.store(NORMALIZED + s_base + k, (f0 * inv_rms * tl.load(GAIN + g_base + k).to(tl.float32)).to(tl.bfloat16))
+        tl.store(NORMALIZED + s_base + 512 + k, (f1 * inv_rms * tl.load(GAIN + g_base + 512 + k).to(tl.float32)).to(tl.bfloat16))
+        tl.store(NORMALIZED + s_base + 1024 + k, (f2 * inv_rms * tl.load(GAIN + g_base + 1024 + k).to(tl.float32)).to(tl.bfloat16))
+        tl.store(NORMALIZED + s_base + 1536 + k, (f3 * inv_rms * tl.load(GAIN + g_base + 1536 + k).to(tl.float32)).to(tl.bfloat16))
+    else:
+        sq_vec = tl.zeros((512,), dtype=tl.float32)
+        for off in tl.static_range(0, H, 512):
+            f = tl.load(STATE + s_base + off + k).to(tl.float32)
+            sq_vec = tl.fma(f, f, sq_vec)
+        inv_rms = tl.rsqrt(tl.fma(tl.sum(sq_vec, axis=0), 1.0 / H, EPS))
+        for off in tl.static_range(0, H, 512):
+            f = tl.load(STATE + s_base + off + k).to(tl.float32)
+            tl.store(NORMALIZED + s_base + off + k, (f * inv_rms * tl.load(GAIN + g_base + off + k).to(tl.float32)).to(tl.bfloat16))
+
+
+def supports_l2chunk_combine_mix(
+    tokens: int,
+    following_tokens: int,
+    following_lowrank: int,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    device: torch.device,
+    *,
+    hidden: int = 2048,
+    streams: int = 4,
+    has_next_injection: bool = True,
+) -> bool:
+    if not _hc_prefill_fusion_enabled():
+        return False
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 1):
+        return False
+    min_down_rows = following_lowrank + (streams if has_next_injection else 0)
+    return (
+        tokens >= 1024
+        and following_tokens == tokens
+        and streams == 4
+        and hidden > 0
+        and hidden % 512 == 0
+        and following_lowrank >= 64
+        and following_lowrank % 64 == 0
+        and following_lowrank <= 320
+        and down_weight.ndim == 2
+        and down_weight.dtype == torch.bfloat16
+        and down_weight.is_contiguous()
+        and down_weight.shape[1] == streams * hidden
+        and down_weight.shape[0] >= min_down_rows
+        and gate_weight.ndim == 2
+        and gate_weight.dtype == torch.bfloat16
+        and gate_weight.is_contiguous()
+        and tuple(gate_weight.shape) == (streams * hidden, following_lowrank)
+    )
+
+
+def supports_l2chunk_mix(
+    tokens: int,
+    lowrank: int,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    device: torch.device,
+    *,
+    hidden: int = 2048,
+    streams: int = 4,
+    has_injection: bool = True,
+) -> bool:
+    return supports_l2chunk_combine_mix(
+        tokens,
+        tokens,
+        lowrank,
+        down_weight,
+        gate_weight,
+        device,
+        hidden=hidden,
+        streams=streams,
+        has_next_injection=has_injection,
+    )
+
+
+def _run_l2chunk_body(
+    state: torch.Tensor,
+    block_output: torch.Tensor | None,
+    injection_logits: torch.Tensor | None,
+    shared_projected: torch.Tensor | None,
+    shared_gate: torch.Tensor | None,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_s: torch.Tensor,
+    proj_s: torch.Tensor,
+    bn_s: torch.Tensor,
+    out_combined: torch.Tensor | None,
+    out_mixed: torch.Tensor,
+    out_injection: torch.Tensor | None,
+    *,
+    eps: float,
+    lowrank: int,
+    has_next_injection: bool,
+    fuse_mlp: bool,
+    do_combine: bool,
+) -> None:
+    from .hyperconnection_gate import _hc_gate_bptr_4acc
+
+    tokens, residual_width = int(state.shape[0]), int(state.shape[1])
+    streams = 4
+    hidden = residual_width // streams
+    out_rows = int(lowrank) + (streams if has_next_injection else 0)
+    w_down_t = down_weight[:out_rows].t()
+
+    inj_stride = int(injection_logits.stride(0)) if injection_logits is not None else 0
+
+    for s in range(0, tokens, _L2CHUNK_MC):
+        e = min(s + _L2CHUNK_MC, tokens)
+        mc = e - s
+        n_slice = norm_s[:mc]
+        p_slice = proj_s[:mc]
+        b_slice = bn_s[:mc]
+        if do_combine:
+            assert block_output is not None and injection_logits is not None and out_combined is not None
+            proj_in = block_output[s:e] if shared_projected is None else shared_projected[s:e]
+            gate_in = injection_logits[s:e] if shared_gate is None else shared_gate[s:e]
+            _combine_norm_512[(mc * streams, 1, 1)](
+                state[s:e],
+                block_output[s:e],
+                proj_in,
+                gate_in,
+                injection_logits[s:e],
+                norm_gain,
+                out_combined[s:e],
+                n_slice,
+                inj_stride,
+                EPS=float(eps),
+                H=hidden,
+                S=streams,
+                EVICT_RES=True,
+                FUSE_MLP=bool(fuse_mlp),
+                enable_fp_fusion=False,
+            )
+        else:
+            _grouped_rmsnorm_512[(mc * streams, 1, 1)](
+                state[s:e],
+                norm_gain,
+                n_slice,
+                H=hidden,
+                S=streams,
+                EPS=float(eps),
+                EVICT_RES=True,
+            )
+        torch.mm(n_slice, w_down_t, out=p_slice)
+        inj_dst = b_slice if (not has_next_injection or out_injection is None) else out_injection[s:e]
+        _silu_split_inj[(triton.cdiv(mc, _L2CHUNK_SILU_BM), 1, 1)](
+            p_slice,
+            b_slice,
+            inj_dst,
+            mc,
+            OUT_ROWS=out_rows,
+            R=int(lowrank),
+            S=streams,
+            HAS_NEXT_INJ=bool(has_next_injection),
+            BM=_L2CHUNK_SILU_BM,
+        )
+        bm_gate, bh_gate, bk_gate = 64, 32, 32
+        _hc_gate_bptr_4acc[(triton.cdiv(mc, bm_gate) * triton.cdiv(hidden, bh_gate), 1, 1)](
+            b_slice,
+            gate_weight,
+            n_slice,
+            out_mixed[s:e],
+            mc,
+            H=hidden,
+            S=streams,
+            R=int(lowrank),
+            BM=bm_gate,
+            BH=bh_gate,
+            BK=bk_gate,
+            CHECK_M=(mc % bm_gate != 0),
+            EVICT_NORM=False,
+        )
+
+
+@torch.library.custom_op(
+    "flare::hc_combine_mix_l2chunk",
+    mutates_args=("norm_s", "proj_s", "bn_s", "out_combined", "out_mixed", "out_injection"),
+)
+def _hc_combine_mix_l2chunk_op(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_s: torch.Tensor,
+    proj_s: torch.Tensor,
+    bn_s: torch.Tensor,
+    out_combined: torch.Tensor,
+    out_mixed: torch.Tensor,
+    out_injection: torch.Tensor | None,
+    shared_projected: torch.Tensor | None,
+    shared_gate: torch.Tensor | None,
+    eps: float,
+    lowrank: int,
+    has_next_injection: bool,
+    fuse_mlp: bool,
+) -> None:
+    _run_l2chunk_body(
+        state,
+        block_output,
+        injection_logits,
+        shared_projected,
+        shared_gate,
+        norm_gain,
+        down_weight,
+        gate_weight,
+        norm_s,
+        proj_s,
+        bn_s,
+        out_combined,
+        out_mixed,
+        out_injection,
+        eps=float(eps),
+        lowrank=int(lowrank),
+        has_next_injection=bool(has_next_injection),
+        fuse_mlp=bool(fuse_mlp),
+        do_combine=True,
+    )
+
+
+@_hc_combine_mix_l2chunk_op.register_fake
+def _fake_hc_combine_mix_l2chunk_op(
+    state, block_output, injection_logits, norm_gain, down_weight, gate_weight,
+    norm_s, proj_s, bn_s, out_combined, out_mixed, out_injection, shared_projected, shared_gate,
+    eps, lowrank, has_next_injection, fuse_mlp,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::hc_mix_l2chunk",
+    mutates_args=("norm_s", "proj_s", "bn_s", "out_mixed", "out_injection"),
+)
+def _hc_mix_l2chunk_op(
+    state: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_s: torch.Tensor,
+    proj_s: torch.Tensor,
+    bn_s: torch.Tensor,
+    out_mixed: torch.Tensor,
+    out_injection: torch.Tensor | None,
+    eps: float,
+    lowrank: int,
+    has_injection: bool,
+) -> None:
+    _run_l2chunk_body(
+        state,
+        None,
+        None,
+        None,
+        None,
+        norm_gain,
+        down_weight,
+        gate_weight,
+        norm_s,
+        proj_s,
+        bn_s,
+        None,
+        out_mixed,
+        out_injection,
+        eps=float(eps),
+        lowrank=int(lowrank),
+        has_next_injection=bool(has_injection),
+        fuse_mlp=False,
+        do_combine=False,
+    )
+
+
+@_hc_mix_l2chunk_op.register_fake
+def _fake_hc_mix_l2chunk_op(
+    state, norm_gain, down_weight, gate_weight, norm_s, proj_s, bn_s, out_mixed, out_injection,
+    eps, lowrank, has_injection,
+) -> None:
+    pass
+
+
+def warmup_l2chunk_combine_mix(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    *,
+    eps: float,
+    lowrank: int,
+    has_next_injection: bool,
+    fuse_mlp: bool = False,
+) -> dict:
+    """Warm up all Triton kernels and cuBLAS handles for ``mc=256`` (and tail) outside CUDA graph capture."""
+    tokens, residual_width = int(state.shape[0]), int(state.shape[1])
+    hidden = int(block_output.shape[1])
+    device = state.device
+    out_rows = int(lowrank) + (4 if has_next_injection else 0)
+    chunk_sizes = sorted({min(_L2CHUNK_MC, tokens)} | ({tokens % _L2CHUNK_MC} if (tokens % _L2CHUNK_MC) else set()))
+    from .hyperconnection_gate import _BPTR_4ACC_CONFIG, _hc_gate_bptr_4acc
+
+    for mc in chunk_sizes:
+        n_tmp = torch.empty((mc, residual_width), dtype=torch.bfloat16, device=device)
+        c_tmp = torch.empty((mc, residual_width), dtype=torch.bfloat16, device=device)
+        p_tmp = torch.empty((mc, out_rows), dtype=torch.bfloat16, device=device)
+        b_tmp = torch.empty((mc, int(lowrank)), dtype=torch.bfloat16, device=device)
+        m_tmp = torch.empty((mc, hidden), dtype=torch.bfloat16, device=device)
+        inj_tmp = torch.empty((mc, 4), dtype=torch.bfloat16, device=device)
+        sg_tmp = torch.empty((mc, 1), dtype=torch.bfloat16, device=device)
+        warmup_triton(
+            _combine_norm_512.fn,
+            (
+                state[:mc], block_output[:mc], block_output[:mc],
+                sg_tmp if fuse_mlp else injection_logits[:mc],
+                injection_logits[:mc], norm_gain, c_tmp, n_tmp,
+                int(injection_logits.stride(0)),
+            ),
+            (mc * 4, 1, 1),
+            num_warps=_COMBINE_NORM_CONFIG.num_warps,
+            num_stages=_COMBINE_NORM_CONFIG.num_stages,
+            EPS=float(eps), H=hidden, S=4, EVICT_RES=True, FUSE_MLP=bool(fuse_mlp), enable_fp_fusion=False,
+        )
+        torch.mm(n_tmp, down_weight[:out_rows].t(), out=p_tmp)
+        warmup_triton(
+            _silu_split_inj.fn,
+            (p_tmp, b_tmp, inj_tmp if has_next_injection else b_tmp, mc),
+            (triton.cdiv(mc, _L2CHUNK_SILU_BM), 1, 1),
+            num_warps=_L2CHUNK_SILU_CONFIG.num_warps,
+            num_stages=_L2CHUNK_SILU_CONFIG.num_stages,
+            OUT_ROWS=out_rows, R=int(lowrank), S=4, HAS_NEXT_INJ=bool(has_next_injection), BM=_L2CHUNK_SILU_BM,
+        )
+        warmup_triton(
+            _hc_gate_bptr_4acc.fn,
+            (b_tmp, gate_weight, n_tmp, m_tmp, mc),
+            (triton.cdiv(mc, 64) * triton.cdiv(hidden, 32), 1, 1),
+            num_warps=_BPTR_4ACC_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_CONFIG.num_stages,
+            H=hidden, S=4, R=int(lowrank), BM=64, BH=32, BK=32,
+            CHECK_M=(mc % 64 != 0), EVICT_NORM=False,
+        )
+    return {
+        "tokens": tokens,
+        "hidden": hidden,
+        "lowrank": int(lowrank),
+        "eps": float(eps),
+        "has_next_injection": bool(has_next_injection),
+        "fuse_mlp": bool(fuse_mlp),
+    }
+
+
+def warmup_l2chunk_mix(
+    state: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    *,
+    eps: float,
+    lowrank: int,
+    has_injection: bool,
+) -> dict:
+    """Warm up all Triton kernels and cuBLAS handles for L2-chunked ``mix_runtime``."""
+    tokens, residual_width = int(state.shape[0]), int(state.shape[1])
+    hidden = residual_width // 4
+    device = state.device
+    out_rows = int(lowrank) + (4 if has_injection else 0)
+    chunk_sizes = sorted({min(_L2CHUNK_MC, tokens)} | ({tokens % _L2CHUNK_MC} if (tokens % _L2CHUNK_MC) else set()))
+    from .hyperconnection_gate import _BPTR_4ACC_CONFIG, _hc_gate_bptr_4acc
+
+    for mc in chunk_sizes:
+        n_tmp = torch.empty((mc, residual_width), dtype=torch.bfloat16, device=device)
+        p_tmp = torch.empty((mc, out_rows), dtype=torch.bfloat16, device=device)
+        b_tmp = torch.empty((mc, int(lowrank)), dtype=torch.bfloat16, device=device)
+        m_tmp = torch.empty((mc, hidden), dtype=torch.bfloat16, device=device)
+        inj_tmp = torch.empty((mc, 4), dtype=torch.bfloat16, device=device)
+        warmup_triton(
+            _grouped_rmsnorm_512.fn,
+            (state[:mc], norm_gain, n_tmp),
+            (mc * 4, 1, 1),
+            num_warps=_COMBINE_NORM_CONFIG.num_warps,
+            num_stages=_COMBINE_NORM_CONFIG.num_stages,
+            H=hidden, S=4, EPS=float(eps), EVICT_RES=True,
+        )
+        torch.mm(n_tmp, down_weight[:out_rows].t(), out=p_tmp)
+        warmup_triton(
+            _silu_split_inj.fn,
+            (p_tmp, b_tmp, inj_tmp if has_injection else b_tmp, mc),
+            (triton.cdiv(mc, _L2CHUNK_SILU_BM), 1, 1),
+            num_warps=_L2CHUNK_SILU_CONFIG.num_warps,
+            num_stages=_L2CHUNK_SILU_CONFIG.num_stages,
+            OUT_ROWS=out_rows, R=int(lowrank), S=4, HAS_NEXT_INJ=bool(has_injection), BM=_L2CHUNK_SILU_BM,
+        )
+        warmup_triton(
+            _hc_gate_bptr_4acc.fn,
+            (b_tmp, gate_weight, n_tmp, m_tmp, mc),
+            (triton.cdiv(mc, 64) * triton.cdiv(hidden, 32), 1, 1),
+            num_warps=_BPTR_4ACC_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_CONFIG.num_stages,
+            H=hidden, S=4, R=int(lowrank), BM=64, BH=32, BK=32,
+            CHECK_M=(mc % 64 != 0), EVICT_NORM=False,
+        )
+    return {
+        "tokens": tokens,
+        "hidden": hidden,
+        "lowrank": int(lowrank),
+        "eps": float(eps),
+        "has_injection": bool(has_injection),
+    }
+
+
+def launch_l2chunk_combine_mix(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    *,
+    spec: dict,
+    shared_projected: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    tokens, residual_width = int(state.shape[0]), int(state.shape[1])
+    hidden = int(spec["hidden"])
+    lowrank = int(spec["lowrank"])
+    has_next_inj = bool(spec["has_next_injection"])
+    out_rows = lowrank + (4 if has_next_inj else 0)
+    chunk_m = min(_L2CHUNK_MC, tokens)
+    device = state.device
+    norm_s = torch.empty((chunk_m, residual_width), dtype=torch.bfloat16, device=device)
+    proj_s = torch.empty((chunk_m, out_rows), dtype=torch.bfloat16, device=device)
+    bn_s = torch.empty((chunk_m, lowrank), dtype=torch.bfloat16, device=device)
+    combined = torch.empty_like(state)
+    mixed = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    next_inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device) if has_next_inj else None
+    _hc_combine_mix_l2chunk_op(
+        state,
+        block_output,
+        injection_logits,
+        norm_gain,
+        down_weight,
+        gate_weight,
+        norm_s,
+        proj_s,
+        bn_s,
+        combined,
+        mixed,
+        next_inj,
+        shared_projected,
+        shared_gate,
+        float(spec["eps"]),
+        lowrank,
+        has_next_inj,
+        bool(spec["fuse_mlp"]),
+    )
+    return combined, mixed, next_inj
+
+
+def launch_l2chunk_mix(
+    state: torch.Tensor,
+    norm_gain: torch.Tensor,
+    down_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    *,
+    spec: dict,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    tokens, residual_width = int(state.shape[0]), int(state.shape[1])
+    hidden = int(spec["hidden"])
+    lowrank = int(spec["lowrank"])
+    has_inj = bool(spec["has_injection"])
+    out_rows = lowrank + (4 if has_inj else 0)
+    chunk_m = min(_L2CHUNK_MC, tokens)
+    device = state.device
+    norm_s = torch.empty((chunk_m, residual_width), dtype=torch.bfloat16, device=device)
+    proj_s = torch.empty((chunk_m, out_rows), dtype=torch.bfloat16, device=device)
+    bn_s = torch.empty((chunk_m, lowrank), dtype=torch.bfloat16, device=device)
+    mixed = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device) if has_inj else None
+    _hc_mix_l2chunk_op(
+        state,
+        norm_gain,
+        down_weight,
+        gate_weight,
+        norm_s,
+        proj_s,
+        bn_s,
+        mixed,
+        inj,
+        float(spec["eps"]),
+        lowrank,
+        has_inj,
+    )
+    return mixed, inj

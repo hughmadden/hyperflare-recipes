@@ -83,17 +83,34 @@ def test_gdn_sm89_sm121_wy_prefill_gating(monkeypatch):
     from b12x.sequence import _sm89_gdn_prefill_wy as wy
 
     monkeypatch.delenv("B12X_GDN_PREFILL_WY_CS32", raising=False)
-    for cap in ((8, 9), (12, 1)):
-        dev = SimpleNamespace(compute_capability=cap)
-        for kh, vh in ((16, 32), (8, 16), (4, 8), (16, 48)):
-            assert wy.is_supported(
-                dev,
-                key_heads=kh,
-                value_heads=vh,
-                state_dtype="float32",
-                state_stride=vh * 128 * 128,
-                state_ptr=256,
-            )
+    sm89_dev = SimpleNamespace(compute_capability=(8, 9))
+    sm121_dev = SimpleNamespace(compute_capability=(12, 1))
+    for kh, vh in ((16, 32), (8, 16), (4, 8), (16, 48)):
+        assert wy.is_supported(
+            sm89_dev,
+            key_heads=kh,
+            value_heads=vh,
+            state_dtype="float32",
+            state_stride=vh * 128 * 128,
+            state_ptr=256,
+        )
+        assert not wy.is_supported(
+            sm121_dev,
+            key_heads=kh,
+            value_heads=vh,
+            state_dtype="float32",
+            state_stride=vh * 128 * 128,
+            state_ptr=256,
+        )
+    monkeypatch.setenv("B12X_GDN_PREFILL_WY_CS32", "force")
+    assert wy.is_supported(
+        sm121_dev,
+        key_heads=16,
+        value_heads=32,
+        state_dtype="float32",
+        state_stride=32 * 128 * 128,
+        state_ptr=256,
+    )
     assert not wy.is_supported(
         SimpleNamespace(compute_capability=(12, 0)), key_heads=16, value_heads=32
     )

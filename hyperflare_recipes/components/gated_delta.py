@@ -32,7 +32,12 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components import sm103
-from hyperflare_recipes.components.gdn_prefill_sm103 import PreparedGdnPrefill, PrefillBuffers
+from hyperflare_recipes.components.gdn_prefill_sm103 import (
+    PreparedGdnPrefill,
+    PrefillBuffers,
+    is_sm121_chunked_gdn_device,
+    uses_chunked_gdn_prefill,
+)
 
 from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
 
@@ -160,9 +165,13 @@ class GDNScratch:
             zeros(width)
             for width in (conv_dim, v_dim, v_dim))
         output = zeros(hidden_size) if output is None else output
-        prefill = PrefillBuffers.allocate(tokens if sm103.is_sm103(device) else 0, device,
-                                         key_heads=local_k, value_heads=local_v,
-                                         buffers=buffers)
+        prefill = PrefillBuffers.allocate(
+            tokens if uses_chunked_gdn_prefill(device) else 0,
+            device,
+            key_heads=local_k,
+            value_heads=local_v,
+            buffers=buffers,
+        )
         return cls(qkvz[:, :conv_dim], convolved, qkvz[:, conv_dim:], ba[:, local_v:], ba[:, :local_v],
                    recurrence, gated, output, qkvz, ba, prefill.query, prefill.key, prefill.value, prefill.decay,
                    prefill.beta)
@@ -548,11 +557,19 @@ class PreparedGDN:
             and columns <= 8
             and columns <= records.delta.shape[2] <= 16
         )
+        use_sm121_chunked_prefill = (
+            mode == "prefill"
+            and not checkpoint_export
+            and is_sm121_chunked_gdn_device(self.device)
+        )
         fused_convolution = (
-            not use_b12x_fused_verify
-            and mode == "decode"
-            and records is not None
-            and metadata.state_indices.shape[1] > 1
+            use_sm121_chunked_prefill
+            or (
+                not use_b12x_fused_verify
+                and mode == "decode"
+                and records is not None
+                and metadata.state_indices.shape[1] > 1
+            )
         )
         self.conv_binding = None
         if use_b12x_fused_verify:
@@ -722,15 +739,21 @@ class PreparedGDN:
                 invocation=gdn_decode.invocation_from_tensors(caps, **args),
             )
             operation = gdn_decode
-        elif sm103.is_sm103(self.device) and not checkpoint_export:
-            # FlashInfer's chunked delta rule replaces b12x's token-sequential prefill on SM103.
+        elif uses_chunked_gdn_prefill(self.device) and not checkpoint_export:
+            # FlashInfer's chunked delta rule replaces b12x's token-sequential prefill on SM103, SM89 & SM121.
+            # On SM121 (GB10), fuse 4-tap short conv + QKV split + FP32 QK L2-norm to eliminate copy tax.
             self.chunked = PreparedGdnPrefill(
-                mixed_qkv=scratch.convolved_qkv, a=scratch.a, b=scratch.b, A_log=module.A_log,
+                mixed_qkv=scratch.projected_qkv if use_sm121_chunked_prefill else scratch.convolved_qkv,
+                a=scratch.a, b=scratch.b, A_log=module.A_log,
                 dt_bias=module.dt_bias, state=state.recurrent, metadata=metadata,
                 output=scratch.recurrence.view(self.tokens, self.value_heads, 128),
                 key_heads=self.key_heads, value_heads=self.value_heads, session=session, name=f"{name}.prefill",
                 buffers=PrefillBuffers(scratch.prefill_query, scratch.prefill_key, scratch.prefill_value,
-                                       scratch.prefill_decay, scratch.prefill_beta))
+                                       scratch.prefill_decay, scratch.prefill_beta),
+                conv_weight=self.conv_weight if use_sm121_chunked_prefill else None,
+                conv_state=state.convolution if use_sm121_chunked_prefill else None,
+                max_speculative=self.speculative_tokens if use_sm121_chunked_prefill else 0,
+                use_qk_l2norm=not use_sm121_chunked_prefill)
         else:
             from b12x.sequence import _sm89_gdn_prefill_wy as sm89_gdn_prefill_wy
 
@@ -836,6 +859,25 @@ class PreparedGDN:
                     set_binding=set_recurrent_binding,
                     run_options={"eps": module.norm.variance_epsilon} if mode == "decode" else None,
                 )
+        from hyperflare_recipes.components.hexint import (
+            HexInt8Projection,
+            hx8_epilogue_fusion_enabled,
+        )
+
+        out_proj = self.projections.get("out_proj") if hasattr(self, "projections") else None
+        self._fuse_hx8_gated_rmsnorm = (
+            mode == "prefill"
+            and self.partitions is None
+            and self.recovered is None
+            and self.output_encoding is None
+            and self.tokens >= 64
+            and isinstance(out_proj, HexInt8Projection)
+            and getattr(out_proj, "bias", None) is None
+            and out_proj.weight is not None
+            and out_proj.weight.out_features > 64
+            and hx8_epilogue_fusion_enabled()
+            and (scratch.z.stride(0) % 8) == 0
+        )
         if mode != "decode" or self.recovered is not None:
             # Qwen's gated norm, fused: it rounds normalized values to BF16 before weighting.
             self.output_norm = PreparedGatedRMSNorm(
@@ -1037,19 +1079,22 @@ class PreparedGDN:
             return gated.view(self.tokens, -1), None
         if records is not None and self.recovered is None:
             raise ValueError("GDN correction records require a prepared verification recurrence")
-        convolved = torch.empty((self.tokens, module.conv_dim), dtype=torch.bfloat16, device=projected.device)
-        if self.conv_plan is not None:
-            gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=projected.device)
-                                     for shape, stride, dtype in self.convolution_scratch)
-            short_conv_out(projected, self.conv_weight, metadata.query_start_loc,
-                metadata.convolution_slots, metadata.fresh, metadata.accepted_tokens, metadata.fresh,
-                metadata.num_seqs, metadata.num_tokens, state.convolution, convolved,
-                gathered, request_ids, None, self.conv_plan.handle)
+        use_fused_chunked_conv = self.chunked is not None and getattr(self.chunked, "fused_conv", False)
+        convolved = None
+        if not use_fused_chunked_conv:
+            convolved = torch.empty((self.tokens, module.conv_dim), dtype=torch.bfloat16, device=projected.device)
+            if self.conv_plan is not None:
+                gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=projected.device)
+                                         for shape, stride, dtype in self.convolution_scratch)
+                short_conv_out(projected, self.conv_weight, metadata.query_start_loc,
+                    metadata.convolution_slots, metadata.fresh, metadata.accepted_tokens, metadata.fresh,
+                    metadata.num_seqs, metadata.num_tokens, state.convolution, convolved,
+                    gathered, request_ids, None, self.conv_plan.handle)
         if self.recovered is not None:
             recurrence = self.recovered(convolved, a, b, projected=projected, records=records,
                                         metadata=runtime_metadata)
         elif self.chunked is not None:
-            recurrence = self.chunked(convolved, a, b, metadata=runtime_metadata)
+            recurrence = self.chunked(projected if use_fused_chunked_conv else convolved, a, b, metadata=runtime_metadata)
         elif self.mode == "decode":
             gated = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16, device=projected.device)
             gdn_decode_out(convolved, a, b, z.view_as(gated), module.A_log, module.dt_bias,
@@ -1086,6 +1131,8 @@ class PreparedGDN:
                 metadata.checkpoint_state_indices, metadata.checkpoint_offsets, metadata.num_seqs,
                 metadata.num_tokens, recurrence, self.recurrent_plan.handle, 128 ** -.5, 1e-6, None, None)
         recurrence = recurrence.view(self.tokens, self.value_heads, 128)
+        if getattr(self, "_fuse_hx8_gated_rmsnorm", False) and (z.stride(0) % 8) == 0:
+            return recurrence, "hx8_fused_norm"
         encoded = None
         if self.encoding_layout:
             # Values and ScaleRows are written completely by _gated_rms_norm_mxfp8; ScaleMma
@@ -1160,6 +1207,18 @@ class PreparedGDN:
                     records=records if part.mode == "decode" else None, metadata=part.metadata)
                 outputs.append(values)
             gated, encoded = partitions.combine(outputs), None
+        if encoded == "hx8_fused_norm":
+            live_tokens = (self.metadata if metadata is None else metadata).num_tokens
+            return self.projections["out_proj"].forward_gated_rmsnorm(
+                gated,
+                z.view_as(gated),
+                self.module.norm.weight,
+                live_tokens,
+                eps=self.module.norm.variance_epsilon,
+                round_normalized=True,
+                activation=self.module.norm.activation,
+                norm_before_gate=True,
+            )
         if encoded is None:
             return self.projections["out_proj"](gated)
         return self.projections["out_proj"](gated, encoded_bases=encoded)
@@ -1194,6 +1253,17 @@ class PreparedGDN:
             self.parallel_projections(source)
         if self.partitions is None:
             self.run_sequence()
+            if getattr(self, "_fuse_hx8_gated_rmsnorm", False) and (scratch.z.stride(0) % 8) == 0:
+                return self.projections["out_proj"].forward_gated_rmsnorm(
+                    scratch.recurrence.view(self.tokens, self.value_heads, 128),
+                    scratch.z.view(self.tokens, self.value_heads, 128),
+                    self.module.norm.weight,
+                    self.metadata.num_tokens,
+                    eps=self.module.norm.variance_epsilon,
+                    round_normalized=True,
+                    activation=self.module.norm.activation,
+                    norm_before_gate=True,
+                )
         else:
             for part, sequence in zip(self.partitions.parts, self.sequences_by_role):
                 part.gather(scratch.projected_qkvz, part.scratch.projected_qkvz)
@@ -1225,7 +1295,8 @@ class PreparedGDN:
             short_conv.run(self.conv_binding)
         if self.recovered is not None:
             self.recovered()
-            self.output_norm()
+            if not getattr(self, "_fuse_hx8_gated_rmsnorm", False):
+                self.output_norm()
         elif self.mode == "decode":
             gdn_decode.run(
                 self.recurrent_binding, eps=self.module.norm.variance_epsilon
@@ -1240,7 +1311,8 @@ class PreparedGDN:
                 sm89_gdn_prefill_wy.run(self.recurrent_binding)
             else:
                 gdn_prefill.run(self.recurrent_binding)
-            self.output_norm()
+            if not getattr(self, "_fuse_hx8_gated_rmsnorm", False):
+                self.output_norm()
 
 
 __all__ = [ "GDNScratch", "GDNState", "PreparedGDN"]
