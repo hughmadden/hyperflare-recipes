@@ -37,6 +37,7 @@ from hyperflare_recipes.recipes.qwen38.hyperconnection import (
     sm89_hc_down_act_enabled,
     sm89_hc_fusion_cache_key,
     sm89_hc_fusion_enabled,
+    sm89_hc_prefill_fusion_enabled,
 )
 from hyperflare_recipes.recipes.qwen38.loop_sidecar import (
     LOOP_CORE_END,
@@ -833,3 +834,229 @@ def test_wave4_f07_plain8_lm_head_guards_and_draft_quantization_compat(
             embedding_weight=torch.zeros((4, 16), dtype=torch.bfloat16),
             lm_head_weight=fake_plain8,
         )
+
+
+def test_wave4_prefill_toggles_cache_isolation_in_identity_and_tuning_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify B12X_HX8_PREFILL_BM128, B12X_GDN_PREFILL_WY_CS32, and FLARE_HC_PREFILL_FUSION
+    isolate both _identity and _tuning_namespace cleanly across A/B toggles."""
+    sidecar = tmp_path / "warmind.safetensors"
+    _write_sidecar(sidecar, hidden_size=QWEN4_35B_GEOMETRY.hidden_size)
+    manifest = SimpleNamespace(
+        geometry=QWEN4_35B_GEOMETRY,
+        headers_sha256="hdr",
+        metadata_sha256={"config.json": "cfg"},
+    )
+    cfg = PreparationConfig(
+        devices=(0, 1),
+        geometry=QWEN4_35B_GEOMETRY,
+        parameters=Qwen38Parameters(steering_sidecar=str(sidecar), shard_hyperconnections=False),
+    )
+
+    toggle_specs = (
+        ("B12X_HX8_PREFILL_BM128", "hx8_prefill_bm128"),
+        ("B12X_GDN_PREFILL_WY_CS32", "gdn_prefill_wy_cs32"),
+        ("FLARE_HC_PREFILL_FUSION", "hc_prefill_fusion"),
+    )
+    for env_name, _ in toggle_specs:
+        monkeypatch.delenv(env_name, raising=False)
+
+    id_default = _identity(manifest, 2, config=cfg, steering_sha256="22" * 32)
+    ns_default = _tuning_namespace(manifest, cfg, 2, steering_sha256="22" * 32)
+    for _, key_name in toggle_specs:
+        assert ns_default[key_name] == "1"
+
+    # Explicitly setting all three to "1" matches unset default exactly
+    for env_name, _ in toggle_specs:
+        monkeypatch.setenv(env_name, "1")
+    assert _identity(manifest, 2, config=cfg, steering_sha256="22" * 32) == id_default
+    assert _tuning_namespace(manifest, cfg, 2, steering_sha256="22" * 32) == ns_default
+
+    # Toggling each one individually to "0" must change both _identity and _tuning_namespace
+    seen_ids = {id_default}
+    for env_name, key_name in toggle_specs:
+        for e, _ in toggle_specs:
+            monkeypatch.setenv(e, "1")
+        monkeypatch.setenv(env_name, "0")
+        cur_id = _identity(manifest, 2, config=cfg, steering_sha256="22" * 32)
+        cur_ns = _tuning_namespace(manifest, cfg, 2, steering_sha256="22" * 32)
+        assert cur_id not in seen_ids, f"toggling {env_name}=0 did not change _identity"
+        seen_ids.add(cur_id)
+        assert cur_ns[key_name] == "0"
+        for _, other_key in toggle_specs:
+            if other_key != key_name:
+                assert cur_ns[other_key] == "1"
+
+
+def test_wave4_p3_hc_prefill_env_and_structural_tag_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify FLARE_HC_PREFILL_FUSION precedence and staged.py _hc_structural_tag sensitivity."""
+    from hyperflare_recipes.recipes.qwen38.staged import _hc_structural_tag
+
+    monkeypatch.delenv("FLARE_SM89_HC_FUSION", raising=False)
+    monkeypatch.delenv("FLARE_SM89_HC_DOWN_ACT", raising=False)
+    monkeypatch.delenv("FLARE_HC_PREFILL_FUSION", raising=False)
+    assert sm89_hc_prefill_fusion_enabled() is True
+
+    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "0")
+    assert sm89_hc_down_act_enabled() is True
+    assert sm89_hc_prefill_fusion_enabled() is False
+    # Backward-compatible sm89_hc_fusion_cache_key remains "auto"
+    assert sm89_hc_fusion_cache_key() == "auto"
+
+    monkeypatch.setenv("FLARE_HC_PREFILL_FUSION", "1")
+    monkeypatch.setenv("FLARE_SM89_HC_FUSION", "0")
+    assert sm89_hc_prefill_fusion_enabled() is False
+
+    def _fake_hc(**kw):
+        base = dict(
+            has_combine_mix=False,
+            has_combine_mix_mlp=False,
+            _pdl_decode_combine_mix=None,
+            _pdl_decode_combine_mix_mlp=None,
+            _triton_combine_norm=None,
+            _triton_combine_norm_mlp=None,
+            _sm89_down_act=True,
+            _sm89_prefill_down_act=False,
+            _sm89_norm_down_act=False,
+            _sm89_combine_norm=True,
+            _sm89_combine_norm_mlp=False,
+            _sm89_combine_mlp=False,
+        )
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    t_dec = _hc_structural_tag(_fake_hc(), _fake_hc())
+    t_pf = _hc_structural_tag(_fake_hc(_sm89_prefill_down_act=True), _fake_hc(_sm89_prefill_down_act=True))
+    t_npf = _hc_structural_tag(
+        _fake_hc(_sm89_prefill_down_act=True, _sm89_norm_down_act=True),
+        _fake_hc(_sm89_prefill_down_act=True, _sm89_norm_down_act=True),
+    )
+    assert len({t_dec, t_pf, t_npf}) == 3
+
+
+def test_wave4_p1_hx8_swiglu_down_eligibility_and_fake_tensor_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P1 fused SwiGLU->HX8 down eligibility gates and custom-op FakeTensor tracing."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components.hexint import (
+        HexInt8Weight,
+        prequantize_hx8_int8,
+        supports_fused_hx8_swiglu_down,
+    )
+
+    def _hx8_w(k: int, n: int) -> HexInt8Weight:
+        return HexInt8Weight(
+            w_packed=torch.empty((n // 16, k // 128, 4, 4, 32), dtype=torch.uint32),
+            s_packed=torch.empty((n // 16, k // 128, 16), dtype=torch.float16),
+            sign_bits=torch.empty((k // 32,), dtype=torch.uint32),
+            in_features=k,
+            out_features=n,
+        )
+
+    gu_w = _hx8_w(2048, 512)
+    dn_w = _hx8_w(256, 2048)
+    bf16_w = torch.empty((2048, 256), dtype=torch.bfloat16)
+
+    monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
+    assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w) is True
+    assert supports_fused_hx8_swiglu_down(4096, gu_w, dn_w) is True
+    # Rejects decode/small M, L0..3 BF16 weights, narrow N<=64, bias, non-default SwiGLU params
+    assert supports_fused_hx8_swiglu_down(128, gu_w, dn_w) is False
+    assert supports_fused_hx8_swiglu_down(256, bf16_w, dn_w) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, bf16_w) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, _hx8_w(256, 64)) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, down_bias=torch.zeros(2048)) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, swiglu_limit=7.0) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, clamp_after_silu=True) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, swiglu_alpha=1.5) is False
+    assert supports_fused_hx8_swiglu_down(256, gu_w, dn_w, swiglu_beta=1.0) is False
+
+    monkeypatch.setenv("B12X_HX8_PREFILL_BM128", "0")
+    assert supports_fused_hx8_swiglu_down(4096, gu_w, dn_w) is False
+    monkeypatch.delenv("B12X_HX8_PREFILL_BM128", raising=False)
+
+    # Custom ops registered and FakeTensor-safe
+    for op_name in ("hx8_prep_rht128_int8", "hx8_linear_prequant_out", "hx8_swiglu_down_out"):
+        assert hasattr(torch.ops.flare, op_name)
+    with FakeTensorMode():
+        m, k, n = 512, 256, 2048
+        src = torch.empty((m, k), dtype=torch.bfloat16)
+        gu = torch.empty((m, 2 * k), dtype=torch.bfloat16)
+        sb = torch.empty((k // 32,), dtype=torch.uint32)
+        wp = torch.empty((n // 16, k // 128, 4, 4, 32), dtype=torch.uint32)
+        sp = torch.empty((n // 16, k // 128, 16), dtype=torch.float16)
+        out = torch.empty((m, n), dtype=torch.bfloat16)
+        ws = torch.empty((1024 * 1024,), dtype=torch.uint8)
+
+        preq = prequantize_hx8_int8(src, sb)
+        assert preq.x_q.shape == (m, k) and preq.x_q.dtype == torch.int8
+        assert preq.x_s.shape == (m, k // 128) and preq.x_s.dtype == torch.float32
+        torch.ops.flare.hx8_linear_prequant_out(preq.x_q, preq.x_s, wp, sp, out, ws)
+        torch.ops.flare.hx8_swiglu_down_out(gu, wp, sp, sb, out, ws, True)
+
+
+def test_wave4_p3_sm89_prepared_hyperconnection_prefill_cuda() -> None:
+    """SM89 CUDA end-to-end test of PreparedHyperconnection at prefill M=256 (fused norm+down+act)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (8, 9):
+        pytest.skip("SM89 GPU required for live PreparedHyperconnection P3 prefill test")
+
+    from b12x.quantization.hexint._sm89_hc_fusion import hc_norm_down_act_reference
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import PreparedHyperconnection
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    dev = torch.device("cuda", 0)
+    gen = torch.Generator(device="cpu").manual_seed(5353)
+    h, w, lr, tokens = 2048, 8192, 256, 256
+
+    def _make_hc_mod(with_inj: bool) -> torch.nn.Module:
+        mod = torch.nn.Module()
+        mod.hc_count, mod.hidden_size = 4, h
+        norm = torch.nn.Module()
+        norm.weight = torch.nn.Parameter((torch.randn(w, generator=gen) * 0.05).to(dev), requires_grad=False)
+        norm.eps = 1e-6
+        mod.hc_norm = norm
+        down = torch.nn.Module()
+        down.weight = torch.nn.Parameter((torch.randn(lr, w, generator=gen) * 0.01).bfloat16().to(dev), requires_grad=False)
+        mod.input_mix_weight_down = down
+        up = torch.nn.Module()
+        up.weight = torch.nn.Parameter((torch.randn(w, lr, generator=gen) * 0.05).bfloat16().to(dev), requires_grad=False)
+        mod.input_mix_weight_up = up
+        if with_inj:
+            inj = torch.nn.Module()
+            inj.weight = torch.nn.Parameter((torch.randn(4, w, generator=gen) * 0.01).bfloat16().to(dev), requires_grad=False)
+            mod.block_inject_weight = inj
+        else:
+            mod.block_inject_weight = None
+        return mod
+
+    m0, m1 = _make_hc_mod(True), _make_hc_mod(False)
+    with torch.inference_mode(), RecordedPreparationSession(
+        device=dev,
+        checkpoint="sm89-hc-prefill-p3-test",
+        workload_schema="test",
+        numerical_policy="test",
+        autotune_effort="off",
+    ) as session:
+        priming = torch.zeros((tokens, w), dtype=torch.bfloat16, device=dev)
+        scratch = HyperconnectionScratch.allocate(tokens, dev, lowrank=lr, hidden_size=h, full_lowrank=lr)
+        hc0 = PreparedHyperconnection(m0, scratch, priming_state=priming, session=session, name="hc0", allow_sm89_hc_fusion=True)
+        hc1 = PreparedHyperconnection(m1, scratch, priming_state=priming, session=session, name="hc1", allow_sm89_hc_fusion=True)
+        assert hc0._sm89_down_act is True and hc0._sm89_prefill_down_act is True and hc0._sm89_norm_down_act is True
+        assert hc1._sm89_down_act is True and hc1._sm89_prefill_down_act is True and hc1._sm89_norm_down_act is True
+        hc0.functional(session=session)
+        hc1.functional(session=session)
+        session.tune(show_progress=False)
+
+        x = (torch.randn((tokens, w), generator=gen) * 0.25).bfloat16().to(dev)
+        mixed0, inj0 = hc0.mix_runtime(x, None)
+        ref_nm, ref_bn, ref_inj = hc_norm_down_act_reference(
+            x, hc0.norm_gain, hc0._sm89_down_weight, eps=1e-6, lowrank=lr, has_injection=True, streams=4
+        )
+        ref_mixed0 = hc_ref.gate_mean(ref_nm, (ref_bn.float() @ m0.input_mix_weight_up.weight.float().t()).to(torch.bfloat16), streams=4)
+        torch.testing.assert_close(inj0, ref_inj, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(mixed0, ref_mixed0, rtol=3e-2, atol=3e-2)
+
+        mixed1, inj1 = hc1.mix_runtime(x, ref_nm)
+        assert mixed1.shape == (tokens, h) and inj1 is None and torch.isfinite(mixed1).all()

@@ -498,6 +498,7 @@ class PreparedGDN:
                         self.projections["in_proj_qkvz"], self.projections["in_proj_ba"],
                         session=session, workspace=projection_workspace)
         self.partitions = partitions
+        self._use_sm89_gdn_prefill_wy = False
         if partitions is not None:
             self.sequences_by_role = tuple(
                 PreparedGDN(module, projections, part.scratch.output, part.scratch, state, part.metadata,
@@ -731,19 +732,8 @@ class PreparedGDN:
                 buffers=PrefillBuffers(scratch.prefill_query, scratch.prefill_key, scratch.prefill_value,
                                        scratch.prefill_decay, scratch.prefill_beta))
         else:
-            is_sm89 = torch.cuda.get_device_capability(self.device) == (8, 9)
-            caps = gdn_prefill.Caps(
-                device=self.device,
-                max_tokens=self.tokens,
-                max_seqs=self.sequences,
-                max_state_slots=state.recurrent.shape[0],
-                key_heads=self.key_heads,
-                value_heads=self.value_heads,
-                intermediate_dtype=torch.float32 if is_sm89 else torch.bfloat16,
-                checkpoint_export=checkpoint_export,
-                null_state_index=0,
-                recurrence_policy="sequential_k1",
-            )
+            from b12x.sequence import _sm89_gdn_prefill_wy as sm89_gdn_prefill_wy
+
             q, k, v = scratch.convolved_qkv.split(
                 (self.key_heads * 128, self.key_heads * 128, self.v_dim), dim=-1
             )
@@ -758,27 +748,94 @@ class PreparedGDN:
                 checkpoint_state_indices=metadata.checkpoint_state_indices,
                 checkpoint_offsets=metadata.checkpoint_offsets,
             )
-            self.recurrent_plan = gdn_prefill.plan(
-                caps,
-                invocation=gdn_prefill.invocation_from_tensors(**args),
+            self._use_sm89_gdn_prefill_wy = sm89_gdn_prefill_wy.is_supported(
+                self.device,
+                key_heads=self.key_heads,
+                value_heads=self.value_heads,
+                state_dtype="float32",
+                state_stride=state.recurrent.stride(0),
+                state_ptr=(
+                    None
+                    if (
+                        state.recurrent.is_meta
+                        or getattr(state.recurrent, "fake_mode", None) is not None
+                    )
+                    else state.recurrent.data_ptr()
+                ),
             )
-            operation = gdn_prefill
+            if self._use_sm89_gdn_prefill_wy:
+                self.recurrent_plan = sm89_gdn_prefill_wy.plan_sm89_gdn_prefill_wy(
+                    device=self.device,
+                    max_tokens=self.tokens,
+                    max_seqs=self.sequences,
+                    max_state_slots=state.recurrent.shape[0],
+                    key_heads=self.key_heads,
+                    value_heads=self.value_heads,
+                    qk_l2norm=True,
+                    checkpoint_export=checkpoint_export,
+                    null_state_index=0,
+                    a_log_dtype=module.A_log.dtype,
+                    dt_bias_dtype=module.dt_bias.dtype,
+                    state_indices_dtype=metadata.initial_state_indices.dtype,
+                )
+                operation = sm89_gdn_prefill_wy
+            else:
+                is_sm89 = torch.cuda.get_device_capability(self.device) == (8, 9)
+                caps = gdn_prefill.Caps(
+                    device=self.device,
+                    max_tokens=self.tokens,
+                    max_seqs=self.sequences,
+                    max_state_slots=state.recurrent.shape[0],
+                    key_heads=self.key_heads,
+                    value_heads=self.value_heads,
+                    intermediate_dtype=torch.float32 if is_sm89 else torch.bfloat16,
+                    checkpoint_export=checkpoint_export,
+                    null_state_index=0,
+                    recurrence_policy="sequential_k1",
+                )
+                self.recurrent_plan = gdn_prefill.plan(
+                    caps,
+                    invocation=gdn_prefill.invocation_from_tensors(**args),
+                )
+                operation = gdn_prefill
         def set_recurrent_binding(binding):
             self.recurrent_binding = binding
             self.workspace = binding.scratch
 
         if self.recovered is None and self.chunked is None and self.fused_verify_plan is None:
-            self.recurrent_binding = prepare_sequence_binding(
-                self.recurrent_plan,
-                args,
-                session=session,
-                name=f"{name}.{mode}",
-                public_bind=operation.bind,
-                workspace=workspace,
-                mode=mode,
-                set_binding=set_recurrent_binding,
-                run_options={"eps": module.norm.variance_epsilon} if mode == "decode" else None,
-            )
+            if self._use_sm89_gdn_prefill_wy:
+                from b12x.sequence import _sm89_gdn_prefill_wy as sm89_gdn_prefill_wy
+
+                declare(
+                    session,
+                    (
+                        self.recurrent_plan.request(
+                            name=f"{name}.{mode}",
+                            prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                        ),
+                    ),
+                )
+                self.recurrent_binding = None
+                self.workspace = None
+
+                def finalize_wy():
+                    self.recurrent_binding = sm89_gdn_prefill_wy.bind(
+                        self.recurrent_plan, **args
+                    )
+
+                register_finalizer(session, finalize_wy, workspace=workspace)
+            else:
+                self.recurrent_binding = prepare_sequence_binding(
+                    self.recurrent_plan,
+                    args,
+                    session=session,
+                    name=f"{name}.{mode}",
+                    public_bind=operation.bind,
+                    workspace=workspace,
+                    mode=mode,
+                    set_binding=set_recurrent_binding,
+                    run_options={"eps": module.norm.variance_epsilon} if mode == "decode" else None,
+                )
         if mode != "decode" or self.recovered is not None:
             # Qwen's gated norm, fused: it rounds normalized values to BF16 before weighting.
             self.output_norm = PreparedGatedRMSNorm(
@@ -934,7 +991,8 @@ class PreparedGDN:
                                             for t in (self.conv_binding.gathered_state,
                                                       self.conv_binding.request_ids))
         if (self.partitions is None and self.recovered is None and self.chunked is None
-                and self.mode == "prefill" and self.recurrent_binding is not None):
+                and self.mode == "prefill" and self.recurrent_binding is not None
+                and not getattr(self, "_use_sm89_gdn_prefill_wy", False)):
             scratch = self.recurrent_binding.scratch
             self.recurrence_scratch = (tuple(scratch.shape), tuple(scratch.stride()), scratch.dtype)
         self.conv_binding = None
@@ -999,6 +1057,20 @@ class PreparedGDN:
                 metadata.state_indices, metadata.num_seqs, metadata.num_tokens, gated,
                 module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
             return gated.view(self.tokens, -1), None
+        elif getattr(self, "_use_sm89_gdn_prefill_wy", False):
+            from b12x.sequence._sm89_gdn_prefill_wy import sm89_gdn_prefill_wy_out
+
+            recurrence = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
+                                     device=projected.device)
+            q, k, v = convolved.split((self.key_heads * 128, self.key_heads * 128, self.value_heads * 128), dim=-1)
+            sm89_gdn_prefill_wy_out(
+                q.view(self.tokens, self.key_heads, 128),
+                k.view(self.tokens, self.key_heads, 128),
+                v.view(self.tokens, self.value_heads, 128),
+                a, b, module.A_log, module.dt_bias, state.recurrent, metadata.query_start_loc,
+                metadata.initial_state_indices, metadata.final_state_indices,
+                metadata.checkpoint_state_indices, metadata.checkpoint_offsets, metadata.num_seqs,
+                metadata.num_tokens, recurrence, self.recurrent_plan.handle, 128 ** -.5, 1e-6)
         else:
             # gdn_prefill_out writes every live row [0, num_tokens) and output_norm
             # masks inactive rows [num_tokens, self.tokens) without reading them.
@@ -1162,6 +1234,10 @@ class PreparedGDN:
             scratch.recurrence.zero_()
             if self.chunked is not None:
                 self.chunked()
+            elif getattr(self, "_use_sm89_gdn_prefill_wy", False):
+                from b12x.sequence import _sm89_gdn_prefill_wy as sm89_gdn_prefill_wy
+
+                sm89_gdn_prefill_wy.run(self.recurrent_binding)
             else:
                 gdn_prefill.run(self.recurrent_binding)
             self.output_norm()

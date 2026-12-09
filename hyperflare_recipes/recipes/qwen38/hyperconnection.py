@@ -57,6 +57,15 @@ def sm89_hc_combine_norm_enabled() -> bool:
     return _parse_env_flag("FLARE_SM89_HC_COMBINE_NORM", sm89_hc_fusion_enabled())
 
 
+def sm89_hc_prefill_fusion_enabled() -> bool:
+    """Toggle for Wave 4 Upgrade P3 large-M (M > 64) fused BF16 HC prefill path.
+
+    Default on whenever master ``FLARE_SM89_HC_FUSION=1`` and ``FLARE_SM89_HC_DOWN_ACT=1``.
+    Set ``FLARE_HC_PREFILL_FUSION=0`` to bisect back to M <= 64 decode-only HC fusion.
+    """
+    return sm89_hc_down_act_enabled() and _parse_env_flag("FLARE_HC_PREFILL_FUSION", True)
+
+
 def sm89_hc_fusion_cache_key() -> str:
     """Stable cache key for export identity and tuning namespace separation."""
     if all(
@@ -239,7 +248,14 @@ class PreparedHyperconnection:
             if allow_sm89_hc_fusion is None
             else bool(allow_sm89_hc_fusion)
         )
+        prefill_toggle = (
+            sm89_hc_prefill_fusion_enabled()
+            if allow_sm89_hc_fusion is None
+            else (bool(allow_sm89_hc_fusion) and _parse_env_flag("FLARE_HC_PREFILL_FUSION", True))
+        )
         self._sm89_down_act = False
+        self._sm89_prefill_down_act = False
+        self._sm89_norm_down_act = False
         self._sm89_hc_program = None
         self._sm89_down_flags = None
         self._sm89_down_weight = None
@@ -248,10 +264,12 @@ class PreparedHyperconnection:
         self._sm89_combine_mlp = False
         if down_toggle:
             from b12x.quantization.hexint._sm89_hc_fusion import (
+                _MAX_REGTC_TOKENS,
                 hx_hc_down_act_flags_count,
                 load_sm89_hc_fusion_functions,
                 prepare_sm89_hc_fusion_program,
                 supports_sm89_hc_down_act,
+                supports_sm89_hc_norm_down_act,
             )
 
             if supports_sm89_hc_down_act(
@@ -262,14 +280,33 @@ class PreparedHyperconnection:
                 device,
                 has_injection=has_inj,
                 streams=4,
+                allow_prefill=prefill_toggle,
             ):
                 self._sm89_down_act = True
+                self._sm89_prefill_down_act = self.tokens > _MAX_REGTC_TOKENS
+                self._sm89_norm_down_act = supports_sm89_hc_norm_down_act(
+                    self.tokens,
+                    self.residual_width,
+                    self.lowrank,
+                    packed_down,
+                    device,
+                    has_injection=has_inj,
+                    streams=4,
+                    allow_prefill=prefill_toggle,
+                )
                 record_numeric_tensor(packed_down)
                 self._sm89_hc_program = prepare_sm89_hc_fusion_program(device)
                 load_sm89_hc_fusion_functions(device)
                 flags_count = hx_hc_down_act_flags_count(
-                    self.tokens, self.lowrank, has_injection=has_inj
+                    self.tokens, self.lowrank, has_injection=has_inj, fuse_norm=False
                 )
+                if self._sm89_norm_down_act:
+                    flags_count = max(
+                        flags_count,
+                        hx_hc_down_act_flags_count(
+                            self.tokens, self.lowrank, has_injection=has_inj, fuse_norm=True
+                        ),
+                    )
                 self._sm89_down_flags = _sm89_down_flags(module, flags_count, device)
                 self._sm89_down_weight = packed_down
 
@@ -490,6 +527,20 @@ class PreparedHyperconnection:
         self.scratch = self.injection = None
 
     def mix_runtime(self, residual, normalized=None):
+        if normalized is None and getattr(self, "_sm89_norm_down_act", False):
+            from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_hc_norm_down_act
+
+            normalized, bottleneck, injection = launch_sm89_hc_norm_down_act(
+                residual,
+                self.norm_gain,
+                self._sm89_down_weight,
+                self._sm89_down_flags,
+                eps=float(self.eps),
+                lowrank=self.lowrank,
+                has_injection=self.has_injection,
+                streams=4,
+            )
+            return self.gate(bottleneck, normalized), injection
         if normalized is None:
             normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
@@ -522,6 +573,23 @@ class PreparedHyperconnection:
     def mix_runtime_mxfp8_packed(self, residual, normalized=None, *, pack_bf16_cols: int):
         if not self.emit_mxfp8:
             raise ValueError("PreparedHyperconnection was not prepared with emit_mxfp8=True")
+        if normalized is None and getattr(self, "_sm89_norm_down_act", False):
+            from b12x.quantization.hexint._sm89_hc_fusion import launch_sm89_hc_norm_down_act
+
+            normalized, bottleneck, injection = launch_sm89_hc_norm_down_act(
+                residual,
+                self.norm_gain,
+                self._sm89_down_weight,
+                self._sm89_down_flags,
+                eps=float(self.eps),
+                lowrank=self.lowrank,
+                has_injection=self.has_injection,
+                streams=4,
+            )
+            mixed, packed = self.gate.call_mxfp8_packed(
+                bottleneck, normalized, pack_bf16_cols=pack_bf16_cols
+            )
+            return mixed, injection, packed
         if normalized is None:
             normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(

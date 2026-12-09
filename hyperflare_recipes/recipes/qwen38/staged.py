@@ -238,6 +238,8 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
         getattr(attn_hc, "_pdl_decode_combine_mix", None) is not None,
         getattr(attn_hc, "_triton_combine_norm", None) is not None,
         getattr(attn_hc, "_sm89_down_act", False),
+        getattr(attn_hc, "_sm89_prefill_down_act", False),
+        getattr(attn_hc, "_sm89_norm_down_act", False),
         getattr(attn_hc, "_sm89_combine_norm", False),
         mlp_hc.has_combine_mix,
         mlp_hc.has_combine_mix_mlp,
@@ -246,6 +248,8 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
         getattr(mlp_hc, "_triton_combine_norm", None) is not None,
         getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None,
         getattr(mlp_hc, "_sm89_down_act", False),
+        getattr(mlp_hc, "_sm89_prefill_down_act", False),
+        getattr(mlp_hc, "_sm89_norm_down_act", False),
         getattr(mlp_hc, "_sm89_combine_norm", False),
         getattr(mlp_hc, "_sm89_combine_norm_mlp", False),
         getattr(mlp_hc, "_sm89_combine_mlp", False),
@@ -1467,6 +1471,12 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
         has_abs,
         prev_kind,
         prev_pred,
+        _hc_structural_tag(last_layer[0], last_layer[2]) if last_layer[2] is not None else (),
+        (
+            getattr(decoder.final_mixer, "_sm89_down_act", False),
+            getattr(decoder.final_mixer, "_sm89_prefill_down_act", False),
+            getattr(decoder.final_mixer, "_sm89_norm_down_act", False),
+        ),
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
     )
     tail_stage = CompiledStage(
@@ -1591,6 +1601,12 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
         has_gdn_records,
         prev_kind,
         prev_pred,
+        _hc_structural_tag(last_layer[0], last_layer[2]) if last_layer[2] is not None else (),
+        (
+            getattr(decoder.final_mixer, "_sm89_down_act", False),
+            getattr(decoder.final_mixer, "_sm89_prefill_down_act", False),
+            getattr(decoder.final_mixer, "_sm89_norm_down_act", False),
+        ),
         _moe_structural_tag(last_layer[3], decoder._tiered_moe),
     )
     tail_stage = CompiledStage(

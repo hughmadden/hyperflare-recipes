@@ -78,6 +78,34 @@ def test_gdn_invalid_capacities_fail_before_preparation(factory, args, kwargs):
         factory(*args, **kwargs)
 
 
+def test_gdn_sm89_sm121_wy_prefill_gating(monkeypatch):
+    from types import SimpleNamespace
+    from b12x.sequence import _sm89_gdn_prefill_wy as wy
+
+    monkeypatch.delenv("B12X_GDN_PREFILL_WY_CS32", raising=False)
+    for cap in ((8, 9), (12, 1)):
+        dev = SimpleNamespace(compute_capability=cap)
+        for kh, vh in ((16, 32), (8, 16), (4, 8), (16, 48)):
+            assert wy.is_supported(
+                dev,
+                key_heads=kh,
+                value_heads=vh,
+                state_dtype="float32",
+                state_stride=vh * 128 * 128,
+                state_ptr=256,
+            )
+    assert not wy.is_supported(
+        SimpleNamespace(compute_capability=(12, 0)), key_heads=16, value_heads=32
+    )
+    monkeypatch.setenv("B12X_GDN_PREFILL_WY_CS32", "0")
+    assert not wy.is_supported(
+        SimpleNamespace(compute_capability=(8, 9)), key_heads=8, value_heads=16
+    )
+    assert not wy.is_supported(
+        SimpleNamespace(compute_capability=(12, 1)), key_heads=16, value_heads=32
+    )
+
+
 @pytest.fixture(scope="module")
 def manifest():
     path = Path("/data/checkpoint-releases/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD")

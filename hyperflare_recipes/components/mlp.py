@@ -83,6 +83,11 @@ class PreparedMLP:
                                        name=f"{name}.{suffix}", workspace=workspace,
                                        activation_mode=activation_mode, bias=bias, encoded=preencoded)
 
+        from hyperflare_recipes.components.hexint import (
+            PreparedFusedHx8SwiGLUDown,
+            supports_fused_hx8_swiglu_down,
+        )
+
         self.up_projection = projection(source, weights.gate_up, gate_up, "gate_up", gate_up_bias, preencoded=encoded)
         if supports_fused_swiglu_down(
             intermediate, weights.down, output,
@@ -94,6 +99,27 @@ class PreparedMLP:
                 limit=swiglu_limit, round_silu=round_silu,
                 clamp_after_silu=clamp_after_silu,
                 swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
+            )
+            self.down_projection = self.fused_swiglu_down
+            self.activation_plan = None
+        elif supports_fused_hx8_swiglu_down(
+            tokens,
+            weights.gate_up,
+            weights.down,
+            down_bias=down_bias,
+            swiglu_limit=swiglu_limit,
+            clamp_after_silu=clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+        ):
+            self.fused_swiglu_down = PreparedFusedHx8SwiGLUDown(
+                gate_up,
+                weights.down,
+                output,
+                session=session,
+                name=f"{name}.down",
+                workspace=workspace,
+                round_silu=round_silu,
             )
             self.down_projection = self.fused_swiglu_down
             self.activation_plan = None
