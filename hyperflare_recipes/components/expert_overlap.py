@@ -77,7 +77,13 @@ def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_
     gate_up, intermediate, projected = outputs[:3]
     with torch.cuda.stream(auxiliary):
         project(source, 0, gate_up)
-        if is_fused_swiglu_down_plan(plans[1]):
+        if scale_kinds[1] == 5:
+            from b12x.quantization.hexint._sm89_hexint import hx8_swiglu_down_out
+
+            hx8_swiglu_down_out(
+                gate_up, weights[1], scales[1], gains[1], projected, workspace, round_silu=round_silu
+            )
+        elif is_fused_swiglu_down_plan(plans[1]):
             bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
             run_fused_swiglu_down(
                 gate_up, bases[0], bases[1], bases[2], weights[1], scales[1],
@@ -177,7 +183,7 @@ class ConcurrentSharedExpert:
                  gate_projection=None, defer_launch=False):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
-        from hyperflare_recipes.components.hexint import HexInt8Projection
+        from hyperflare_recipes.components.hexint import HexInt8Projection, PreparedFusedHx8SwiGLUDown
 
         if not isinstance(workspace, ScratchArena) or not parallel_plans:
             raise ValueError("shared-expert overlap requires an arena and concurrent main-stream plans")
@@ -199,7 +205,12 @@ class ConcurrentSharedExpert:
         for projection in self.projections:
             if projection.bias is not None:
                 raise ValueError("shared-expert overlap requires unbiased projections")
-            if getattr(projection, "is_fused_swiglu_down", False):
+            if isinstance(projection, PreparedFusedHx8SwiGLUDown):
+                values = projection.weight.w_packed
+                scales = projection.weight.s_packed
+                gain = projection.weight.sign_bits
+                activation_scale, kind = None, "hx8_swiglu_down"
+            elif getattr(projection, "is_fused_swiglu_down", False):
                 values, scales = projection.parts[:2]
                 gain, activation_scale, kind = None, None, "none"
                 self.bound_encoded.extend(projection.encoded_bases)
@@ -223,7 +234,9 @@ class ConcurrentSharedExpert:
             self.scales.append(scales)
             self.gains.append(gain)
             self.activation_scales.append(activation_scale)
-            self.scale_kinds.append(("none", "multiplier", "reciprocal", "block_fp8", "hexint8").index(kind))
+            self.scale_kinds.append(
+                ("none", "multiplier", "reciprocal", "block_fp8", "hexint8", "hx8_swiglu_down").index(kind)
+            )
             self.encoding_offsets.append(len(self.bound_encoded))
             for main_plan in self.parallel_plans:
                 workspace.register_parallel(main_plan, projection.plan)
@@ -249,6 +262,7 @@ class ConcurrentSharedExpert:
 
     def _finalize_functional(self):
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, _workspace_bytes
+        from hyperflare_recipes.components.hexint import PreparedFusedHx8SwiGLUDown
 
         self.encoded_layouts = []
         self.encoding_offsets = [0]
@@ -264,6 +278,8 @@ class ConcurrentSharedExpert:
                     self.encoded_layouts.append(((columns // 128, rows), torch.float32))
                     self.encoded_layouts.append((tuple(projection.weight.scales.T.shape), torch.float32))
                 sizes.append(_workspace_bytes(projection.plan))
+            elif isinstance(projection, PreparedFusedHx8SwiGLUDown):
+                sizes.append(projection.plan.memory_requirements().scratch_nbytes)
             elif getattr(projection, "is_fused_swiglu_down", False):
                 self.fused_down_layout = (len(self.encoded_layouts), projection.encoded_layout)
                 self.encoded_layouts.extend(projection.encoded_layout)
@@ -301,9 +317,14 @@ class ConcurrentSharedExpert:
         shared_bytes = max(projection.plan.memory_requirements().scratch_nbytes for projection in self.projections)
         _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((shared_bytes,), torch.uint8))
         if self.outputs is not None:
+            from hyperflare_recipes.components.hexint import PreparedFusedHx8SwiGLUDown
+
             refreshed = []
             for projection in self.projections:
-                if getattr(projection, "is_fused_swiglu_down", False):
+                if (
+                    getattr(projection, "is_fused_swiglu_down", False)
+                    and not isinstance(projection, PreparedFusedHx8SwiGLUDown)
+                ):
                     refreshed.extend(
                         mxfp8_bases_from_byte_buffer(
                             self.workspace, projection.encoded_layout, projection.rows
