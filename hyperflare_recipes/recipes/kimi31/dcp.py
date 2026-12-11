@@ -77,16 +77,21 @@ def pack_candidates(indices, scores, output, shards):
 def _selection_slots(Selected, Positions, Tables, Owners, Slots, Counts, Rank,
                      columns, table_stride, cache_pages, WORLD: tl.constexpr,
                      LOCAL: tl.constexpr, TOP_K: tl.constexpr, PAGE: tl.constexpr,
-                     GLOBAL_RECORDS: tl.constexpr, LOGICAL_IDS: tl.constexpr, CHRONOLOGICAL: tl.constexpr):
+                     GLOBAL_RECORDS: tl.constexpr, LOGICAL_IDS: tl.constexpr,
+                     CHRONOLOGICAL: tl.constexpr, DENSE_PREFIX: tl.constexpr):
     row = tl.program_id(0)
     column = tl.arange(0, TOP_K)
-    value = tl.load(Selected + row * TOP_K + column)
-    if CHRONOLOGICAL:
-        # Equal-score groups may reach the same top-k set in different
-        # orders. Keep every 64-record softmax tile stable across replays.
-        value = tl.sort(value)
-    token = value.to(tl.int64)
     end = tl.load(Positions + row).to(tl.int64)
+    # Before any token falls outside top-k, the entire causal prefix is
+    # selected. Avoid reading and sorting a padded candidate table there.
+    if DENSE_PREFIX and end < TOP_K:
+        value = column
+    else:
+        value = tl.load(Selected + row * TOP_K + column)
+        if CHRONOLOGICAL:
+            # Keep the softmax tile boundaries stable across replays.
+            value = tl.sort(value)
+    token = value.to(tl.int64)
     local = tl.maximum(token, 0) // WORLD
     owner = token % WORLD
     block = local // PAGE
@@ -111,15 +116,17 @@ def _selection_slots(Selected, Positions, Tables, Owners, Slots, Counts, Rank,
 
 
 def selection_slots(selected, positions, tables, owners, slots, counts, shards, cache_pages, *, local,
-                    global_records=False, logical_ids=False, chronological=False):
+                    global_records=False, logical_ids=False, chronological=False, dense_prefix=False):
     """Compact valid selections in input order or ascending logical position.
 
     ``global_records`` addresses a local global-position slab instead of peer
     page pools; the original page-validity and causal masks still apply. With
     `logical_ids`, the owner output carries the full token ID for each physical slot.
+    Use `dense_prefix` only for a causal selector that keeps every visible
+    token while the history fits in one candidate row.
     """
     torch.library.wrap_triton(_selection_slots)[(selected.shape[0],)](
         selected, positions, tables, owners, slots, counts, shards.index,
         tables.shape[1], tables.stride(0), cache_pages, WORLD=shards.world, LOCAL=local,
         TOP_K=TOPK, PAGE=PAGE_TOKENS, GLOBAL_RECORDS=global_records, LOGICAL_IDS=logical_ids,
-        CHRONOLOGICAL=chronological, num_warps=8)
+        CHRONOLOGICAL=chronological, DENSE_PREFIX=dense_prefix, num_warps=8)

@@ -47,3 +47,46 @@ def test_chronological_decode(rank):
                 assert (slots[i, count:] == -1).all()
                 assert (owners[i, count:] == -1).all()
     torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("local,logical,global_records",
+                         [(True, False, False), (False, True, False), (False, False, True), (False, False, False)])
+def test_dense_prefix_and_sparse_tail_share_graph(local, logical, global_records):
+    device = torch.device("cuda")
+    shards = ContextShards.on(4, 8, device)
+    ids = torch.full((5, TOPK), -1, dtype=torch.int32, device=device)
+    positions = torch.tensor([-1, 27, 2047, 2048, 8192], device=device)
+    pages = torch.tensor([[4, 2, 5, 1, 0, 3, 6, 8, 7]], device=device, dtype=torch.int32).repeat(len(ids), 1)
+    ids[3] = torch.arange(2048, 0, -1, dtype=torch.int32, device=device)
+    ids[4] = torch.arange(8192, 0, -4, dtype=torch.int32, device=device)
+    owners, slots = torch.empty_like(ids), torch.empty_like(ids)
+    counts = torch.empty_like(positions, dtype=torch.int32)
+
+    def run():
+        selection_slots(ids, positions, pages, owners, slots, counts, shards, 9, local=local,
+                        chronological=True, dense_prefix=True, logical_ids=logical, global_records=global_records)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        for n in (1, 2049, 2048, 0):
+            ids[2].copy_(ids[3])
+            positions[2] = n - 1
+            graph.replay()
+            for i, end in enumerate(positions.tolist()):
+                chosen = torch.arange(end + 1, device=device) if end < TOPK else ids[i].sort().values
+                if local:
+                    chosen = chosen[chosen % 8 == 4]
+                count = chosen.numel()
+                assert counts[i].item() == count
+                physical = pages[i, chosen // 1024] * 128 + chosen // 8 % 128
+                expected = torch.zeros_like(chosen) if global_records else (chosen if logical else chosen % 8)
+                assert torch.equal(owners[i, :count], expected)
+                assert torch.equal(slots[i, :count], chosen if global_records else physical)
+                assert (slots[i, count:] == -1).all() and (owners[i, count:] == -1).all()
+    torch.cuda.current_stream().wait_stream(stream)
