@@ -99,6 +99,21 @@ def test_exlr8_rank_costs(checkpoint_config, tmp_path, stage):  # noqa: F811
         resolved.capacity_relief_options(no_fit, replace(context, root=resolved))
     plain = replace(RECIPE.parameters, speculation=None)
     plain.validate(context)
+    smaller = replace(context, world_size=4)
+    if stage.startswith("probe"):
+        four = checkpoint.plain_ranks[4]
+        assert four.page_bytes == page_bytes(model)
+        assert four.page_tokens == 512
+        assert four.state_row_bytes == continuation_layout(model, 4).row_bytes
+        for rank in range(4):
+            model.validate_shard(TensorParallelShard(rank, 4))
+        plain.validate(smaller)
+    else:
+        assert 4 not in checkpoint.plain_ranks
+        with pytest.raises(UsageError, match="TP8"):
+            plain.validate(smaller)
+        with pytest.raises(ValueError, match="TP8"):
+            model.validate_shard(TensorParallelShard(0, 4))
     if stage in {"front", "back", "probe-front", "probe-back"}:
         with pytest.raises(UsageError, match="--no-mtp"):
             RECIPE.parameters.validate(context)

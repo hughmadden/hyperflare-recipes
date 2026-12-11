@@ -37,7 +37,7 @@ class VisionWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard=None, tp_enabled=False, online_mxfp8=False, progress=None):
-        tp_enabled = bool(tp_enabled and shard is not None and shard.world_size in (8, 16))
+        tp_enabled = bool(tp_enabled and shard is not None and shard.world_size in (4, 8, 16))
         tp_size = shard.world_size if tp_enabled else 1
         local_heads = 16 // tp_size if tp_enabled else 12
         h0 = shard.rank * local_heads if tp_enabled else 0

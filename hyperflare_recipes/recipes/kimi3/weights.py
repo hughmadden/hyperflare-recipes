@@ -71,7 +71,7 @@ class ModelWeights:
             vision_mxfp8 = online_mxfp8 and online_mxfp8_scope in ("all", "kda-all")
             vision = VisionWeights.load(
                 manifest, device, shard=shard,
-                tp_enabled=(shard.world_size in (8, 16)),
+                tp_enabled=(shard.world_size in (4, 8, 16)),
                 online_mxfp8=vision_mxfp8, progress=progress,
             )
             release_unused()

@@ -264,7 +264,9 @@ class ModelConfig:
         c = self.text
         method = c["quantization_config"].get("quant_method")
         if method == "exlr8" and shard.world_size != 8:
-            raise ValueError("Kimi K3.1 EXLR8 uses three routed units and six shared units per TP8 rank")
+            stage = c["quantization_config"]["stage"]
+            if shard.world_size != 4 or not stage.startswith("probe"):
+                raise ValueError("Kimi K3.1 EXLR8 requires TP8 except for reduced TP4 probes")
         if method in ("exl3", "exlr8"):
             # Every rank owns complete 128-channel intermediate Hadamard blocks.
             shard.partition(c["moe_intermediate_size"], alignment=128)

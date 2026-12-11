@@ -90,8 +90,8 @@ def _load(index, path, device, shard, *, shared):
 
 def load_experts(snapshot, global_index, device, shard):
     """Return routed and shared packed experts for one TP rank."""
-    if shard.world_size != 8:
-        raise ValueError("K3.1 PMUL1X stages require TP8")
+    if shard.world_size not in (4, 8):
+        raise ValueError("K3.1 PMUL1X requires TP4 or TP8")
     base = Path(snapshot) / "experts" / f"exlr8-layer-{global_index:03}"
     with safe_open(base.with_suffix(".index.safetensors"), framework="pt", device="cpu") as index:
         routed = _load(index, base.with_suffix(".k1p5.safetensors"), device, shard, shared=False)

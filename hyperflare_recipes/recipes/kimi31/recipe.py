@@ -44,6 +44,11 @@ _EXLR8_ROWS = {
 }
 
 
+# Two TP4 groups can exercise separate pipeline stages on one eight-GPU host.
+# Keep production snapshots at TP8, where the full layer ranges fit.
+_TP4_ROWS = {"probe": 4_989_696, "probe-front": 4_989_696, "probe-back": 4_989_696, "probe-full": 9_964_800}
+
+
 def _inspect_replacement(metadata, checkpoint):
     config_path = metadata / "config.json"
     if not config_path.is_file():
@@ -69,6 +74,9 @@ def _inspect_replacement(metadata, checkpoint):
     page = 128 * (576 + 132) * dsa
     plain, drafting = _EXLR8_ROWS[stage]
     rank = RankCosts(state_row_bytes=plain, page_bytes=page, graph_bytes=3 << 29, page_tokens=1024)
+    plain_ranks = {8: rank}
+    if stage in _TP4_ROWS:
+        plain_ranks[4] = replace(rank, state_row_bytes=_TP4_ROWS[stage], page_tokens=512)
     raw_bytes = sizes["dense_bytes"] + sizes["packed_bytes"]
     # DSA index projections are replicated across ranks. Count the seven
     # additional copies even though the checkpoint holds a single copy.
@@ -78,7 +86,7 @@ def _inspect_replacement(metadata, checkpoint):
     draft = 7_625_920_512 if stage in ("full", "back") else 0
     return replace(checkpoint, stored_bytes=raw_bytes, device_bytes=raw_bytes + dsa * 7 * index + draft,
                    draft_bytes=draft, expansion_bytes=0, mapped_host_bytes=0, scale_compressed_device_bytes={},
-                   ranks={8: replace(rank, state_row_bytes=drafting)}, plain_ranks={8: rank},
+                   ranks={**plain_ranks, 8: replace(rank, state_row_bytes=drafting)}, plain_ranks=plain_ranks,
                    served_model_name=f"Kimi-K3.1-Pro-EXLR8-K1.5-{stage}")
 
 
@@ -137,17 +145,18 @@ class Kimi31Parameters(Kimi3Parameters):
         return super().capacity_relief_options(supported, context)
 
     def adjust_rank_costs(self, costs, context: ParameterContext):
-        if _packed_checkpoint(context.checkpoint) and context.world_size == 8:
+        if _packed_checkpoint(context.checkpoint) and context.world_size in context.checkpoint.plain_ranks:
             mapping = context.checkpoint.ranks if self.speculation is not None else context.checkpoint.plain_ranks
-            costs = mapping[8]
+            costs = mapping[context.world_size]
         return super().adjust_rank_costs(costs, context)
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if _packed_checkpoint(context.checkpoint):
-            if (context.world_size not in (None, 8) or not self.context_parallel.enabled
-                    or self.context_parallel.effective_size(8) != 8):
-                raise UsageError("Kimi K3.1 PMUL1X requires local TP8 and DCP8")
+            world = context.world_size
+            if (not self.context_parallel.enabled or (world is not None and (
+                    world not in context.checkpoint.plain_ranks or self.context_parallel.effective_size(world) != world))):
+                raise UsageError("Kimi K3.1 PMUL1X requires TP8/DCP8 or TP4/DCP4 for reduced probes")
             if self.vision is None or self.vision.language_model_only:
                 raise UsageError("Kimi K3.1 PMUL1X requires the original vision tower")
             if self.tiered_moe_offload.enabled:
