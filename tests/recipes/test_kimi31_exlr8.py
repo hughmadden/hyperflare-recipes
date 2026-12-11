@@ -77,6 +77,26 @@ def test_exlr8_rank_costs(checkpoint_config, tmp_path, stage):  # noqa: F811
     from ignition.errors import UsageError
 
     context = ParameterContext(checkpoint=checkpoint, recipe=RECIPE, world_size=8)
+    from argparse import Namespace
+
+    resolved = RECIPE.parameters.resolve(Namespace(), None, checkpoint.alias, context)
+    if stage == "full":
+        assert resolved.speculation.method == "dspark"
+    else:
+        assert resolved.speculation is None
+    resolved.validate(replace(context, root=resolved))
+    assert RECIPE.parameters.resolve(Namespace(no_mtp=True), None, checkpoint.alias, context).speculation is None
+    if stage in {"front", "back", "probe-front", "probe-back"}:
+        explicit = RECIPE.parameters.resolve(Namespace(speculative_method="dspark"), None, checkpoint.alias, context)
+        with pytest.raises(UsageError, match="--no-mtp"):
+            explicit.validate(replace(context, root=explicit))
+
+        def no_fit(candidate, **_):
+            assert candidate.vision and not candidate.vision.language_model_only
+            assert not candidate.tiered_moe_offload.enabled
+            return None
+
+        resolved.capacity_relief_options(no_fit, replace(context, root=resolved))
     plain = replace(RECIPE.parameters, speculation=None)
     plain.validate(context)
     if stage in {"front", "back", "probe-front", "probe-back"}:

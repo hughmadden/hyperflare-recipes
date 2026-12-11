@@ -111,6 +111,31 @@ class Kimi31Parameters(Kimi3Parameters):
         markov_head_choices=("fp8",),
     )
 
+    def resolve(self, args, configuration, alias, context: ParameterContext):
+        params = super().resolve(args, configuration, alias, context)
+        if not _packed_checkpoint(context.checkpoint) or params.speculation is None:
+            return params
+        if self.explicit_speculation_flags(args, replace(context, root=self, defaults=self)):
+            return params
+        # The paired executor transfers one committed sample per slot. Only
+        # the complete checkpoint can propose a block with its local draft.
+        if context.checkpoint.served_model_name == _PACKED_NAME + "full" and context.checkpoint.draft_bytes:
+            return replace(params, speculation=replace(params.speculation, method="dspark"))
+        return params.without_speculation()
+
+    def capacity_relief_options(self, attempt, context):
+        if not _packed_checkpoint(context.checkpoint):
+            return super().capacity_relief_options(attempt, context)
+
+        def supported(candidate, **kwargs):
+            if candidate.vision is None or candidate.vision.language_model_only:
+                return None
+            if candidate.tiered_moe_offload.enabled:
+                return None
+            return attempt(candidate, **kwargs)
+
+        return super().capacity_relief_options(supported, context)
+
     def adjust_rank_costs(self, costs, context: ParameterContext):
         if _packed_checkpoint(context.checkpoint) and context.world_size == 8:
             mapping = context.checkpoint.ranks if self.speculation is not None else context.checkpoint.plain_ranks

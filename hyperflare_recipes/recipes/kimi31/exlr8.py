@@ -9,6 +9,7 @@ import torch
 from safetensors import safe_open
 
 from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .exlr8_snapshot import tensor_ranges
 
 
@@ -79,7 +80,12 @@ def _load(index, path, device, shard, *, shared):
                 data = data.transpose(1, 2)
             bounce.view(data.shape).copy_(data)
             codes[i].copy_(bounce)
-    return PackedExperts(codes, _fixed(outer, device), _fixed(inner, device), _fixed(signs, device))
+    packed = PackedExperts(codes, _fixed(outer, device), _fixed(inner, device), _fixed(signs, device))
+    # These byte arrays contain validated checkpoint data. Other persistent
+    # integer storage may contain pointers and still requires relocation scans.
+    for plane in (packed.codes, packed.blocks, packed.channels, packed.signs):
+        record_numeric_tensor(plane)
+    return packed
 
 
 def load_experts(snapshot, global_index, device, shard):
