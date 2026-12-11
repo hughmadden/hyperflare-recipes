@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Check the local EXLR8 layout with real safetensors and stage geometry."""
+
+import json
+import struct
+
+import pytest
+
+from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import (
+    STAGES, dense_name, rewrap, stage_config, tensor_ranges, verified,
+)
+from .test_kimi31 import raw_config
+
+
+def test_preserve_dense_bytes_and_strip_records(tmp_path):
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    value = torch.arange(128, dtype=torch.bfloat16).view(2, 64)
+    bias = torch.tensor([0.25, -2.5], dtype=torch.float32)
+    src, dst = tmp_path / "raw", tmp_path / "rewrapped"
+    save_file({"proj.bf16": value, "proj.record": torch.tensor([42]), "bias": bias,
+               "__pad.0": torch.zeros(11, dtype=torch.uint8), "proj.checksum": torch.tensor([1])}, src)
+    header, size = rewrap(src, dst, 7)
+    assert size == 264
+    result = load_file(dst)
+    assert header.keys() == result.keys() == {"language_model.model.layers.7.proj.weight",
+                                               "language_model.model.layers.7.bias"}
+    torch.testing.assert_close(result["language_model.model.layers.7.proj.weight"], value, rtol=0, atol=0)
+    torch.testing.assert_close(result["language_model.model.layers.7.bias"], bias, rtol=0, atol=0)
+    assert dense_name("lm_head.bf16", None) == "language_model.lm_head.weight"
+    assert dense_name("embed_tokens.bf16", None) == "language_model.model.embed_tokens.weight"
+    with pytest.raises(ValueError, match="SHA-256"):
+        verified(src, "0" * 64)
+
+
+@pytest.mark.parametrize("offsets", [[0, 3], [1, 3], [0, 6], [0, 1]])
+def test_reject_invalid_tensor_bounds(tmp_path, offsets):
+    header = json.dumps({"x": {"shape": [1], "dtype": "BF16", "data_offsets": offsets}}).encode()
+    path = tmp_path / "raw"
+    path.write_bytes(struct.pack("<Q", len(header)) + header + bytes(2))
+    with pytest.raises(ValueError, match="invalid range"):
+        list(tensor_ranges(path))
+
+
+@pytest.mark.parametrize("stage", list(STAGES))
+def test_exlr8_rank_costs(raw_config, tmp_path, stage):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.kimi3.config import ModelConfig
+    from hyperflare_recipes.recipes.kimi3.pool import page_bytes, continuation_layout
+    from hyperflare_recipes.recipes.kimi31.recipe import RECIPE
+
+    config = stage_config(raw_config, stage, "1bc51919915100ca5275cebf967ff0bb823ad07b5e72134d365656b9436c8f27")
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "exlr8-size.json").write_text(json.dumps({"stage": stage, "dense_bytes": 1 << 30,
+                                                          "packed_bytes": 4 << 30}))
+    model = ModelConfig.from_dict(config)
+    checkpoint = RECIPE.inspect_replacement(tmp_path, RECIPE.checkpoints[0])
+    assert checkpoint.plain_ranks[8].page_bytes == page_bytes(model)
+    assert checkpoint.plain_ranks[8].state_row_bytes == continuation_layout(model, 8).row_bytes
+    assert checkpoint.plain_ranks[8].page_tokens == 1024
+    assert (checkpoint.draft_bytes > 0) == (stage in {"back", "full"})
+    first, end = STAGES[stage]
+    assert len(model.layers) == end - first
+    assert model.layers.count("dsa") == {"probe": 1, "front": 12, "back": 12, "full": 24}[stage]
+    for rank in range(8):
+        model.validate_shard(TensorParallelShard(rank, 8))
+    with pytest.raises(ValueError, match="TP8"):
+        model.validate_shard(TensorParallelShard(0, 16))

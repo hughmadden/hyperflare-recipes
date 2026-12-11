@@ -165,8 +165,8 @@ class KimiWeightLoader(DirectWeightLoader):
         if self.shared_columns is None:
             group, peer_storage = self.peers
             c = self.config.text
-            if c.get("quantization_config", {}).get("quant_method") == "exl3":
-                # EXL3 loads experts directly from its manifest; shared staging only serves dense column-sharded BF16 projections.
+            if c.get("quantization_config", {}).get("quant_method") in ("exl3", "exlr8"):
+                # Manifest-backed experts bypass shared staging. Only dense BF16 columns use it.
                 capacity = 32 << 20
             else:
                 capacity = -(-c["num_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
@@ -292,8 +292,17 @@ class KimiWeightLoader(DirectWeightLoader):
             result["mlp"] = self.mlp(prefix + ".mlp", c["intermediate_size"])
             return result
         m = prefix + ".block_sparse_moe"
-        result["shared"] = self.mlp(m + ".shared_experts", c["num_shared_experts"] * c["moe_intermediate_size"],
-                                    online_mxfp8=self.online_mxfp8 and self.online_mxfp8_scope == "all")
+        quant = c["quantization_config"]
+        if quant.get("quant_method") == "exlr8":
+            from hyperflare_recipes.recipes.kimi31.exlr8 import load_experts
+
+            if self.offload_packer is not None or self.share_expert_slabs or self.replicate_routers:
+                raise ValueError("PMUL1X experts cannot use the MXFP4 slab packer")
+            result["experts"], result["shared"] = load_experts(
+                self.manifest.snapshot, index + quant["first_layer"], self.device, shard)
+        else:
+            result["shared"] = self.mlp(m + ".shared_experts", c["num_shared_experts"] * c["moe_intermediate_size"],
+                                        online_mxfp8=self.online_mxfp8 and self.online_mxfp8_scope == "all")
         result["router"] = self.linear(m + ".gate", rows=shard.partition(c["num_experts"], alignment=8))
         if self.replicate_routers:
             from hyperflare_recipes.components.tiered_moe_offload import quantize_rowwise_int8_packed
@@ -325,6 +334,8 @@ class KimiWeightLoader(DirectWeightLoader):
         # Each rank applies the latent norm's weights to the columns its up-projection shard reads.
         result["latent_norm"] = self.load_tensor(m + ".routed_expert_norm.weight",
                                                  extent=slice(*shard.partition(c["routed_expert_hidden_size"])))
+        if quant.get("quant_method") == "exlr8":
+            return result
         prefixes = [f"{m}.experts.{i}" for i in range(c["num_experts"])]
         formats = {self.config.projection_format(f"{p}.{projection}") for p in prefixes for projection in ("w1", "w2", "w3")}
         if self.offload_packer is not None:

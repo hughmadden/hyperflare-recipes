@@ -194,7 +194,20 @@ class ModelConfig:
         elif "dsa_config" in c:
             raise ValueError("Kimi K3 does not declare sparse attention")
         q = c["quantization_config"]
-        if q.get("quant_method") == "exl3":
+        if q.get("quant_method") == "exlr8":
+            from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import STAGES, SUMS_SHA
+            stage = q.get("stage")
+            if (stage not in STAGES or q.get("format") != "pmul1x-f16" or dsa is None
+                    or q.get("bundle_sha256") != SUMS_SHA
+                    or q.get("manifest_sha256") != "1bc51919915100ca5275cebf967ff0bb823ad07b5e72134d365656b9436c8f27"
+                    or q.get("first_layer") != STAGES[stage][0]
+                    or c["num_hidden_layers"] != STAGES[stage][1] - STAGES[stage][0]
+                    or c["first_k_dense_replace"] != int(STAGES[stage][0] == 0)
+                    or (c["hidden_size"], c["moe_intermediate_size"], c["num_experts"], c["num_experts_per_token"],
+                        c["num_shared_experts"], c["routed_expert_hidden_size"], c["attn_res_block_size"])
+                    != (7168, 3072, 896, 16, 2, 3584, 12)):
+                raise ValueError("unsupported Kimi K3.1 EXLR8 assignment")
+        elif q.get("quant_method") == "exl3":
             exl3 = q.get("exl3")
             if (q.get("dense_format") != "bf16" or not isinstance(exl3, dict)
                     or exl3.get("manifest") != "exl3-manifest.json"):
@@ -249,7 +262,10 @@ class ModelConfig:
 
     def validate_shard(self, shard: TensorParallelShard):
         c = self.text
-        if c["quantization_config"].get("quant_method") == "exl3":
+        method = c["quantization_config"].get("quant_method")
+        if method == "exlr8" and shard.world_size != 8:
+            raise ValueError("Kimi K3.1 EXLR8 uses three routed units and six shared units per TP8 rank")
+        if method in ("exl3", "exlr8"):
             # Every rank owns complete 128-channel intermediate Hadamard blocks.
             shard.partition(c["moe_intermediate_size"], alignment=128)
         for extent, alignment in ((c["num_attention_heads"], 1),
@@ -262,6 +278,8 @@ class ModelConfig:
 
     def projection_format(self, name):
         q = self.text["quantization_config"]
+        if q.get("quant_method") == "exlr8":
+            return "exlr8" if ".block_sparse_moe.experts." in name or ".shared_experts." in name else "bf16"
         if q.get("quant_method") == "exl3":
             return "exl3" if re.search(r"\.block_sparse_moe\.experts\.\d+\.w[123]$", name) else "bf16"
         if any(re.search(pattern[3:], name) if pattern.startswith("re:") else pattern == name for pattern in q["ignore"]):

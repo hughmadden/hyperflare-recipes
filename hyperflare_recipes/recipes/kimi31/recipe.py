@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Kimi K3.1 Pro MXFP4 preparation parameters and serving defaults."""
+"""Kimi K3.1 Pro preparation parameters and serving defaults."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
+from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults, SpeculativeMethod
@@ -32,6 +34,56 @@ from hyperflare_recipes.recipes.kimi3.recipe import (
 from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY, WINDOW_REVISION
 
 
+# Per-rank continuation rows include the local KDA state and DSA page tails.
+# The back stage also stores the sliding-window draft after verification.
+_EXLR8_ROWS = {
+    "front": (30_408_960, 30_408_960), "back": (27_966_720, 35_338_496),
+    "probe": (2_547_456, 2_547_456), "full": (58_361_088, 68_055_296),
+}
+
+
+def _inspect_replacement(metadata, checkpoint):
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    if not isinstance(raw, dict):
+        raise ValueError("checkpoint configuration must be an object")
+    text = raw.get("text_config")
+    quant = text.get("quantization_config") if isinstance(text, dict) else None
+    if not isinstance(quant, dict) or quant.get("quant_method") != "exlr8":
+        if (metadata / "manifests/exlr8-manifest-k1p5.json").exists():
+            raise ValueError("convert the EXLR8 bundle with kimi31.exlr8_snapshot before preparation")
+        return _inspect_exl3_replacement(metadata, checkpoint)
+    from hyperflare_recipes.recipes.kimi3.config import ModelConfig
+
+    config = ModelConfig.from_dict(raw)
+    stage = quant["stage"]
+    sizes = json.loads((metadata / "exlr8-size.json").read_text())
+    if (sizes.get("stage") != stage or any(type(sizes.get(key)) is not int or sizes[key] <= 0
+                                          for key in ("dense_bytes", "packed_bytes"))):
+        raise ValueError("the packed expert inventory must match this stage")
+    dsa = len(config.dsa.layers)
+    page = 128 * (576 + 132) * dsa
+    plain, drafting = _EXLR8_ROWS[stage]
+    rank = RankCosts(state_row_bytes=plain, page_bytes=page, graph_bytes=3 << 29, page_tokens=1024)
+    raw_bytes = sizes["dense_bytes"] + sizes["packed_bytes"]
+    # DSA index projections are replicated across ranks. Count the seven
+    # additional copies even though the checkpoint holds a single copy.
+    heads, width = config.dsa.heads, config.dsa.head_dim
+    hidden = config.text["hidden_size"]
+    index = 2 * (heads * width * config.text["q_lora_rank"] + width * hidden + heads * hidden + 2 * width)
+    draft = 7_625_920_512 if stage in ("full", "back") else 0
+    return replace(checkpoint, stored_bytes=raw_bytes, device_bytes=raw_bytes + dsa * 7 * index + draft,
+                   draft_bytes=draft, expansion_bytes=0, mapped_host_bytes=0, scale_compressed_device_bytes={},
+                   ranks={8: replace(rank, state_row_bytes=drafting)}, plain_ranks={8: rank},
+                   served_model_name=f"Kimi-K3.1-Pro-EXLR8-K1.5-{stage}")
+
+
+def _packed_checkpoint(checkpoint):
+    return checkpoint is not None and checkpoint.served_model_name.startswith("Kimi-K3.1-Pro-EXLR8-K1.5-")
+
+
 @dataclass(frozen=True)
 class Kimi31Parameters(Kimi3Parameters):
     """Preparation parameters for Kimi K3.1 Pro."""
@@ -54,8 +106,28 @@ class Kimi31Parameters(Kimi3Parameters):
         markov_head_choices=("fp8",),
     )
 
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        if _packed_checkpoint(context.checkpoint) and context.world_size == 8:
+            mapping = context.checkpoint.ranks if self.speculation is not None else context.checkpoint.plain_ranks
+            costs = mapping[8]
+        return super().adjust_rank_costs(costs, context)
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if _packed_checkpoint(context.checkpoint):
+            if (context.world_size not in (None, 8) or not self.context_parallel.enabled
+                    or self.context_parallel.effective_size(8) != 8):
+                raise UsageError("Kimi K3.1 PMUL1X requires local TP8 and DCP8")
+            if self.vision is None or self.vision.language_model_only:
+                raise UsageError("Kimi K3.1 PMUL1X requires the original vision tower")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("PMUL1X does not use the MXFP4 expert offload format")
+            if self.speculation is not None and (self.speculation.method != "dspark" or not context.checkpoint.draft_bytes):
+                raise UsageError("only the final Kimi PMUL1X stage can use the bundled window DSpark draft")
+            if any(gpu.capability != (8, 9) for gpu in context.gpus):
+                raise UsageError("the packed PMUL1X implementation requires SM89")
+        elif context.checkpoint is not None and any(gpu.capability == (8, 9) for gpu in context.gpus):
+            raise UsageError("Kimi K3.1 preparation on SM89 requires the PMUL1X snapshot")
         if self.speculation is not None:
             method = self.speculation.method
             dq = self.draft_quantization
@@ -72,6 +144,10 @@ class Kimi31Parameters(Kimi3Parameters):
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
     params = plan.parameters
+    if _packed_checkpoint(getattr(plan, "checkpoint", None)) and plan.speculation is not None:
+        folder = Path(snapshot) / "dspark"
+        if not all((folder / key).is_file() for key in ("config.json", "model.safetensors")):
+            raise ValueError("missing the local PMUL1X window draft")
     if not params.context_parallel.enabled:
         raise ValueError("Kimi K3.1 preparation requires context parallelism")
     eff_cp = params.context_parallel.effective_size(plan.world_size)
@@ -138,7 +214,8 @@ RECIPE = Recipe(
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    inspect_replacement=_inspect_exl3_replacement,
+    inspect_replacement=_inspect_replacement,
+    preparation_capabilities=((8, 7), (8, 9), (10, 3), (11, 0), (12, 0), (12, 1)),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
             8: RankCosts(state_row_bytes=68_710_400, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),

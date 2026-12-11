@@ -501,15 +501,22 @@ class PreparedLatentMoE:
                 _collective_reserve_sms(rs_runtime),
                 _collective_reserve_sms(prefill_route_runtime),
             )
-        self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
-            expert_output_full, workspace=workspace, session=session, name=name + ".experts",
-            reserve_sms=moe_reserve_sms).functional(session=session)
-        shared_parallel = ()
-        if self.route_gather is not None or (self.prefill_route_gather is not None and not self.pipelined):
-            shared_parallel = ((self.experts.plan, self.up.plan) if self.dual_down_router is not None
-                               else (self.router_projection.plan, self.down.plan, self.experts.plan, self.up.plan))
-        self.shared = PreparedMLP(weights["shared"], work_source, session=session, name=name + ".shared", workspace=workspace,
-            parallel_plans=shared_parallel, examples=examples)
+        packed = c.get("quantization_config", {}).get("quant_method") == "exlr8"
+        if packed:
+            from hyperflare_recipes.recipes.kimi31.exlr8 import PreparedPMUL1X
+
+            self.experts = PreparedPMUL1X(weights["experts"])
+            self.shared = PreparedPMUL1X(weights["shared"])
+        else:
+            self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
+                expert_output_full, workspace=workspace, session=session, name=name + ".experts",
+                reserve_sms=moe_reserve_sms).functional(session=session)
+            shared_parallel = ()
+            if self.route_gather is not None or (self.prefill_route_gather is not None and not self.pipelined):
+                shared_parallel = ((self.experts.plan, self.up.plan) if self.dual_down_router is not None
+                                   else (self.router_projection.plan, self.down.plan, self.experts.plan, self.up.plan))
+            self.shared = PreparedMLP(weights["shared"], work_source, session=session, name=name + ".shared", workspace=workspace,
+                parallel_plans=shared_parallel, examples=examples)
         self.concurrent_expert_reduce = None
         self.concurrent_expert_rs = None
         self.all_plans = ()
@@ -519,11 +526,10 @@ class PreparedLatentMoE:
                     self.router_projection,
                     self.down,
                     self.up,
-                    self.shared.gate_up,
-                    self.shared.down,
+                    *(() if packed else (self.shared.gate_up, self.shared.down)),
                 ),
                 self.router.plan,
-                self.experts.plan,
+                *(() if packed else (self.experts.plan,)),
             )
             self.prefill_route_gather.enable_concurrent(
                 workspace=workspace, session=session, parallel_plans=self.all_plans)
