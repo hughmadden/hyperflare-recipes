@@ -37,7 +37,7 @@ from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY
 # Per-rank continuation rows include the local KDA state and DSA page tails.
 # The back stage also stores the sliding-window draft after verification.
 _EXLR8_ROWS = {
-    "front": (30_408_960, 30_408_960), "back": (27_966_720, 35_338_496),
+    "front": (30_408_960, 30_408_960), "back": (30_408_960, 35_338_496),
     "probe": (2_547_456, 2_547_456),
     "probe-front": (2_547_456, 2_547_456), "probe-back": (2_547_456, 2_547_456),
     "probe-full": (5_080_320, 5_080_320), "full": (58_361_088, 68_055_296),

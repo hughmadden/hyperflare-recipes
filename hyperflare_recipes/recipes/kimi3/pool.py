@@ -44,6 +44,17 @@ def continuation_layout(config, world_size, *, speculative_tokens=0):
         if kind == "kda":
             regions.extend(((f"layer{index}.convolution", (3 * heads * 128, 3 + speculative_tokens), torch.bfloat16),
                             (f"layer{index}.recurrent", (heads, 128, 128), torch.float32)))
+    quant = config.text.get("quantization_config") or {}
+    if (quant.get("quant_method") == "exlr8" and quant["stage"] == "back"
+            and config.draft is None and not speculative_tokens):
+        # The prefix scheduler maps one shared snapshot row to a range of KV
+        # pages. Reserve the three missing KDA records on the shorter half so
+        # both stages derive the same alias ranges and cursor offsets.
+        extra = 36 - config.layers.count("kda")
+        if extra != 3:
+            raise ValueError("paired Kimi back stage must contain 33 KDA layers")
+        per_head = 3 * 128 * 3 * torch.bfloat16.itemsize + 128 * 128 * torch.float32.itemsize
+        regions.append(("stage_padding", (extra * heads * per_head,), torch.uint8))
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(config))
     if isinstance(config.draft, DFlash2Config):
         for layer in range(config.draft.layers):

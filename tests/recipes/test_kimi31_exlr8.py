@@ -84,3 +84,19 @@ def test_exlr8_rank_costs(checkpoint_config, tmp_path, stage):  # noqa: F811
             RECIPE.parameters.validate(context)
         with pytest.raises(UsageError, match="full-row"):
             replace(plain, prompt_logprobs=replace(plain.prompt_logprobs, enabled=True)).validate(context)
+
+
+@pytest.mark.parametrize("prefix", ["", "probe-"])
+def test_paired_cache_addressing(checkpoint_config, prefix):  # noqa: F811
+    from hyperflare_recipes.recipes.kimi3.config import ModelConfig
+    from hyperflare_recipes.recipes.kimi3.pool import continuation_layout, page_specs
+
+    def geometry(role):
+        raw = stage_config(checkpoint_config, prefix + role,
+                           "1bc51919915100ca5275cebf967ff0bb823ad07b5e72134d365656b9436c8f27")
+        model = ModelConfig.from_dict(raw)
+        layout = continuation_layout(model, 8)
+        return (layout.row_bytes, layout.snapshot_capacity(), layout.region("consumed_tokens").offset,
+                layout.region("last_hidden").offset, [shape for _, shape in page_specs(model)])
+
+    assert geometry("front") == geometry("back")
