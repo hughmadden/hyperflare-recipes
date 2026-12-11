@@ -317,6 +317,12 @@ class PreparedLatentMoE:
         self.pipelined = can_pipeline
         self.row_shard_prefill = use_row_shard
         self.split_moe = bool(split_moe and self.pipelined and self.row_shard_prefill)
+        packed = c.get("quantization_config", {}).get("quant_method") == "exlr8"
+        # The packed two-part prefill concatenates route logits before
+        # dispatch. Its total live count masks unused expert slots even
+        # when the final graph contains only a short tail.
+        self.mask_full_rows = num_valid_tokens is not None and (
+            not self.pipelined or (packed and not self.row_shard_prefill))
         work_tokens = candidate_chunk if self.pipelined else tokens
         work_source = source[:work_tokens]
 
@@ -488,7 +494,7 @@ class PreparedLatentMoE:
                 self.router = PreparedRouter(logits_full, routes, score_func="sigmoid", correction_bias=weights["correction"],
                     renormalize=True, routed_scaling_factor=c["routed_scaling_factor"], session=session,
                     name=name + ".route",
-                    num_valid_tokens=None if self.pipelined else num_valid_tokens).functional(session=session)
+                    num_valid_tokens=num_valid_tokens if self.mask_full_rows else None).functional(session=session)
         # Pipelined, split, and tiered-offloaded MoE overlap the cooperative persistent W4A16
         # kernel with auxiliary-stream collectives or lookahead predictors; reserving SMs keeps
         # the cooperative grid below the active SM count so concurrent CTAs schedule without
@@ -501,7 +507,6 @@ class PreparedLatentMoE:
                 _collective_reserve_sms(rs_runtime),
                 _collective_reserve_sms(prefill_route_runtime),
             )
-        packed = c.get("quantization_config", {}).get("quant_method") == "exlr8"
         if packed:
             from hyperflare_recipes.recipes.kimi31.exlr8 import PreparedPMUL1X
 
@@ -613,7 +618,7 @@ class PreparedLatentMoE:
                 gathered = self.router_gather(router_input.view(torch.bfloat16)).view(torch.float32)
                 logits = gathered.view(source.shape[0], self.world, self.router_width)[:, :, :self.local_experts].reshape(source.shape[0], -1)
                 latent = self.down_reduce(self.down(source.index_select(1, self.hidden_columns)))
-            routes = self.router(logits, num_valid_tokens=None if self.pipelined else num_valid_tokens)
+            routes = self.router(logits, num_valid_tokens=num_valid_tokens if self.mask_full_rows else None)
             ids, route_weights = routes.ids, routes.weights
         if getattr(self.experts, "_is_tiered_routed_experts", False):
             if pending_pred_out is not None:
@@ -1671,7 +1676,8 @@ class PreparedDecoder:
                     # Keep routed MoE unsplit so 896-expert W4 weights are read once per layer.
                     latent = torch.cat((latent_0, latent_1), dim=0)
                     full_logits = torch.cat((full_logits_0, full_logits_1), dim=0)
-                    routes = mlp.router(full_logits)
+                    routes = mlp.router(full_logits,
+                        num_valid_tokens=m.live_counts[:1] if mlp.mask_full_rows else None)
                     partial = mlp.experts(latent, routes.ids, routes.weights)
 
                     latent_sum_0 = (
