@@ -691,6 +691,8 @@ class PreparedDecoder:
         self.auxiliary = (None if not self.auxiliary_layers else declaration_tensor(examples, "auxiliary",
             (tokens, len(self.auxiliary_layers) * hidden), source.dtype, source.device))
         world = weights.shard.world_size
+        if mode == "prefill" and tokens >= 32 and not row_shard_prefill and _is_dma_runtime(prefill_runtime):
+            runtime = prefill_runtime
         rs_runtime = (
             prefill_runtime
             if (prefill_runtime is not None and row_shard_prefill and mode == "prefill")

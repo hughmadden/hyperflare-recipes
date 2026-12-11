@@ -35,7 +35,7 @@ from hyperflare_recipes.components.paged_resume import PreparedResume
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.collectives import CollectivePreparation
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime
+from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_prefill_dma_all_reduce_runtime
 from hyperflare_recipes.components.head_exchange import create_head_exchange
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -444,6 +444,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         collective = create_all_reduce_runtime(group, device, max_tokens=reduce_rows,
             hidden_size=weights.config.hidden, ipc=core_storage.peer_storage, **all_reduce_kwargs)
         prefill_collective = None
+        # The copy ring stages only a channel-sized chunk. Its fixed enqueue cost
+        # dominates short reductions, which stay on the direct decode channel.
+        if (shard.world_size == 8 and torch.cuda.get_device_capability(device) == (8, 9)
+                and weights.config.text.get("quantization_config", {}).get("quant_method") == "exlr8"
+                and not config.row_shard_prefill):
+            prefill_collective = create_prefill_dma_all_reduce_runtime(
+                group, device, max_tokens=min(max_tokens, 1024), hidden_size=weights.config.hidden,
+                ipc=core_storage.peer_storage, async_transfer_enabled=config.tiered_moe_offload.enabled,
+            )
         vocabulary_collective = create_all_gather_runtime(group, device,
             max_rows=max(config.decode_samples, slots * (config.draft_tokens or 1)),
             columns=weights.config.vocabulary, ipc=core_storage.peer_storage, **dcp_kwargs)
