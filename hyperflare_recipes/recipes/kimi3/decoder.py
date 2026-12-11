@@ -650,10 +650,14 @@ class PreparedDecoder:
                  embedding_runtime, router_runtime, vision_state, coordinator, session, name,
                  workspace, buffers, kda_records=None, route_runtime=None, context=None,
                  latent_runtimes=(), scoring=None, prefill_route_runtime=None, examples=None,
-                 row_shard_prefill=False, prefill_runtime=None, sample=True):
+                 row_shard_prefill=False, prefill_runtime=None, sample=True, partition=None):
         if mode not in ("prefill", "decode", "verify") or mode == "verify" and kda_records is None:
             raise ValueError("Kimi verification requires candidate recording storage")
-        if not sample and mode != "prefill":
+        self.partition = partition
+        self.first_layer = 0 if partition is None else partition.first_layer
+        if partition is not None and (row_shard_prefill or mode == "verify" or scoring is not None):
+            raise ValueError("stage boundaries require full-row plain generation")
+        if not sample and mode != "prefill" and not (partition is not None and partition.send):
             raise ValueError("Kimi non-sampling decoder requires prefill mode")
         self.weights, self.scratch, self.pool = weights, scratch, pool
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
@@ -681,7 +685,7 @@ class PreparedDecoder:
             session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         delta = DeltaMetadata.allocate(self.sequences, source.device, verification_columns=self.verification_columns)
         self.layers = []
-        self.residual_blocks = -(-len(weights.layers) // config.text["attn_res_block_size"])
+        self.residual_blocks = -(-(self.first_layer + len(weights.layers)) // config.text["attn_res_block_size"])
         self.auxiliary_layers = config.draft.auxiliary_layers if weights.draft is not None else ()
         self.auxiliary_stream = config.draft.auxiliary_stream if self.auxiliary_layers else None
         self.auxiliary = (None if not self.auxiliary_layers else declaration_tensor(examples, "auxiliary",
@@ -947,7 +951,7 @@ class PreparedDecoder:
                     for local_plan in next_in_plans:
                         workspace.register_parallel(er_op.plan, local_plan, reserve_sms=required_sms)
         self.row_mixes = None
-        if 1 <= tokens <= 64 and hidden == 7168 and buffers.row_tuning is not None:
+        if partition is None and 1 <= tokens <= 64 and hidden == 7168 and buffers.row_tuning is not None:
             from .row_reductions import hidden_row_choices
             self.row_mixes = hidden_row_choices(buffers.row_tuning,
                 [(w, a, m, r) for w, a, m, r, _, _ in self.layers], config.text["attn_res_block_size"],
@@ -1038,11 +1042,17 @@ class PreparedDecoder:
             records = KDARecords(self.record_layers,
                 torch.zeros(self.record_shapes[0], dtype=torch.float32, device=m.token_ids.device),
                 torch.zeros(self.record_shapes[1], dtype=torch.bfloat16, device=m.token_ids.device), *self.record_constants)
-        local = self.embedding.lookup(m.token_ids, num_rows=m.live_counts[:1])
-        if self.vision_state is not None:
-            self.vision_state.inject(m, local)
         size, eps = c["attn_res_block_size"], c["rms_norm_eps"]
-        delta, mode = self.embedding.gather(local), REPLACE
+        boundary_data = self.partition
+        if boundary_data is not None and not boundary_data.send:
+            # Embeddings, including image patches, are already mixed into the received stream.
+            delta = boundary_data.data[:, boundary_data.blocks].contiguous()
+        else:
+            local = self.embedding.lookup(m.token_ids, num_rows=m.live_counts[:1])
+            if self.vision_state is not None:
+                self.vision_state.inject(m, local)
+            delta = self.embedding.gather(local)
+        mode = REPLACE
         offload_rt = getattr(self, "_offload_runtime", None)
         if offload_rt is not None and self.mode in ("decode", "verify"):
             offload_rt.embed_prefetch(delta, m.live_counts[:1])
@@ -1066,11 +1076,14 @@ class PreparedDecoder:
         else:
             prefix = torch.zeros_like(delta)
             blocks = torch.zeros((self.tokens, self.residual_blocks, self.hidden), dtype=delta.dtype, device=delta.device)
+            if boundary_data is not None and not boundary_data.send:
+                boundary_data.receive_blocks(blocks)
             residual = ResidualStream(prefix, blocks, torch.empty_like(delta))
             auxiliary = (None if not self.auxiliary_layers else
                 torch.empty((self.tokens, len(self.auxiliary_layers) * self.hidden), dtype=delta.dtype, device=delta.device))
         for index, (w, attention, mlp, reduce, concurrent_reduce, row_shard_ops) in enumerate(self.layers):
-            committed, boundary = -(-index // size), index % size == 0
+            absolute = self.first_layer + index
+            committed, boundary = -(-absolute // size), absolute % size == 0
             captured = None
             if index in self.auxiliary_layers:
                 column = self.auxiliary_layers.index(index) * self.hidden
@@ -1088,7 +1101,7 @@ class PreparedDecoder:
                 sub_st = r // world
                 half_st = h // world
                 kind = self.weights.config.layers[index]
-                write_block = index // size if boundary else -1
+                write_block = absolute // size if boundary else -1
                 crs_halves = (crs[:sc], crs[sc:])
                 cag_halves = (cag[:sc], cag[sc:])
                 crs_sm_halves = (crs_sm[:sc], crs_sm[sc:])
@@ -1539,7 +1552,7 @@ class PreparedDecoder:
                 cr0, cr1 = concurrent_reduce[:sc], concurrent_reduce[sc:]
                 reduce_groups = (reduce.parts[:sc], reduce.parts[sc:])
                 kind = self.weights.config.layers[index]
-                write_block = index // size if boundary else -1
+                write_block = absolute // size if boundary else -1
 
                 def start_ar_chunk(cr_group, tensor_chunk, *, dependencies=()):
                     pending = []
@@ -1684,7 +1697,7 @@ class PreparedDecoder:
                 preceding, preceding_addend = None, None
                 mode = ADD
                 continue
-            hidden = residual.mix(delta, mode, sources=committed, write=index // size if boundary else -1,
+            hidden = residual.mix(delta, mode, sources=committed, write=absolute // size if boundary else -1,
                 score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                 mixture=captured if self.auxiliary_stream == "attn_res" else None, output=torch.empty_like(delta),
                 reduction_choice=preceding, addend=preceding_addend)
@@ -1726,6 +1739,11 @@ class PreparedDecoder:
             mode = ADD
             if preceding is None:
                 delta = reduce(delta)
+        if boundary_data is not None and boundary_data.send:
+            if mode != ADD or preceding is not None or preceding_addend is not None:
+                raise ValueError("boundary must follow a fully reduced feed-forward update")
+            boundary_data.publish(prefix, blocks, delta)
+            return None, None, auxiliary, (records, d)
         if pending_pred[0] is not None:
             offload_rt.join_pending_predict(pending_pred[0], delta)
             pending_pred[0] = None
@@ -1748,7 +1766,7 @@ class PreparedDecoder:
             hidden = None
             if self.sample or self.scoring is not None:
                 delta_sh = torch.cat(sharded_deltas, dim=0)
-                hidden_sh = residual.mix(delta_sh, mode, sources=-(-len(self.layers) // size), write=-1,
+                hidden_sh = residual.mix(delta_sh, mode, sources=self.residual_blocks, write=-1,
                     score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
                     output=torch.empty_like(delta_sh))
                 hidden, gather_deps = gather_all_subchunks(hidden_sh)
@@ -1762,7 +1780,7 @@ class PreparedDecoder:
                 auxiliary = torch.cat(aux_cols, dim=1)
         else:
             hidden = (
-                residual.mix(delta, mode, sources=-(-len(self.layers) // size), write=-1,
+                residual.mix(delta, mode, sources=self.residual_blocks, write=-1,
                     score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
                     output=torch.empty_like(delta), reduction_choice=preceding, addend=preceding_addend)
                 if (self.sample or self.scoring is not None or preceding is not None)

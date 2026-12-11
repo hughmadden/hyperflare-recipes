@@ -26,7 +26,9 @@ class PreparedGeneration:
         context_factory=None,
         sample=True,
         absorb_context=None,
+        pending_input=None,
     ):
+        self.pending_input = pending_input
         self.decoder, self.batch = decoder, batch
         self.sample = bool(sample)
         self.absorb_context = self.sample if absorb_context is None else bool(absorb_context)
@@ -84,6 +86,8 @@ class PreparedGeneration:
         return self._run(observe=True)
 
     def _run(self, *, observe=False):
+        if self.pending_input is not None:
+            self.batch.requests.pending_token.copy_(self.pending_input)
         validation, present = self.batch.validate()
         metadata = self.batch.begin(self.validation(validation), present=present)
         hidden, logits, auxiliary, _ = self.decoder(metadata)

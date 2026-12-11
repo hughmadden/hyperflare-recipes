@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the local EXLR8 layout with real safetensors and stage geometry."""
 
+from dataclasses import replace
 import json
 import struct
 
@@ -10,7 +11,7 @@ import pytest
 from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import (
     STAGES, dense_name, rewrap, stage_config, tensor_ranges, verified,
 )
-from .test_kimi31 import raw_config
+from .test_kimi31 import raw_config as checkpoint_config  # noqa: F401
 
 
 def test_preserve_dense_bytes_and_strip_records(tmp_path):
@@ -45,13 +46,13 @@ def test_reject_invalid_tensor_bounds(tmp_path, offsets):
 
 
 @pytest.mark.parametrize("stage", list(STAGES))
-def test_exlr8_rank_costs(raw_config, tmp_path, stage):
+def test_exlr8_rank_costs(checkpoint_config, tmp_path, stage):  # noqa: F811
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.kimi3.config import ModelConfig
     from hyperflare_recipes.recipes.kimi3.pool import page_bytes, continuation_layout
     from hyperflare_recipes.recipes.kimi31.recipe import RECIPE
 
-    config = stage_config(raw_config, stage, "1bc51919915100ca5275cebf967ff0bb823ad07b5e72134d365656b9436c8f27")
+    config = stage_config(checkpoint_config, stage, "1bc51919915100ca5275cebf967ff0bb823ad07b5e72134d365656b9436c8f27")
     (tmp_path / "config.json").write_text(json.dumps(config))
     (tmp_path / "exlr8-size.json").write_text(json.dumps({"stage": stage, "dense_bytes": 1 << 30,
                                                           "packed_bytes": 4 << 30}))
@@ -63,8 +64,23 @@ def test_exlr8_rank_costs(raw_config, tmp_path, stage):
     assert (checkpoint.draft_bytes > 0) == (stage in {"back", "full"})
     first, end = STAGES[stage]
     assert len(model.layers) == end - first
-    assert model.layers.count("dsa") == {"probe": 1, "front": 12, "back": 12, "full": 24}[stage]
+    assert model.layers.count("dsa") == {
+        "probe": 1, "probe-front": 1, "probe-back": 1, "probe-full": 2,
+        "front": 12, "back": 12, "full": 24,
+    }[stage]
     for rank in range(8):
         model.validate_shard(TensorParallelShard(rank, 8))
     with pytest.raises(ValueError, match="TP8"):
         model.validate_shard(TensorParallelShard(0, 16))
+
+    from ignition.parameters import ParameterContext
+    from ignition.errors import UsageError
+
+    context = ParameterContext(checkpoint=checkpoint, recipe=RECIPE, world_size=8)
+    plain = replace(RECIPE.parameters, speculation=None)
+    plain.validate(context)
+    if stage in {"front", "back", "probe-front", "probe-back"}:
+        with pytest.raises(UsageError, match="--no-mtp"):
+            RECIPE.parameters.validate(context)
+        with pytest.raises(UsageError, match="full-row"):
+            replace(plain, prompt_logprobs=replace(plain.prompt_logprobs, enabled=True)).validate(context)

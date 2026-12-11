@@ -682,13 +682,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     deferred_pool.release_backing()
     try:
         with phase(progress, "Construct graph catalog", total=count) as stage:
-            def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0):
+            def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, boundary=None):
                 if kind == "scored_prefill":
                     forward = PreparedScoredPrefill(forward, requests, inputs)
                     fields = (*fields, "prompt_target_tokens")
                 forwards[name] = forward
-                signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
-                    packed_token_capacity=packed_tokens)
+                extra, outputs = ((), ()) if boundary is None else boundary.bindings(name)
+                signatures[name] = GraphSignature(kind, rows, tokens, (*fields, *extra), speculation_enabled=enabled,
+                    packed_token_capacity=packed_tokens, output_bindings=outputs)
                 stage.update(advance=1)
 
             forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
@@ -703,7 +704,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                             m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
                             scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
-                            decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
+                            boundary = None
+                            if weights.config.text.get("quantization_config", {}).get("quant_method") == "exlr8":
+                                from hyperflare_recipes.recipes.kimi31.partition import Boundary
+
+                                boundary = Boundary.allocate(weights.config.text, buffers, name, mode, rows,
+                                                             capacity, requests)
+                                if boundary is not None and (enabled or config.row_shard_prefill or scoring is not None):
+                                    raise ValueError("paired stages require plain generation with full hidden rows")
+                            if boundary is not None and boundary.send:
+                                sample = False
+                            decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode, partition=boundary,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
                                 session=session, name=name, workspace=arena, buffers=decoder_buffers, examples=examples,
                                 row_shard_prefill=config.row_shard_prefill,
@@ -717,10 +728,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                                 context_factory=(None if speculation is None or not enabled
                                                  else speculation.forwards.context),
-                                sample=sample, absorb_context=enabled)
+                                sample=sample, absorb_context=enabled,
+                                pending_input=None if boundary is None else boundary.pending)
                             add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                                 (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and patches else ())),
-                                enabled=enabled)
+                                enabled=enabled, boundary=boundary)
             if speculation is not None:
                 _register_speculative_graphs(speculation, config.speculative_round_shapes, inputs, add)
 

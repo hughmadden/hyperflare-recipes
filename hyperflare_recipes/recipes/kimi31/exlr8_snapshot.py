@@ -30,7 +30,12 @@ VISION = {
 }
 # Twelve layers per attention residual block. The split assigns twelve DSA
 # layers to each stage and keeps every DSpark auxiliary input on the last.
-STAGES = {"front": (0, 48), "back": (48, 93), "full": (0, 93), "probe": (0, 4)}
+STAGES = {
+    "front": (0, 48), "back": (48, 93), "full": (0, 93), "probe": (0, 4),
+    "probe-front": (0, 4), "probe-back": (4, 8), "probe-full": (0, 8),
+}
+SEND_STAGES = {"front", "probe-front"}
+RECEIVE_STAGES = {"back", "probe-back"}
 WIDTHS = {"U8": 1, "I8": 1, "U64": 8, "I64": 8, "BF16": 2, "F32": 4, "F16": 2}
 
 

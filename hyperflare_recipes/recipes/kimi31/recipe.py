@@ -38,7 +38,9 @@ from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY
 # The back stage also stores the sliding-window draft after verification.
 _EXLR8_ROWS = {
     "front": (30_408_960, 30_408_960), "back": (27_966_720, 35_338_496),
-    "probe": (2_547_456, 2_547_456), "full": (58_361_088, 68_055_296),
+    "probe": (2_547_456, 2_547_456),
+    "probe-front": (2_547_456, 2_547_456), "probe-back": (2_547_456, 2_547_456),
+    "probe-full": (5_080_320, 5_080_320), "full": (58_361_088, 68_055_296),
 }
 
 
@@ -80,8 +82,11 @@ def _inspect_replacement(metadata, checkpoint):
                    served_model_name=f"Kimi-K3.1-Pro-EXLR8-K1.5-{stage}")
 
 
+_PACKED_NAME = "Kimi-K3.1-Pro-EXLR8-K1.5-"
+
+
 def _packed_checkpoint(checkpoint):
-    return checkpoint is not None and checkpoint.served_model_name.startswith("Kimi-K3.1-Pro-EXLR8-K1.5-")
+    return checkpoint is not None and (checkpoint.served_model_name or "").startswith(_PACKED_NAME)
 
 
 @dataclass(frozen=True)
@@ -122,6 +127,15 @@ class Kimi31Parameters(Kimi3Parameters):
                 raise UsageError("Kimi K3.1 PMUL1X requires the original vision tower")
             if self.tiered_moe_offload.enabled:
                 raise UsageError("PMUL1X does not use the MXFP4 expert offload format")
+            from .exlr8_snapshot import RECEIVE_STAGES, SEND_STAGES
+
+            stage = context.checkpoint.served_model_name.removeprefix(_PACKED_NAME)
+            if stage in SEND_STAGES | RECEIVE_STAGES:
+                if self.speculation is not None:
+                    raise UsageError("paired Kimi stages require --no-mtp on both hosts")
+                if (self.row_shard_prefill or (self.prompt_logprobs and self.prompt_logprobs.enabled)
+                        or (self.mixed_prefill and self.mixed_prefill.enabled)):
+                    raise UsageError("paired Kimi stages require plain, full-row prefill")
             if self.speculation is not None and (self.speculation.method != "dspark" or not context.checkpoint.draft_bytes):
                 raise UsageError("only the final Kimi PMUL1X stage can use the bundled window DSpark draft")
             if any(gpu.capability != (8, 9) for gpu in context.gpus):
