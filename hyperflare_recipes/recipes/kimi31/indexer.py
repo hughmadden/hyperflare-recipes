@@ -8,13 +8,13 @@ from typing import NamedTuple
 import torch
 
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection
-from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer, norm_and_write_fp8_index_keys, write_fp8_index_keys
+from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer, norm_and_write_fp8_index_keys
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.row_ownership import PreparedGatheredRows
 from ignition.preparation.tuning import register_finalizer
 from ignition.preparation.scratch import buffer_rows
 
-from .dcp import TOPK, PREFILL_ROWS, index_pages
+from .dcp import TOPK, PREFILL_ROWS, index_pages, ordered_pairs
 
 
 class SharedBuffers:
@@ -90,7 +90,8 @@ class PreparedIndexSelection:
         tuning = None if context is None else getattr(context, "selection_tuning", None)
         owner_rows = -(-rows // shards.world)
         published = None if context is None else getattr(context, "published_candidates", None)
-        tune = tuning is not None and metadata.starts.numel() == 1
+        self.order_candidates = torch.cuda.get_device_capability(query.device) == (8, 9)
+        tune = not self.order_candidates and tuning is not None and metadata.starts.numel() == 1
         if tune and published is not None and PreparedGatheredRows.fits(self.selected[:owner_rows], runtime):
             alternatives = ("replicated", "published")
         elif tune and mode != "prefill":
@@ -125,6 +126,8 @@ class PreparedIndexSelection:
     def prepare_local_result(self, query, weights, positions, tables, *, shared_index=None, raw_weights=False):
         result = self.score_local(query, weights, positions, tables,
             shared_index=shared_index, raw_weights=raw_weights)
+        if self.order_candidates:
+            return (ordered_pairs(result[0], result[1], positions, self.shards), *result)
         return (self.merge.pack(indices=result[0], scores=result[1]), *result)
 
     def score_local(self, query, weights, positions, tables, *, shared_index=None, raw_weights=False):

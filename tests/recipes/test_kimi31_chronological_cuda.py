@@ -90,3 +90,37 @@ def test_dense_prefix_and_sparse_tail_share_graph(local, logical, global_records
                 assert torch.equal(slots[i, :count], chosen if global_records else physical)
                 assert (slots[i, count:] == -1).all() and (owners[i, count:] == -1).all()
     torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("world,rank", [(4, 0), (8, 7)])
+def test_merged_pairs_have_stable_input_order_and_exact_score_bits(world, rank):
+    from hyperflare_recipes.recipes.kimi31.dcp import ordered_pairs
+
+    device = torch.device("cuda")
+    shards = ContextShards.on(rank, world, device)
+    seeds = torch.arange(TOPK, device=device, dtype=torch.int32).expand(4, -1).clone()
+    seeds[0, 13:] = -1
+    seeds[3, 1800:] = -1
+    positions = torch.tensor([100, TOPK * world - 1, TOPK * world, 100000], device=device)
+    scores = (seeds % 17).float() - 6
+    scores[:, 2] = -0.0
+    ids = seeds.clone()
+    values = scores.clone()
+    expected_ids = torch.where(seeds >= 0, seeds * world + rank, -1)
+    expected_scores = torch.where(seeds >= 0, scores, -torch.inf).view(torch.int32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        ordered_pairs(ids, values, positions, shards)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            packed = ordered_pairs(ids, values, positions, shards)
+        for _ in range(5):
+            perm = torch.randperm(TOPK, device=device)
+            ids[2:] = seeds[2:, perm]
+            values[2:] = scores[2:, perm]
+            graph.replay()
+            assert torch.equal(packed.view(torch.int32)[:, :, 0], expected_scores)
+            assert torch.equal(packed.view(torch.int32)[:, :, 1], expected_ids)
+    torch.cuda.current_stream().wait_stream(stream)

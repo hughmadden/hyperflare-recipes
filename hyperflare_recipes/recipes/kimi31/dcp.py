@@ -74,6 +74,41 @@ def pack_candidates(indices, scores, output, shards):
 
 
 @triton.jit
+def _ordered_pairs(Indices, Scores, Positions, Rank, Packed,
+                   WORLD: tl.constexpr, K: tl.constexpr):
+    row = tl.program_id(0)
+    column = tl.arange(0, K)
+    offset = row * K + column
+    index = tl.load(Indices + offset)
+    rank = tl.load(Rank).to(tl.int32)
+    valid = index >= 0
+    token = tl.where(valid, index * WORLD + rank, -1)
+    value = tl.where(valid, tl.load(Scores + offset), -float("inf"))
+    # The transport stores FP32 scores followed by int32 token IDs. Sort
+    # each pair as a single unsigned word so padding follows live tokens.
+    pair = ((token.to(tl.uint32).to(tl.uint64) << 32)
+            | value.to(tl.uint32, bitcast=True).to(tl.uint64))
+    if tl.load(Positions + row) >= WORLD * K:
+        pair = tl.sort(pair)
+    tl.store(Packed + offset, pair.to(tl.int64, bitcast=True))
+
+
+def ordered_pairs(indices, scores, positions, shards):
+    """Pack local candidates before a position-stable global cutoff.
+
+    Once a shard drops candidates its radix selector can emit the same
+    IDs in different orders. Put them in token order before the merge
+    chooses between equal scores from this shard.
+    """
+    rows = indices.shape[0]
+    packed = torch.empty((rows, TOPK, 2), dtype=torch.float32, device=indices.device)
+    torch.library.wrap_triton(_ordered_pairs)[(rows,)](
+        indices, scores, positions, shards.index, packed.view(torch.int64),
+        WORLD=shards.world, K=TOPK, num_warps=8)
+    return packed
+
+
+@triton.jit
 def _selection_slots(Selected, Positions, Tables, Owners, Slots, Counts, Rank,
                      columns, table_stride, cache_pages, WORLD: tl.constexpr,
                      LOCAL: tl.constexpr, TOP_K: tl.constexpr, PAGE: tl.constexpr,
