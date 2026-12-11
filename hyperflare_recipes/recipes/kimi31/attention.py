@@ -72,6 +72,7 @@ class PreparedDSA(PreparedMLAProjection):
             buffers=buffers.setdefault("index", {}), latent_cache=cache)
         self.slots = self.buffer("cache_slots", dtype=torch.int64)
         self.mode = mode
+        self.chronological = torch.cuda.get_device_capability(source.device) == (8, 9) and mode != "prefill"
         self.history = None
         if mode == "prefill" and source.shape[0] >= 2560:
             if context.staging is None or context.staged_records is None or metadata.starts.numel() != 1:
@@ -105,7 +106,8 @@ class PreparedDSA(PreparedMLAProjection):
             part = dict(selector=selector, owners=owners, slots=slots, counts=counts, starts=starts, pages=pages)
             tuning = getattr(context, "selection_tuning", None)
             if (mode in ("decode", "verify") and 1 <= rows <= 64 and self.shards.world in (4, 8, 16)
-                    and tuning is not None and selector is not None and tuning.supports_local_slots_rows(rows)):
+                    and not self.chronological and tuning is not None and selector is not None
+                    and tuning.supports_local_slots_rows(rows)):
                 from .local_slots import PreparedLocalSlots
 
                 choice = PreparedLocalSlots(selector.local, selector.scores, metadata.positions[start:end],
@@ -275,7 +277,7 @@ class PreparedDSA(PreparedMLAProjection):
                 counts = torch.empty((rows,), dtype=torch.int32, device=source.device)
                 selection_slots(selected, positions, tables, owners, slots, counts, self.shards,
                     self.cache.shape[0], local=self.mode != "prefill", global_records=history is not None,
-                    logical_ids=self.reuse_records)
+                    logical_ids=self.reuse_records, chronological=self.chronological)
             if self.mode == "prefill":
                 attention_deps = ()
                 if self.reuse_records:

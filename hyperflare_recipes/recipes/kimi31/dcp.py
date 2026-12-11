@@ -77,10 +77,15 @@ def pack_candidates(indices, scores, output, shards):
 def _selection_slots(Selected, Positions, Tables, Owners, Slots, Counts, Rank,
                      columns, table_stride, cache_pages, WORLD: tl.constexpr,
                      LOCAL: tl.constexpr, TOP_K: tl.constexpr, PAGE: tl.constexpr,
-                     GLOBAL_RECORDS: tl.constexpr, LOGICAL_IDS: tl.constexpr):
+                     GLOBAL_RECORDS: tl.constexpr, LOGICAL_IDS: tl.constexpr, CHRONOLOGICAL: tl.constexpr):
     row = tl.program_id(0)
     column = tl.arange(0, TOP_K)
-    token = tl.load(Selected + row * TOP_K + column).to(tl.int64)
+    value = tl.load(Selected + row * TOP_K + column)
+    if CHRONOLOGICAL:
+        # Equal-score groups may reach the same top-k set in different
+        # orders. Keep every 64-record softmax tile stable across replays.
+        value = tl.sort(value)
+    token = value.to(tl.int64)
     end = tl.load(Positions + row).to(tl.int64)
     local = tl.maximum(token, 0) // WORLD
     owner = token % WORLD
@@ -106,8 +111,8 @@ def _selection_slots(Selected, Positions, Tables, Owners, Slots, Counts, Rank,
 
 
 def selection_slots(selected, positions, tables, owners, slots, counts, shards, cache_pages, *, local,
-                    global_records=False, logical_ids=False):
-    """Compact valid selections without changing their order.
+                    global_records=False, logical_ids=False, chronological=False):
+    """Compact valid selections in input order or ascending logical position.
 
     ``global_records`` addresses a local global-position slab instead of peer
     page pools; the original page-validity and causal masks still apply. With
@@ -116,4 +121,5 @@ def selection_slots(selected, positions, tables, owners, slots, counts, shards, 
     torch.library.wrap_triton(_selection_slots)[(selected.shape[0],)](
         selected, positions, tables, owners, slots, counts, shards.index,
         tables.shape[1], tables.stride(0), cache_pages, WORLD=shards.world, LOCAL=local,
-        TOP_K=TOPK, PAGE=PAGE_TOKENS, GLOBAL_RECORDS=global_records, LOGICAL_IDS=logical_ids, num_warps=8)
+        TOP_K=TOPK, PAGE=PAGE_TOKENS, GLOBAL_RECORDS=global_records, LOGICAL_IDS=logical_ids,
+        CHRONOLOGICAL=chronological, num_warps=8)
