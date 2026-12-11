@@ -4,6 +4,7 @@
 
 """Prepare Kimi K3 text and image graphs with tensor-parallel decoder storage."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
@@ -35,7 +36,7 @@ from hyperflare_recipes.components.paged_resume import PreparedResume
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.collectives import CollectivePreparation
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_prefill_dma_all_reduce_runtime
+from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime
 from hyperflare_recipes.components.head_exchange import create_head_exchange
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -327,6 +328,17 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
         torch.cuda.empty_cache()
 
 
+@dataclass(frozen=True)
+class _DecoderChannels:
+    control: object
+    activations: object
+
+    @contextmanager
+    def capture(self, *, stream):
+        with self.control.capture(stream=stream), self.activations.capture(stream=stream):
+            yield
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -443,16 +455,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         dcp_kwargs = dict(threads=dcp_threads, block_limit=dcp_block_limit)
         collective = create_all_reduce_runtime(group, device, max_tokens=reduce_rows,
             hidden_size=weights.config.hidden, ipc=core_storage.peer_storage, **all_reduce_kwargs)
-        prefill_collective = None
-        # The copy ring stages only a channel-sized chunk. Its fixed enqueue cost
-        # dominates short reductions, which stay on the direct decode channel.
+        # Keep decoder data separate from DCP signals and vocabulary
+        # reductions. The socket-pair kernel owns both staging slabs.
+        decoder_collective = None
         if (shard.world_size == 8 and torch.cuda.get_device_capability(device) == (8, 9)
                 and weights.config.text.get("quantization_config", {}).get("quant_method") == "exlr8"
                 and not config.row_shard_prefill):
-            prefill_collective = create_prefill_dma_all_reduce_runtime(
+            decoder_collective = create_all_reduce_runtime(
                 group, device, max_tokens=min(max_tokens, 1024), hidden_size=weights.config.hidden,
-                ipc=core_storage.peer_storage, async_transfer_enabled=config.tiered_moe_offload.enabled,
+                ipc=core_storage.peer_storage, algorithm_override="socket_pairs",
             )
+        capture_group = collective if decoder_collective is None else _DecoderChannels(collective, decoder_collective)
         vocabulary_collective = create_all_gather_runtime(group, device,
             max_rows=max(config.decode_samples, slots * (config.draft_tokens or 1)),
             columns=weights.config.vocabulary, ipc=core_storage.peer_storage, **dcp_kwargs)
@@ -662,7 +675,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     if config.benchmark_selection is not None:
         prefill_sizes = config.benchmark_selection.prefill_capacities(config.prefill_chunk_size)
         batch_sizes = config.benchmark_selection.batches
-    collectives = dict(runtime=collective, embedding_runtime=embedding_collective, router_runtime=router_collective,
+    collectives = dict(runtime=decoder_collective if decoder_collective is not None else collective,
+        embedding_runtime=embedding_collective, router_runtime=router_collective,
         route_runtime=route_collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
         vision_state=vision_state, context=context, latent_runtimes=latent_runtimes,
         prefill_route_runtime=prefill_route_collective)
@@ -727,7 +741,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
                                 session=session, name=name, workspace=arena, buffers=decoder_buffers, examples=examples,
                                 row_shard_prefill=config.row_shard_prefill,
-                                prefill_runtime=prefill_collective if mode == "prefill" else None,
                                 sample=sample, **collectives)
                             batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
                                 validate_prefill=vision_state.validate_prefill if mode == "prefill" and patches else None,
@@ -840,7 +853,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     try:
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
-            stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
+            stream=stream, pool=graph_pool, collective=capture_group, coordinator=coordinator,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
             retain_graphs=config.retain_graphs, materialize=materialize,
             warmup_storage=core_storage,
@@ -863,7 +876,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         selected = {name: forward for name, forward in forwards.items()
                     if signatures[name].kind in ("prefill", "terminal_prefill", "speculative")}
         observers = capture_observers(selected, signatures, session=session, device=device,
-            stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
+            stream=stream, pool=graph_pool, collective=capture_group, coordinator=coordinator,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
             retain_graphs=config.retain_graphs, materialize=materialize, warmup_storage=core_storage)
     session.freeze()
@@ -927,7 +940,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         benchmark_rounds=None if state is None else {name: forward for name, forward in forwards.items()
             if signatures[name].kind == "speculative"},
         close_resources=(() if scoring is None else (scoring,)) +
-                        (() if prefill_collective is None else (prefill_collective,)) +
+                        (() if decoder_collective is None else (decoder_collective,)) +
                         (() if context is None or getattr(context, "candidate_owners", None) is None
                          else (context.candidate_owners,)) +
                         (() if context is None or getattr(context, "published_candidates", None) is None
@@ -944,7 +957,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges(),
                            *tiered.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
-                   compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
+                   compiled, stream, graph_pool, session, coordinator, collective, decoder_collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective,
                    prefill_route_collective,
                    vision_inputs, vision_prefill, vision_state, deferred_pool,
