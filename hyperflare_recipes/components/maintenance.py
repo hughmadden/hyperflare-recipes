@@ -18,6 +18,11 @@ from ignition.components.sampling import (
 )
 
 
+# Every generation bucket needs init, resume, snapshot and restore graphs.
+# The kernels tile the full request storage and mask rows above the batch.
+MAINTENANCE_CAPACITIES = frozenset((*BATCH_CAPACITIES, 12, 24))
+
+
 @triton.jit
 def _stage(Slots, Epochs, Count, Sources, Destinations, Operations, StateCount, TransferErrors,
            AdmissionErrors, Generation, Status, Validation, StateRows, RequestSlots, MODE: tl.constexpr, CAPACITY: tl.constexpr, SLOTS: tl.constexpr = 4):
@@ -95,7 +100,7 @@ class PreparedMaintenance:
 
     def __init__(self, mode, requests, transfer, slots, epochs, count, completion, frame, sequence, *,
                  world_size, capacity=4, admission_buffers=None, buffers=None):
-        if mode not in ("init", "restore", "snapshot") or (type(world_size) is not int or world_size < 1) or capacity not in BATCH_CAPACITIES or capacity > requests.capacity:
+        if mode not in ("init", "restore", "snapshot") or (type(world_size) is not int or world_size < 1) or capacity not in MAINTENANCE_CAPACITIES or capacity > requests.capacity:
             raise ValueError("maintenance requires a supported transition, rank count, and row capacity")
         self.slots = requests.capacity
         device = transfer.pool.backing.device

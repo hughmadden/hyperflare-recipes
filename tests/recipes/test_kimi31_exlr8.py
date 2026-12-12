@@ -138,6 +138,7 @@ def test_paired_cache_addressing(checkpoint_config, prefix):  # noqa: F811
 
 
 def test_exlr8_graph_capacities():
+    from hyperflare_recipes.components.maintenance import MAINTENANCE_CAPACITIES
     from hyperflare_recipes.recipes.kimi3.config import generation_capacities
     from ignition.components.capacity import batch_capacities, prefill_capacities
 
@@ -150,6 +151,7 @@ def test_exlr8_graph_capacities():
             assert sizes[-1] == n
             expected = set(default[1]) | {b for b in (12, 24) if b < default[1][-1]}
             assert batches == tuple(sorted(expected))
+            assert set(batches) <= MAINTENANCE_CAPACITIES
             assert batches[-1] == default[1][-1]
 
     class Selection:
