@@ -191,8 +191,12 @@ class PreparedGatheredRows:
         if not self.fits(source, runtime) or self.owned != -(-self.rows // self.world):
             raise ValueError("owned rows must occupy whole gather packets and cover the output")
         self.packets = source.nbytes // (self.packet_width * torch.bfloat16.itemsize)
-        self.gather = PreparedAllGather(source.view(torch.bfloat16).view(self.packets, self.packet_width),
-            buffers.zeros((self.packets, self.packet_width * self.world), torch.bfloat16), runtime=runtime,
+        # The declaration arena is shared across packet widths. Reserve in
+        # whole source rows so only the first dimension varies between graphs.
+        source_rows = source.view(torch.bfloat16)
+        gathered = buffers.zeros((self.owned, source_rows.shape[1] * self.world), torch.bfloat16)
+        self.gather = PreparedAllGather(source_rows.view(self.packets, self.packet_width),
+            gathered.view(self.packets, self.packet_width * self.world), runtime=runtime,
             session=session, coordinator=coordinator, name=name)
 
     def functional(self, *, session):
