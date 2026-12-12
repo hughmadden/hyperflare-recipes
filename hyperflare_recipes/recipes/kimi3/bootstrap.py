@@ -788,7 +788,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 from hyperflare_recipes.recipes.kimi31.partition import Boundary
 
                                 boundary = Boundary.allocate(weights.config.text, buffers, name, mode, rows,
-                                                             capacity, requests)
+                                                             capacity, requests,
+                                                             prompt_capacity=max(prefill_sizes, default=0))
                                 if boundary is not None and (enabled or config.row_shard_prefill or scoring is not None):
                                     raise ValueError("paired stages require plain generation with full hidden rows")
                             if boundary is not None and boundary.send:

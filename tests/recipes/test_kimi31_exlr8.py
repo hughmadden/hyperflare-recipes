@@ -184,3 +184,41 @@ def test_terminal_capacities_allow_a_short_middle_chunk_on_both_sides():
                 ("prefill", False), ("terminal_prefill", True))
         else:
             assert terminal == ordinary
+
+
+def test_front_prefill_reuses_only_the_rows_each_graph_writes():
+    from types import SimpleNamespace
+
+    import torch
+
+    from hyperflare_recipes.recipes.kimi31.partition import Boundary
+
+    config = {"attn_res_block_size": 12, "hidden_size": 16,
+              "quantization_config": {"quant_method": "exlr8", "stage": "front"}}
+    requests = SimpleNamespace(pending_token=torch.arange(8))
+    buffers = {}
+
+    def allocate(name, tokens, mode="prefill", rows=1, capacity=64):
+        return Boundary.allocate(config, buffers, name, mode, rows, tokens, requests,
+                                 prompt_capacity=capacity)
+
+    for name, tokens in [("prefill64", 64), ("terminal_prefill8", 8), ("prefill32", 32)]:
+        out = allocate(name, tokens)
+        assert out.bindings(name)[1][0].buffer_name == "pipeline_out_prefill_rows"
+        storage, = buffers.values()
+        assert storage.shape == (1, 64, 80)
+        assert out.data.data_ptr() == storage.data_ptr()
+        assert out.data.shape == (tokens, 5, 16)
+        tail = storage[:, tokens:].clone()
+        blocks = torch.full((tokens, 4, 16), tokens, dtype=torch.bfloat16)
+        out.publish(blocks[:, 0], blocks, blocks[:, 1])
+        assert torch.all(storage[:, :tokens, :-16] == tokens)
+        assert torch.all(storage[:, :tokens, -16:] == 2 * tokens)
+        assert torch.equal(storage[:, tokens:], tail)
+    assert allocate("decode8", 8, "decode", 8).data.data_ptr() != storage.data_ptr()
+    with pytest.raises(ValueError, match="one request"):
+        allocate("short", 8, rows=2)
+    with pytest.raises(ValueError, match="capacity"):
+        allocate("large", 65)
+    with pytest.raises(ValueError, match="layout"):
+        allocate("mismatch", 32, capacity=32)
