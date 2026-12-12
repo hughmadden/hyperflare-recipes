@@ -1051,13 +1051,13 @@ class PreparedDecoder:
         boundary_data = self.partition
         if boundary_data is not None and not boundary_data.send:
             # Embeddings, including image patches, are already mixed into the received stream.
-            delta = boundary_data.data[:, boundary_data.blocks].contiguous()
+            delta, mode = boundary_data.residual_input()
         else:
             local = self.embedding.lookup(m.token_ids, num_rows=m.live_counts[:1])
             if self.vision_state is not None:
                 self.vision_state.inject(m, local)
             delta = self.embedding.gather(local)
-        mode = REPLACE
+            mode = REPLACE
         offload_rt = getattr(self, "_offload_runtime", None)
         if offload_rt is not None and self.mode in ("decode", "verify"):
             offload_rt.embed_prefetch(delta, m.live_counts[:1])

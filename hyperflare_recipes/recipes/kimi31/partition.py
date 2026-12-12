@@ -58,5 +58,16 @@ class Boundary:
         self.data[:, :self.blocks].copy_(committed[:, :self.blocks])
         self.data[:, self.blocks].copy_((prefix.float() + delta.float()).to(torch.bfloat16))
 
+    def residual_input(self):
+        """Continue the same ADD kernel as a local decoder with a zero prefix.
+
+        The sender already rounded the sum to BF16. Changing the kernel
+        specialization at a four-block boundary can reorder the following
+        FP32 score reduction even with an identical running sum.
+        """
+        from ..kimi3.residual import ADD
+
+        return self.data[:, self.blocks].contiguous(), ADD
+
     def receive_blocks(self, committed):
         committed[:, :self.blocks].copy_(self.data[:, :self.blocks])

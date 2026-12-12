@@ -7,13 +7,13 @@ import pytest
 import torch
 
 from ignition.components.sampling import DeviceRequestState
-from hyperflare_recipes.recipes.kimi3.residual import ResidualStream, ADD, REPLACE
+from hyperflare_recipes.recipes.kimi3.residual import ResidualStream, ADD
 from hyperflare_recipes.recipes.kimi31.partition import Boundary
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("split,prefix", [(48, ""), (4, "probe-")])
-@pytest.mark.parametrize("mode,rows,tokens", [("decode", 1, 1), ("decode", 8, 8), ("prefill", 1, 256)])
+@pytest.mark.parametrize("mode,rows,tokens", [("decode", 1, 1), ("decode", 8, 8), ("prefill", 1, 256), ("prefill", 1, 2048)])
 def test_attention_residual_handoff(split, prefix, mode, rows, tokens):
     torch.manual_seed(71)
     name = mode + str(tokens)
@@ -50,7 +50,8 @@ def test_attention_residual_handoff(split, prefix, mode, rows, tokens):
                    score=torch.randn(hidden, device=device) / hidden ** 0.5, norm=torch.randn_like(running[0]),
                    eps=1e-5, output_eps=1e-5)
     expected = baseline.mix(delta, ADD, **options)
-    actual = split_result.mix(receive.data[:, committed].contiguous(), REPLACE, **options)
+    actual = split_result.mix(*receive.residual_input(), **options)
+    saved = committed + int(options["write"] >= 0)
     for lhs, rhs in ((actual, expected), (split_result.prefix, baseline.prefix),
-                     (split_result.blocks[:, :committed], baseline.blocks[:, :committed])):
+                     (split_result.blocks[:, :saved], baseline.blocks[:, :saved])):
         torch.testing.assert_close(lhs, rhs, rtol=0, atol=0)
