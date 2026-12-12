@@ -105,6 +105,24 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, context_parallel_size,
+                          extra_fields):
+    """Separate cached continuations from operator tuning on Ada EXLR8.
+
+    Forward state depends on the residual reduction order and the vision
+    weights, even when tensor shapes and the EXLR8 bundle stay the same.
+    """
+    if (config.text.get("quantization_config") or {}).get("quant_method") == "exlr8":
+        from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import VISION
+        extra_fields = {
+            **extra_fields,
+            "residual_contract": "kimi31.exlr8.add.v1",
+            "vision_sha256": VISION,
+        }
+    return target_tuning_identity(config, headers, world_size, online_mxfp8_scope=online_mxfp8_scope,
+        context_parallel_size=context_parallel_size, extra_fields=extra_fields)
+
+
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: Kimi3Parameters = field(default_factory=_default_parameters)
@@ -590,7 +608,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 for rows in sorted({min(8, max_tokens), channel_rows}))
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
-        identity = target_tuning_identity(weights.config, headers, shard.world_size,
+        identity = target_state_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             extra_fields=tiered.identity_fields())
         session = RecordedPreparationSession(

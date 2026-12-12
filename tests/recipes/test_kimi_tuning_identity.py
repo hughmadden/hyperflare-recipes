@@ -70,3 +70,33 @@ def test_preparation_rejects_inconsistent_conversion_scope(scope, online):
     )
     with pytest.raises(ValueError, match="scope"):
         PreparationConfig(parameters=params)
+
+
+def test_exlr8_prefixes_track_the_residual_contract_and_the_pinned_tower(monkeypatch):
+    from hyperflare_recipes.recipes.kimi3.bootstrap import target_state_identity
+    from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import VISION
+
+    config, headers = fixture()
+    kwargs = {"online_mxfp8_scope": "all", "context_parallel_size": 8, "extra_fields": {"tier": "a"}}
+
+    def identity():
+        return target_state_identity(config, headers, 8, **kwargs)
+
+    # Existing cores use the same namespace for state and tuning.
+    assert identity() == target_tuning_identity(config, headers, 8, **kwargs)
+    q = {"quant_method": "exlr8", "stage": "back", "bundle_sha256": "a" * 64}
+    config.text["quantization_config"] = q
+    old = target_tuning_identity(config, headers, 8, **kwargs)
+    current = identity()
+    assert current != old
+    assert identity() == current
+    assert kwargs["extra_fields"] == {"tier": "a"}
+    q["stage"] = "front"
+    assert identity() != current
+    q["stage"] = "back"
+    q["bundle_sha256"] = "b" * 64
+    assert identity() != current
+    q["bundle_sha256"] = "a" * 64
+    monkeypatch.setitem(VISION, next(iter(VISION)), "0" * 64)
+    assert identity() != current
+    assert target_tuning_identity(config, headers, 8, **kwargs) == old
