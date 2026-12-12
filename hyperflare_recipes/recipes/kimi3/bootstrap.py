@@ -437,7 +437,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         coordinator = CollectivePreparation(group)
-        is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") in ("exl3", "exlr8")
+        quant_method = weights.config.text.get("quantization_config", {}).get("quant_method")
+        is_exl3 = quant_method in ("exl3", "exlr8")
+        ada_exlr8 = (quant_method == "exlr8" and shard.world_size == 8
+                     and torch.cuda.get_device_capability(device) == (8, 9))
         # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
         # channel sized for whole prefill chunks would stage 448 MiB per rank for 4096 rows. With row-sharded
         # prefill at TP16, the 2048-row island channel serves hidden RS/AG, expert RS/A2A, and paired route gathers.
@@ -459,9 +462,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         # Keep decoder data separate from DCP signals and vocabulary
         # reductions. The socket-pair kernel owns both staging slabs.
         decoder_collective = None
-        if (shard.world_size == 8 and torch.cuda.get_device_capability(device) == (8, 9)
-                and weights.config.text.get("quantization_config", {}).get("quant_method") == "exlr8"
-                and not config.row_shard_prefill):
+        if ada_exlr8 and not config.row_shard_prefill:
             decoder_collective = create_all_reduce_runtime(
                 group, device, max_tokens=min(max_tokens, 1024), hidden_size=weights.config.hidden,
                 ipc=core_storage.peer_storage, algorithm_override="socket_pairs",
@@ -533,10 +534,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 extra["prefill_rows"] = dsa_prefill_rows
                 extra["attention_constants"] = AttentionConstants.allocate(
                     device, query_capacity=config.decode_tokens, prefill_rows=dsa_prefill_rows)
+                candidate_rows = max(min(config.prefill_chunk_size, dsa_prefill_rows), config.decode_tokens)
                 extra["candidates"] = create_head_exchange(dcp_group, device,
-                    max_rows=max(min(config.prefill_chunk_size, dsa_prefill_rows), config.decode_tokens),
-                    heads=config.context_parallel_size, head_dim=8192, ipc=dcp_ipc, **dcp_kwargs)
-                if drafting and config.compile_decoder and config.autotune_effort != "off":
+                    max_rows=candidate_rows, heads=config.context_parallel_size, head_dim=8192,
+                    ipc=dcp_ipc, **dcp_kwargs)
+                if ada_exlr8 and config.context_parallel_size == 8 and candidate_rows >= 16:
+                    from hyperflare_recipes.components.published_candidates import PublishedCandidateStorage
+
+                    extra["published_candidates"] = PublishedCandidateStorage(
+                        dcp_group, device, candidate_rows, 2048, ipc=dcp_ipc)
+                    extra["candidate_reduction"] = dcp_reduction
+                elif drafting and config.compile_decoder and config.autotune_effort != "off":
                     from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange
 
                     from hyperflare_recipes.components.published_candidates import PublishedCandidateStorage

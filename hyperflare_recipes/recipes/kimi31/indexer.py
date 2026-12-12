@@ -95,7 +95,13 @@ class PreparedIndexSelection:
         owner_rows = -(-rows // shards.world)
         published = None if context is None else getattr(context, "published_candidates", None)
         tune = not self.order_candidates and tuning is not None and metadata.starts.numel() == 1
-        if tune and published is not None and PreparedGatheredRows.fits(self.selected[:owner_rows], runtime):
+        reduction = getattr(context, "candidate_reduction", None)
+        can_publish = published is not None and PreparedGatheredRows.fits(self.selected[:owner_rows], runtime)
+        if self.order_candidates and reduction is not None and rows >= 16 and can_publish:
+            # The row owner reads each rank's ordered pairs exactly once.
+            # Only the chosen IDs travel back to all peers.
+            alternatives = ("published",)
+        elif tune and can_publish:
             alternatives = ("replicated", "published")
         elif tune and mode != "prefill":
             alternatives = ("replicated", "owner")
@@ -104,7 +110,7 @@ class PreparedIndexSelection:
         self.merge = PreparedCandidateSelection(self.local, self.scores, metadata.positions[start:end],
             shards.index, self.selected, world=shards.world, gather_runtime=runtime,
             owner_runtime=context.candidate_owners if tune else None,
-            reduction_runtime=tuning.reduction if tune else None, session=session,
+            reduction_runtime=tuning.reduction if tune else reduction, session=session,
             coordinator=None if context is None else context.coordinator, name=name + ".merge",
             buffers=SharedBuffers(buffers, query.device, prefix="merge."),
             dependencies=(latent_cache,), alternatives=alternatives,
@@ -113,7 +119,7 @@ class PreparedIndexSelection:
         if len(alternatives) > 1:
             tuning.register(self.merge)
         else:
-            self.merge.bind("replicated")
+            self.merge.bind(alternatives[0])
 
         self.indexer.functional(session=session)
         self.merge.functional(session=session)

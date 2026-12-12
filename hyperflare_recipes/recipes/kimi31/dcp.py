@@ -58,6 +58,7 @@ class ContextParallel:
     selection_tuning: object = None
     groups: tuple = ()
     prefill_rows: int = PREFILL_ROWS
+    candidate_reduction: object = None
 
 
 def index_pages(model_pages, output):
