@@ -62,6 +62,7 @@ class ContextParallel:
     groups: tuple = ()
     prefill_rows: int = PREFILL_ROWS
     candidate_reduction: object = None
+    prefill_prefix_records: int = 0
 
 
 def index_pages(model_pages, output):

@@ -143,3 +143,30 @@ The two-group path has served text and image inputs on two sets of eight
 sampling and prefix reuse with a completed assistant turn before measuring
 concurrent follow-ups. Compare cold numerical results at the same graph
 sizes. Different chunk boundaries can change the scores.
+
+### Sparse attention on long prompts
+
+A paired SM89 EXLR8 export with eight context shards and a 2,048-token
+prompt graph processes top-2,048 attention in slices of 128 queries.
+For one chronological prompt, the rank can gather the visible history
+once and reuse it across slices. The 180 MiB workspace holds up to
+327,680 records of 576 bytes each. Beyond that capacity, each slice
+gathers its selected records. This workspace does not extend the KV
+cache or the model context.
+
+The effective history capacity enters both the forward cache and the
+continuation identity. Export both stages together and pin their
+reciprocal identities. Preserve the previous pair for rollback.
+A change in workspace size can affect how the graph allocator packs
+other buffers. Inspect the exported memory map and measure free memory
+with the vision tower resident before sizing the KV cache.
+
+On two groups of eight 48 GiB SM89 GPUs, four cold starts compared
+144 and 180 MiB in opposite orders with the same 32 slots and
+4,194,304 device KV positions. With the larger workspace, mean time
+to the first generated token fell from 300.5 to 243.2 seconds on
+300,139 tokens and from 389.1 to 299.5 seconds on 340,137 tokens.
+On both prompts the exports generated identical 64-token reasoning
+sequences before reaching the output limit. These probes measured
+latency to the first reasoning token. They do not establish answer
+quality or a speedup beyond the workspace boundary.

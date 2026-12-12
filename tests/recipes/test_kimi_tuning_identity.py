@@ -146,3 +146,32 @@ def test_exlr8_continuation_separates_target_arithmetic_and_active_draft_setting
         identity(draft_layout=(4, None, None, "fp8", "dspark")),
         identity(draft_layout=(4, None, None, None, "mtp")),
     }) == 9
+
+
+def test_only_paired_ada_prefill_with_larger_slabs_changes_the_continuation_namespace():
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.kimi3.bootstrap import PreparationConfig, _stage_prefill_storage, target_state_identity
+
+    config, headers = fixture()
+    preparation = PreparationConfig(devices=tuple(range(8)))
+
+    def fields(stage="back", world=8, capability=(8, 9), method="exlr8", plan=preparation):
+        return _stage_prefill_storage({"stage": stage, "quant_method": method}, world, capability, plan)
+
+    for stage in ("front", "back", "probe-front", "probe-back"):
+        assert fields(stage) == {"prefill_prefix_records": 327680}
+    for stage in ("full", "probe-full", "probe"):
+        assert fields(stage) == {}
+    assert fields(world=4) == fields(world=16) == fields(capability=(12, 0)) == {}
+    assert fields(method="exl3") == fields(method="mxfp4") == {}
+    assert fields(plan=replace(preparation, parameters=replace(preparation.parameters, prefill_chunk=128))) == {}
+    config.text["quantization_config"] = {"stage": "back", "quant_method": "exlr8"}
+
+    def identity(storage):
+        return target_state_identity(config, headers, 8, online_mxfp8_scope="all", context_parallel_size=8,
+                                     extra_fields=storage, compute_capability=(8, 9))
+
+    assert identity(fields(plan=replace(preparation, context=262144))) == identity({})
+    assert len({identity({}), identity(fields(plan=replace(preparation, context=307200))), identity(fields())}) == 3
+    assert identity(fields(plan=replace(preparation, context=327680))) == identity(fields())

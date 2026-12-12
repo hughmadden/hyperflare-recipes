@@ -373,19 +373,36 @@ class _DecoderChannels:
             yield
 
 
+def _paired_ada_exlr8(quant, world_size, capability):
+    if quant.get("quant_method") != "exlr8" or world_size != 8 or capability != (8, 9):
+        return False
+    from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import RECEIVE_STAGES, SEND_STAGES
+
+    return quant.get("stage") in SEND_STAGES | RECEIVE_STAGES
+
+
+def _stage_prefill_storage(quant, world_size, capability, config):
+    """Share the enlarged prefix capacity between preparation and cache identities."""
+    from hyperflare_recipes.recipes.kimi31.dcp import PREFILL_ROWS, RECORD_BYTES, TOPK
+
+    if (not _paired_ada_exlr8(quant, world_size, capability) or config.context_parallel_size != 8
+            or config.prefill_chunk_size <= PREFILL_ROWS):
+        return {}
+    # One slab holds either the visible prefix or a slice of selected records.
+    # The 180 MiB budget applies to the entire slab on each rank.
+    records = min(config.context, (180 << 20) // RECORD_BYTES)
+    return {"prefill_prefix_records": records} if records > PREFILL_ROWS * TOPK else {}
+
+
 def _stage_prefill_rows(quant, world_size, capability):
     """Size routed activation gathers and index selection independently of DCP signals."""
     from hyperflare_recipes.recipes.kimi31.dcp import PREFILL_ROWS
 
-    method = quant.get("quant_method")
-    if method == "exlr8" and world_size == 8 and capability == (8, 9):
-        from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import RECEIVE_STAGES, SEND_STAGES
-
-        if quant.get("stage") in SEND_STAGES | RECEIVE_STAGES:
-            # Gather each half of a 2048-token block in one transfer. These
-            # stages share their prompt buffer and hold only part of the model.
-            return REDUCE_ROWS, PREFILL_ROWS
-    if method in ("exl3", "exlr8") and world_size <= 8:
+    if _paired_ada_exlr8(quant, world_size, capability):
+        # Gather each half of a 2048-token block in one transfer. These
+        # stages share their prompt buffer and hold only part of the model.
+        return REDUCE_ROWS, PREFILL_ROWS
+    if quant.get("quant_method") in ("exl3", "exlr8") and world_size <= 8:
         return 256, 64
     return REDUCE_ROWS, PREFILL_ROWS
 
@@ -593,6 +610,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             dcp_reduction = create_all_reduce_runtime(dcp_group, device,
                 max_tokens=1, hidden_size=config.dcp_reduction_elements, ipc=dcp_ipc, **all_reduce_kwargs)
         context = None
+        prefill_fields = {}
         if config.context_parallel and shard.world_size > 1:
             from .dcp import RECORD_BYTES, ContextParallel, ContextShards
 
@@ -602,6 +620,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     ADA_PUBLISH_ROWS, AttentionConstants, ContextParallel,
                 )
 
+                prefill_fields = _stage_prefill_storage(
+                    quant, shard.world_size, torch.cuda.get_device_capability(device), config)
+                extra.update(prefill_fields)
                 extra["prefill_rows"] = dsa_prefill_rows
                 extra["attention_constants"] = AttentionConstants.allocate(
                     device, query_capacity=config.decode_tokens, prefill_rows=dsa_prefill_rows)
@@ -666,9 +687,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 for rows in sorted({min(8, max_tokens), channel_rows}))
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
+        forward_namespace = {**tiered.identity_fields(), **prefill_fields}
         identity = target_state_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
-            extra_fields=tiered.identity_fields(),
+            extra_fields=forward_namespace,
             native_dense_activations=config.native_dense_activations,
             online_mxfp8=config.online_mxfp8,
             compute_capability=torch.cuda.get_device_capability(device),
@@ -678,7 +700,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            device=device, checkpoint=tuning_identity, forward_namespace=forward_namespace,
             workload_schema="kimi3", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()

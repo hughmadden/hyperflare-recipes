@@ -289,3 +289,66 @@ def test_prefill_with_staged_history_attends_directly_without_record_gather(monk
         assert kwargs["dependencies"] == (completed,)
         assert (kwargs["page_table"][:, 0] == 7).all()
         assert (kwargs["page_table"][:, 1:] == 0).all()
+
+
+@pytest.mark.parametrize("tokens,records", [
+    (131072, 262144), (262144, 262144), (307200, 307200), (327680, 327680), (1048576, 327680),
+])
+def test_paired_prefill_slab_fits_the_prefix_and_each_serial_selection(tokens, records):
+    from dataclasses import replace
+
+    from b12x.comm.peer_record_gather import InterleavedStageQuery
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.kimi3.bootstrap import PreparationConfig, _stage_prefill_rows, _stage_prefill_storage
+    from hyperflare_recipes.recipes.kimi31.attention import _record_slab_layout
+    from hyperflare_recipes.recipes.kimi31.dcp import AttentionConstants, ContextParallel, RECORD_BYTES, TOPK
+    from hyperflare_recipes.recipes.kimi31.recipe import RECIPE
+
+    config = PreparationConfig(parameters=replace(RECIPE.parameters, speculation=None, prefill_chunk=2048),
+                               devices=tuple(range(8)), context=tokens)
+    assert config.vision and config.page_tokens == 1024
+    quant = {"quant_method": "exlr8", "stage": "front"}
+    route, step = _stage_prefill_rows(quant, 8, (8, 9))
+    assert (route, step, TOPK) == (1024, 128, 2048)
+    fields = _stage_prefill_storage(quant, 8, (8, 9), config)
+    assert fields == ({"prefill_prefix_records": records} if records > 262144 else {})
+    context = ContextParallel(ContextShards.on(0, 8, "cpu"), None, None, {},
+                              AttentionConstants.allocate("cpu", prefill_rows=step), prefill_rows=step, **fields)
+    blocks = config.context // config.page_tokens
+    metadata = Metadata.allocate(config.prefill_chunk_size, 1, blocks, "cpu")
+    assert metadata.token_page_table.shape == (2048, blocks)
+    bounds = tuple((i, i + step) for i in range(0, config.prefill_chunk_size, step))
+
+    def layout(slices=bounds, batch=metadata, mode="prefill", history=None, chronological=True):
+        return _record_slab_layout(mode, batch, slices, context, history=history, chronological=chronological)
+
+    assert len(bounds) == 16 and layout() == (True, records)
+    assert layout(slices=((0, 128), (128, 192))) == (True, records)
+    assert layout(slices=bounds[:1]) == (False, 262144)
+    assert layout(batch=Metadata.allocate(2048, 2, blocks, "cpu")) == (False, 262144)
+    assert layout(history=object()) == (False, 262144)
+    assert layout(mode="decode") == layout(mode="verify") == (False, 262144)
+    assert layout(chronological=False) == (True, 262144)
+    for rows in (step, 64):
+        query = InterleavedStageQuery(
+            rows=rows, topk=TOPK, world_size=context.shards.world, page_size=128, peer_pages=blocks,
+            table_columns=metadata.page_table[0].numel(), capacity=records, record_bytes=RECORD_BYTES)
+        assert query.capacity * query.record_bytes <= 180 << 20
+        assert context.attention_constants.pages[:rows].shape == (rows, TOPK)
+        assert context.attention_constants.pages[rows - 1, -1] == rows * TOPK - 1 < query.capacity
+
+
+def test_prefill_record_pages_switch_after_the_last_visible_prefix_record():
+    from hyperflare_recipes.recipes.kimi31.attention import _record_pages
+    from hyperflare_recipes.recipes.kimi31.dcp import AttentionConstants
+
+    selected = AttentionConstants.allocate("cpu").pages
+    logical = torch.full_like(selected, -1)
+    for end in (262144, 262145, 300139, 327680, 327681):
+        logical[:, 0] = end - 1
+        pages = _record_pages(torch.tensor([end]), 327680, logical, selected)
+        if end <= 327680:
+            assert (pages[:, 0] == end - 1).all() and (pages[:, 1:] == 0).all()
+        else:
+            assert torch.equal(pages, selected)
+            assert pages.max() == 262143

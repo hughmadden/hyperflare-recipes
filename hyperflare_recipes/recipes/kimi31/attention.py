@@ -47,6 +47,19 @@ class _AttentionResult(NamedTuple):
     last_stage: _AttentionStage
 
 
+def _record_slab_layout(mode, metadata, bounds, context, *, history, chronological):
+    reuse = mode == "prefill" and history is None and metadata.starts.numel() == 1 and len(bounds) > 1
+    selected = max(end - start for start, end in bounds) * TOPK
+    prefix = context.prefill_prefix_records if reuse and chronological else 0
+    return reuse, max(selected, prefix)
+
+
+def _record_pages(visible_end, capacity, logical_ids, selected_pages):
+    # The stage kernel writes by logical position through the inclusive
+    # capacity limit and by row and selection index for longer prefixes.
+    return torch.where(visible_end <= capacity, logical_ids.clamp_min(0), selected_pages)
+
+
 class PreparedDSA(PreparedMLAProjection):
     """Kimi latent projections with per-token global top-2048 sparse attention.
 
@@ -84,9 +97,8 @@ class PreparedDSA(PreparedMLAProjection):
                 self.shards.index, context.staging.tensor.view(-1, RECORD_BYTES), context.staging.addresses,
                 self.history_records, context.stage_signals, runtime=context.stage_runtime,
                 session=session, coordinator=coordinator, name=name + ".history")
-        self.reuse_records = (mode == "prefill" and self.history is None and
-                              metadata.starts.numel() == 1 and len(self.indexer.bounds) > 1)
-        self.slab_rows = max(end - start for start, end in self.indexer.bounds) * TOPK
+        self.reuse_records, self.slab_rows = _record_slab_layout(
+            mode, metadata, self.indexer.bounds, context, history=self.history, chronological=self.chronological)
         self.parts = {}
         storage = SharedBuffers(buffers.setdefault("selected_attention", {}), source.device)
         heads = self.absorbed.shape[1]
@@ -284,7 +296,7 @@ class PreparedDSA(PreparedMLAProjection):
                 if self.reuse_records:
                     records = part["stage"](metadata.page_table[0], visible_end, owners, slots, counts,
                                             record_slab, first=start == 0)
-                    pages = torch.where(visible_end <= self.slab_rows, owners.clamp_min(0), part["pages"])
+                    pages = _record_pages(visible_end, self.slab_rows, owners, part["pages"])
                 elif history is not None:
                     records = history
                     pages = slots.clamp_min(0)
