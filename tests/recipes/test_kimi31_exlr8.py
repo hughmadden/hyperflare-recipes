@@ -162,3 +162,25 @@ def test_exlr8_graph_capacities():
             return (chunk,)
 
     assert generation_capacities(2048, 32, "exlr8", Selection()) == ((2048,), (8, 32))
+
+
+def test_terminal_capacities_allow_a_short_middle_chunk_on_both_sides():
+    from hyperflare_recipes.components.prompt_logprobs import prefill_variants
+    from hyperflare_recipes.recipes.kimi3.bootstrap import _terminal_capacities
+    from hyperflare_recipes.recipes.kimi3.config import generation_capacities
+
+    sizes, _ = generation_capacities(2048, 32, "exlr8", None)
+    ordinary = {512, 1024, 1536, 2048}
+    assert _terminal_capacities({}, sizes, has_terminal_op=True) == ordinary
+    for stage in STAGES:
+        text = {"quantization_config": {"quant_method": "exlr8", "stage": stage}}
+        terminal = _terminal_capacities(text, sizes, has_terminal_op=True)
+        assert _terminal_capacities(text, sizes, has_terminal_op=False) == set()
+        assert _terminal_capacities(text, (8, 128), has_terminal_op=True) == set()
+        assert prefill_variants("prefill", 192, terminal) == (("prefill", True),)
+        if stage in {"front", "back", "probe-front", "probe-back"}:
+            assert terminal == ordinary | {256}
+            assert prefill_variants("prefill", 256, terminal) == (
+                ("prefill", False), ("terminal_prefill", True))
+        else:
+            assert terminal == ordinary

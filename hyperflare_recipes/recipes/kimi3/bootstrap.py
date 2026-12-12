@@ -365,6 +365,20 @@ class _DecoderChannels:
             yield
 
 
+def _terminal_capacities(text, prefill_sizes, *, has_terminal_op):
+    sizes = set(terminal_prefill_capacities(prefill_sizes, has_terminal_op=has_terminal_op))
+    quant = text.get("quantization_config") or {}
+    if has_terminal_op and 256 in prefill_sizes and quant.get("quant_method") == "exlr8":
+        from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import RECEIVE_STAGES, SEND_STAGES
+
+        # Once Helios defers sampling it can only continue at a size that
+        # also has a terminal graph. Keep a 256-row step available to both
+        # groups while another request decodes. Shorter tails still sample.
+        if quant.get("stage") in SEND_STAGES | RECEIVE_STAGES:
+            sizes.add(256)
+    return sizes
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -736,8 +750,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             decoder_buffers=decoder_buffers, examples=examples, draft_tokens=config.draft_tokens, context_runtime=context_collective,
             page_tokens=config.page_tokens, **extra)
     modes = (drafting,) if config.benchmark_selection is not None else serving_modes(drafting, config.mtp_only)
-    terminal_capacities = set(
-        terminal_prefill_capacities(prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
+    terminal_capacities = _terminal_capacities(
+        weights.config.text, prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL")
     )
     count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + 4 * len(batch_sizes))
              + (len(batch_sizes) if False in modes else 0)
