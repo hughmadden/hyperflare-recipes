@@ -559,8 +559,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 if ada_exlr8 and config.context_parallel_size == 8 and candidate_rows >= 16:
                     from hyperflare_recipes.components.published_candidates import PublishedCandidateStorage
 
+                    # The ordinary channel carries two rows of selected IDs per
+                    # packet. A 24-row decode assigns three rows to each owner.
+                    id_gather = create_head_exchange(dcp_group, device,
+                        max_rows=-(-candidate_rows // config.context_parallel_size),
+                        heads=config.context_parallel_size, head_dim=4096, ipc=dcp_ipc, **dcp_kwargs)
                     extra["published_candidates"] = PublishedCandidateStorage(
-                        dcp_group, device, candidate_rows, 2048, ipc=dcp_ipc)
+                        dcp_group, device, candidate_rows, 2048, ipc=dcp_ipc, id_gather=id_gather)
                     extra["candidate_reduction"] = dcp_reduction
                 elif drafting and config.compile_decoder and config.autotune_effort != "off":
                     from b12x.comm.pcie.pcie_dcp_topk import PCIeDCPTopKOwnerExchange

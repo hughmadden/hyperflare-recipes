@@ -10,7 +10,6 @@ import torch
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection
 from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer, norm_and_write_fp8_index_keys
 from hyperflare_recipes.components.linear import UnquantizedProjection
-from hyperflare_recipes.components.row_ownership import PreparedGatheredRows
 from ignition.preparation.tuning import register_finalizer
 from ignition.preparation.scratch import buffer_rows
 
@@ -96,7 +95,7 @@ class PreparedIndexSelection:
         published = None if context is None else getattr(context, "published_candidates", None)
         tune = not self.order_candidates and tuning is not None and metadata.starts.numel() == 1
         reduction = getattr(context, "candidate_reduction", None)
-        can_publish = published is not None and PreparedGatheredRows.fits(self.selected[:owner_rows], runtime)
+        can_publish = published is not None and published.gather_for_ids(self.selected[:owner_rows], runtime) is not None
         if self.order_candidates and reduction is not None and rows >= 16 and can_publish:
             # The row owner reads each rank's ordered pairs exactly once.
             # Only the chosen IDs travel back to all peers.

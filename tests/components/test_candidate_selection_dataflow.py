@@ -66,3 +66,23 @@ def test_gathered_owner_packets_restore_exact_rows(monkeypatch, world, rows):
     expected = words.reshape(-1, topk)[:rows]
     assert torch.equal(operation(), expected)
     assert torch.equal(operation(words[rank]), expected)
+
+
+def test_selected_ids_use_a_whole_row_packet_for_odd_ownership():
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.components.published_candidates import PublishedCandidateStorage
+
+    def channel(width, capacity):
+        return SimpleNamespace(heads_per_rank=1, query_head_dim=width, max_batch_size=capacity)
+
+    full = channel(8192, 64)
+    half = channel(4096, 8)
+    storage = PublishedCandidateStorage.__new__(PublishedCandidateStorage)
+    storage.id_gather = half
+    selected = torch.zeros((9, 2048), dtype=torch.int32)
+    for count in (1, 2, 3, 4, 8):
+        assert storage.gather_for_ids(selected[:count], full) is (half if count % 2 else full)
+    assert storage.gather_for_ids(selected, full) is None
+    storage.id_gather = None
+    assert storage.gather_for_ids(selected[:3], full) is None

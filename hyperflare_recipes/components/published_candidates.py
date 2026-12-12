@@ -15,12 +15,22 @@ from hyperflare_recipes.components.shared_pages import SharedPages
 class PublishedCandidateStorage:
     """One reusable peer-visible score and ID array per rank in a context group."""
 
-    def __init__(self, group, device, rows, topk, *, ipc):
+    def __init__(self, group, device, rows, topk, *, ipc, id_gather=None):
+        self.id_gather = id_gather
         self.pages = SharedPages(group, device, rows * topk * 8, ipc=ipc)
         self.zero = torch.zeros((1, 8), device=device, dtype=torch.bfloat16)
         self.ready = torch.zeros_like(self.zero)
 
+    def gather_for_ids(self, selected, runtime):
+        """Prefer full packets, using one ID row per packet for odd owner counts."""
+        for channel in (runtime, self.id_gather):
+            if PreparedGatheredRows.fits(selected, channel):
+                return channel
+        return None
+
     def close(self):
+        if self.id_gather is not None:
+            self.id_gather.close()
         self.pages.close()
 
 
@@ -70,7 +80,8 @@ class PreparedPublishedTopK:
         selected = buffers.zeros((owned, topk), torch.int32)
         self.fold = PreparedOrderedRowTopK(values, lengths, ids,
             buffers.zeros((owned, topk), torch.float32), selected, session=session, name=name+".fold", buffers=buffers)
-        self.replicate = PreparedGatheredRows(selected, output, runtime=gather_runtime,
+        channel = storage.gather_for_ids(selected, gather_runtime)
+        self.replicate = PreparedGatheredRows(selected, output, runtime=channel,
             session=session, coordinator=coordinator, name=name+".ids", buffers=buffers)
 
         self.read.functional(session=session)

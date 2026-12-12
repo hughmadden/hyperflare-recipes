@@ -55,7 +55,10 @@ def _worker(rank, rendezvous, receipt):
             reduction = create_all_reduce_runtime(group, device, max_tokens=256, hidden_size=7168,
                 ipc=storage.peer_storage, algorithm_override="island_rs",
                 hierarchical_deferred_consumption=True, hierarchical_threads=256)
-            published = PublishedCandidateStorage(group, device, 64, 2048, ipc=storage.peer_storage)
+            id_gather = create_head_exchange(group, device, max_rows=8, heads=world, head_dim=4096,
+                                             ipc=storage.peer_storage, threads=0, block_limit=0)
+            published = PublishedCandidateStorage(group, device, 64, 2048, ipc=storage.peer_storage,
+                                                  id_gather=id_gather)
             shards = ContextShards.on(rank, world, device)
             graphs = {}
             try:
@@ -63,7 +66,7 @@ def _worker(rank, rendezvous, receipt):
                         workload_schema="tp8-ordered-rows", numerical_policy="ordered-fp32",
                         coordinator=coordinator, compile_workers=world, autotune_effort="off") as session:
                     ops, forwards, signatures, arena = {}, {}, {}, {}
-                    for rows in (64, 32, 16):
+                    for rows in (64, 32, 24, 16, 12, 8):
                         buffers = SharedBuffers(arena, device)
                         op = PreparedCandidateSelection(
                             buffers.buffer("ids", (rows, 2048), torch.int32),
@@ -104,7 +107,7 @@ def _check(ops, graphs, rank, receipt, pattern):
     counts = (0, 256, 2048, 8192, 32768, 131072)
     results = {}
     for i, count in enumerate(counts):
-        for rows in ((64, 16, 32) if i % 2 else (32, 16, 64)):
+        for rows in (ops if i % 2 else reversed(ops)):
             op = ops[rows]
             ids, scores, positions, _ = pattern(rows, 8, 2048, rank, 1227 + i, count, partial_rows=i % 2 == 1)
             if count >= 32768:
@@ -153,5 +156,5 @@ def test_ordered_published_tp8(tmp_path):
     path = tmp_path / "selections.json"
     mp.spawn(_worker, args=((tmp_path / "init").as_uri(), str(path)), nprocs=8, join=True)
     results = json.loads(path.read_text())
-    assert results["exact_cases"] == 18
+    assert results["exact_cases"] == 36
     print(json.dumps(results))
