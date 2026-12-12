@@ -120,6 +120,8 @@ def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, co
             "residual_contract": "kimi31.exlr8.add.v1",
             "index_key_contract": "fp32.e4m3.rn.satfinite.v1",
             "dsa_selection_contract": "kimi31.logical-position.v1",
+            "prefill_exchange_rows": _stage_prefill_rows(config.text["quantization_config"],
+                                                        world_size, compute_capability),
             "native_dense_activations": native_dense_activations,
             "online_mxfp8": online_mxfp8,
             "compute_capability": compute_capability,
@@ -371,6 +373,23 @@ class _DecoderChannels:
             yield
 
 
+def _stage_prefill_rows(quant, world_size, capability):
+    """Size routed activation gathers and index selection independently of DCP signals."""
+    from hyperflare_recipes.recipes.kimi31.dcp import PREFILL_ROWS
+
+    method = quant.get("quant_method")
+    if method == "exlr8" and world_size == 8 and capability == (8, 9):
+        from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import RECEIVE_STAGES, SEND_STAGES
+
+        if quant.get("stage") in SEND_STAGES | RECEIVE_STAGES:
+            # Gather each half of a 2048-token block in one transfer. These
+            # stages share their prompt buffer and hold only part of the model.
+            return REDUCE_ROWS, PREFILL_ROWS
+    if method in ("exl3", "exlr8") and world_size <= 8:
+        return 256, 64
+    return REDUCE_ROWS, PREFILL_ROWS
+
+
 def _terminal_capacities(text, prefill_sizes, *, has_terminal_op):
     sizes = set(terminal_prefill_capacities(prefill_sizes, has_terminal_op=has_terminal_op))
     quant = text.get("quantization_config") or {}
@@ -482,7 +501,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         coordinator = CollectivePreparation(group)
-        quant_method = weights.config.text.get("quantization_config", {}).get("quant_method")
+        quant = weights.config.text.get("quantization_config") or {}
+        quant_method = quant.get("quant_method")
         is_exl3 = quant_method in ("exl3", "exlr8")
         ada_exlr8 = (quant_method == "exlr8" and shard.world_size == 8
                      and torch.cuda.get_device_capability(device) == (8, 9))
@@ -492,6 +512,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         # Tight-VRAM TP8 EXL3 uses 256-row chunks with ConcurrentChunkedAllReduce to preserve prefill overlap.
         base_reduce_rows = 256 if is_exl3 and shard.world_size <= 8 else REDUCE_ROWS
         channel_rows = max(min(max_tokens, base_reduce_rows), config.decode_tokens)
+        route_rows = channel_rows
+        if weights.config.dsa is not None:
+            route_limit, dsa_prefill_rows = _stage_prefill_rows(
+                quant, shard.world_size, torch.cuda.get_device_capability(device))
+            route_rows = max(min(max_tokens, route_limit), config.decode_tokens)
         reduce_rows = max(min(max_tokens, 2 * REDUCE_ROWS if config.row_shard_prefill else base_reduce_rows),
                           config.decode_tokens)
         dcp_threads = 0 if weights.config.dsa is not None else 512
@@ -545,7 +570,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             collective
             if (config.row_shard_prefill and shard.world_size == 16 and max_tokens >= 1024
                 and collective.island_rs is not None)
-            else (create_head_exchange(group, device, max_rows=channel_rows,
+            else (create_head_exchange(group, device, max_rows=route_rows,
                 heads=shard.world_size,
                 head_dim=(weights.config.text["routed_expert_hidden_size"] + 2 * weights.config.text["num_experts"]) // shard.world_size,
                 ipc=core_storage.peer_storage, **dcp_kwargs) if shard.world_size > 1 else None)
@@ -574,10 +599,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             extra = {"groups": dcp_groups}
             if weights.config.dsa is not None:
                 from hyperflare_recipes.recipes.kimi31.dcp import (
-                    ADA_PUBLISH_ROWS, AttentionConstants, ContextParallel, PREFILL_ROWS,
+                    ADA_PUBLISH_ROWS, AttentionConstants, ContextParallel,
                 )
 
-                dsa_prefill_rows = 64 if is_exl3 and shard.world_size <= 8 else PREFILL_ROWS
                 extra["prefill_rows"] = dsa_prefill_rows
                 extra["attention_constants"] = AttentionConstants.allocate(
                     device, query_capacity=config.decode_tokens, prefill_rows=dsa_prefill_rows)

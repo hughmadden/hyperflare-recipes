@@ -222,3 +222,18 @@ def test_front_prefill_reuses_only_the_rows_each_graph_writes():
         allocate("large", 65)
     with pytest.raises(ValueError, match="layout"):
         allocate("mismatch", 32, capacity=32)
+
+
+def test_only_paired_ada_ranks_use_wide_route_and_index_blocks():
+    from hyperflare_recipes.recipes.kimi3.bootstrap import _stage_prefill_rows
+
+    quant = {"quant_method": "exlr8", "stage": "front"}
+    for stage in ("front", "back", "probe-front", "probe-back"):
+        assert _stage_prefill_rows(dict(quant, stage=stage), 8, (8, 9)) == (1024, 128)
+    for stage in ("full", "probe", "probe-full"):
+        assert _stage_prefill_rows(dict(quant, stage=stage), 8, (8, 9)) == (256, 64)
+    assert _stage_prefill_rows(quant, 4, (8, 9)) == (256, 64)
+    assert _stage_prefill_rows(quant, 8, (12, 0)) == (256, 64)
+    assert _stage_prefill_rows({"quant_method": "exl3"}, 8, (8, 9)) == (256, 64)
+    assert _stage_prefill_rows({"quant_method": "exl3"}, 16, (12, 0)) == (1024, 128)
+    assert _stage_prefill_rows({}, 8, (8, 9)) == (1024, 128)
