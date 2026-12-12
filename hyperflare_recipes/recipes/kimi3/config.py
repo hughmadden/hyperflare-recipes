@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
+from ignition.components.capacity import batch_capacities, prefill_capacities
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
 if TYPE_CHECKING:
@@ -287,3 +288,17 @@ class ModelConfig:
         if any(re.search(pattern[3:], name) if pattern.startswith("re:") else pattern == name for pattern in q["ignore"]):
             return "bf16"
         return "mxfp4" if q.get("weight_scale_encoding") is None else "mxfp4_csf"
+
+
+def generation_capacities(chunk, concurrency, quant_method, selection):
+    """Use smaller graph buckets for short EXLR8 prompts and partial decode batches."""
+    if selection is not None:
+        return selection.prefill_capacities(chunk), selection.batches
+    sizes, batches = prefill_capacities(chunk), batch_capacities(concurrency)
+    if quant_method == "exlr8":
+        # Prompt tails and small admissions otherwise consume a 256-row
+        # expert graph, including a full stage transfer for padded rows.
+        sizes = tuple(n for n in (64, 128) if n < sizes[0]) + sizes
+        intermediate = tuple(n for n in (12, 24) if n < batches[-1])
+        batches = tuple(sorted(batches + intermediate))
+    return sizes, batches

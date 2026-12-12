@@ -21,7 +21,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
 from ignition.preparation import runtime_core_pb2 as contract_proto
 
 from ignition.components.capacity import (
-    batch_capacities, prefill_capacities, request_capacity,
+    request_capacity,
     speculative_token_capacity, serving_modes,
 )
 from ignition.parameters import (
@@ -56,7 +56,7 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
-from .config import DSparkConfig, ModelConfig, PAGE_TOKENS
+from .config import DSparkConfig, ModelConfig, PAGE_TOKENS, generation_capacities
 from .recipe import Kimi3Parameters
 from hyperflare_recipes.recipes.kimi31.dflash_config import DFlash2Config
 from .contract import prepare as prepare_contract
@@ -672,10 +672,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         ):
             decoder_buffers = replace(decoder_buffers, row_tuning=RowReductionTuning(
                 coordinator, device, weights.config.text["rms_norm_eps"], config.kernel_cache))
-    prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
-    if config.benchmark_selection is not None:
-        prefill_sizes = config.benchmark_selection.prefill_capacities(config.prefill_chunk_size)
-        batch_sizes = config.benchmark_selection.batches
+    prefill_sizes, batch_sizes = generation_capacities(
+        config.prefill_chunk_size, config.max_active,
+        weights.config.text.get("quantization_config", {}).get("quant_method"), config.benchmark_selection)
     collectives = dict(runtime=decoder_collective if decoder_collective is not None else collective,
         embedding_runtime=embedding_collective, router_runtime=router_collective,
         route_runtime=route_collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,

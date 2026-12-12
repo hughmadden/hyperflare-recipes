@@ -135,3 +135,27 @@ def test_paired_cache_addressing(checkpoint_config, prefix):  # noqa: F811
                 layout.region("last_hidden").offset, [shape for _, shape in page_specs(model)])
 
     assert geometry("front") == geometry("back")
+
+
+def test_exlr8_graph_capacities():
+    from hyperflare_recipes.recipes.kimi3.config import generation_capacities
+    from ignition.components.capacity import batch_capacities, prefill_capacities
+
+    for n in (128, 256, 2048):
+        for c in (1, 4, 12, 32, 64):
+            default = prefill_capacities(n), batch_capacities(c)
+            assert generation_capacities(n, c, "exl3", None) == default
+            sizes, batches = generation_capacities(n, c, "exlr8", None)
+            assert sizes == tuple(sorted({64, 128, *default[0]}))
+            assert sizes[-1] == n
+            expected = set(default[1]) | {b for b in (12, 24) if b < default[1][-1]}
+            assert batches == tuple(sorted(expected))
+            assert batches[-1] == default[1][-1]
+
+    class Selection:
+        batches = (8, 32)
+
+        def prefill_capacities(self, chunk):
+            return (chunk,)
+
+    assert generation_capacities(2048, 32, "exlr8", Selection()) == ((2048,), (8, 32))
