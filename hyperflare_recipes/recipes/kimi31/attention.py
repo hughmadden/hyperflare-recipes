@@ -72,7 +72,7 @@ class PreparedDSA(PreparedMLAProjection):
             buffers=buffers.setdefault("index", {}), latent_cache=cache)
         self.slots = self.buffer("cache_slots", dtype=torch.int64)
         self.mode = mode
-        self.chronological = torch.cuda.get_device_capability(source.device) == (8, 9)
+        self.chronological = source.is_cuda and torch.cuda.get_device_capability(source.device) == (8, 9)
         self.history = None
         if mode == "prefill" and source.shape[0] >= 2560:
             if context.staging is None or context.staged_records is None or metadata.starts.numel() != 1:

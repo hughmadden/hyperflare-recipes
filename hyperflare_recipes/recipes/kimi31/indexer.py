@@ -79,7 +79,7 @@ class PreparedIndexSelection:
         self.selected = storage.buffer("selected", (rows, TOPK), torch.int32)
         self.candidate_counts = storage.buffer("candidate_counts", (rows,), torch.int32)
         pages = self.pages.expand(rows, -1) if mode == "prefill" else self.pages
-        self.order_candidates = torch.cuda.get_device_capability(query.device) == (8, 9)
+        self.order_candidates = query.is_cuda and torch.cuda.get_device_capability(query.device) == (8, 9)
         # Carrying ties across windows can put later token IDs ahead of earlier
         # ones. The full local shard fits one window at each query slice.
         prefill_window = pages.shape[1] * 64 if self.order_candidates else 131072

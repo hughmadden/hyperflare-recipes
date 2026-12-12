@@ -388,6 +388,7 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
                     mlp = FakeDenseMLP(w)
                 else:
                     mlp = object.__new__(PreparedLatentMoE)
+                    mlp.mask_full_rows = False
                     mlp.world = world
                     mlp.latent_width = latent
                     mlp.eps = eps

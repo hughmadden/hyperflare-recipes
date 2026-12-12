@@ -208,6 +208,7 @@ def test_attention_joins_before_candidate_exchange_and_preserves_output(monkeypa
     op.mode = 'decode'
     op.history = None
     op.reuse_records = False
+    op.chronological = False
     projected = SimpleNamespace(latent=op.latent, absorbed=op.absorbed, query_norm=torch.ones(1), rope=None)
     op.heads = 1
     op.shards.world = 1
