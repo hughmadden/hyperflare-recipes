@@ -546,7 +546,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
             extra = {"groups": dcp_groups}
             if weights.config.dsa is not None:
-                from hyperflare_recipes.recipes.kimi31.dcp import AttentionConstants, ContextParallel, PREFILL_ROWS
+                from hyperflare_recipes.recipes.kimi31.dcp import (
+                    ADA_PUBLISH_ROWS, AttentionConstants, ContextParallel, PREFILL_ROWS,
+                )
 
                 dsa_prefill_rows = 64 if is_exl3 and shard.world_size <= 8 else PREFILL_ROWS
                 extra["prefill_rows"] = dsa_prefill_rows
@@ -556,7 +558,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 extra["candidates"] = create_head_exchange(dcp_group, device,
                     max_rows=candidate_rows, heads=config.context_parallel_size, head_dim=8192,
                     ipc=dcp_ipc, **dcp_kwargs)
-                if ada_exlr8 and config.context_parallel_size == 8 and candidate_rows >= 16:
+                if ada_exlr8 and config.context_parallel_size == 8 and candidate_rows >= ADA_PUBLISH_ROWS:
                     from hyperflare_recipes.components.published_candidates import PublishedCandidateStorage
 
                     # The ordinary channel carries two rows of selected IDs per

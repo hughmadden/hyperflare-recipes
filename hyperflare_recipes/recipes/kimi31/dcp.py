@@ -14,6 +14,9 @@ from hyperflare_recipes.recipes.kimi3.dcp import RECORD_BYTES as RECORD_BYTES, C
 
 TOPK = 2048
 PREFILL_ROWS = 128
+# At TP8 on Ada the publication fence costs more than a replicated
+# merge for one, two and four rows. Six is the first faster decode graph.
+ADA_PUBLISH_ROWS = 6
 
 
 @dataclass(frozen=True)

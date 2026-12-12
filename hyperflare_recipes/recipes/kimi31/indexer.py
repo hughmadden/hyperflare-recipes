@@ -13,7 +13,7 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from ignition.preparation.tuning import register_finalizer
 from ignition.preparation.scratch import buffer_rows
 
-from .dcp import TOPK, PREFILL_ROWS, index_pages, ordered_pairs
+from .dcp import ADA_PUBLISH_ROWS, TOPK, PREFILL_ROWS, index_pages, ordered_pairs
 
 
 class SharedBuffers:
@@ -96,7 +96,7 @@ class PreparedIndexSelection:
         tune = not self.order_candidates and tuning is not None and metadata.starts.numel() == 1
         reduction = getattr(context, "candidate_reduction", None)
         can_publish = published is not None and published.gather_for_ids(self.selected[:owner_rows], runtime) is not None
-        if self.order_candidates and reduction is not None and rows >= 16 and can_publish:
+        if self.order_candidates and reduction is not None and rows >= ADA_PUBLISH_ROWS and can_publish:
             # The row owner reads each rank's ordered pairs exactly once.
             # Only the chosen IDs travel back to all peers.
             alternatives = ("published",)
