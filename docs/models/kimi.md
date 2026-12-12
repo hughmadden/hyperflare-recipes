@@ -1,8 +1,8 @@
 # Kimi K3 and K3.1 Pro recipes
 
-Both are 93-layer decoders combining KDA, latent attention, AttnRes, latent SiTU
-MXFP4 experts (compressed CSF scales during loading), and the MoonViT vision
-encoder (65,536 patches per active feature window, multi-window chunked
+The original K3 and K3.1 Pro checkpoints are 93-layer decoders combining
+KDA, latent attention, AttnRes, latent SiTU MXFP4 experts (compressed CSF
+scales during loading), and the MoonViT vision encoder (65,536 patches per active feature window, multi-window chunked
 prefill). Both bundle project-code segmented XTML templates
 (`hyperflare_recipes/recipes/{kimi3,kimi31}/assets/chat_template.jinja`) with
 reasoning always enabled and effort defaulting to `max` (`low`, `high`, `max`).
@@ -78,3 +78,68 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
 - **Other flags:** `--enable-offload`, `--row-shard-prefill`,
   `--expert-scale-compression`, `--no-stream-overlap`,
   `--native-dense-activations`.
+
+## K3.1 Pro EXLR8 on two groups of eight Ada GPUs
+
+This recipe uses the K1.5 bundle described by
+[kimi-fast](https://github.com/knapcio/kimi-fast). Its routed experts
+use PMUL1X-F16 codes. The loader partitions whole 128-channel transform
+units across eight ranks. Dense tensors retain their checkpoint byte
+ranges. Both groups load the MoonViT tower and projector.
+
+The first group runs the embedding and layers 0 through 47. The second
+runs layers 48 through 92, the output head and the sampler. Each group
+uses eight tensor-parallel ranks and shards the attention context eight
+ways. The link carries the residual blocks and running sum in BF16.
+The sender can reuse one buffer across prompt sizes because its readback
+finishes before the next graph writes that buffer. A decode also receives
+the token sampled by the final group for the same request slot.
+
+Use the `sm89-kimi31-k1p5` branches of
+[FlashInfer](https://github.com/hughmadden/flashinfer/tree/sm89-kimi31-k1p5)
+and [Hyperflare Inference](https://github.com/hughmadden/hyperflare-inference/tree/sm89-kimi31-k1p5)
+with this recipe. Build the native components against the same source
+used to prepare the cores. The paired executor commits a single target
+sample per slot. Use plain decoding for the two-group export.
+
+### Prepare each range
+
+Point `TARGET`, `VISION` and `DRAFT` to local checkpoint directories.
+
+| Variable | Checkpoint and revision | Required content |
+| --- | --- | --- |
+| `TARGET` | `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5@d288406ea82891c593f8e69715c07fc46824b096` | Checksums, manifest, configuration, tokenizer assets, vocabulary, dense files and expert files for the selected range |
+| `VISION` | `moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16` | Matching configuration and shards 95 and 96 |
+| `DRAFT` | `firecrab-io/Kimi-K3.1-Pro-DSpark-exlr8-k1p5@bc80f50e01b19c61a1d625f1ebdaaadeab2e5920` | The final range checks the draft configuration and weights while preparing the snapshot. The export below leaves the draft inactive. |
+
+Set `STAGE=front` on the first group and `STAGE=back` on the final group.
+Choose an unused `SNAPSHOT` directory for each range. Keep the source directories
+in place while using the snapshot. The converter writes indexed dense
+tensors and links the expert, tokenizer and vision files. It verifies
+the source hashes before creating the finished directory.
+
+```sh
+python -m hyperflare_recipes.recipes.kimi31.exlr8_snapshot \
+  --stage "$STAGE" --target "$TARGET" --vision "$VISION" \
+  --draft "$DRAFT" --output "$SNAPSHOT"
+python -m hyperflare_recipes.cli export "$SNAPSHOT" \
+  --repo-id "local/kimi31-k15-$STAGE" --gpus 0-7 --dcp-size 8 \
+  --no-mtp --max-concurrency 32 --image-concurrency 1 \
+  --prefill-chunk-size 2048 --autotune-effort off --compile-workers 12 --no-compile
+```
+
+### Check the pair
+
+Inspect each signed core. Check the layer range, active slots, vision
+features and graph capacities. Follow the
+[two-group launch procedure](https://github.com/hughmadden/hyperflare-inference/blob/sm89-kimi31-k1p5/docs/layer-pipeline.md)
+to exchange peer identities and start the listener before the HTTP
+service. Set equal KV token limits on both groups. Each token occupies a
+page position on both, so the smaller group limits the pair. This
+configuration uses 1,024-token pages.
+
+The two-group path has served text and image inputs on two sets of eight
+48 GiB SM89 GPUs with 32 slots and a 2,048-token prefill chunk. Check
+sampling and prefix reuse with a completed assistant turn before measuring
+concurrent follow-ups. Compare cold numerical results at the same graph
+sizes. Different chunk boundaries can change the scores.
