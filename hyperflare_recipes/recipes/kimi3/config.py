@@ -298,7 +298,9 @@ def generation_capacities(chunk, concurrency, quant_method, selection):
     if quant_method == "exlr8":
         # Prompt tails and small admissions otherwise consume a 256-row
         # expert graph, including a full stage transfer for padded rows.
-        sizes = tuple(n for n in (64, 128) if n < sizes[0]) + sizes
+        # Reasoning requests keep the final message as a reusable anchor.
+        # Its generation tag then runs as a separate, often very short step.
+        sizes = tuple(n for n in (8, 16, 32, 64, 128, 192) if n < sizes[0]) + sizes
         intermediate = tuple(n for n in (12, 24) if n < batches[-1])
         batches = tuple(sorted(batches + intermediate))
     return sizes, batches

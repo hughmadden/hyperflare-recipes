@@ -147,7 +147,8 @@ def test_exlr8_graph_capacities():
             default = prefill_capacities(n), batch_capacities(c)
             assert generation_capacities(n, c, "exl3", None) == default
             sizes, batches = generation_capacities(n, c, "exlr8", None)
-            assert sizes == tuple(sorted({64, 128, *default[0]}))
+            short = {b for b in (8, 16, 32, 64, 128, 192) if b <= n}
+            assert sizes == tuple(sorted(short | set(default[0])))
             assert sizes[-1] == n
             expected = set(default[1]) | {b for b in (12, 24) if b < default[1][-1]}
             assert batches == tuple(sorted(expected))
