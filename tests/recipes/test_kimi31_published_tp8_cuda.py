@@ -66,7 +66,7 @@ def _worker(rank, rendezvous, receipt):
                         workload_schema="tp8-ordered-rows", numerical_policy="ordered-fp32",
                         coordinator=coordinator, compile_workers=world, autotune_effort="off") as session:
                     ops, forwards, signatures, arena = {}, {}, {}, {}
-                    for rows in (64, 32, 24, 16, 12, 8):
+                    for rows in (64, 32, 24, 16, 12, 8, 6, 4, 2, 1):
                         buffers = SharedBuffers(arena, device)
                         op = PreparedCandidateSelection(
                             buffers.buffer("ids", (rows, 2048), torch.int32),
@@ -128,7 +128,7 @@ def _check(ops, graphs, rank, receipt, pattern):
             torch.cuda.synchronize()
             assert torch.equal(op.output, control), (rank, rows, count)
             assert (op.output[0] >= 0).sum().item() == min(count, 2048)
-            if i % 2:
+            if i % 2 and rows > 1:
                 assert (op.output[-1] < 0).all()
             if count != 32768:
                 continue
@@ -156,5 +156,5 @@ def test_ordered_published_tp8(tmp_path):
     path = tmp_path / "selections.json"
     mp.spawn(_worker, args=((tmp_path / "init").as_uri(), str(path)), nprocs=8, join=True)
     results = json.loads(path.read_text())
-    assert results["exact_cases"] == 36
+    assert results["exact_cases"] == 60
     print(json.dumps(results))
