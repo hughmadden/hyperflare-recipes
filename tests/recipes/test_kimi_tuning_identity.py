@@ -125,3 +125,24 @@ def test_exlr8_continuation_includes_draft_layout_and_digests_only_if_active(mon
             assert state(layout) != drafted
             assert state() == plain
             assert target_tuning_identity(config, headers, 8, **kwargs) == tuning
+
+
+def test_exlr8_continuation_separates_target_arithmetic_and_active_draft_settings():
+    from hyperflare_recipes.recipes.kimi3.bootstrap import target_state_identity
+
+    config, headers = fixture()
+
+    def identity(**settings):
+        return target_state_identity(config, headers, 8, online_mxfp8_scope="all",
+                                     context_parallel_size=8, extra_fields={}, **settings)
+
+    assert identity() == identity(native_dense_activations=True, compute_capability=(8, 9))
+    config.text["quantization_config"] = {"quant_method": "exlr8", "stage": "full"}
+    assert len({
+        identity(), identity(native_dense_activations=True), identity(online_mxfp8=True),
+        identity(compute_capability=(8, 9)), identity(compute_capability=(12, 0)),
+        identity(row_shard_prefill=True),
+        identity(draft_layout=(4, None, None, None, "dspark")),
+        identity(draft_layout=(4, None, None, "fp8", "dspark")),
+        identity(draft_layout=(4, None, None, None, "mtp")),
+    }) == 9

@@ -106,7 +106,8 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
 
 
 def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, context_parallel_size,
-                          extra_fields, draft_layout=None):
+                          extra_fields, draft_layout=None, native_dense_activations=False,
+                          online_mxfp8=False, compute_capability=None, row_shard_prefill=False):
     """Separate cached continuations from operator tuning on Ada EXLR8.
 
     Forward state includes the rounded index keys, the residual order,
@@ -118,6 +119,11 @@ def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, co
             **extra_fields,
             "residual_contract": "kimi31.exlr8.add.v1",
             "index_key_contract": "fp32.e4m3.rn.satfinite.v1",
+            "dsa_selection_contract": "kimi31.logical-position.v1",
+            "native_dense_activations": native_dense_activations,
+            "online_mxfp8": online_mxfp8,
+            "compute_capability": compute_capability,
+            "row_shard_prefill": row_shard_prefill,
             "vision_sha256": VISION,
         }
         if draft_layout is not None:
@@ -639,8 +645,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         identity = target_state_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             extra_fields=tiered.identity_fields(),
-            draft_layout=(config.draft_tokens, config.draft_head_quantization,
-                          config.draft_body_quantization) if drafting else None)
+            native_dense_activations=config.native_dense_activations,
+            online_mxfp8=config.online_mxfp8,
+            compute_capability=torch.cuda.get_device_capability(device),
+            row_shard_prefill=config.row_shard_prefill,
+            draft_layout=(config.draft_tokens, config.draft_head_quantization, config.draft_body_quantization,
+                          config.markov_head_quantization, config.speculative_method) if drafting else None)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
