@@ -144,6 +144,8 @@ class _FakeLatentMoE(decoder.PreparedLatentMoE):
         self.hidden = hidden
         self.latent_width = latent
         self.world = 2
+        self.mask_full_rows = True
+        self.route_counts = []
         self.w_router = torch.randn((experts_n // 2, hidden), generator=gen, dtype=torch.bfloat16) * 0.05
         self.w_down = torch.randn((latent // 2, hidden), generator=gen, dtype=torch.bfloat16) * 0.05
         self.w_shared = torch.randn((hidden, hidden), generator=gen, dtype=torch.bfloat16) * 0.05
@@ -170,7 +172,9 @@ class _FakeLatentMoE(decoder.PreparedLatentMoE):
     def shared(self, x):
         return x @ self.w_shared.T
 
-    def router(self, logits):
+    def router(self, logits, *, num_valid_tokens=None):
+        if num_valid_tokens is not None:
+            self.route_counts.append(num_valid_tokens.tolist())
         weights, ids = torch.topk(torch.sigmoid(logits), k=2, dim=-1)
         return SimpleNamespace(ids=ids.to(torch.int32), weights=weights)
 
@@ -233,6 +237,8 @@ def test_pipelined_decoder_matches_serial_reference_across_dense_kda_and_dsa(
     def build_decoder(pipelined):
         log = []
         dec = decoder.PreparedDecoder.__new__(decoder.PreparedDecoder)
+        dec.partition = None
+        dec.first_layer = 0
         dec.tokens, dec.hidden = tokens, hidden
         dec.sequences = 1
         dec.verification_columns = 1
@@ -310,6 +316,7 @@ def test_pipelined_decoder_matches_serial_reference_across_dense_kda_and_dsa(
             assert not mlp.prefill_route_gather.in_flight
             assert not mlp.concurrent_expert_reduce.in_flight
             assert mlp.expert_call_rows == [tokens]
+            assert mlp.route_counts == [[tokens]]
     # Every started collective after layer 0's first attention reduce carries explicit ordering dependencies.
     assert all(entry[3] >= 1 for entry in starts[1:])
 

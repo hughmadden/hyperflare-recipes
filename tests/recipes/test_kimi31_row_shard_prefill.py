@@ -302,6 +302,8 @@ def test_row_sharded_prefill_matches_serial_decoder_bit_exact_across_all_ranks(
 
         def _run_rank(rank):
             dec = object.__new__(PreparedDecoder)
+            dec.partition = None
+            dec.first_layer = 0
             dec.weights = SimpleNamespace(
                 config=SimpleNamespace(
                     text={"attn_res_block_size": block_size, "rms_norm_eps": eps},
