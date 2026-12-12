@@ -60,7 +60,7 @@ def _worker(rank, rendezvous, receipt):
             try:
                 with RecordedPreparationSession(device=device, checkpoint="ordered-candidate-exchange",
                         workload_schema="tp8-ordered-rows", numerical_policy="ordered-fp32",
-                        coordinator=coordinator, compile_workers=world) as session:
+                        coordinator=coordinator, compile_workers=world, autotune_effort="off") as session:
                     ops, forwards, signatures, arena = {}, {}, {}, {}
                     for rows in (64, 32, 16):
                         buffers = SharedBuffers(arena, device)
