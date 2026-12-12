@@ -70,7 +70,7 @@ def _identity_fp8_reference(value, *, power_of_two):
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("records", [4096, 131072])
+@pytest.mark.parametrize("records", [4096, 131072, 262144])
 def test_fp8_top2048_scores_and_inactive_rows(records):
     from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer
     from ignition.preparation.compilation import compile_forward
