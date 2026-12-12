@@ -204,10 +204,16 @@ class PreparedFP8Indexer:
         self.pages = pages
         self.packed_pages = (pages if mode == "prefill" or (pages.is_contiguous() and pages.dtype == torch.int32)
                              else zeros("packed_pages", pages.shape, torch.int32))
+        # A scored shard sends its selected IDs to a second rank-wide selection.
+        # On Ada the fused merge breaks ties by CTA arrival. One tiled selection
+        # per row resolves the cutoff by logical token ID before that exchange.
+        tiled_decode = mode == "decode" and scores is not None and torch.cuda.get_device_capability(query.device) == (8, 9)
+        window = pages.shape[1] * 64 if tiled_decode else 0
+        if mode == "prefill" and prefill_records_per_call is not None:
+            window = min(prefill_records_per_call, pages.shape[1] * 64)
         caps = dsa_indexer.Caps(device=query.device, num_q_heads=heads, max_q_rows=rows,
             max_page_table_width=pages.shape[1], topk=topk, mode=mode,
-            supertile_k=(min(prefill_records_per_call, pages.shape[1] * 64)
-                         if mode == "prefill" and prefill_records_per_call is not None else 0))
+            route="paged_tiled" if tiled_decode else "auto", supertile_k=window)
         self.selection = PreparedSparseIndexer(self.quantized, self.scaled_weights, cache,
             self.packed_pages, lengths, active, output, caps=caps, session=session,
             name=name + ".select", workspace=workspace, scores=scores)

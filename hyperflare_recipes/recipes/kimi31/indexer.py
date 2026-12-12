@@ -79,18 +79,21 @@ class PreparedIndexSelection:
         self.selected = storage.buffer("selected", (rows, TOPK), torch.int32)
         self.candidate_counts = storage.buffer("candidate_counts", (rows,), torch.int32)
         pages = self.pages.expand(rows, -1) if mode == "prefill" else self.pages
+        self.order_candidates = torch.cuda.get_device_capability(query.device) == (8, 9)
+        # Carrying ties across windows can put later token IDs ahead of earlier
+        # ones. The full local shard fits one window at each query slice.
+        prefill_window = pages.shape[1] * 64 if self.order_candidates else 131072
         self.indexer = PreparedFP8Indexer(query[start:end].view(rows, 32, 128), weights[start:end],
             cache, pages, self.lengths, None, self.local, mode="prefill" if mode == "prefill" else "decode", session=session,
             name=name + ".local", workspace=workspace,
             buffers=SharedBuffers(buffers, query.device, prefix="fp8."), topk=TOPK, scores=self.scores,
-            prefill_records_per_call=131072, head_weight_scale=1.0, hadamard=False, key_power_of_two=False)
+            prefill_records_per_call=prefill_window, head_weight_scale=1.0, hadamard=False, key_power_of_two=False)
         runtime = None if context is None else context.candidates
         if shards.world > 1 and runtime is None:
             raise ValueError("Kimi sparse selection requires a candidate exchange for every context rank")
         tuning = None if context is None else getattr(context, "selection_tuning", None)
         owner_rows = -(-rows // shards.world)
         published = None if context is None else getattr(context, "published_candidates", None)
-        self.order_candidates = torch.cuda.get_device_capability(query.device) == (8, 9)
         tune = not self.order_candidates and tuning is not None and metadata.starts.numel() == 1
         if tune and published is not None and PreparedGatheredRows.fits(self.selected[:owner_rows], runtime):
             alternatives = ("replicated", "published")

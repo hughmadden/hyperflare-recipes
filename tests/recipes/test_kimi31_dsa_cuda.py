@@ -70,7 +70,8 @@ def _identity_fp8_reference(value, *, power_of_two):
 
 
 @torch.no_grad()
-def test_fp8_top2048_scores_and_inactive_rows():
+@pytest.mark.parametrize("records", [4096, 131072])
+def test_fp8_top2048_scores_and_inactive_rows(records):
     from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer
     from ignition.preparation.compilation import compile_forward
     from ignition.preparation.scratch import GraphBufferPool, ScratchArena
@@ -78,7 +79,10 @@ def test_fp8_top2048_scores_and_inactive_rows():
 
     device = torch.device("cuda", 0)
     torch.manual_seed(7231)
-    rows, heads, records = 4, 32, 4096
+    rows, heads = 4, 32
+    ada = torch.cuda.get_device_capability(device) == (8, 9)
+    if records > 4096 and not ada:
+        pytest.skip("full shard covers the Ada scored selection")
     query = torch.randn((rows, heads, 128), device=device, dtype=torch.bfloat16)
     query[0].zero_()
     query[1].fill_(1e-6)
@@ -170,6 +174,20 @@ def test_fp8_top2048_scores_and_inactive_rows():
                                   saved_keys[untouched].view(torch.uint8), rtol=0, atol=0)
         torch.testing.assert_close(actual_scale[untouched].view(torch.uint8),
                                   saved_scales[untouched].view(torch.uint8), rtol=0, atol=0)
+
+        if ada:
+            # Equal scores straddle the cutoff. Logical order must win even
+            # when physical pages run backwards and live row lengths differ.
+            weights.zero_()
+            lengths.copy_(torch.tensor([0, 1536, 3072, records], device=device, dtype=torch.int32))
+            for _ in range(10):
+                graph.replay()
+                for row, count in enumerate(lengths.tolist()):
+                    valid = output[row] >= 0
+                    actual = output[row, valid].sort().values
+                    expected_ids = torch.arange(min(count, 2048), device=device, dtype=torch.int32)
+                    torch.testing.assert_close(actual, expected_ids, rtol=0, atol=0)
+                    assert (scores[row, valid] == 0).all()
         graph.reset()
 
 
