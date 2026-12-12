@@ -21,7 +21,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
 from ignition.preparation import runtime_core_pb2 as contract_proto
 
 from ignition.components.capacity import (
-    request_capacity,
+    batch_capacities, request_capacity,
     speculative_token_capacity, serving_modes,
 )
 from ignition.parameters import (
@@ -697,7 +697,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     terminal_capacities = set(
         terminal_prefill_capacities(prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
     )
-    count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + 4 * len(batch_sizes))
+    maintenance_sizes = (batch_sizes if config.benchmark_selection is not None
+                         else batch_capacities(config.max_active))
+    count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + 4 * len(maintenance_sizes))
              + (len(batch_sizes) if False in modes else 0)
              + len(config.speculative_round_shapes) + len(patches))
     if config.benchmark_selection is not None:
@@ -774,7 +776,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             for enabled in modes:
                 mode_weights = weights if enabled else replace(weights, draft=None)
                 suffix = "-no-mtp" if drafting and not enabled else ""
-                for capacity in reversed(batch_sizes):
+                for capacity in reversed(maintenance_sizes):
                     if config.benchmark_selection is None:
                         name = f"resume{capacity}" + suffix
                         forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
