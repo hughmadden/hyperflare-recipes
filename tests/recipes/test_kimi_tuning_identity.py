@@ -100,3 +100,28 @@ def test_exlr8_prefixes_track_the_residual_contract_and_the_pinned_tower(monkeyp
     monkeypatch.setitem(VISION, next(iter(VISION)), "0" * 64)
     assert identity() != current
     assert target_tuning_identity(config, headers, 8, **kwargs) == old
+
+
+
+def test_exlr8_continuation_includes_draft_layout_and_digests_only_if_active(monkeypatch):
+    from hyperflare_recipes.recipes.kimi3.bootstrap import target_state_identity
+    from hyperflare_recipes.recipes.kimi31 import exlr8_snapshot
+
+    config, headers = fixture()
+    config.text["quantization_config"] = {"quant_method": "exlr8", "stage": "full"}
+    kwargs = {"online_mxfp8_scope": "all", "context_parallel_size": 8, "extra_fields": {}}
+
+    def state(layout=None):
+        return target_state_identity(config, headers, 8, draft_layout=layout, **kwargs)
+
+    layout = (4, None, None)
+    plain = state()
+    drafted = state(layout)
+    tuning = target_tuning_identity(config, headers, 8, **kwargs)
+    assert len({plain, drafted, state((4, "mxfp8", None)), state((8, None, None))}) == 4
+    for name in ("DRAFT_CONFIG", "DRAFT_WEIGHTS"):
+        with monkeypatch.context() as m:
+            m.setattr(exlr8_snapshot, name, "f" * 64)
+            assert state(layout) != drafted
+            assert state() == plain
+            assert target_tuning_identity(config, headers, 8, **kwargs) == tuning

@@ -106,19 +106,26 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
 
 
 def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, context_parallel_size,
-                          extra_fields):
+                          extra_fields, draft_layout=None):
     """Separate cached continuations from operator tuning on Ada EXLR8.
 
-    Forward state depends on the residual reduction order and the vision
-    weights, even when tensor shapes and the EXLR8 bundle stay the same.
+    Forward state includes the rounded index keys, the residual order,
+    vision weights and, on a complete target, optional draft state.
     """
     if (config.text.get("quantization_config") or {}).get("quant_method") == "exlr8":
-        from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import VISION
+        from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import DRAFT_CONFIG, DRAFT_WEIGHTS, VISION
         extra_fields = {
             **extra_fields,
             "residual_contract": "kimi31.exlr8.add.v1",
+            "index_key_contract": "fp32.e4m3.rn.satfinite.v1",
             "vision_sha256": VISION,
         }
+        if draft_layout is not None:
+            extra_fields["window_draft"] = {
+                "config_sha256": DRAFT_CONFIG,
+                "weights_sha256": DRAFT_WEIGHTS,
+                "layout": draft_layout,
+            }
     return target_tuning_identity(config, headers, world_size, online_mxfp8_scope=online_mxfp8_scope,
         context_parallel_size=context_parallel_size, extra_fields=extra_fields)
 
@@ -617,7 +624,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
         identity = target_state_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
-            extra_fields=tiered.identity_fields())
+            extra_fields=tiered.identity_fields(),
+            draft_layout=(config.draft_tokens, config.draft_head_quantization,
+                          config.draft_body_quantization) if drafting else None)
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
