@@ -5,6 +5,7 @@ from datetime import timedelta
 from functools import partial
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,12 +14,12 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
                               reason="requires eight explicitly assigned peer GPUs")
 
 
-def _run(selection, shards, implementation):
+def _run(selection, data, shards, implementation):
     from hyperflare_recipes.recipes.kimi31.dcp import ordered_pairs
 
-    pairs = ordered_pairs(selection.indices, selection.scores, selection.positions, shards)
-    result = selection.exchange(implementation, packed=pairs, positions=selection.positions)
-    selection.output.copy_(result)
+    pairs = ordered_pairs(data.indices, data.scores, data.positions, shards)
+    result = selection.exchange(implementation, packed=pairs, positions=data.positions)
+    data.output.copy_(result)
 
 
 def _worker(rank, rendezvous, receipt):
@@ -74,11 +75,14 @@ def _worker(rank, rendezvous, receipt):
                             name=f"selection{rows}", buffers=SharedBuffers(arena, device, prefix="merge."),
                             alternatives=("replicated", "published"), published=published,
                             published_buffers=SharedBuffers(arena, device, prefix="published."))
-                        ops[rows] = op
+                        # Functional preparation drops example references once tuned.
+                        # Keep the actual graph inputs and readback alive for replay.
+                        ops[rows] = SimpleNamespace(indices=op.indices, scores=op.scores, positions=op.positions,
+                                                    output=op.output, alternatives=op.alternatives)
                         op.functional(session=session)
                         for impl in op.alternatives:
                             name = f"{impl}{rows}"
-                            forwards[name] = partial(_run, op, shards, impl)
+                            forwards[name] = partial(_run, op, ops[rows], shards, impl)
                             signatures[name] = GraphSignature("prefill", 1, rows)
                     session.tune(show_progress=False)
                     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
