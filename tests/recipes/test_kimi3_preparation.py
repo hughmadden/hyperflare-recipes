@@ -73,3 +73,61 @@ def test_vision_rejects_capacity_outside_active_requests(recipe_modules, capacit
     params = _make_parameters(bootstrap, max_active=4, image_concurrency=capacity)
     with pytest.raises(UsageError, match="image-concurrency"):
         params.validate(ParameterContext(recipe=recipe, root=params))
+
+
+def test_bootstrap_sm89_tp8_avoids_island_rs_and_shares_dma_prefill_channel(recipe_modules, monkeypatch):
+    from contextlib import contextmanager
+
+    bootstrap, _ = recipe_modules
+    events = []
+
+    class _Chan:
+        def __init__(self, label):
+            self.label = label
+
+        @contextmanager
+        def capture(self, *, stream):
+            events.append(("enter", self.label, stream))
+            try:
+                yield
+            finally:
+                events.append(("exit", self.label, stream))
+
+    group = bootstrap._DecoderChannels(_Chan("control"), _Chan("decoder"), _Chan("prefill"))
+    with group.capture(stream="s0"):
+        events.append(("body", "s0"))
+    assert events == [
+        ("enter", "control", "s0"),
+        ("enter", "decoder", "s0"),
+        ("enter", "prefill", "s0"),
+        ("body", "s0"),
+        ("exit", "prefill", "s0"),
+        ("exit", "decoder", "s0"),
+        ("exit", "control", "s0"),
+    ]
+
+    assert bootstrap._all_reduce_runtime_kwargs(8, (8, 9)) == {"algorithm_override": "socket_pairs"}
+    assert bootstrap._all_reduce_runtime_kwargs(16, (12, 0))["algorithm_override"] == "island_rs"
+
+    calls = []
+    monkeypatch.setattr(
+        bootstrap,
+        "create_all_reduce_runtime",
+        lambda group, device, **kwargs: calls.append(("ar", kwargs)) or "dec_rt",
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "create_dma_all_reduce_runtime",
+        lambda group, device, **kwargs: calls.append(("dma", kwargs)) or "prefill_rt",
+    )
+    dec_rt, prefill_rt = bootstrap._prepare_ada_exlr8_channels(
+        "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=2048, hidden_size=7168, ipc="ipc"
+    )
+    assert (dec_rt, prefill_rt) == ("dec_rt", "prefill_rt")
+    assert calls == [
+        ("ar", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "algorithm_override": "socket_pairs"}),
+        ("dma", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc"}),
+    ]
+    assert bootstrap._prepare_ada_exlr8_channels(
+        "grp", "dev", ada_exlr8=True, row_shard_prefill=True, max_tokens=2048, hidden_size=7168, ipc="ipc"
+    ) == (None, None)
