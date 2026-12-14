@@ -137,30 +137,35 @@ def test_bootstrap_sm89_tp8_avoids_island_rs_and_shares_dma_prefill_channel(reci
     dec_rt, prefill_rt = bootstrap._prepare_ada_exlr8_channels(
         "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=2048, hidden_size=7168, ipc="ipc"
     )
-    assert (dec_rt, prefill_rt) == ("dec_rt", "prefill_rt")
+    assert (dec_rt, prefill_rt) == ("dec_rt", None)
     assert calls == [
         ("ar", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "algorithm_override": "socket_pairs"}),
-        ("dma", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "fp8": "0"}),
     ]
-    for cap, expected_dma in ((128, None), (256, None), (512, None), (1024, None), (1536, None), (2048, 1024)):
+    for cap in (128, 256, 512, 1024, 1536, 2048):
         calls.clear()
         d_rt, p_rt = bootstrap._prepare_ada_exlr8_channels(
             "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=cap, hidden_size=7168, ipc="ipc"
         )
         assert d_rt == "dec_rt"
-        if expected_dma is None:
-            assert p_rt is None
-            assert len(calls) == 1
-        else:
-            assert p_rt == "prefill_rt"
-            assert calls[-1] == ("dma", {"max_tokens": expected_dma, "hidden_size": 7168, "ipc": "ipc", "fp8": "0"})
+        assert p_rt is None
+        assert calls == [
+            ("ar", {
+                "max_tokens": min(cap, 1024),
+                "hidden_size": 7168,
+                "ipc": "ipc",
+                "algorithm_override": "socket_pairs",
+            }),
+        ]
 
-    # Prefill token threshold applies to prefill_tokens independently of decode/max_tokens.
+    # Prefill token threshold does not allocate DmaAllReduce regardless of prefill_tokens.
     calls.clear()
     assert bootstrap._prepare_ada_exlr8_channels(
         "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=2048, hidden_size=7168, ipc="ipc",
         prefill_tokens=128,
     ) == ("dec_rt", None)
+    assert calls == [
+        ("ar", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "algorithm_override": "socket_pairs"}),
+    ]
 
     assert bootstrap._prepare_ada_exlr8_channels(
         "grp", "dev", ada_exlr8=True, row_shard_prefill=True, max_tokens=2048, hidden_size=7168, ipc="ipc"

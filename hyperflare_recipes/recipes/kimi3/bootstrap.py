@@ -407,11 +407,13 @@ def _prepare_ada_exlr8_channels(
     ipc,
     prefill_tokens=None,
 ):
-    """Allocate separate socket-pair and copy-engine prefill channels for SM89 EXLR8 TP8."""
-    from .decoder import DMA_PREFILL_MAX_ROWS, DMA_PREFILL_MIN_TOKENS
+    """Allocate the socket-pair activation channel for SM89 EXLR8 TP8."""
+    from .decoder import DMA_PREFILL_MAX_ROWS
 
     if not (ada_exlr8 and not row_shard_prefill):
         return None, None
+    # Keep SM89 EXLR8 plain prefill on socket_pairs rather than DmaAllReduce: DmaAllReduce bloats
+    # prefill2048 to 37,696 CUDA graph nodes (+1.4 GiB/GPU) and stalls AD102 cuGraphLaunch pushbuffers.
     decoder_collective = create_all_reduce_runtime(
         group,
         device,
@@ -420,20 +422,7 @@ def _prepare_ada_exlr8_channels(
         ipc=ipc,
         algorithm_override="socket_pairs",
     )
-    prefill_capacity = max_tokens if prefill_tokens is None else prefill_tokens
-    prefill_collective = (
-        create_dma_all_reduce_runtime(
-            group,
-            device,
-            max_tokens=min(prefill_capacity, DMA_PREFILL_MAX_ROWS),
-            hidden_size=hidden_size,
-            ipc=ipc,
-            fp8="0",
-        )
-        if prefill_capacity >= DMA_PREFILL_MIN_TOKENS
-        else None
-    )
-    return decoder_collective, prefill_collective
+    return decoder_collective, None
 
 
 def _published_zero_tensors(context):

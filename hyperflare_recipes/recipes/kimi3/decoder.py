@@ -114,11 +114,7 @@ def prefill_reduction_contract(
     dma_prefill=None,
 ):
     """Return the continuation reduction contract implied by the active prefill policy."""
-    dma_enabled = (
-        compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
-        if dma_prefill is None
-        else bool(dma_prefill) and compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
-    )
+    dma_enabled = bool(dma_prefill) and compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
     if (quant or {}).get("quant_method") == "exlr8" and dma_enabled:
         return "kimi31.exlr8.dma-bf16.v1"
     return "kimi31.exlr8.fp32.v1"
