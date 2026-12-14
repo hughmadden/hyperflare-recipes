@@ -92,6 +92,28 @@ def _runtime_accepts_chunk(runtime, tensor):
     return runtime.should_allreduce(tensor)
 
 
+def _select_hidden_prefill_runtime(
+    runtime,
+    prefill_runtime,
+    *,
+    mode,
+    row_shard_prefill,
+    source,
+    total_tokens,
+):
+    """Route large plain prefill hidden reductions onto a copy-engine ring when eligible."""
+    if (
+        prefill_runtime is not None
+        and mode == "prefill"
+        and not row_shard_prefill
+        and _is_dma_runtime(prefill_runtime)
+        and total_tokens >= 256
+        and _runtime_accepts_chunk(prefill_runtime, source)
+    ):
+        return prefill_runtime
+    return runtime
+
+
 # A concurrent shared-expert MLP forks onto the auxiliary stream after its input is written and joins before its
 # output is added; the explicit mutated outputs order both against the routed branch through compilation.
 @torch.library.custom_op("flare::kimi3_start_shared_expert", mutates_args=("outputs", "workspace"))
@@ -889,10 +911,18 @@ class PreparedDecoder:
                             workspace.register_parallel(item.gather.plan, local_plan, reserve_sms=required_sms)
                 row_shard_ops = (rs_parts, ag_parts, crs, cag, crs_sm, cag_sm)
             else:
-                reduce = PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
+                reduce_runtime = _select_hidden_prefill_runtime(
+                    runtime,
+                    prefill_runtime,
+                    mode=mode,
+                    row_shard_prefill=self.row_shard_prefill,
+                    source=source[: min(tokens, pipeline_chunk or 1024)],
+                    total_tokens=tokens,
+                )
+                reduce = PreparedChunkedAllReduce(source, total, runtime=reduce_runtime, coordinator=coordinator,
                     session=session, name=prefix + ".reduce")
                 mlp_reduce = (
-                    PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
+                    PreparedChunkedAllReduce(source, total, runtime=reduce_runtime, coordinator=coordinator,
                         session=session, name=prefix + ".mlp_reduce", has_addend=True).functional(session=session)
                     if isinstance(mlp, PreparedLatentMoE) and not mlp.pipelined else None
                 )
@@ -1563,7 +1593,7 @@ class PreparedDecoder:
                     pending = []
                     deps = tuple(dependencies)
                     for j, op in enumerate(cr_group):
-                        p = op.start(tensor_chunk[j * r:(j + 1) * r], dependencies=deps)
+                        p = op.start(tensor_chunk[j * r:(j + 1) * r], dependencies=deps, clone=False)
                         pending.append(p)
                         deps = (p.output,)
                     return tuple(pending)
@@ -1685,7 +1715,7 @@ class PreparedDecoder:
                         if len(mlp.expert_reduce.parts) == 1
                         else mlp.expert_reduce(partial[:h], dependencies=(att_1, latent_1))
                     )
-                    p_er_1 = er.start(partial[h:], dependencies=(latent_sum_0,))
+                    p_er_1 = er.start(partial[h:], dependencies=(latent_sum_0,), clone=False)
                     out_0 = mlp.post_moe(latent_sum_0, shared_0)
                     latent_sum_1 = er.finish(p_er_1, out_0)
 

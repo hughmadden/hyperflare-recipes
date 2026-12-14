@@ -4,7 +4,7 @@
 
 """Prepare Kimi K3 text and image graphs with tensor-parallel decoder storage."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
@@ -36,7 +36,7 @@ from hyperflare_recipes.components.paged_resume import PreparedResume
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.collectives import CollectivePreparation
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime
+from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime
 from hyperflare_recipes.components.head_exchange import create_head_exchange
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -362,15 +362,64 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
         torch.cuda.empty_cache()
 
 
-@dataclass(frozen=True)
 class _DecoderChannels:
-    control: object
-    activations: object
+    """Capture multiple independent PCIe collective channels under one CUDA graph scope."""
+
+    def __init__(self, *channels):
+        self.channels = tuple(channel for channel in channels if channel is not None)
 
     @contextmanager
     def capture(self, *, stream):
-        with self.control.capture(stream=stream), self.activations.capture(stream=stream):
+        with ExitStack() as stack:
+            for channel in self.channels:
+                stack.enter_context(channel.capture(stream=stream))
             yield
+
+
+def _all_reduce_runtime_kwargs(world_size, capability):
+    """Select collective options matching the rank count and GPU architecture."""
+    if world_size == 8 and capability == (8, 9):
+        return dict(algorithm_override="socket_pairs")
+    return dict(
+        algorithm_override="island_rs",
+        hierarchical_deferred_consumption=True,
+        hierarchical_threads=256,
+    )
+
+
+def _prepare_ada_exlr8_channels(
+    group,
+    device,
+    *,
+    ada_exlr8,
+    row_shard_prefill,
+    max_tokens,
+    hidden_size,
+    ipc,
+):
+    """Allocate separate socket-pair and copy-engine prefill channels for SM89 EXLR8 TP8."""
+    if not (ada_exlr8 and not row_shard_prefill):
+        return None, None
+    decoder_collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=min(max_tokens, 1024),
+        hidden_size=hidden_size,
+        ipc=ipc,
+        algorithm_override="socket_pairs",
+    )
+    prefill_collective = (
+        create_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=1024,
+            hidden_size=hidden_size,
+            ipc=ipc,
+        )
+        if max_tokens >= 1024
+        else None
+    )
+    return decoder_collective, prefill_collective
 
 
 def _paired_ada_exlr8(quant, world_size, capability):
@@ -538,23 +587,28 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                           config.decode_tokens)
         dcp_threads = 0 if weights.config.dsa is not None else 512
         dcp_block_limit = 0 if weights.config.dsa is not None else 8
-        all_reduce_kwargs = dict(
-            algorithm_override="island_rs",
-            hierarchical_deferred_consumption=True,
-            hierarchical_threads=256,
+        all_reduce_kwargs = _all_reduce_runtime_kwargs(
+            shard.world_size, torch.cuda.get_device_capability(device)
         )
         dcp_kwargs = dict(threads=dcp_threads, block_limit=dcp_block_limit)
         collective = create_all_reduce_runtime(group, device, max_tokens=reduce_rows,
             hidden_size=weights.config.hidden, ipc=core_storage.peer_storage, **all_reduce_kwargs)
         # Keep decoder data separate from DCP signals and vocabulary
         # reductions. The socket-pair kernel owns both staging slabs.
-        decoder_collective = None
-        if ada_exlr8 and not config.row_shard_prefill:
-            decoder_collective = create_all_reduce_runtime(
-                group, device, max_tokens=min(max_tokens, 1024), hidden_size=weights.config.hidden,
-                ipc=core_storage.peer_storage, algorithm_override="socket_pairs",
-            )
-        capture_group = collective if decoder_collective is None else _DecoderChannels(collective, decoder_collective)
+        decoder_collective, prefill_collective = _prepare_ada_exlr8_channels(
+            group,
+            device,
+            ada_exlr8=ada_exlr8,
+            row_shard_prefill=config.row_shard_prefill,
+            max_tokens=max_tokens,
+            hidden_size=weights.config.hidden,
+            ipc=core_storage.peer_storage,
+        )
+        capture_group = (
+            collective
+            if decoder_collective is None and prefill_collective is None
+            else _DecoderChannels(collective, decoder_collective, prefill_collective)
+        )
         vocabulary_collective = create_all_gather_runtime(group, device,
             max_rows=max(config.decode_samples, slots * (config.draft_tokens or 1)),
             columns=weights.config.vocabulary, ipc=core_storage.peer_storage, **dcp_kwargs)
@@ -587,10 +641,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             collective
             if (config.row_shard_prefill and shard.world_size == 16 and max_tokens >= 1024
                 and collective.island_rs is not None)
-            else (create_head_exchange(group, device, max_rows=route_rows,
-                heads=shard.world_size,
-                head_dim=(weights.config.text["routed_expert_hidden_size"] + 2 * weights.config.text["num_experts"]) // shard.world_size,
-                ipc=core_storage.peer_storage, **dcp_kwargs) if shard.world_size > 1 else None)
+            else (
+                prefill_collective
+                if prefill_collective is not None
+                else (create_head_exchange(group, device, max_rows=route_rows,
+                    heads=shard.world_size,
+                    head_dim=(weights.config.text["routed_expert_hidden_size"] + 2 * weights.config.text["num_experts"]) // shard.world_size,
+                    ipc=core_storage.peer_storage, **dcp_kwargs) if shard.world_size > 1 else None)
+            )
         )
         dcp_group, dcp_rank, dcp_reduction, dcp_groups = group, rank, collective, ()
         dcp_ipc = core_storage.peer_storage
@@ -791,7 +849,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         embedding_runtime=embedding_collective, router_runtime=router_collective,
         route_runtime=route_collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
         vision_state=vision_state, context=context, latent_runtimes=latent_runtimes,
-        prefill_route_runtime=prefill_route_collective)
+        prefill_route_runtime=prefill_route_collective, prefill_runtime=prefill_collective)
     speculation = None
     if drafting:
         from .dspark import SpeculativePreparation
@@ -1054,6 +1112,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             if signatures[name].kind == "speculative"},
         close_resources=(() if scoring is None else (scoring,)) +
                         (() if decoder_collective is None else (decoder_collective,)) +
+                        (() if prefill_collective is None else (prefill_collective,)) +
                         (() if context is None or getattr(context, "candidate_owners", None) is None
                          else (context.candidate_owners,)) +
                         (() if context is None or getattr(context, "published_candidates", None) is None
@@ -1071,7 +1130,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                            *tiered.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
                    compiled, stream, graph_pool, session, coordinator, collective, decoder_collective,
-                   vocabulary_collective, embedding_collective, router_collective, route_collective,
+                   prefill_collective, vocabulary_collective, embedding_collective, router_collective, route_collective,
                    prefill_route_collective,
                    vision_inputs, vision_prefill, vision_state, deferred_pool,
                    speculation, context_collective, markov_collective, latent_runtimes,

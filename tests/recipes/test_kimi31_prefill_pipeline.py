@@ -48,6 +48,7 @@ class _TrackingCollective:
         self.label = label
         self.transform = transform
         self.in_flight = []
+        self.clone_flags = []
 
     def __call__(self, source, output=None, *, dependencies=()):
         self.log.append(("sync", self.label, tuple(source.shape), len(dependencies)))
@@ -57,8 +58,9 @@ class _TrackingCollective:
             return output
         return result
 
-    def start(self, *args, dependencies=()):
+    def start(self, *args, dependencies=(), clone=True):
         self.log.append(("start", self.label, tuple(args[0].shape), len(dependencies)))
+        self.clone_flags.append(clone)
         token = SimpleNamespace(output=self.transform(*args), args=args, dependencies=dependencies)
         self.in_flight.append(token)
         return token
@@ -434,3 +436,93 @@ def test_prepared_latent_moe_does_not_pipeline_when_chunk_rows_is_none_at_2048(m
     assert captured["router"][0] == (tokens, num_experts)
     assert captured["experts"] == ((tokens, latent), (tokens, 4), (tokens, latent), 0)
     assert captured["pair_gather"][4] is False
+
+
+def test_pipelined_decoder_passes_clone_false_and_selects_dma_hidden_prefill(monkeypatch):
+    from b12x.comm import pcie
+
+    class FakeDma(pcie.DmaAllReduce):
+        def __init__(self, shard_capacity):
+            self.shard_capacity = shard_capacity
+            self.world_size = 8
+
+        def should_allreduce(self, tensor):
+            return tensor.nbytes <= self.shard_capacity
+
+    dma = FakeDma(1024 * 7168 * 2)
+    socket_rt = SimpleNamespace(algorithm="oneshot", for_stream=lambda: SimpleNamespace(should_allreduce=lambda t: t.shape[0] <= 1024))
+
+    src_2048 = torch.empty((2048, 7168), dtype=torch.bfloat16)
+    src_256 = torch.empty((256, 7168), dtype=torch.bfloat16)
+    src_128 = torch.empty((128, 7168), dtype=torch.bfloat16)
+    src_8 = torch.empty((8, 7168), dtype=torch.bfloat16)
+
+    assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_2048[:1024], total_tokens=2048
+    ) is dma
+    assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_256, total_tokens=256
+    ) is dma
+    assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_128, total_tokens=128
+    ) is socket_rt
+    assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="decode", row_shard_prefill=False, source=src_8, total_tokens=8
+    ) is socket_rt
+    assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="prefill", row_shard_prefill=True, source=src_2048[:1024], total_tokens=2048
+    ) is socket_rt
+
+    # Verify pipelined prefill forward passes clone=False on cr0/cr1 and er starts.
+    def cpu_mix(self, delta, mode, *, sources, write, score, norm, eps, output_eps, mixture=None,
+                output=None, reduction_choice=None, addend=None):
+        out = self.output if output is None else output
+        out.copy_(delta)
+        return out
+
+    monkeypatch.setattr(ResidualStream, "mix", cpu_mix)
+    h, hidden, latent = 8, 32, 16
+    tokens = 2 * h
+    log = []
+    scale = lambda x: x
+    dec = decoder.PreparedDecoder.__new__(decoder.PreparedDecoder)
+    dec.partition = None
+    dec.first_layer = 0
+    dec.tokens, dec.hidden = tokens, hidden
+    dec.sequences, dec.verification_columns = 1, 1
+    dec.vision_state = dec.shared_index_type = dec.index_shards = dec.replay = dec.row_mixes = None
+    dec.scoring = dec.shard_rows = dec.final_gather = None
+    dec.compact_head = False
+    dec.pipeline_chunk, dec.reduce_step, dec.subchunks = h, h, 1
+    dec.row_shard_prefill = False
+    dec.residual_blocks = 1
+    dec.auxiliary_layers = ()
+    dec.auxiliary_stream = None
+    dec.weights = SimpleNamespace(
+        config=SimpleNamespace(text={"attn_res_block_size": 2, "rms_norm_eps": 1e-5}, layers=("kda", "dsa")),
+        output_res_score=torch.ones((hidden,), dtype=torch.float32),
+        norm=torch.ones((hidden,), dtype=torch.bfloat16),
+    )
+    emb = torch.ones((tokens, hidden), dtype=torch.bfloat16)
+    dec.embedding = SimpleNamespace(lookup=lambda ids, num_rows=None: emb, gather=lambda x: x)
+    dec.head = lambda sampled: sampled.float()
+    dec.layers = []
+    collectives_seen = []
+    for idx, kind in enumerate(("kda", "dsa")):
+        attn = _FakeKDA(hidden, latent, h) if kind == "kda" else _FakeDSA(hidden, latent, h)
+        mlp = _FakeLatentMoE(hidden, latent, 8, log, idx)
+        parts = [_TrackingCollective(log, f"l{idx}.r{c}", scale) for c in range(2)]
+        collectives_seen.extend(parts)
+        collectives_seen.append(mlp.concurrent_expert_reduce)
+        reduce = SimpleNamespace(parts=parts)
+        dec.layers.append(({"attention_res_score": torch.ones((hidden,)), "input_layernorm": torch.ones((hidden,)),
+                            "mlp_res_score": torch.ones((hidden,)), "post_attention_layernorm": torch.ones((hidden,))},
+                           attn, mlp, reduce, parts, None))
+
+    meta = Metadata.allocate(tokens, 1, 4, "cpu")
+    meta.lengths.fill_(tokens)
+    meta.live_counts.copy_(torch.tensor([tokens, 1], dtype=torch.int32))
+    meta.sample_indices[0] = tokens - 1
+    dec(meta)
+    assert all(c.clone_flags for c in collectives_seen)
+    assert all(all(flag is False for flag in c.clone_flags) for c in collectives_seen)

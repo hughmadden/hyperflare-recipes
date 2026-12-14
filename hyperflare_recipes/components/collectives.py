@@ -474,13 +474,13 @@ class ConcurrentAllReduce:
         self.reduce.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=()):
+    def start(self, source, output=None, *, dependencies=(), clone=True):
         if output is None:
             output = self.reduce.output
         if output is None:
             shape, stride, dtype = self.reduce.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        send = source.clone() if self.reduce.concurrent_input is None else source
+        send = source if (not clone or self.reduce.concurrent_input is not None) else source.clone()
         deps = list(dependencies)
         _start_all_reduce(send, output, deps, self.reduce.handle, self.stream_handle)
         return PendingAllReduce(send, output, deps)
@@ -531,7 +531,7 @@ class ConcurrentChunkedAllReduce:
         self.output_layout = ((self.rows, *shape[1:]), stride, dtype)
         return self
 
-    def start(self, source, output=None, *, dependencies=()):
+    def start(self, source, output=None, *, dependencies=(), clone=True):
         if source.shape[0] != self.rows:
             raise ValueError(f"source has {source.shape[0]} rows, expected {self.rows}")
         if output is None:
@@ -540,7 +540,7 @@ class ConcurrentChunkedAllReduce:
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
             else:
                 output = torch.empty_like(source)
-        send = source if self.has_send_buffer else source.clone()
+        send = source if (not clone or self.has_send_buffer) else source.clone()
         deps = list(dependencies)
         prev = None
         for part, (begin, end) in zip(self.parts, self.bounds, strict=True):

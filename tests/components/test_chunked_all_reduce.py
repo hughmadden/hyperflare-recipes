@@ -105,3 +105,78 @@ def test_concurrent_chunked_all_reduce_chains_starts_and_joins(monkeypatch):
         collectives.ConcurrentChunkedAllReduce(
             parts, [(0, 4), (5, 8)], workspace=workspace, session=None, parallel_plans=()
         )
+
+
+def test_concurrent_all_reduce_and_chunked_support_clone_false(monkeypatch):
+    from ignition.preparation.scratch import ScratchArena
+
+    started = []
+
+    class FakePlan:
+        def memory_requirements(self):
+            return SimpleNamespace(scratch_nbytes=0)
+
+    class FakeReduce:
+        def __init__(self, handle, rows):
+            self.handle = handle
+            self.single = False
+            self.runtime = None
+            self.plan = FakePlan()
+            self.output = None
+            self.output_layout = ((rows, 8), (8, 1), torch.bfloat16)
+            self.concurrent_input = None
+
+        def functional(self, *, session):
+            return self
+
+    class FakeWorkspace(ScratchArena):
+        overlap = True
+
+        def __init__(self):
+            pass
+
+        @property
+        def auxiliary_stream(self):
+            return SimpleNamespace(cuda_stream=77)
+
+        def register_parallel(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(collectives, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        collectives,
+        "_start_all_reduce",
+        lambda send, out, deps, handle, stream: started.append((handle, send.data_ptr(), out.data_ptr())),
+    )
+
+    workspace = FakeWorkspace()
+    single = collectives.ConcurrentAllReduce(
+        FakeReduce(1, 4), workspace=workspace, session=None, parallel_plans=(object(),)
+    ).functional(session=None)
+    src = torch.randn((8, 8), dtype=torch.bfloat16)
+    out = torch.empty_like(src)
+
+    single.start(src[:4], out[:4])
+    assert started[-1][1] != src[:4].data_ptr()
+    single.start(src[:4], out[:4], clone=False)
+    assert started[-1][1] == src[:4].data_ptr()
+
+    cc = collectives.ConcurrentChunkedAllReduce(
+        [FakeReduce(10, 4), FakeReduce(11, 4)],
+        [(0, 4), (4, 8)],
+        workspace=workspace,
+        session=None,
+        parallel_plans=(object(),),
+    ).functional(session=None)
+
+    started.clear()
+    cc.start(src, out)
+    assert started[0][1] != src[:4].data_ptr()
+    assert started[1][1] != src[4:8].data_ptr()
+
+    started.clear()
+    cc.start(src, out, clone=False)
+    assert started == [
+        (10, src[:4].data_ptr(), out[:4].data_ptr()),
+        (11, src[4:8].data_ptr(), out[4:8].data_ptr()),
+    ]
