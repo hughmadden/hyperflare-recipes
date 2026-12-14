@@ -10,11 +10,12 @@ import pytest
 import torch
 
 from b12x.comm import pcie
-from hyperflare_recipes.components import linear as comp_linear, mla_norm_quant
+from hyperflare_recipes.components import collectives, linear as comp_linear, mla_norm_quant, paged_batch
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention, decoder, engram as ds_engram
+from ignition.components.sampling import DeviceRequestState, RUNNING
 from ignition.preparation.scratch import ScratchArena
 
 
@@ -357,31 +358,120 @@ def test_mla_wo_p2p_kv_gather_transpose_parity(kv_cols, st):
     assert diff == [[3 * st + 9, target_col]]
 
 
+def _prefill_submissions(monkeypatch, lanes, tokens):
+    slots = torch.tensor(lanes)
+    rows = len(lanes)
+    lengths = [tokens - 21] if rows == 1 else [97 if lane == 1 else 119 for lane in lanes]
+    inputs = paged_batch.BatchInputs.allocate(tokens, 10, "cpu", capacity=4)
+    inputs.live_rows.fill_(rows)
+    inputs.row_slot_ids[:rows].copy_(slots)
+    inputs.row_generations[:rows].fill_(7)
+    inputs.query_lengths[:rows].copy_(torch.tensor(lengths))
+    inputs.request_state_rows[:, 0].copy_(torch.arange(1, 5))
+    inputs.page_tables.copy_(torch.arange(40).view(4, 10))
+    inputs.token_ids.copy_(torch.arange(tokens))
+    requests = DeviceRequestState.allocate("cpu", vocab_size=2048, capacity=4)
+    requests.generation.fill_(7)
+    requests.status.fill_(RUNNING)
+    requests.pending_token.fill_(-1)
+    requests.consumed_tokens.copy_(torch.arange(4) * 7)
+
+    # Substitute only the CUDA token-state gather for these validated live rows.
+    def token_state(state, ids, cu, row_slots, *args, **kwargs):
+        def gather():
+            return None, state.consumed_tokens[row_slots], None, state.status[row_slots] == RUNNING
+        return SimpleNamespace(prepare=lambda: None, functional=lambda: None, gather=gather)
+
+    monkeypatch.setattr(paged_batch, "PreparedTokenState", token_state)
+    batch = paged_batch.PreparedBatch(
+        inputs, requests, Metadata.allocate(tokens, rows, 10, "cpu"), mode="prefill",
+        shard=TensorParallelShard(0, 4), pool=SimpleNamespace(memory_capacity=(5, 40)),
+    )
+    validation, present = batch.validate()
+    assert not validation[0, :4].any() and present.sum() == rows
+    metadata = batch.begin(validation * 4, present=present)
+    geometry = ds_attention.AttentionIndices(
+        metadata, mode="prefill", tokens=tokens, page_size=128 + metadata.max_query_tokens, width=128,
+    )(metadata)
+    offset = 0
+    for lane, length in zip(lanes, lengths, strict=True):
+        span = slice(offset, offset + length)
+        assert torch.equal(metadata.positions[span], torch.arange(length) + 7 * lane)
+        offset += length
+    assert metadata.state_rows.tolist() == (slots + 1).tolist()
+    assert (metadata.positions[offset:] == -1).all() and (metadata.requests[offset:] == rows - 1).all()
+    return metadata, geometry
+
+
 @pytest.mark.parametrize("pipelined_attn", ["full", "mla_wo"])
 @pytest.mark.parametrize("ffn_packed", [False, True])
-def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined_attn, ffn_packed):
-    tokens, world, hidden, top_k = 1024, 4, 256, 6
+@pytest.mark.parametrize(("lanes", "lower"), [
+    (None, False), ((3,), False), ((1, 3), False), ((3, 1), False), pytest.param((3,), True, id="lower"),
+])
+def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(
+    monkeypatch, pipelined_attn, ffn_packed, lanes, lower,
+):
+    # The two-submission (B=2, W=128, P=256) case exercises the layer's
+    # slicing contract, not decoder dispatch: DMA prefill starts at 1024.
+    tokens = 256 if lanes and len(lanes) == 2 else 1024
+    world, hidden, top_k = 4, 512, 6
     half = tokens // 2
     st = half // world
     kv_cols = 512 if pipelined_attn == "full" else 2560
     events = []
-    copy_input_seen = []
+    starts = {}
+    joins = {}
 
-    class LoggedCollective:
-        def __init__(self, tag, fn):
-            self.tag = tag
-            self.fn = fn
-            self.seen_shapes = []
+    arena = ScratchArena("cpu")
+    arena._auxiliary_stream = SimpleNamespace(cuda_stream=41)
+    tags = []
 
-        def start(self, source, *, dependencies=(), copy_input=True, anchors=()):
-            self.seen_shapes.append(tuple(source.shape))
-            copy_input_seen.append((self.tag, copy_input))
-            events.append(f"{self.tag}.start")
-            return SimpleNamespace(source=source, output=self.fn(source), dependencies=dependencies)
+    def channel(tag, cols, cls=collectives.ConcurrentGatherShards):
+        rows = st if cls is collectives.ConcurrentReduceScatter else half
+        plan = SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
+        prepared = SimpleNamespace(
+            single=False, pcie=True, roce=False, runtime=_FakeDmaRuntime(world), plan=plan,
+            handle=len(tags), dependencies=(), output=None, output_layout=((rows, cols), (cols, 1), torch.bfloat16),
+        )
+        tags.append(tag)
+        return decoder._make_concurrent(
+            cls, prepared, workspace=arena, session=None, parallel_plans=(object(),), copy_input=False,
+        )
 
-        def finish(self, pending, dependency):
-            events.append(f"{self.tag}.finish")
-            return pending.output
+    # Defer the CPU transport's read until join. Keep the real wrappers,
+    # including their clone defaults and the exact tensor retained in pending.
+    in_flight = {}
+    anchors = {}
+    originals = {}
+    start = decoder._start_concurrent
+
+    def launch(send, output, deps, handle, stream):
+        in_flight[output] = (tags[handle], send)
+        events.append(f"{tags[handle]}.start")
+
+    def observe(wrapper, source, **kwargs):
+        pending = start(wrapper, source, **kwargs)
+        tag, send = in_flight[pending.output]
+        assert pending.source is send
+        if isinstance(wrapper, collectives.ConcurrentAllGather):
+            assert send is source
+        else:
+            assert send.untyped_storage().data_ptr() != source.untyped_storage().data_ptr()
+            assert torch.equal(send.view(torch.int16), source.view(torch.int16))
+        starts[tag], originals[tag], anchors[tag] = pending, source, kwargs.get("anchors", ())
+        return pending
+
+    def join(source, output, deps, dependency, stream):
+        tag, send = in_flight.pop(output)
+        assert source is send
+        events.append(f"{tag}.finish")
+        joins[tag] = dependency
+        if isinstance(starts[tag], collectives.PendingReduceScatter):
+            output.copy_(send[:st])
+        elif isinstance(starts[tag], collectives.PendingAllGather):
+            output.copy_(send.repeat(1, world))
+        else:
+            output.copy_(send.repeat(world, 1))
 
     class LoggedSyncGather:
         single = False
@@ -483,23 +573,21 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
             layer.kv_gather_0 = LoggedSyncGather(f"{prefix}.p2p_kv_0")
             layer.kv_gather_1 = LoggedSyncGather(f"{prefix}.p2p_kv_1")
         else:
-            layer.cr_kv_gather_0 = LoggedCollective(f"{prefix}.dma_kv_0", lambda sh: sh.repeat(world, 1))
-            layer.cr_kv_gather_1 = LoggedCollective(f"{prefix}.dma_kv_1", lambda sh: sh.repeat(world, 1))
+            layer.cr_kv_gather_0 = channel(f"{prefix}.dma_kv_0", 512)
+            layer.cr_kv_gather_1 = channel(f"{prefix}.dma_kv_1", 512)
 
         layer.ffn_hc = lambda att, r, p, c, *, pre_mix, pre_out: (events.append(f"{prefix}.ffn_hc") or (r, p, c, att))
         if ffn_packed:
-            packed_cols = hidden // 2 + hidden // 64 + 4 * top_k
-            layer._prepare_ffn_shard = lambda norm, mask, valid: (
-                events.append(f"{prefix}.ffn_prep") or torch.ones((st, packed_cols), dtype=torch.bfloat16)
-            )
-            layer._run_ffn_gathered = lambda packed, meta=None: (
-                events.append(f"{prefix}.ffn_compute") or (
-                    torch.ones((half, hidden), dtype=torch.bfloat16),
-                    torch.zeros((half, top_k), dtype=torch.int32),
+            def pack(norm, mask, valid):
+                events.append(f"{prefix}.ffn_prep")
+                return decoder._pack_ffn_shard(
+                    norm.to(torch.float8_e4m3fn), torch.full((1, st, hidden // 32), 127, dtype=torch.uint8),
+                    torch.zeros((st, top_k), dtype=torch.int32), torch.ones((st, top_k), dtype=torch.float32),
                 )
-            )
-            layer.cr_ffn_packed_0 = LoggedCollective(f"{prefix}.ffn_packed_0", lambda sh: sh.repeat(world, 1))
-            layer.cr_ffn_packed_1 = LoggedCollective(f"{prefix}.ffn_packed_1", lambda sh: sh.repeat(world, 1))
+            layer._prepare_ffn_shard = pack
+            cols = hidden // 2 + hidden // 64 + 4 * top_k
+            layer.cr_ffn_packed_0 = channel(f"{prefix}.ffn_packed_0", cols)
+            layer.cr_ffn_packed_1 = channel(f"{prefix}.ffn_packed_1", cols)
         else:
             layer.router_projection = lambda norm: torch.zeros((norm.shape[0], 384), dtype=torch.float32)
             layer.router = lambda logits, **kw: (
@@ -509,15 +597,17 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
                     torch.ones((logits.shape[0], top_k), dtype=torch.float32),
                 )
             )
-            layer.cr_ffn_vals_0 = LoggedCollective(f"{prefix}.ffn_vals_0", lambda sh: sh.repeat(world, 1))
-            layer.cr_ffn_meta_0 = LoggedCollective(f"{prefix}.ffn_meta_0", lambda sh: sh.repeat(world, 1))
-            layer.cr_ffn_vals_1 = LoggedCollective(f"{prefix}.ffn_vals_1", lambda sh: sh.repeat(world, 1))
-            layer.cr_ffn_meta_1 = LoggedCollective(f"{prefix}.ffn_meta_1", lambda sh: sh.repeat(world, 1))
-            layer.experts = lambda vals, ids, weights, **kw: (events.append(f"{prefix}.ffn_compute") or vals)
-            layer.shared = lambda vals, **kw: vals
+            layer.cr_ffn_vals_0 = channel(f"{prefix}.ffn_vals_0", hidden)
+            layer.cr_ffn_meta_0 = channel(f"{prefix}.ffn_meta_0", 4 * top_k)
+            layer.cr_ffn_vals_1 = channel(f"{prefix}.ffn_vals_1", hidden)
+            layer.cr_ffn_meta_1 = channel(f"{prefix}.ffn_meta_1", 4 * top_k)
+        layer.experts = lambda vals, ids, weights, **kw: (
+            events.append(f"{prefix}.ffn_compute") or vals.to(torch.bfloat16) * 8
+        )
+        layer.shared = lambda vals, **kw: vals.to(torch.bfloat16) * 2
 
-        layer.cr_mlp_0 = LoggedCollective(f"{prefix}.mlp_rs_0", lambda full: full[:st].clone())
-        layer.cr_mlp_1 = LoggedCollective(f"{prefix}.mlp_rs_1", lambda full: full[:st].clone())
+        layer.cr_mlp_0 = channel(f"{prefix}.mlp_rs_0", hidden, collectives.ConcurrentReduceScatter)
+        layer.cr_mlp_1 = channel(f"{prefix}.mlp_rs_1", hidden, collectives.ConcurrentReduceScatter)
         layer.post = (lambda mlp_sh, res, post, comb: (events.append(f"{prefix}.post") or res)) if is_prev else None
         return layer
 
@@ -528,17 +618,9 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
     l0 = make_base_layer(is_prev=True)
     l1 = make_base_layer(is_prev=False)
     l1.incoming_post = l0.post
-    l1.cr_mlp_1 = LoggedCollective("L1.mlp_rs_1", lambda full: full[:st].clone())
-
-    # L1's Engram: overlapped during L0's FFN windows, projected on L0, mixed per-half on L1!
+    # L1 joins L0's pending B reduction on the same stream before its own FFN.
     engram_state = {"partial": None, "chunks": []}
     partial_buf = torch.ones((tokens, 1536), dtype=torch.bfloat16)
-    seen_eng_ptrs = []
-
-    class LoggedEngramCollective(LoggedCollective):
-        def start(self, source, *, dependencies=(), copy_input=True, anchors=()):
-            seen_eng_ptrs.append(source.data_ptr())
-            return super().start(source, dependencies=dependencies, copy_input=copy_input)
 
     fake_engram = SimpleNamespace(
         lookup_local=lambda src, m: (events.append("engram.lookup") or partial_buf),
@@ -547,39 +629,75 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
         mix_half=lambda src, proj, m, h_idx: (events.append(f"engram.mix_half_{'A' if h_idx == 0 else 'B'}") or src),
     )
     l1.engram = fake_engram
-    cr_eng_0 = LoggedEngramCollective("engram_0", lambda sh: sh.unsqueeze(0).expand(world, -1, -1).contiguous())
-    cr_eng_1 = LoggedEngramCollective("engram_1", lambda sh: sh.unsqueeze(0).expand(world, -1, -1).contiguous())
+    cr_eng_0 = channel("engram_0", 1536 * world, collectives.ConcurrentAllGather)
+    cr_eng_1 = channel("engram_1", 1536 * world, collectives.ConcurrentAllGather)
     ffn_overlaps = (
         (fake_engram, cr_eng_0, (0, half), engram_state, True),
         (None, cr_eng_1, (half, tokens), engram_state, True),
     )
 
-    metadata = Metadata.allocate(tokens, 1, 10, "cpu")
-    metadata.live_counts[0] = tokens
-    metadata.lengths[0] = tokens
+    metadata, geometry = _prefill_submissions(monkeypatch, lanes or (1,), tokens)
     pm = (torch.zeros((st, 4), dtype=torch.float32), torch.zeros((st, 4), dtype=torch.float32))
     init_in = (torch.zeros((st, 4, hidden), dtype=torch.bfloat16), torch.zeros((st, 4, hidden), dtype=torch.bfloat16))
 
-    # Execute L0 -> L1 transition!
-    l0_out, l0_mix, _, sel = l0._run_row_shard_dma(
-        init_in, pm, metadata, "indices", ((None, None), None, None),
-        ffn_engram_overlaps=ffn_overlaps, engram_project=(fake_engram, engram_state),
-    )
+    def run_l0():
+        return l0._run_row_shard_dma(
+            init_in, pm, metadata, geometry, ((None, None), None, None),
+            ffn_engram_overlaps=ffn_overlaps, engram_project=(fake_engram, engram_state),
+        )
+
+    def run_l1(incoming, mix, selection):
+        return l1._run_row_shard_dma(
+            incoming, mix, metadata, geometry, selection, engram_projected=engram_state["projected"],
+        )
+
+    if lower:
+        def both_layers():
+            incoming, mix, _, selection = run_l0()
+            return run_l1(incoming, mix, selection)[0]
+
+        _check_lowered_sends(both_layers, ffn_packed)
+        return
+
+    monkeypatch.setattr(decoder, "_start_concurrent", observe)
+    for operation in ("gather_shards", "reduce_scatter", "all_gather"):
+        monkeypatch.setattr(collectives, f"_start_{operation}", launch)
+        monkeypatch.setattr(collectives, f"_join_{operation}", join)
+    l0_out, l0_mix, _, sel = run_l0()
     assert len(l0_out) == 5  # (out_a, p_mlp_b, res_b, post_b, comb_b)
     assert "L0.mlp_rs_1.finish" not in events
     assert "projected" in engram_state
-    # Verify zero-copy slicing of Engram partial buffer (no .clone()!).
-    assert seen_eng_ptrs[0] == partial_buf[0:half].data_ptr()
-    assert seen_eng_ptrs[1] == partial_buf[half:tokens].data_ptr()
+    # Column gather retains the slice itself. This says nothing about device staging.
+    assert starts["engram_0"].source.data_ptr() == partial_buf[:half].data_ptr()
+    assert starts["engram_1"].source.data_ptr() == partial_buf[half:].data_ptr()
 
-    # Now execute L1 consuming L0's in-flight p_mlp_b!
-    l1.cr_mlp_1 = l0.cr_mlp_1
-    l1._run_row_shard_dma(
-        l0_out, l0_mix, metadata, "indices", sel,
-        engram_projected=engram_state["projected"],
-    )
+    # The last fork before each FFN orders its values, not the other half or the route metadata.
+    vals = "ffn_packed" if ffn_packed else "ffn_vals"
+    last_tag = "L0.ffn_packed_1" if ffn_packed else "L0.ffn_meta_1"
+    last_gather = starts[last_tag]
+    mlp_a, mlp_b = starts["L0.mlp_rs_0"], starts["L0.mlp_rs_1"]
+    assert not anchors[last_tag] and not anchors["L0.mlp_rs_0"]
+    for i, (fork, reduction) in enumerate(((last_gather, mlp_a), (mlp_a, mlp_b))):
+        tag = f"engram_{i}"
+        (anchor,) = anchors[tag]
+        (dependency,) = starts[tag].dependencies
+        assert anchor is starts[f"L0.{vals}_{i}"].output
+        assert dependency is joins[tag] is fork.output
+        assert reduction.dependencies[0] is engram_state["chunks"][i] is starts[tag].output
+    assert joins[f"L0.{vals}_1"] is originals["L0.mlp_rs_0"]
+    assert joins["L0.mlp_rs_0"] is originals["L0.mlp_rs_1"]
+    # Routed 8 plus shared 2.
+    expected = torch.full((tokens, hidden), 10, dtype=torch.bfloat16)
+    assert torch.equal(torch.cat((mlp_a.source, mlp_b.source)).view(torch.int16), expected.view(torch.int16))
 
-    # Verify zero DMA stream overlap conflict and full cross-layer p_mlp_b hiding!
+    # The caller's B partial may change before the deferred transport reads it.
+    assert l0_out[1] is mlp_b and list(in_flight) == [mlp_b.output]
+    originals["L0.mlp_rs_1"].zero_()
+    run_l1(l0_out, l0_mix, sel)
+    assert torch.equal(mlp_b.output, expected[half:half + st])
+    assert not in_flight and starts.keys() == joins.keys() == set(tags)
+
+    # Check Python fork/join order, not runtime overlap.
     first_mla_a = "L1.mla_wo_A" if pipelined_attn == "full" else "L1.mla_wo_source_A"
     first_ffn_start = "L1.ffn_packed_0.start" if ffn_packed else "L1.ffn_vals_0.start"
     idx = {name: events.index(name) for name in (
@@ -599,15 +717,47 @@ def test_defer_mlp_b_across_engram_transitions_and_mla_wo_p2p_schedule(pipelined
     # Verify p2p_kv_gather shape on L1: (st, 512) for full, (5*st, 512) for mla_wo!
     assert l1.kv_gather_0.seen_shapes == [(st * (kv_cols // 512), 512)]
     assert l1.kv_gather_1.seen_shapes == [(st * (kv_cols // 512), 512)]
-    # Verify every concurrent collective received copy_input=False.
-    assert all(ci is False for _, ci in copy_input_seen)
+
+
+def _check_lowered_sends(forward, packed):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from ignition.preparation.compilation import _lower_storage
+
+    module = make_fx(forward, tracing_mode="fake", _allow_non_fake_inputs=True)()
+    calls = _lower_storage(module)
+    ops = {}
+    for node in module.graph.nodes:
+        assert node.target is not torch.ops.flare.snapshot.default
+        if node.target is torch.ops.flare.storage_call.default:
+            name = calls[node.args[2]].target._schema.name
+            ops.setdefault(name, []).append(node.args[:2])
+
+    # Inspect only sends, not unrelated clones from CPU unpacking. A clone in
+    # this graph need not become a separate copy in compiled device code.
+    gathers = 6 if packed else 10  # two KV, then two or four FFN gathers per layer
+    for kind, count in (("gather_shards", gathers), ("reduce_scatter", 4), ("all_gather", 2)):
+        starts, joins = ops[f"flare::start_{kind}"], ops[f"flare::join_{kind}"]
+        assert len(starts) == len(joins) == count
+        for (reads, writes), (retained, joined) in zip(starts, joins, strict=True):
+            assert retained[0] is reads[0] and joined == writes
+            assert (reads[0].target is torch.ops.aten.clone.default) == (kind != "all_gather")
+
+    # Engram forks anchor L0's gathered values. L1 has no Engram fork,
+    # so its B gather and A reduction anchor the opposite half's compute.
+    stride = 1 if packed else 2
+    shards = [out for _, out in ops["flare::start_gather_shards"]]
+    values = shards[2::stride]
+    forks = [out for _, out in ops["flare::start_all_gather"]]
+    forks.extend((shards[-1], ops["flare::start_reduce_scatter"][2][1]))
+    for pair in zip(forks, values, strict=True):
+        assert pair in ops["flare::order_barrier"]
 
 
 def first_ffn_start_idx(events, tag):
     return events.index(tag)
 
 
-def test_zero_copy_concurrent_collectives_backwards_compatibility():
+def test_concurrent_adapter_forwards_copy_input_only_when_supported():
     init_calls = []
     start_calls = []
 

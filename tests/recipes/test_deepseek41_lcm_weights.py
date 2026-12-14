@@ -87,7 +87,7 @@ def _extract_part_bytes(raw: bytes, part: dict) -> bytes:
 
 
 def test_recipe_world_size_admission_and_tp1_offload_planning():
-    expected_worlds = {1, 2, 3, 4, 6}
+    expected_worlds = {1, 2, 3, 4, 6, 8}
     assert set(RECIPE.ranks) == expected_worlds
     assert set(RECIPE.plain_ranks) == expected_worlds
     for method in RECIPE.speculative_methods.values():

@@ -6,13 +6,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from threading import Event
+import gc
 from types import SimpleNamespace
 import weakref
 
 import pytest
 import torch
-from b12x.preparation import FrozenMapping, PreparationSession, MemoryRequirements, PreparedCall
+from b12x.preparation import (
+    DetectedDevice, FrozenMapping, MemoryRequirements, PreparationSession, PreparedCall, types,
+)
 from b12x._lib.scratch import ScratchBufferSpec
 
 from ignition.preparation.scratch import ScratchArena, scratch_storage
@@ -67,17 +69,19 @@ def backend(monkeypatch):
     events = []
     controls = SimpleNamespace(cancel=False, skip_prime=set(), close_error=False)
 
-    def initialize(self, *, device, namespace, **kwargs):
+    # b12x owns job state, thread checks and process-wide drain tracking.
+    initialize_session = PreparationSession.__init__
+    close_session = PreparationSession.close
+
+    def initialize(self, *, device, **kwargs):
         assert type(kwargs["autotune"]) is bool and kwargs["compile_workers"] == 0
-        self.autotune = kwargs["autotune"]
-        self.prime = kwargs.get("prime", True)
-        self.device = SimpleNamespace(ordinal=0)
-        self.namespace = FrozenMapping(namespace)
-        self._stop = Event()
-        self.compile_workers = 0
-        self.race_budget = kwargs.get("race_budget")
-        self._scratch_limit = kwargs.get("scratch_limit")
+        initialize_session(self, device=DetectedDevice(0, None, uuid="GPU-test"), **kwargs)
         self._published_owners = {}
+
+    def close(self):
+        close_session(self)
+        if not types.cuda_work_quarantined():
+            self._published_owners.clear()
 
     def prepare(self, requests, *, autotune, **kwargs):
         events.append(("prepare", autotune, tuple(item.name for item in requests)))
@@ -124,27 +128,13 @@ def backend(monkeypatch):
         events.append(("workers", count))
         self.compile_workers = 8 if count is None else count
 
-    @contextmanager
-    def capture(self):
-        events.append(("capture",))
-        yield
-
     monkeypatch.setattr(PreparationSession, "__init__", initialize)
+    monkeypatch.setattr(PreparationSession, "close", close)
     monkeypatch.setattr(PreparationSession, "prepare", prepare)
     monkeypatch.setattr(PreparationSession, "candidate_memory_envelope", envelope)
     monkeypatch.setattr(PreparationSession, "configure_compile_workers", workers)
-    monkeypatch.setattr(PreparationSession, "configure_scratch_limit",
-                        lambda self, limit: setattr(self, "_scratch_limit", limit))
     monkeypatch.setattr("ignition.preparation.host_memory.available_bytes", lambda: 128 << 30)
-    monkeypatch.setattr(PreparationSession, "_check_thread", lambda self: None)
-    monkeypatch.setattr(PreparationSession, "_synchronize", lambda self: events.append(("drain",)))
-    monkeypatch.setattr(PreparationSession, "capture", capture)
-    monkeypatch.setattr(PreparationSession, "freeze", lambda self: events.append(("freeze",)))
-    def close_session(self):
-        events.append(("close",))
-        self._published_owners.clear()
-
-    monkeypatch.setattr(PreparationSession, "close", close_session)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append(("drain",)))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (24 << 30, 32 << 30))
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
@@ -481,6 +471,7 @@ def test_worker_budget_accounts_for_all_preparing_ranks(backend, monkeypatch):
 
     monkeypatch.setattr(PreparationSession, "configure_compile_workers", configure)
     coordinator = SimpleNamespace(ranks=(0, 1, 2, 3), barrier=lambda: None, local_ranks=4, spans_hosts=False,
+                                  tuning_cancelled=lambda local: local,
                                   same_on_every_rank=lambda value: False,
                                   reconcile_selections=lambda requests: ({}, False))
     monkeypatch.setattr(torch.cuda, "get_device_properties",
@@ -531,6 +522,7 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
 
     coordinator = SimpleNamespace(ranks=(0, 1), local_ranks=2, spans_hosts=False,
         barrier=lambda *args: None, same_on_every_rank=lambda value: False,
+        tuning_cancelled=lambda local: local,
         reconcile_selections=reconcile, prepare=prepare)
     session = make_session(device=0, checkpoint="revision", coordinator=coordinator)
     session.declare(requests)
@@ -565,6 +557,7 @@ def test_tp_ranks_shard_tuning_across_identical_gpus(backend, monkeypatch, ident
 
     coordinator = SimpleNamespace(ranks=(0, 1), barrier=lambda: None,
         local_ranks=1 if spans_hosts else 2, spans_hosts=spans_hosts,
+        tuning_cancelled=lambda local: local,
         same_on_every_rank=lambda value: identical and matching_catalog and value ==
             ("NVIDIA GB10", _local_tuning_catalog((declaration("op"),))),
         share_selections=shared.append, agree_selections=lambda selections: None,
@@ -635,7 +628,7 @@ def test_borrowed_state_restores_after_result_close_and_owner_release(backend, m
     assert report["shared_benchmark_bytes"] == report["borrowed_benchmark_bytes"] == 32
     assert not session._benchmark_restorers
     with session.capture():
-        assert events[-2][0] == "empty_cache"
+        assert events[-1] == ("empty_cache",)
         assert not storage.count_nonzero()
 
 
@@ -665,35 +658,56 @@ def test_borrowed_state_restores_on_tuning_failures(backend, monkeypatch, failur
         session.freeze()
 
 
+@pytest.fixture
+def isolated_quarantine(monkeypatch):
+    # Only synthetic devices can discard an unconfirmed drain at test teardown.
+    types.check_cuda_work()
+    monkeypatch.setattr(types, "_DRAIN_QUARANTINE", [])
+
+
+def assert_terminal_quarantine(session):
+    assert types.cuda_work_quarantined() and session._tune_status == "failed"
+    session.close()
+    session.close()
+    assert session._tune_status == "failed"
+    with pytest.raises(RuntimeError, match="quarantined"):
+        PreparationSession(device=DetectedDevice(None, None), compile_workers=0, autotune=False)
+
+
 @pytest.mark.parametrize("failure", ["reset", "pre_sync", "post_sync"])
-def test_failed_restore_retains_owner_and_close_retries_before_freeze(backend, monkeypatch, failure):
+def test_failed_restore_retains_owner_and_retries_only_after_confirmed_drain(
+        backend, isolated_quarantine, monkeypatch, failure):
     session = make_session(device=0, checkpoint="revision")
     attempts = []
 
     class Owner:
         def restore(self):
+            assert borrowed_ref() is not None
             attempts.append("reset")
             if failure == "reset" and len(attempts) == 1:
                 raise RuntimeError("reset failed")
 
     owner = Owner()
     reference = weakref.ref(owner)
-    session.register_benchmark_resource("state", SimpleNamespace(nbytes=16), restore=owner.restore)
-    del owner
-    original_sync = session._synchronize
-    sync_attempts = []
-    if failure in ("pre_sync", "post_sync"):
-        def sync():
-            if session._tune_status == "releasing":
-                sync_attempts.append("sync")
-                if len(sync_attempts) == (1 if failure == "pre_sync" else 2):
-                    raise RuntimeError("restoration fence failed")
-            original_sync()
-        monkeypatch.setattr(session, "_synchronize", sync)
+    borrowed = torch.empty(16, dtype=torch.uint8)
+    borrowed_ref = weakref.ref(borrowed)
+    session.register_benchmark_resource("state", borrowed, restore=owner.restore)
+    del owner, borrowed
+    fences = []
+    if failure != "reset":
+        fail_at = 1 if failure == "pre_sync" else 2
+
+        def sync(device):
+            fences.append(session._tune_status)
+            if fences[-1] == "releasing" and fences.count("releasing") == fail_at:
+                raise RuntimeError("restoration fence failed")
+        monkeypatch.setattr(torch.cuda, "synchronize", sync)
     session.declare((declaration("op"),))
-    with pytest.raises(RuntimeError):
+    error = "reset failed" if failure == "reset" else "restoration fence failed"
+    with pytest.raises(RuntimeError, match=error):
         session.tune()
     assert session._tune_status == "failed" and reference() is not None
+    assert borrowed_ref() is not None
     assert not session._benchmark_resources and session._benchmark_restorers
     assert len(attempts) == (0 if failure == "pre_sync" else 1)
     with pytest.raises(RuntimeError, match="completed tuning"):
@@ -701,10 +715,20 @@ def test_failed_restore_retains_owner_and_close_retries_before_freeze(backend, m
             pass
     with pytest.raises(RuntimeError, match="completed tuning"):
         session.freeze()
-    monkeypatch.setattr(session, "_synchronize", original_sync)
-    session.close()
-    assert len(attempts) == (1 if failure == "pre_sync" else 2) and reference() is None
-    assert session._tune_status == "closed" and not session._benchmark_restorers
+    if failure == "reset":
+        assert not types.cuda_work_quarantined()
+        session.close()
+        assert attempts == ["reset", "reset"] and reference() is None
+        assert borrowed_ref() is None
+        assert session._tune_status == "closed" and not session._benchmark_restorers
+    else:
+        before = list(fences)
+        assert_terminal_quarantine(session)
+        assert fences == before and len(attempts) == (0 if failure == "pre_sync" else 1)
+        assert session._benchmark_restorers
+        del session
+        gc.collect()
+        assert reference() is not None and borrowed_ref() is not None
 
 
 def test_borrowed_registration_is_unique_collecting_only_and_restores_on_close(backend):
@@ -718,73 +742,74 @@ def test_borrowed_registration_is_unique_collecting_only_and_restores_on_close(b
         session.register_benchmark_resource("state", resource, restore=lambda: None)
     session.close()
     assert restored == [True]
-    with pytest.raises(RuntimeError, match="closed after tuning"):
+    with pytest.raises(RuntimeError, match="preparation session is closed"):
         session.register_benchmark_resource("late", resource, restore=lambda: None)
 
 
-def test_gdn_registration_reuses_exact_strided_key_and_drops_arena_before_reset(backend):
+def test_gdn_registration_reuses_exact_strided_key_and_retains_arena_through_reset(backend):
     from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 
     session = make_session(device=0, checkpoint="revision")
     storage = torch.full((2, 32), 7, dtype=torch.uint8)
     template = torch.empty_strided((2, 4), (8, 1))
-    references = []
 
     def restore():
-        assert references[0]() is None
+        assert not session._benchmark_resources
+        assert arena_ref() is not None
+        assert arena_ref().view(template).eq(23).all()
         storage.zero_()
 
     register_benchmark_state(session, template, storage=storage, restore=restore)
     key = ("delta_state", "cpu", 2, 32)
-    references.append(weakref.ref(session._benchmark_resources[key]))
+    arena_ref = weakref.ref(session._benchmark_resources[key])
 
     def trial(state):
         arena = benchmark_resource(session, key, lambda: pytest.fail("registered arena not reused"))
+        assert arena is arena_ref()
         assert arena.view(template).data_ptr() == storage.data_ptr()
         assert arena.view(template).stride() == template.stride()
         arena.view(template).fill_(23)
 
     session.declare((declaration("op", benchmark=trial),))
     report = session.tune()
+    assert arena_ref() is None
     assert not storage.count_nonzero()
     assert report["borrowed_benchmark_bytes"] == storage.nbytes
     assert report["allocated_shared_benchmark_bytes"] == 0
 
 
-def test_close_retries_restoration_after_base_session_has_closed(backend, monkeypatch):
-    session = make_session(device=0, checkpoint="revision")
-    session.state = "OPEN"
+def register_arena_owner(session):
+    arena = ScratchArena("cpu")
+    arena.reserve(17)
+    session.register_scratch(arena)
+    return weakref.ref(arena)
+
+
+def test_close_retries_restoration_after_base_session_has_closed():
+    session = make_session(device=DetectedDevice(None, None), checkpoint="revision")
+    reference = register_arena_owner(session)
     attempts = []
-
-    def base_close(self):
-        self.state = "CLOSED"
-
-    def check_thread(self):
-        if self.state == "CLOSED":
-            raise RuntimeError("preparation session is closed")
 
     def restore():
         attempts.append("restore")
         if len(attempts) == 1:
             raise RuntimeError("reset failed after base close")
 
-    monkeypatch.setattr(PreparationSession, "close", base_close)
-    monkeypatch.setattr(PreparationSession, "_check_thread", check_thread)
     session.register_benchmark_resource("state", SimpleNamespace(nbytes=4), restore=restore)
     with pytest.raises(RuntimeError, match="reset failed"):
         session.close()
     assert session.state == "CLOSED" and session._tune_status == "failed"
-    assert session._benchmark_restorers
+    assert session._benchmark_restorers and reference() is not None
+    assert not types.cuda_work_quarantined()
     session.close()
     session.close()
-    assert attempts == ["restore", "restore"]
+    assert attempts == ["restore", "restore"] and reference() is None
     assert session._tune_status == "closed" and not session._benchmark_restorers
 
 
 @pytest.mark.parametrize("failure", [None, "eviction", "restoration"])
-def test_terminal_collection_reclaims_tuning_owners_before_restoration(monkeypatch, failure):
-    import gc
-    from b12x.preparation import DetectedDevice
+def test_terminal_collection_reclaims_tuning_owners_before_restoration(
+        isolated_quarantine, monkeypatch, failure):
     from b12x.preparation import session as preparation
 
     class Owner:
@@ -792,22 +817,27 @@ def test_terminal_collection_reclaims_tuning_owners_before_restoration(monkeypat
             self.cycle = self
 
     session = make_session(device=DetectedDevice(None, None), checkpoint="terminal-collection")
-    owner = Owner()
-    reference = weakref.ref(owner)
+    ephemeral, borrowed = Owner(), Owner()
+    references = {"ephemeral": weakref.ref(ephemeral), "borrowed": weakref.ref(borrowed)}
     events = []
     attempts = 0
+
+    def live_owners():
+        return {name for name, ref in references.items() if ref() is not None}
 
     def restore():
         nonlocal attempts
         attempts += 1
-        events.append(("restore", reference() is None))
+        assert not session._benchmark_resources
+        events.append(("restore", live_owners()))
         if failure == "restoration" and attempts == 1:
             raise RuntimeError("restoration failed")
 
-    session.register_benchmark_resource("borrowed", owner, restore=restore)
-    del owner
+    session.register_finalizer(lambda owner=ephemeral: None)
+    session.register_benchmark_resource("borrowed", borrowed, restore=restore)
+    del ephemeral, borrowed
     session._reclaim_programs()
-    assert reference() is not None
+    assert live_owners() == {"ephemeral", "borrowed"}
 
     if failure == "eviction":
         def fail_eviction(keep):
@@ -816,7 +846,7 @@ def test_terminal_collection_reclaims_tuning_owners_before_restoration(monkeypat
 
     def observe(phase, info):
         if phase == "stop" and info["generation"] == 2:
-            events.append(("collect", reference() is None))
+            events.append(("collect", live_owners()))
 
     automatic = gc.isenabled()
     gc.disable()
@@ -827,16 +857,27 @@ def test_terminal_collection_reclaims_tuning_owners_before_restoration(monkeypat
         else:
             with pytest.raises(RuntimeError, match=f"{failure} failed"):
                 session.close()
-        session.close()
-        session.close()
+        if failure == "eviction":
+            # Program eviction is a prerequisite for collection and restoration.
+            assert_terminal_quarantine(session)
+            assert events == [] and session._benchmark_restorers
+        else:
+            assert not types.cuda_work_quarantined()
+            session.close()
+            session.close()
     finally:
         gc.callbacks.remove(observe)
         if automatic:
             gc.enable()
-    expected = [("collect", True), ("restore", True)]
+    gc.collect()
+    if failure == "eviction":
+        assert references["borrowed"]() is not None
+        return
+    expected = [("collect", {"borrowed"}), ("restore", {"borrowed"})]
     if failure == "restoration":
-        expected.append(("restore", True))
+        expected.append(("restore", {"borrowed"}))
     assert events == expected
+    assert not live_owners()
     assert session._tune_status == "closed" and not session._benchmark_restorers
 
 
@@ -888,6 +929,7 @@ def test_all_component_envelope_reserves_one_arena_before_tuning_and_refreshes_a
     with session.capture():
         assert all(owner.binding is arena.tensor for owner in owners)
     session.freeze()
+    session.close()
 
 
 def test_parallel_workspace_peak_is_reserved_then_trimmed_without_summing_serial_groups(backend):
@@ -1073,35 +1115,38 @@ def test_arena_registration_is_unique_collecting_only_and_optional(backend):
     assert ordinary.tune()["scratch_arena"] == {}
 
 
-def test_failed_close_retains_arena_owner_until_successful_drain(backend, monkeypatch):
-    session = make_session(device=0, checkpoint="revision")
-    arena = ScratchArena("cpu")
-    arena.reserve(17)
-    reference = weakref.ref(arena)
-    session.register_scratch(arena)
-    del arena
+@pytest.mark.parametrize("flush_error", [False, True])
+def test_unconfirmed_close_drain_pins_arena_and_preserves_primary_error(
+        isolated_quarantine, monkeypatch, flush_error):
+    session = make_session(device=DetectedDevice(None, None), checkpoint="revision")
+    reference = register_arena_owner(session)
     attempts = []
 
-    def close(self):
-        attempts.append("close")
-        if len(attempts) == 1:
-            raise RuntimeError("drain failed")
+    def flush():
+        attempts.append("flush")
+        if flush_error:
+            raise RuntimeError("cache flush failed")
 
-    sync_attempts = []
+    def synchronize(self):
+        attempts.append("sync")
+        if attempts.count("sync") == 1:
+            raise OSError("close drain failed")
 
-    def synchronize():
-        sync_attempts.append("sync")
-        if len(sync_attempts) == 1:
-            raise RuntimeError("fallback drain failed")
-
-    monkeypatch.setattr(PreparationSession, "close", close)
-    monkeypatch.setattr(session, "_synchronize", synchronize)
-    with pytest.raises(RuntimeError, match="drain failed"):
-        session.close()
-    assert reference() is not None and session._tune_status == "failed"
-    session.close()
-    assert reference() is None and session._tune_status == "closed"
-    assert attempts == ["close", "close"] and sync_attempts == ["sync", "sync"]
+    session._cache = SimpleNamespace(flush=flush)
+    monkeypatch.setattr(PreparationSession, "_synchronize", synchronize)
+    if flush_error:
+        with pytest.raises(RuntimeError, match="cache flush failed") as exc:
+            session.close()
+        assert "close drain failed" in str(exc.value.__notes__)
+        del exc
+    else:
+        with pytest.raises(OSError, match="close drain failed"):
+            session.close()
+    assert_terminal_quarantine(session)
+    assert attempts == ["flush", "sync"]
+    del session
+    gc.collect()
+    assert reference() is not None
 
 
 def test_arena_binding_finalizers_precede_other_finalizers_and_close_trial(backend):
@@ -1551,7 +1596,6 @@ def test_clock_lock_scopes_tuning_without_changing_cache(backend, monkeypatch, e
 
     monkeypatch.setattr(clocks, "locked_gpu_clocks", lock)
     session = make_session(device=0, checkpoint="revision", lock_gpu_clocks=enabled, autotune_effort=effort)
-    session.device.uuid = "GPU-test"
     ordinary = make_session(device=0, checkpoint="revision", autotune_effort=effort)
     assert session.namespace == ordinary.namespace
     ordinary.close()
@@ -1586,7 +1630,6 @@ def test_clock_lock_released_on_tuning_failure(backend, monkeypatch):
 
     monkeypatch.setattr(clocks, "locked_gpu_clocks", lock)
     session = make_session(device=0, checkpoint="revision", lock_gpu_clocks=True)
-    session.device.uuid = "GPU-test"
     session.declare((declaration("projection"),))
     monkeypatch.setattr(session, "_prepare_job", fail)
     with pytest.raises(RuntimeError, match="race failed"):

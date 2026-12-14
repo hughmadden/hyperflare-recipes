@@ -124,7 +124,7 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
+             sharded_embedding=False, steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -136,7 +136,12 @@ class ModelWeights:
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
                                  trellismx_source=trellismx_source) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if sharded_embedding and shard.world_size > 1:
+                columns = slice(*shard.partition(config.text["hidden_size"], alignment=64))
+                embedding = loader.load_tensor("embed.weight", extent=(slice(None), columns))
+                norm = loader.load_tensor("norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
@@ -643,6 +648,9 @@ def _annotate_mxfp8_dim0(
             annotate_partition(scale_rows, _partition_contiguous_bytes(scale_rows, lcm_shards, shard_indices))
         else:
             annotate_partition(scale_rows, Opaque())
+    if scale_mma is scale_rows:
+        # Ada reads the already annotated linear scale rows directly.
+        return
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
     m_local = int(values.shape[0])
     m_tiles = int(scale_mma.shape[2])
@@ -660,7 +668,8 @@ def _annotate_wo_a(
     count = len(shard_indices)
     can_split = unpadded and groups % count == 0
     # Physical storage is contiguous along the leading group axis for values, scale_rows, and scale_mma.
-    for tensor in (wo_a.values, wo_a.scale_rows, wo_a.scale_mma):
+    scale_mma = None if wo_a.scale_mma is wo_a.scale_rows else wo_a.scale_mma
+    for tensor in (wo_a.values, wo_a.scale_rows, scale_mma):
         if tensor is None:
             continue
         if can_split and (tensor.numel() * tensor.element_size()) % count == 0:
@@ -710,6 +719,9 @@ def _annotate_mxfp8_dim1(
             )
         else:
             annotate_partition(scale_rows, Opaque())
+    if scale_mma is scale_rows:
+        # Ada reads the already annotated linear scale rows directly.
+        return
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
     # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
     # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
@@ -757,6 +769,8 @@ def _annotate_mxfp8_dual_half(
             )
         else:
             annotate_partition(scale_rows, Opaque())
+    if scale_mma is scale_rows:
+        return
     if (
         unpadded
         and local_intermediate % (128 * count) == 0
@@ -922,7 +936,14 @@ def annotate_deepseek41_weights(
     unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
     local_intermediate = intermediate_size // shard.world_size
 
-    annotate_partition(weights.embedding, replicated)
+    if shard.world_size > 1 and "hidden_size" in text and weights.embedding.shape[1] * shard.world_size == text["hidden_size"]:
+        embedding_layout = (
+            partition_dim1(weights.embedding, lcm_shards, my_shards)
+            if weights.embedding.shape[1] % atoms_per_rank == 0 else opaque
+        )
+        annotate_partition(weights.embedding, embedding_layout)
+    else:
+        annotate_partition(weights.embedding, replicated)
     annotate_partition(weights.norm, replicated)
     if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
         annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))

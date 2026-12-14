@@ -735,6 +735,13 @@ class PreparedRoutedExperts:
                  pre_phase2_stream: int = 0, pre_phase2_event_slot: int = 0,
                  scale_storage: list[torch.Tensor] | None = None, skip_w1_csf_decode: bool = False,
                  return_scale_storage: bool = False):
+        if (prequant_a_values is None) != (prequant_a_scales is None):
+            raise ValueError("MXFP8 prequant_a_values and prequant_a_scales must both be provided")
+        if prequant_a_values is not None and (
+            self.output is not None or not self.accepts_prequant_mxfp8
+            or getattr(self, "prequantized_input", False) or a_scales is not None
+        ):
+            raise ValueError("MXFP8 sidecars require compatible functional experts without a_scales")
         if self.output is None:
             from b12x.moe.fused_moe import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
@@ -826,7 +833,7 @@ class PreparedRoutedExperts:
                     self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
-            elif prequant_a_values is not None and prequant_a_scales is not None:
+            elif prequant_a_values is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, call_scale_inputs, call_scale_storage, self.plan.handle, True, None, None, None,
                     None, None, False, self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)

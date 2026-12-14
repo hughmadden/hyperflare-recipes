@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import inspect
 import itertools
@@ -53,11 +54,11 @@ def _resolve_oneshot_channel(runtime):
     if algorithm is not None:
         if algorithm != "oneshot" or not getattr(runtime, "single_channel", False):
             return None
-        for_stream = getattr(runtime, "for_stream", None)
-        if for_stream is None:
+        prepared = getattr(runtime, "prepared_channel_for_stream", None)
+        if prepared is None:
             return None
         try:
-            return for_stream()
+            return prepared()
         except Exception:
             return None
     if hasattr(runtime, "_ext") and hasattr(runtime, "_ptr"):
@@ -102,13 +103,13 @@ def supports_fused_mhc_allreduce(
     """Return True when b12x fused Lamport-sentinel AllReduce + ClusterMhcPostYNorm fits."""
     try:
         from b12x.norm import mhc as _split_lagged
+        from b12x.norm.mhc._split_lagged import prepare_cluster_allreduce_post_y_norm
     except ImportError:
         return False
 
     supports_fn = getattr(_split_lagged, "supports_cluster_allreduce_post_y_norm", None)
     compile_fn = getattr(_split_lagged, "compile_cluster_allreduce_post_y_norm", None)
-    params_fn = getattr(_split_lagged, "oneshot_channel_sentinel_params", None)
-    if supports_fn is None or compile_fn is None or params_fn is None:
+    if not all(map(callable, (supports_fn, compile_fn, prepare_cluster_allreduce_post_y_norm))):
         return False
 
     channel = _resolve_oneshot_channel(runtime)
@@ -558,7 +559,9 @@ class SplitLaggedMHC:
         self.hc_eps = float(hc_eps)
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.norm_eps = float(norm_eps)
-        self.partials_shape = split_lagged_partials_shape(self.tokens, self.hidden)
+        self.partials_shape = split_lagged_partials_shape(
+            self.tokens, self.hidden, **({"device": self.device} if residual.is_cuda else {})
+        )
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
         self.experts = experts
@@ -755,6 +758,139 @@ def _check_fused_mhc_operand(
         )
 
 
+class FusedMhcPreparation:
+    """Bind one rank's fused operations on the shared decode and draft channel."""
+
+    def __init__(self, runtime, coordinator, *, required=False):
+        self.runtime = runtime
+        self.coordinator = coordinator
+        self.required = required
+        self.layers = []
+        self.operations = None
+        self.channel = None
+
+    def record(self, name, layer):
+        # Linking can defer the MLP reduction after the next layer is constructed.
+        self.layers.append((name, layer))
+
+    def _agree(self, produce):
+        reports = self.coordinator.gather_tuning_metadata(produce)
+        if (not reports or len(reports) != len(self.coordinator.ranks)
+                or any(report != reports[0] for report in reports)):
+            raise RuntimeError("fused mHC catalog differs across ranks")
+
+    def _channel(self):
+        channel = _resolve_oneshot_channel(self.runtime)
+        group = self.coordinator.group
+        if channel is None or channel._closed or group is None or channel.exchange_group is not group:
+            raise RuntimeError("fused mHC requires the prepared channel on the bootstrap group")
+        rank = torch.distributed.get_rank(group=group)
+        world = len(self.coordinator.ranks)
+        if any((obj.rank, obj.world_size) != (rank, world) for obj in (channel, self.runtime)):
+            raise RuntimeError("fused mHC channel rank does not match its group")
+        return channel
+
+    def validate(self):
+        """Agree on the linked catalog before tuning, including empty rank catalogs."""
+        operations = []
+
+        def declarations():
+            if self.operations is not None:
+                raise RuntimeError("fused mHC catalog is already sealed")
+            result = []
+            for name, layer in self.layers:
+                result.append((name, layer.defer_mlp_reduce))
+                for kind, owner in (("attn", layer.attn_fused_mhc), ("ffn", layer.ffn_fused_mhc)):
+                    if owner is None:
+                        continue
+                    if self.channel is None:
+                        self.channel = self._channel()
+                    if owner._examples is not None:
+                        owner._validate_examples()
+                    norm = owner.weights.norm
+                    if (owner.runtime is not self.runtime or owner.device != self.channel.device
+                            or (owner.rank, owner.world_size) != (self.channel.rank, self.channel.world_size)
+                            or norm.device != owner.device or norm.shape != (owner.hidden,)
+                            or not owner.fits(self.channel, owner.tokens, owner.hidden, norm.dtype, device=owner.device)):
+                        raise RuntimeError(f"unsupported fused mHC declaration: {name}.{kind}")
+                    operations.append(owner)
+                    result.append((kind, owner._spec()))
+            return tuple(result)
+
+        self._agree(declarations)
+        self.operations = tuple(operations)
+        self.layers.clear()
+
+    def _live_admission(self):
+        from b12x._lib.runtime_control import kernel_resolution_frozen
+        from b12x.norm.mhc import _split_lagged as impl
+
+        if (impl.planning() or impl._offline_compile_active() or impl.compile_only_launches_enabled()
+                or kernel_resolution_frozen() or torch.cuda.is_current_stream_capturing()
+                or self._channel() is not self.channel
+                or not callable(impl.prepare_cluster_allreduce_post_y_norm)):
+            raise RuntimeError("fused mHC admission requires live preparation on the original channel")
+        return impl.prepare_cluster_allreduce_post_y_norm
+
+    def prepare(self, device, create_stream):
+        """Load live programs after expert selection and return the admitted capture stream."""
+        variants = {}
+        bindings = []
+        capture = warm = None
+
+        def load():
+            nonlocal capture, warm
+            from ignition.preparation.capture import _warmup_stream
+
+            if self.operations is None or self.layers:
+                raise RuntimeError("fused mHC requires an agreed catalog before admission")
+            capture = create_stream()
+            if not self.operations:
+                return ()
+            self._live_admission()
+            warm = _warmup_stream(device)
+            if device != self.channel.device or warm.cuda_stream == capture.cuda_stream:
+                raise RuntimeError("fused mHC requires distinct warmup and capture streams on the channel device")
+            for owner in self.operations:
+                if owner._admitted_channel is not None:
+                    raise RuntimeError("fused mHC requires a fresh owner for re-preparation")
+                owner._select_output()
+                spec = owner._spec()
+                if spec not in variants:
+                    owner._load_variants()
+                    variants[spec] = owner, {}
+                bindings.append((owner, spec))
+            return tuple(spec for _, spec in bindings)
+
+        self._agree(load)
+        if not variants:
+            return capture
+        for stream in (warm, capture):
+            with ExitStack() as scope:
+                def enter():
+                    nonlocal admit
+                    scope.enter_context(torch.cuda.stream(stream))
+                    if stream.device != device or torch.cuda.current_stream(device).cuda_stream != stream.cuda_stream:
+                        raise RuntimeError("fused mHC admission requires the selected stream")
+                    admit = self._live_admission()
+
+                # Stream entry and the local guards precede b12x's first exchange.
+                admit = None
+                self._agree(enter)
+                for representative, ready in variants.values():
+                    ready[stream.cuda_stream] = admit(
+                        self.channel, representative._runners, tokens=representative.tokens,
+                    )
+
+        # Publish only after even the last stream and bias have passed on every rank.
+        for owner, spec in bindings:
+            representative, owner._ready = variants[spec]
+            owner._runners = representative._runners
+            owner._admitted_channel = self.channel
+        # The session retains the owners and their installed dependencies through graph drain.
+        return capture
+
+
 class PreparedFusedMhcAllReducePostYNorm:
     """Fused Lamport-sentinel PCIe AllReduce + ``ClusterMhcPostYNorm`` for lagged mHC.
 
@@ -797,6 +933,25 @@ class PreparedFusedMhcAllReducePostYNorm:
         release_dependents: bool = True,
         experts=None,
     ):
+        self.runtime = runtime
+        self.weights = weights
+        self.norm_eps = float(norm_eps)
+        self.has_addend = bool(has_addend)
+        self.emit_mxfp8 = bool(emit_mxfp8)
+        self.release_dependents = bool(release_dependents)
+        self.experts = experts
+        self._runners: dict[tuple[bool, int], object] = {}
+        self._ready = {}
+        self._admitted_channel = None
+        self.handle = next(_FUSED_MHC_AR_HANDLES)
+        _FUSED_MHC_AR_OWNERS[self.handle] = self
+        self._examples = inputs
+        if getattr(session, "fused_mhc", None) is None:
+            self._validate_examples()
+
+    def _validate_examples(self):
+        inputs, self._examples = self._examples, None
+        weights = self.weights
         if len(inputs) != 4:
             raise ValueError(
                 "PreparedFusedMhcAllReducePostYNorm requires 4 post_pre inputs "
@@ -831,38 +986,18 @@ class PreparedFusedMhcAllReducePostYNorm:
             raise ValueError(
                 "PreparedFusedMhcAllReducePostYNorm norm weight requires BF16 or FP32 [hidden]"
             )
-        if not self.fits(
-            runtime, tokens, hidden, weights.norm.dtype, device=residual.device
-        ):
-            raise ValueError(
-                "PreparedFusedMhcAllReducePostYNorm runtime, geometry, or b12x build is not supported"
-            )
         record_numeric_tensor(weights.norm)
 
-        self.runtime = runtime
-        self.weights = weights
         self.device = residual.device
         self.tokens = int(tokens)
         self.hidden = int(hidden)
-        self.world_size = int(runtime.world_size)
-        self.rank = int(runtime.rank)
-        self.norm_eps = float(norm_eps)
-        self.has_addend = bool(has_addend)
-        self.emit_mxfp8 = bool(emit_mxfp8)
-        self.release_dependents = bool(release_dependents)
-        self.experts = experts
-        self._runners: dict[tuple[bool, int], object] = {}
-        self.handle = next(_FUSED_MHC_AR_HANDLES)
-        _FUSED_MHC_AR_OWNERS[self.handle] = self
-        register_finalizer(session, self._finalize)
+        self.world_size = int(self.runtime.world_size)
+        self.rank = int(self.runtime.rank)
 
-    def _channel(self):
-        channel = _resolve_oneshot_channel(self.runtime)
-        if channel is None:
-            raise RuntimeError(
-                "PreparedFusedMhcAllReducePostYNorm requires a live single-channel PCIe oneshot channel"
-            )
-        return channel
+    def _spec(self):
+        return (self.tokens, self.hidden, self.world_size, self.norm_eps, self.weights.norm.dtype,
+                self.has_addend, self.emit_mxfp8, self.release_dependents,
+                _allreduce_cluster_size_for_tokens(self.tokens), self._transport())
 
     def functional(self, *, session=None):
         return self
@@ -902,9 +1037,8 @@ class PreparedFusedMhcAllReducePostYNorm:
             **extra_kwargs,
         )
 
-    def _finalize(self):
+    def _select_output(self):
         from b12x.moe.fused_moe import supports_prequant_mxfp8
-        from b12x.preparation import load_programs
 
         if self.experts is not None and not getattr(
             self.experts, "integrated_routing", False
@@ -914,6 +1048,10 @@ class PreparedFusedMhcAllReducePostYNorm:
                 or supports_prequant_mxfp8(self.experts.plan, self.tokens)
             )
         self.experts = None
+
+    def _load_variants(self):
+        from b12x.preparation import load_programs
+
         ordinal = int(self.device.index or 0)
         cluster_size = _allreduce_cluster_size_for_tokens(self.tokens)
         transport = self._transport()
@@ -955,20 +1093,14 @@ class PreparedFusedMhcAllReducePostYNorm:
         a_values: torch.Tensor | None,
         a_scales: torch.Tensor | None,
     ) -> None:
-        from b12x.norm import mhc as _split_lagged
-
         if residual.ndim != 3 or residual.shape[1] != 4 or residual.shape[2] != self.hidden:
             raise ValueError(
                 f"PreparedFusedMhcAllReducePostYNorm residual requires shape [tokens, 4, {self.hidden}], "
                 f"got {tuple(residual.shape)}"
             )
         tokens = int(residual.shape[0])
-        max_tokens = int(getattr(_split_lagged, "CLUSTER_AR_MHC_MAX_TOKENS", 32))
-        if tokens <= 0 or tokens > self.tokens or tokens > max_tokens:
-            raise ValueError(
-                f"PreparedFusedMhcAllReducePostYNorm requires 1 <= tokens <= "
-                f"{min(self.tokens, max_tokens)}, got {tokens}"
-            )
+        if tokens != self.tokens:
+            raise ValueError(f"fused mHC requires exactly {self.tokens} tokens, got {tokens}")
         hidden = self.hidden
         device = self.device
         _check_fused_mhc_operand(
@@ -1105,9 +1237,15 @@ class PreparedFusedMhcAllReducePostYNorm:
         a_values: torch.Tensor | None,
         a_scales: torch.Tensor | None,
     ) -> None:
-        from b12x.norm.mhc import oneshot_channel_sentinel_params
-
-        channel = self._channel()
+        channel = self._admitted_channel
+        if channel is None:
+            raise RuntimeError("fused mHC requires collective admission before launch")
+        if ((channel.rank, channel.world_size) != (self.rank, self.world_size)
+                or (self.runtime.rank, self.runtime.world_size) != (self.rank, self.world_size)):
+            raise RuntimeError("fused mHC channel rank changed after admission")
+        ready = self._ready.get(torch.cuda.current_stream(self.device).cuda_stream)
+        if ready is None:
+            raise RuntimeError("fused mHC stream was not admitted")
         self._validate_runtime_launch(
             channel,
             x,
@@ -1122,41 +1260,9 @@ class PreparedFusedMhcAllReducePostYNorm:
             a_values,
             a_scales,
         )
-        (
-            peer_table_address,
-            signal_table_address,
-            shard_packs,
-            payload_ready_region_packs,
-            device_slot_selection,
-            slot_bias,
-        ) = oneshot_channel_sentinel_params(channel)
-        key = (bool(device_slot_selection), int(slot_bias) & 1 if device_slot_selection else 0)
-        runner = self._runners.get(key)
-        if runner is None:
-            runner = self._compile_variant(key[0], key[1])
-            self._runners[key] = runner
-        stream = (
-            torch.cuda.current_stream(residual.device)
-            if residual.device.type == "cuda"
-            else None
-        )
-        runner(
-            peer_table_address,
-            signal_table_address,
-            x,
-            residual,
-            prev_post,
-            prev_comb,
-            pre_mix,
-            norm_weight,
-            out,
-            y,
-            shard_packs=shard_packs,
-            payload_ready_region_packs=payload_ready_region_packs,
-            input_addend=input_addend,
-            a_values=a_values,
-            a_scales=a_scales,
-            stream=stream,
+        ready(
+            x, residual, prev_post, prev_comb, pre_mix, norm_weight, out, y,
+            input_addend=input_addend, a_values=a_values, a_scales=a_scales,
         )
 
     def __call__(

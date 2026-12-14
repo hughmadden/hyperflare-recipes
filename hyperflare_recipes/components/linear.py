@@ -26,7 +26,9 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 
 def mxfp8_scale_mma_storage(scale_mma: torch.Tensor) -> torch.Tensor:
-    """Return the Dynamo-safe contiguous [1, m_tiles, k_tiles, 32, 4, 4] uint8 view of scale_mma."""
+    """Return linear Ada or tiled Blackwell scale storage without tracing device queries."""
+    if scale_mma.ndim == 3 and scale_mma.is_contiguous():
+        return scale_mma.view(torch.uint8)
     # Inverse of dense_scale_view_from_storage's permute(3, 4, 1, 5, 2, 0).
     return scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
 
@@ -535,7 +537,7 @@ class QuantizedProjection:
                     raise ValueError("prepared MXFP8 activation rows must match their BF16 producer")
             encoded = self.encoded
             packed = weight.weight
-            self.parts = packed.values, mxfp8.dense_scale_storage(packed.scale_mma), None
+            self.parts = packed.values, mxfp8_scale_mma_storage(packed.scale_mma), None
             for tensor in (packed.values, packed.scale_rows, packed.scale_mma):
                 if tensor is not None:
                     record_numeric_tensor(tensor)

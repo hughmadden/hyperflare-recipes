@@ -4,6 +4,8 @@
 
 """Capture shared-expert MLPs beside routing and routed-expert execution."""
 
+import itertools
+import weakref
 from dataclasses import dataclass
 from functools import partial
 
@@ -17,6 +19,12 @@ from hyperflare_recipes.components.dense_epilogues import (
 )
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.linear import QuantizedProjection
+from hyperflare_recipes.components.stream_fork import (
+    StreamFork,
+    cuda_work_quarantined,
+    quarantine_cuda_work,
+    retire_forward_abort,
+)
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
@@ -74,22 +82,35 @@ def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_
     fused_down = is_fused_swiglu_down_plan(plans[1])
     if not fused_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
-    with torch.cuda.stream(auxiliary):
-        project(source, 0, gate_up)
-        if fused_down:
-            bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
-            run_fused_swiglu_down(
-                gate_up, bases[0], bases[1], bases[2], weights[1], scales[1],
-                projected, plans[1], stream=auxiliary,
-            )
+    project(source, 0, gate_up)
+    if fused_down:
+        bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
+        run_fused_swiglu_down(
+            gate_up, bases[0], bases[1], bases[2], weights[1], scales[1],
+            projected, plans[1], stream=auxiliary,
+        )
+    else:
+        if activation == "relu2":
+            torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
         else:
-            if activation == "relu2":
-                torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
-            else:
-                torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
-            project(intermediate, 1, projected)
-        if len(weights) == 3:
-            project(source, 2, outputs[3])
+            torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
+        project(intermediate, 1, projected)
+    if len(weights) == 3:
+        project(source, 2, outputs[3])
+
+
+# A stream and its plans can be shared by several layers. Bind a distinct
+# owner at runtime so cached forwards retain the executing rank's resources.
+_SHARED_HANDLES = itertools.count(1)
+_SHARED_OWNERS = weakref.WeakValueDictionary()
+_PENDING_SHARED_WORK: dict[int, tuple[StreamFork, int]] = {}
+
+
+def _abort_shared(handle, error):
+    retire_forward_abort(_abort_shared, handle)
+    work, _ = _PENDING_SHARED_WORK[handle]
+    if work.drain_after_abort(error, "shared expert"):
+        del _PENDING_SHARED_WORK[handle]
 
 
 @torch.library.custom_op("flare::start_shared_expert", mutates_args=("outputs", "workspace", "encoded"))
@@ -100,21 +121,24 @@ def _start_shared_expert(
     scale_kinds: list[int], outputs: list[torch.Tensor], workspace: torch.Tensor,
     plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
     launch_order: int,
-    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int],
+    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int], handle: int,
 ) -> None:
-    main = torch.cuda.current_stream(source.device)
-    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    auxiliary.wait_stream(main)
-    if not launch_order:
-        _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
-                           workspace, plans, activation, limit, round_silu, auxiliary,
-                           encoded, encoding_offsets, quantizers)
+    work = StreamFork(source.device, auxiliary_stream, _SHARED_OWNERS[handle], source,
+                      weights, scales, gains, activation_scales, outputs, workspace, encoded)
+    pending = (work, launch_order)
+    if _PENDING_SHARED_WORK.setdefault(handle, pending) is not pending:
+        raise RuntimeError("shared expert already has pending work")
+    with work.submit(_abort_shared, handle, launch=not launch_order) as auxiliary:
+        if not launch_order:
+            _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+                               workspace, plans, activation, limit, round_silu, auxiliary,
+                               encoded, encoding_offsets, quantizers)
 
 
 @_start_shared_expert.register_fake
 def _fake_start_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                              workspace, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
-                             encoded, encoding_offsets, quantizers):
+                             encoded, encoding_offsets, quantizers, handle):
     pass
 
 
@@ -126,21 +150,38 @@ def _join_shared_expert(
     scale_kinds: list[int], outputs: list[torch.Tensor], workspace: torch.Tensor,
     plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
     launch_order: int,
-    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int],
+    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int], handle: int,
 ) -> None:
-    main = torch.cuda.current_stream(source.device)
-    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    if launch_order:
-        _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
-                           workspace, plans, activation, limit, round_silu, auxiliary,
-                           encoded, encoding_offsets, quantizers)
-    main.wait_stream(auxiliary)
+    if handle not in _PENDING_SHARED_WORK:
+        raise RuntimeError("shared expert has no pending work")
+    work, expected_order = _PENDING_SHARED_WORK[handle]
+    try:
+        main, auxiliary = work.streams(source.device, auxiliary_stream)
+        if launch_order != expected_order:
+            raise RuntimeError("shared expert launch order changed before join")
+        if launch_order:
+            # Lowering can reconstruct fresh views for the deferred dispatch.
+            work.owners += (source, weights, scales, gains, activation_scales, outputs, workspace, encoded)
+            with work.submit(_abort_shared, handle, start=False):
+                _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+                                   workspace, plans, activation, limit, round_silu, auxiliary,
+                                   encoded, encoding_offsets, quantizers)
+        main.wait_stream(auxiliary)
+    except BaseException as error:
+        # A failed submission already ran the abort. Never retry a failed join.
+        if handle in _PENDING_SHARED_WORK and not cuda_work_quarantined():
+            quarantine_cuda_work(work)
+            retire_forward_abort(_abort_shared, handle)
+            error.add_note("shared expert join failed; process quarantined until exit")
+        raise
+    retire_forward_abort(_abort_shared, handle)
+    del _PENDING_SHARED_WORK[handle]
 
 
 @_join_shared_expert.register_fake
 def _fake_join_shared_expert(source, routed, weights, scales, gains, activation_scales, scale_kinds, outputs,
                             workspace, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
-                            encoded, encoding_offsets, quantizers):
+                            encoded, encoding_offsets, quantizers, handle):
     pass
 
 
@@ -224,6 +265,8 @@ class ConcurrentSharedExpert:
         self.plans = [projection.plan.handle for projection in self.projections] + [activation_handle]
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
+        self.handle = next(_SHARED_HANDLES)
+        _SHARED_OWNERS[self.handle] = self
         self.quantizers = [0] * len(self.projections)
         self.fused_down_layout = None
         register_finalizer(session, partial(self.refresh, self.parallel_plans, workspace), workspace=workspace)
@@ -320,7 +363,7 @@ class ConcurrentSharedExpert:
             pending = PendingSharedExpert(source, outputs, workspace, encoded)
             _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                 self.scale_kinds, outputs, workspace, self.plans, self.activation, self.limit, self.round_silu,
-                self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers)
+                self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers, self.handle)
             order_barrier(source, [outputs[2]])
             for anchor in anchors:
                 order_barrier(anchor, [outputs[2]])
@@ -328,7 +371,7 @@ class ConcurrentSharedExpert:
         _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
                             self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
                             self.round_silu, self.stream_handle, self.launch_order,
-                            self.bound_encoded, self.encoding_offsets, self.quantizers)
+                            self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle)
         order_barrier(source, [self.outputs[2]])
         for anchor in anchors:
             order_barrier(anchor, [self.outputs[2]])
@@ -343,10 +386,10 @@ class ConcurrentSharedExpert:
             _join_shared_expert(pending.source, routed, self.weights, self.scales, self.gains, self.activation_scales,
                 self.scale_kinds, pending.outputs, pending.workspace, self.plans, self.activation,
                 self.limit, self.round_silu, self.stream_handle, self.launch_order,
-                pending.encoded, self.encoding_offsets, self.quantizers)
+                pending.encoded, self.encoding_offsets, self.quantizers, self.handle)
             return pending.outputs[2]
         _join_shared_expert(source, routed, self.weights, self.scales, self.gains, self.activation_scales,
                            self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
                            self.round_silu, self.stream_handle, self.launch_order,
-                           self.bound_encoded, self.encoding_offsets, self.quantizers)
+                           self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle)
         return self.mlp.down_projection.output

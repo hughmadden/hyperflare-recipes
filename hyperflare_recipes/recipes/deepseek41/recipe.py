@@ -46,15 +46,23 @@ def _rank_costs_table(
     *,
     low_overhead_worlds: tuple[int, ...] = (1,),
     worlds: tuple[int, ...] = _DS41_WORLD_SIZES,
+    tp8_graph_bytes: int | None = None,
 ) -> MappingProxyType[int, RankCosts]:
-    return MappingProxyType({
+    costs = {
         world: RankCosts(
             state_row_bytes,
             113_920,
             _TRELLISMX_HEADROOM_OVERHEAD if world in low_overhead_worlds else _STANDARD_HEADROOM_OVERHEAD,
         )
         for world in worlds
-    })
+    }
+    if tp8_graph_bytes is not None:
+        costs[8] = RankCosts(state_row_bytes, 113_920, tp8_graph_bytes)
+    return MappingProxyType(costs)
+
+
+def _sm89_group(context: ParameterContext) -> bool:
+    return bool(context.gpus) and all(gpu.capability == (8, 9) for gpu in context.gpus)
 
 
 @dataclass(frozen=True)
@@ -216,6 +224,8 @@ class DeepSeek41Parameters(RecipeParameters):
             return False
 
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+        if _sm89_group(context):
+            return (8,)
         sizes = list(self.vocabulary_parallel_world_sizes)
         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
             sizes.append(3)
@@ -226,6 +236,8 @@ class DeepSeek41Parameters(RecipeParameters):
         return tuple(sorted(set(sizes)))
 
     def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+        if _sm89_group(context):
+            return (8,)
         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
             return tuple(sorted({3, *self.row_shard_prefill_world_sizes}))
         return self.row_shard_prefill_world_sizes
@@ -260,6 +272,12 @@ class DeepSeek41Parameters(RecipeParameters):
         sizes = super().filter_world_sizes(world_sizes, context)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
+        if any(gpu.capability == (8, 9) for gpu in context.gpus):
+            if not _sm89_group(context):
+                raise UsageError("DeepSeek V4.1 SM89 preparation requires a homogeneous TP8 group; select --gpus")
+            sizes = tuple(size for size in sizes if size == 8)
+        else:
+            sizes = tuple(size for size in sizes if size != 8)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
         if is_exl3:
             # EXL3 MUL1 Hadamard blocks (128 channels) require moe_intermediate_size (2304) % (size * 128) == 0.
@@ -333,6 +351,28 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
                 )
+        tp8 = context.world_size == 8 or any(gpu.capability == (8, 9) for gpu in context.gpus)
+        if tp8 and (context.world_size not in (None, 8) or not _sm89_group(context)):
+            raise UsageError("DeepSeek V4.1 TP8 requires eight SM89 GPUs on one host")
+        if tp8:
+            if self.roce_ring or self.roce_chain:
+                raise UsageError("DeepSeek V4.1 TP8 requires single-host PCIe collectives")
+            if self.vision is None or self.vision.language_model_only:
+                raise UsageError("DeepSeek V4.1 TP8 requires the MoonViT vision encoder")
+            if self.speculation is not None and self.speculation.method == "dfly2":
+                raise UsageError("DeepSeek V4.1 TP8 does not support DFly2")
+            if (
+                self.tiered_moe_offload.uses_shared_extents
+                or _trellismx_sidecar_bytes(context.checkpoint) is not None
+                or _is_exl3_checkpoint(context.checkpoint)
+            ):
+                raise UsageError("DeepSeek V4.1 TP8 requires resident experts without TrellisMX or EXL3")
+            if self.draft_quantization.draft_head_quantization is not None:
+                raise UsageError("DeepSeek V4.1 SM89 TP8 shares the BF16 target head with DSpark")
+            if self.draft_quantization.markov_head_quantization not in (None, "fp8"):
+                raise UsageError("DeepSeek V4.1 SM89 TP8 requires BF16 or FP8 Markov weights")
+            if self.mla_compute_mode != "auto":
+                raise UsageError("DeepSeek V4.1 SM89 TP8 requires --mla-compute-mode auto")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -679,14 +719,16 @@ def usage(prepared):
 
 RECIPE = Recipe(
     name="deepseek41",
+    preparation_capabilities=(*planning.SUPPORTED_CAPABILITIES, (8, 9)),
     served_model_name="DeepSeek-V4.1-Flash",
     prepare=prepare,
     usage=usage,
     inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({
-        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=None),
+        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840, tp8_graph_bytes=4 << 30), draft_bytes=None),
         "dfly2": SpeculativeMethod(
-            _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
+            _rank_costs_table(2_847_232, tp8_graph_bytes=4 << 30),
+            draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
         ),
     }),
     # Recommended sampling, including top-p 1.0:
@@ -740,6 +782,6 @@ RECIPE = Recipe(
     ),
     max_images=4,
     image_bytes=32 << 20,
-    ranks=_rank_costs_table(3_043_840),
-    plain_ranks=_rank_costs_table(2_841_088),
+    ranks=_rank_costs_table(3_043_840, tp8_graph_bytes=4 << 30),
+    plain_ranks=_rank_costs_table(2_841_088, tp8_graph_bytes=7 << 29),
 )

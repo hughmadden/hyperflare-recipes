@@ -223,6 +223,7 @@ def _make_shared_expert(defer_launch: bool, functional: bool):
     owner.activation = "swiglu"
     owner.limit = float("inf")
     owner.round_silu = True
+    owner.handle = 1
     owner.stream_handle = 17
     owner.launch_order = int(defer_launch)
     owner.encoding_offsets = [0, 0, 0]

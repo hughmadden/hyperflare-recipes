@@ -1633,11 +1633,13 @@ class DirectWeightLoader:
         from b12x.moe import fused_moe as moe
         from b12x.quantization import swizzle_block_scale
         from .sm103 import is_sm103
+        from .sm89 import is_sm89
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
         prefixes = tuple(prefixes)
         sm103 = is_sm103(self.device)
+        sm89 = is_sm89(self.device)
         if type(a16_max_tokens) is not int or a16_max_tokens < 0:
             raise ValueError("a16_max_tokens must be a nonnegative integer")
         if a16_max_tokens and sm103:
@@ -1695,9 +1697,9 @@ class DirectWeightLoader:
         if format == "mxfp4" and not sm103:
             packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
             reuse13 = _mxfp4_source_reuse(w1_rows, hidden_size, activation_mode=activation_mode,
-                                         packing=packing, n64_repack=local % 128 == 64)
+                                         packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
             reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
-                                        packing=packing, n64_repack=local % 128 == 64)
+                                        packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
         alloc13 = (persistent_zeros if padded_local != local else persistent_empty) if reuse13[0] else (
             torch.zeros if padded_local != local else torch.empty)
         alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if reuse2[0] else (
@@ -1977,6 +1979,9 @@ class DirectWeightLoader:
                 if (scratch.device != torch.device(self.device) or scratch.dtype != torch.uint8
                         or scratch.numel() < prod(shape) or not scratch.is_contiguous()):
                     raise ValueError("MXFP4-CSF scale scratch shape, dtype, device, or layout mismatch")
+        from .sm89 import is_sm89
+
+        sm89 = is_sm89(self.device)
         gate, up, down = projection_names
         plan = moe.plan_weights(
             source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
@@ -1985,9 +1990,9 @@ class DirectWeightLoader:
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
         packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
         reuse13 = _mxfp4_source_reuse(2 * local, hidden_size, activation_mode=activation_mode,
-                                      packing=packing, n64_repack=local % 128 == 64)
+                                      packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
         reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
-                                     packing=packing, n64_repack=local % 128 == 64)
+                                     packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
         w13 = (persistent_empty if reuse13[0] else torch.empty)(
             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
         w2 = (persistent_empty if reuse2[0] else torch.empty)(
@@ -2209,9 +2214,14 @@ class DirectWeightLoader:
         return result
 
 
-def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):
+def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack, sm89=False):
     if activation_mode == "a16":
         return True, packing == "mma_packed"
+    if sm89:
+        # Ada reuses native nibbles and linear UE8M0 scales, including TP8 K=288.
+        if rows % 32 or columns % 32:
+            raise ValueError("SM89 MXFP4 expert rows and columns must be 32-aligned")
+        return True, True
     if n64_repack:
         return True, True
     from b12x.moe.fused_moe import (

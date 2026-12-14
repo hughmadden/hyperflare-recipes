@@ -46,6 +46,7 @@ from hyperflare_recipes.components.projection_overlap import (
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from ignition.components.state import gather_rows, gather_rows_three, save_hidden
 from hyperflare_recipes.components.window_indices import PreparedWindowIndices, WindowIndices
+from hyperflare_recipes.components.stream_fork import forward_execution
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -1593,8 +1594,15 @@ class PreparedAttention:
                                                qkv_encoded_bases=qkv_encoded_bases)
         return output, record, selection
 
-    def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             shard_inputs=None, qkv_encoded_bases=None):
+    def _run(self, *args, **kwargs):
+        # The compiled artifact owns its execution scope, not the trace.
+        if torch.compiler.is_compiling() or getattr(self, "concurrent_query", None) is None:
+            return self._run_attention(*args, **kwargs)
+        with forward_execution(self, args, kwargs):
+            return self._run_attention(*args, **kwargs)
+
+    def _run_attention(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+                       shard_inputs=None, qkv_encoded_bases=None):
         m = metadata
         indices = (self.window_metadata(m, replay_start=replay_start)
                    if self.owns_window_metadata else indices)

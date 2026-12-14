@@ -128,6 +128,42 @@ def test_expert_lowering_exposes_local_output_and_workspace(grouped):
     assert owner.output is owner.source is None
 
 
+def test_mxfp8_sidecars_require_a_pair_and_a_matching_functional_plan():
+    owner = _expert_owner()
+    owner.accepts_prequant_mxfp8 = True
+    owner.output_layout = ((2, 5120), (5120, 1), torch.bfloat16)
+    source = torch.empty((2, 5120), dtype=torch.bfloat16)
+    values = torch.empty_like(source, dtype=torch.uint8)
+    scales = torch.empty((2, 160), dtype=torch.uint8)
+    ids, weights = torch.zeros((2, 3), dtype=torch.int32), torch.ones((2, 3))
+
+    def forward(x, v, s, ids, weights):
+        return owner(x, ids, weights, prequant_a_values=v, prequant_a_scales=s)
+
+    trace = make_fx(forward, tracing_mode="fake")
+    graph = trace(source, values, scales, ids, weights)
+    call = next(n for n in graph.graph.nodes if n.target == torch.ops.b12x.prepared_moe_prequant_out.default)
+    assert call.args[:3] == tuple(n for n in graph.graph.nodes if n.op == "placeholder")[:3]
+    for v, s in ((None, scales), (values, None)):
+        with pytest.raises(ValueError, match="both"):
+            trace(source, v, s, ids, weights)
+    owner.accepts_prequant_mxfp8 = False
+    with pytest.raises(ValueError, match="MXFP8"):
+        trace(source, values, scales, ids, weights)
+
+    owner.accepts_prequant_mxfp8 = owner.prequantized_input = True
+    with pytest.raises(ValueError, match="MXFP8"):
+        owner(values.view(torch.float8_e4m3fn), ids, weights, a_scales=scales,
+              prequant_a_values=values, prequant_a_scales=scales)
+
+    def row_shard(x, s, ids, weights):
+        return owner(x, ids, weights, a_scales=s)
+
+    strided = torch.empty((2, 164), dtype=torch.uint8)[:, :160]
+    graph = make_fx(row_shard, tracing_mode="fake")(values.view(torch.float8_e4m3fn), strided, ids, weights)
+    assert any(n.target == torch.ops.b12x.prepared_moe_mxfp8_out.default for n in graph.graph.nodes)
+
+
 def test_overlap_pending_retains_branch_operands_until_join(monkeypatch):
     owner = expert_overlap.ConcurrentSharedExpert.__new__(expert_overlap.ConcurrentSharedExpert)
     owner.outputs = None
@@ -137,6 +173,7 @@ def test_overlap_pending_retains_branch_operands_until_join(monkeypatch):
     owner.weights, owner.scales, owner.gains, owner.activation_scales, owner.scale_kinds = [], [], [], [], []
     owner.plans, owner.encoding_offsets, owner.quantizers = [], [], []
     owner.activation, owner.limit, owner.round_silu = "swiglu", float("inf"), True
+    owner.handle = 1
     owner.stream_handle, owner.launch_order = 1, 0
     def record_operands(op, captured):
         names = [arg.name for arg in op.default._schema.arguments]

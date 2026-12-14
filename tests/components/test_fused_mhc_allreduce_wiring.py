@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -103,33 +104,81 @@ class _MockPCIeAllReduceRuntime:
         )
 
     def for_stream(self, stream=None, *, channel_id=None):
+        self.lazy_lookup = True
+        return self.channel
+
+    def prepared_channel_for_stream(self, stream=None, channel_id=None):
         return self.channel
 
 
-def _mock_sentinel_params(channel, *, capturing: bool | None = None):
-    state = channel._ext._state(channel._ptr)
-    if state.eager_tables is None or state.eager_buffer_bytes is None:
-        raise ValueError("missing eager buffers")
-    if state.plain_payload_ready_region_packs <= 0:
-        raise ValueError("missing Lamport sentinel storage")
-    is_capturing = bool(capturing) if capturing is not None else False
-    if is_capturing and not state.device_slot_selection:
-        state.slot_bias = state.eager_slot & 1
-        state.device_slot_selection = True
-    if state.device_slot_selection:
-        peer_tbl = int(state.eager_tables[0])
-    else:
-        slot = state.eager_slot % 2
-        state.eager_slot += 1
-        peer_tbl = int(state.eager_tables[slot])
-    return (
-        peer_tbl,
-        int(state.signal_table_address),
-        int(state.eager_buffer_bytes) // 16,
-        int(state.plain_payload_ready_region_packs),
-        bool(state.device_slot_selection),
-        int(state.slot_bias) & 1 if state.device_slot_selection else 0,
-    )
+class _Admission:
+    """Exercise the real catalog, rank status exchange and b12x installed-variant dispatcher."""
+
+    def __init__(self, monkeypatch, runtime, *, capturing=None):
+        from b12x.comm.pcie import pcie_oneshot
+        from b12x.norm.mhc import _split_lagged as impl
+        from ignition.preparation import capture
+        from ignition.preparation.collectives import CollectivePreparation
+        from hyperflare_recipes.components import mhc_overlap
+
+        channel = runtime.channel
+        channel.exchange_group = object()
+        channel._sentinel_supported = True
+        channel._closed = False
+        channel._state.rank, channel._state.world_size = channel.rank, channel.world_size
+        self.runtime = runtime
+        self.group = channel.exchange_group
+        self.ranks = tuple(range(runtime.world_size))
+        self.metadata = []
+        self.contracts = []
+        self.fail_peer = None
+        self.capturing = [False] if capturing is None else capturing
+        self.warm = SimpleNamespace(cuda_stream=31, device=runtime.device)
+        self.capture = SimpleNamespace(cuda_stream=32, device=runtime.device)
+        self.current = self.warm
+        self.gather_tuning_metadata = CollectivePreparation.gather_tuning_metadata.__get__(self)
+
+        def gather(entries, item, *, group):
+            assert group is self.group
+            self.metadata.append(item)
+            entries[:] = [item] * len(self.ranks)
+            if self.fail_peer is not None:
+                entries[-1] = self.fail_peer(item)
+
+        def exchange(item, group):
+            assert group is self.group
+            self.contracts.append(item)
+            return [(i, item[1]) for i in self.ranks]
+
+        @contextmanager
+        def use_stream(stream):
+            previous, self.current = self.current, stream
+            try:
+                yield
+            finally:
+                self.current = previous
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: runtime.rank)
+        monkeypatch.setattr(torch.cuda, "stream", use_stream)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: self.current)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: self.capturing[0])
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+        monkeypatch.setattr(impl, "current_cuda_stream", lambda: self.current.cuda_stream)
+        monkeypatch.setattr(impl, "_mhc_partition", lambda device, stream: (1, 188))
+        monkeypatch.setattr(pcie_oneshot, "_broadcast_gather_object", exchange)
+        monkeypatch.setattr(capture, "_warmup_stream", lambda device: self.warm)
+        self.catalog = mhc_overlap.FusedMhcPreparation(runtime, self)
+
+    def declare(self, owner, name="decode.layer0"):
+        self.catalog.record(name, SimpleNamespace(
+            attn_fused_mhc=None, ffn_fused_mhc=owner, defer_mlp_reduce=False,
+        ))
+
+    def prepare(self, owner):
+        self.declare(owner)
+        self.catalog.validate()
+        assert self.catalog.prepare(self.runtime.device, lambda: self.capture) is self.capture
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +210,17 @@ def _canonical_allreduce_cpu(
         val = _encode_bf16_sentinel_cpu(val)
         vf = val.float()
         acc = vf.clone() if acc is None else (acc + vf)
-    return acc.to(torch.bfloat16)
+    reduced = acc.to(torch.bfloat16)
+    # The standalone BF16 output, unlike the wire payload, has canonical zeros.
+    return torch.where(reduced == 0, 0.0, reduced)
+
+
+def test_canonical_bf16_reference_decodes_both_zero_lanes():
+    row = torch.tensor([0.0, -0.0, 1.0, -1.0], dtype=torch.bfloat16)
+    assert _encode_bf16_sentinel_cpu(row).view(torch.int16).tolist()[:2] == [-32768, -32768]
+    for addends in (None, [torch.zeros_like(row)] * 4):
+        got = _canonical_allreduce_cpu([row, row, -row, -row], addends)
+        assert got.view(torch.int16).tolist() == [0, 0, 0, 0]
 
 
 def _quantize_mxfp8_cpu(y_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -239,7 +298,6 @@ def _install_mock_b12x_fused(
     peer_state: dict,
     compiled_log: list | None = None,
     loaded_log: list | None = None,
-    capturing_flag: list[bool] | None = None,
     reverse_rank_order: bool = False,
 ):
     """Patch b12x fused mHC-AR entry points with a deterministic CPU multi-rank emulator."""
@@ -357,16 +415,29 @@ def _install_mock_b12x_fused(
                 }
             )
 
+        def install(channel, phase, tokens, sms, stream):
+            assert (channel.rank, channel.world_size) == (rank, world_size)
+            assert phase == (device_slot_selection, slot_bias)
+            assert (loaded_log is None or spec in loaded_log) and sms == 188
+            peer_state.setdefault("installed", []).append((phase, tokens, int(stream)))
+            if peer_state.get("reject") == (phase, int(stream)):
+                raise RuntimeError("variant failed residency")
+
+            def launch(*args, available_sms, **kwargs):
+                assert kwargs["stream"] == int(stream) and available_sms == sms
+                return runner(*args, **kwargs)
+
+            def check():
+                peer_state.setdefault("checked", []).append((phase, int(stream)))
+
+            return (hidden, *spec[4:9], release_dependents), check, launch
+
         runner._spec = spec
+        runner._mhc_install = install
         return runner
 
-    def fake_params(channel, *, capturing=None):
-        cap = (
-            capturing_flag[0]
-            if (capturing is None and capturing_flag is not None)
-            else capturing
-        )
-        return _mock_sentinel_params(channel, capturing=cap)
+    def fake_params(*args, **kwargs):
+        raise AssertionError("raw channel parameters bypass group admission")
 
     def fake_load(obj):
         if loaded_log is not None:
@@ -398,17 +469,34 @@ def test_fits_accepts_supported_single_channel_oneshot_geometries(
     assert PreparedFusedMhcAllReducePostYNorm.fits(runtime.channel, tokens, hidden, norm_dtype) is True
 
 
+@pytest.mark.parametrize("tokens", [1, 2, 4, 5, 8, 128, 129, 256])
+def test_real_b12x_shape_gate_excludes_sm89(monkeypatch, tokens):
+    from b12x.norm.mhc import _split_lagged as impl
+
+    monkeypatch.setattr(impl, "_available_sm_count", lambda *a, **kw: 188)
+    for world, capability, expected in ((4, (12, 0), True), (8, (8, 9), False)):
+        runtime = _MockPCIeAllReduceRuntime(world_size=world, device="cuda:0")
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+        assert supports_fused_mhc_allreduce(runtime, tokens, 5120, torch.bfloat16) is expected
+        assert not getattr(runtime, "lazy_lookup", False)
+        assert runtime.channel._state.eager_slot == 0
+
+
 def test_fits_rejects_base_b12x_missing_symbols(monkeypatch):
     from b12x.norm import mhc as _split_lagged
 
+    from b12x.norm.mhc import _split_lagged as impl
+
     runtime = _MockPCIeAllReduceRuntime()
-    for attr in (
-        "supports_cluster_allreduce_post_y_norm",
-        "compile_cluster_allreduce_post_y_norm",
-        "oneshot_channel_sentinel_params",
+    _install_mock_b12x_fused(monkeypatch, peer_state={})
+    assert supports_fused_mhc_allreduce(runtime, 8, 5120, torch.bfloat16)
+    for module, attr in (
+        (_split_lagged, "supports_cluster_allreduce_post_y_norm"),
+        (_split_lagged, "compile_cluster_allreduce_post_y_norm"),
+        (impl, "prepare_cluster_allreduce_post_y_norm"),
     ):
         with monkeypatch.context() as mp:
-            mp.setattr(_split_lagged, attr, None, raising=False)
+            mp.setattr(module, attr, None)
             assert supports_fused_mhc_allreduce(runtime, 8, 5120, torch.bfloat16) is False
 
 
@@ -460,6 +548,155 @@ def test_fits_rejects_roce_dma_hierarchical_multichannel_and_invalid_shapes(monk
 # ---------------------------------------------------------------------------
 
 
+def _declaration(monkeypatch):
+    tokens, hidden = 4, 5120
+    xs = [torch.ones((tokens, hidden), dtype=torch.bfloat16)] * 4
+    state = {"xs": xs, "addends": []}
+    _install_mock_b12x_fused(monkeypatch, peer_state=state)
+    monkeypatch.setattr("hyperflare_recipes.components.mhc_overlap.register_finalizer", lambda *a: None)
+    runtime = _MockPCIeAllReduceRuntime()
+    inputs = (xs[0], torch.zeros(tokens, 4, hidden, dtype=torch.bfloat16),
+              torch.ones(tokens, 4), torch.ones(tokens, 4, 4))
+    owner = PreparedFusedMhcAllReducePostYNorm(
+        inputs, _make_mhc_weights(hidden, torch.bfloat16), runtime=runtime, session=object(), norm_eps=1e-6,
+    )
+    return owner, state, lambda: owner(*inputs, pre_mix=inputs[2])
+
+
+def test_unadmitted_launch_cannot_resolve_or_take_slot(monkeypatch):
+    owner, state, invoke = _declaration(monkeypatch)
+    with pytest.raises(RuntimeError, match="admi"):
+        invoke()
+    assert not state.get("installed") and not state.get("calls")
+    assert owner.runtime.channel._state.eager_slot == 0
+
+
+@pytest.mark.parametrize("failure", ["channel", "group", "rank", "peer", "sequence", "empty", "load", "factory",
+                                     "frozen", "unavailable", "install", "capture", "stream", "alias", "closed",
+                                     "replaced", "rank_skew", "late_load", "operands", "post_tune"])
+def test_collective_admission_rejects_before_slot(monkeypatch, failure):
+    from b12x import preparation
+    from b12x._lib import runtime_control
+    from b12x.norm.mhc import _split_lagged as impl
+
+    owner, state, invoke = _declaration(monkeypatch)
+    admission = _Admission(monkeypatch, owner.runtime)
+    channel = owner.runtime.channel
+    if failure != "empty":
+        admission.declare(owner)
+    if failure in ("sequence", "empty"):
+        admission.fail_peer = lambda item: (("other.layer",), None)
+    if failure == "channel":
+        owner.runtime.channel = None
+    elif failure == "group":
+        channel.exchange_group = object()
+    elif failure == "rank":
+        channel.rank = 1
+    elif failure == "unavailable":
+        monkeypatch.setattr(impl, "prepare_cluster_allreduce_post_y_norm", None)
+    elif failure == "rank_skew":
+        owner.rank = 2
+    elif failure == "operands":
+        owner.weights.norm.resize_(1)
+    elif failure == "closed":
+        channel._closed = True
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("local build error")
+
+    def late_load(runner):
+        if runner._spec[9:11] == (True, 1):
+            fail()
+
+    with pytest.raises(RuntimeError, match="rank|catalog|admission"):
+        admission.catalog.validate()
+        if failure == "load":
+            monkeypatch.setattr(preparation, "load_programs", fail)
+        elif failure == "factory":
+            monkeypatch.setattr(owner, "_compile_variant", fail)
+        elif failure == "peer":
+            admission.fail_peer = lambda item: (None, "peer load failure")
+        elif failure == "frozen":
+            monkeypatch.setattr(runtime_control, "kernel_resolution_frozen", lambda: True)
+        elif failure == "install":
+            state["reject"] = ((True, 1), 32)
+        elif failure == "capture":
+            admission.capturing[0] = True
+        elif failure == "alias":
+            admission.capture = admission.warm
+        elif failure == "replaced":
+            owner.runtime.channel = _MockOneshotChannel()
+            owner.runtime.channel.exchange_group = admission.group
+            owner.runtime.channel._closed = False
+        elif failure == "late_load":
+            monkeypatch.setattr(preparation, "load_programs", late_load)
+        elif failure == "post_tune":
+            admission.fail_peer = lambda item: (("different emit_mxfp8",), None)
+        create = fail if failure == "stream" else lambda: admission.capture
+        admission.catalog.prepare(owner.device, create)
+    assert admission.metadata
+    if failure == "install":
+        assert len(admission.contracts) == 2 and admission.contracts[-1][1] is None
+    else:
+        assert not admission.contracts and not state.get("installed")
+        if failure not in ("sequence", "empty", "peer", "post_tune"):
+            assert admission.metadata[-1][1] is not None
+    with pytest.raises(RuntimeError, match="admi"):
+        invoke()
+    assert (channel._state.eager_slot, channel._state.device_slot_selection) == (0, False)
+
+
+def test_admitted_owner_keeps_live_bindings_out_of_worker_metadata(monkeypatch):
+    from ignition.preparation import forward_metadata
+
+    owner, state, invoke = _declaration(monkeypatch)
+    admission = _Admission(monkeypatch, owner.runtime)
+    admission.prepare(owner)
+    traced = forward_metadata.loads(forward_metadata.dumps(owner))
+    assert traced.handle == owner.handle
+    assert set(traced._ready) == set(owner._ready)
+    assert all(isinstance(fn, forward_metadata._Unavailable) for fn in traced._ready.values())
+    invoke()
+    assert state["checked"] == [((False, 0), 31)]
+
+
+@pytest.mark.parametrize("bias", [0, 1])
+def test_collective_admission_binds_both_streams_and_bias(monkeypatch, bias):
+    owner, state, invoke = _declaration(monkeypatch)
+    admission = _Admission(monkeypatch, owner.runtime)
+    admission.prepare(owner)
+    assert state["installed"] == [(phase, 4, stream) for stream in (31, 32)
+                                  for phase in ((False, 0), (True, 0), (True, 1))]
+    assert len(admission.contracts) == 2
+    assert not getattr(owner.runtime, "lazy_lookup", False)
+    exchanges = len(admission.metadata)
+    channel = owner.runtime.channel
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("launch performed preparation")
+
+    monkeypatch.setattr(owner, "_compile_variant", forbidden)
+    monkeypatch.setattr(owner.runtime, "prepared_channel_for_stream", forbidden)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", forbidden)
+    admission.current = SimpleNamespace(cuda_stream=33)
+    with pytest.raises(RuntimeError, match="stream"):
+        invoke()
+    admission.current = admission.warm
+    channel.rank = 1
+    with pytest.raises(RuntimeError, match="rank"):
+        invoke()
+    channel.rank = 0
+    assert channel._state.eager_slot == 0
+    for _ in range(2 - bias):
+        invoke()
+    admission.current = admission.capture
+    admission.capturing[0] = True
+    invoke()
+    assert state["checked"] == [((False, 0), 31)] * (2 - bias) + [((True, bias), 32)]
+    assert (channel._state.eager_slot, channel._state.slot_bias) == (2 - bias, bias)
+    assert len(admission.metadata) == exchanges and len(admission.contracts) == 2
+
+
 def test_finalize_precompiles_all_slot_phases_and_tracks_live_epoch(monkeypatch):
     from b12x.moe import fused_moe as _binding_ops
 
@@ -475,7 +712,6 @@ def test_finalize_precompiles_all_slot_phases_and_tracks_live_epoch(monkeypatch)
         peer_state=peer_state,
         compiled_log=compiled_log,
         loaded_log=loaded_log,
-        capturing_flag=capturing,
     )
     monkeypatch.setattr(_binding_ops, "supports_prequant_mxfp8", lambda plan, m: True)
 
@@ -502,8 +738,9 @@ def test_finalize_precompiles_all_slot_phases_and_tracks_live_epoch(monkeypatch)
         release_dependents=True,
         experts=SimpleNamespace(plan=object(), integrated_routing=False),
     ).functional(session=object())
-    assert len(finalizers) == 1
-    finalizers[0]()
+    assert not finalizers and not compiled_log
+    admission = _Admission(monkeypatch, runtime, capturing=capturing)
+    admission.prepare(fused)
 
     from hyperflare_recipes.components.mhc_overlap import _allreduce_cluster_size_for_tokens
 
@@ -522,6 +759,7 @@ def test_finalize_precompiles_all_slot_phases_and_tracks_live_epoch(monkeypatch)
     assert peer_state["calls"][-1]["peer_table_address"] == 0x100000
 
     # Entering graph capture freezes slot_bias = 1 and reuses precompiled (True, 1) with 0 recompiles!
+    admission.current = admission.capture
     capturing[0] = True
     fused(peer_xs[0], res, pp, pc, pre_mix=pm)
     assert len(compiled_log) == 3
@@ -610,7 +848,7 @@ def test_zero_ulp_parity_and_make_fx_tracing(
         emit_mxfp8=emit_mxfp8,
         release_dependents=True,
     ).functional(session=object())
-    fused._finalize()
+    _Admission(monkeypatch, runtime).prepare(fused)
 
     # Reference: standalone OneshotAllReduce + ClusterMhcPostYNorm
     reduced_ref = _canonical_allreduce_cpu(peer_xs, peer_addends)
@@ -721,7 +959,7 @@ def test_negative_sensitivity_catches_noncanonical_order_addend_and_pre_mix(monk
         has_addend=True,
         emit_mxfp8=True,
     ).functional()
-    fused_rev._finalize()
+    _Admission(monkeypatch, runtime).prepare(fused_rev)
     out_rev, y_rev, _, _ = fused_rev(
         peer_xs[0], residual, prev_post, prev_comb, pre_mix=pre_mix, input_addend=peer_addends[0]
     )
@@ -738,7 +976,7 @@ def test_negative_sensitivity_catches_noncanonical_order_addend_and_pre_mix(monk
         has_addend=True,
         emit_mxfp8=True,
     ).functional()
-    fused_ok._finalize()
+    _Admission(monkeypatch, runtime).prepare(fused_ok)
     wrong_pre_mix = pre_mix.roll(1, dims=-1)
     _, y_wrong, av_wrong, asc_wrong = fused_ok(
         peer_xs[0], residual, prev_post, prev_comb, pre_mix=wrong_pre_mix, input_addend=peer_addends[0]
@@ -770,10 +1008,11 @@ def test_negative_sensitivity_catches_noncanonical_order_addend_and_pre_mix(monk
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("rows", [1, 8, 16, 32, 33, 64, 128])
+@pytest.mark.parametrize("rows,required", [(1, False), (8, False), (16, False), (32, False), (33, False),
+                                           (64, False), (128, False), (8, True), (33, True)])
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
 @pytest.mark.parametrize("carry", [False, True])
-def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows, mode, carry):
+def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows, mode, carry, required):
     from b12x.norm import mhc as _split_lagged
 
     _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
@@ -783,6 +1022,7 @@ def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows
         lambda device, max_tokens, hidden, dtype: 1 <= int(max_tokens) <= 128,
     )
 
+    monkeypatch.setattr("b12x.moe.fused_moe.supports_prequant_mxfp8", lambda plan, m: False)
     scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
     ar_names = []
     split_compile_flags = []
@@ -855,6 +1095,8 @@ def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows
         ),
     )
     runtime = _MockPCIeAllReduceRuntime(world_size=4, rank=0, device="meta")
+    admission = _Admission(monkeypatch, runtime)
+    admission.catalog.required = required
     layer = decoder.PreparedLayer(
         3,
         weights,
@@ -867,7 +1109,7 @@ def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows
         mode=mode,
         runtime=runtime,
         coordinator=None,
-        session=object(),
+        session=SimpleNamespace(fused_mhc=admission.catalog),
         name="layer3",
         workspace=FakeArena(),
         carry=carry,
@@ -875,8 +1117,17 @@ def test_deepseek41_layer_fused_mhc_ar_activation_and_fallback(monkeypatch, rows
     )
 
     expect_split = mode in ("decode", "verify", "draft") and rows <= 128
-    expect_fused = expect_split and rows <= 32
+    expect_fused = expect_split and (required or rows <= 32)
     assert layer.split_mhc is expect_split
+    assert admission.catalog.layers == ([("layer3", layer)] if expect_split else [])
+    if required and expect_split and rows > 32:
+        with pytest.raises(RuntimeError, match="unsupported fused mHC declaration"):
+            admission.catalog.validate()
+        assert not admission.contracts
+    else:
+        admission.catalog.validate()
+        admission.catalog.prepare(runtime.device, lambda: admission.capture)
+        assert len(admission.contracts) == (2 * (1 + int(carry)) if expect_fused else 0)
     assert (layer.ffn_fused_mhc is not None) is expect_fused
     assert (layer.attn_fused_mhc is not None) is (expect_fused and carry)
     if expect_fused:
@@ -1046,7 +1297,6 @@ def test_multilayer_deepseek41_fused_vs_unfused_zero_ulp_parity_and_fx(monkeypat
                     emit_mxfp8=False,
                     release_dependents=True,
                 ).functional()
-                layer.attn_fused_mhc._finalize()
             else:
                 layer.attn_fused_mhc = None
 
@@ -1061,7 +1311,6 @@ def test_multilayer_deepseek41_fused_vs_unfused_zero_ulp_parity_and_fx(monkeypat
                     emit_mxfp8=True,
                     release_dependents=True,
                 ).functional()
-                layer.ffn_fused_mhc._finalize()
                 layer.attention_reduce = layer.ffn_fused_mhc
             else:
                 layer.ffn_fused_mhc = None
@@ -1149,7 +1398,13 @@ def test_multilayer_deepseek41_fused_vs_unfused_zero_ulp_parity_and_fx(monkeypat
                 layer.post = _post
             layers.append(layer)
         if fused:
+            admission = _Admission(monkeypatch, runtime)
+            for index, layer in enumerate(layers):
+                admission.catalog.record(f"decode.layer{index}", layer)
             decoder._link_fused_mhc_layers(layers)
+            admission.catalog.validate()
+            assert admission.catalog.prepare(runtime.device, lambda: admission.capture) is admission.capture
+            assert len(admission.contracts) == 4  # Two signatures on both streams.
         return layers
 
     unfused_layers = _build_chain(fused=False)
@@ -1252,7 +1507,7 @@ def test_oversized_launch_rejected_before_advancing_eager_slot(monkeypatch):
         has_addend=False,
         emit_mxfp8=False,
     ).functional()
-    fused._finalize()
+    _Admission(monkeypatch, runtime).prepare(fused)
 
     # Valid call advances eager_slot 0 -> 1 using slot 0 (0x100000).
     fused(peer_xs[0], res, pp, pc, pre_mix=pm)
@@ -1265,8 +1520,9 @@ def test_oversized_launch_rejected_before_advancing_eager_slot(monkeypatch):
     pp9 = torch.ones((9, 4), dtype=torch.float32)
     pc9 = torch.ones((9, 4, 4), dtype=torch.float32)
     pm9 = torch.ones((9, 4), dtype=torch.float32)
-    with pytest.raises(ValueError, match="requires 1 <= tokens <="):
-        fused(x9, res9, pp9, pc9, pre_mix=pm9)
+    for rows in (7, 9):
+        with pytest.raises(ValueError, match="requires exactly 8 tokens"):
+            fused(x9[:rows], res9[:rows], pp9[:rows], pc9[:rows], pre_mix=pm9[:rows])
     assert runtime.channel._state.eager_slot == 1
 
     # Shrinking live sentinel shard capacity below payload_bytes must also reject without touching eager_slot.
@@ -1317,7 +1573,7 @@ def test_runtime_operand_validation_rejects_bad_layout_dtype_and_alignment(monke
         has_addend=True,
         emit_mxfp8=True,
     ).functional()
-    fused._finalize()
+    _Admission(monkeypatch, runtime).prepare(fused)
 
     # 1. Transposed BF16 x with matching [tokens, hidden] shape is non-contiguous.
     x_transposed = torch.randn((hidden, tokens), dtype=torch.bfloat16).T
@@ -1413,7 +1669,6 @@ def test_transport_selection_forwarding_and_runner_cache_key_isolation(monkeypat
         monkeypatch.setattr(
             _split_lagged, "compile_cluster_allreduce_post_y_norm", fake_compile_with_transport, raising=False
         )
-        monkeypatch.setattr(_split_lagged, "oneshot_channel_sentinel_params", _mock_sentinel_params, raising=False)
         monkeypatch.setattr(_split_lagged, "cluster_allreduce_cluster_size", None, raising=False)
         monkeypatch.setattr(_split_lagged, "split_lagged_cluster_size", lambda m: 8 if m <= 16 else 4, raising=False)
         monkeypatch.setattr(
@@ -1446,7 +1701,7 @@ def test_transport_selection_forwarding_and_runner_cache_key_isolation(monkeypat
                 has_addend=False,
                 emit_mxfp8=False,
             )
-            f._finalize()
+            f._load_variants()
             return f
 
         f4 = make_fused(4)
@@ -1517,7 +1772,6 @@ def test_allreduce_cluster_size_uses_b12x_selector_and_fallback_while_split_lagg
 
         monkeypatch.setattr(_split_lagged, "supports_cluster_allreduce_post_y_norm", fake_supports, raising=False)
         monkeypatch.setattr(_split_lagged, "compile_cluster_allreduce_post_y_norm", fake_compile_ar, raising=False)
-        monkeypatch.setattr(_split_lagged, "oneshot_channel_sentinel_params", _mock_sentinel_params, raising=False)
         monkeypatch.setattr(_split_lagged, "compile_cluster_post_y_norm", fake_compile_post_y, raising=False)
         monkeypatch.setattr(_split_lagged, "compile_readonly_fn_sinkhorn", fake_compile_fn_sinkhorn, raising=False)
         monkeypatch.setattr(
@@ -1563,7 +1817,7 @@ def test_allreduce_cluster_size_uses_b12x_selector_and_fallback_while_split_lagg
                 session=object(),
                 norm_eps=1e-6,
             )
-            f._finalize()
+            f._load_variants()
             return f
 
         finalize_fused(4)

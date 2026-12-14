@@ -152,6 +152,10 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
         def wait_event(self, event):
             events.append(f"{self.name}.wait_event")
 
+        def query(self):
+            events.append(f"{self.name}.query")
+            return True
+
     main_stream = _FakeStream("main")
     aux_stream = _FakeStream("aux")
 
@@ -275,6 +279,9 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
             iq_out, iw_out, packed_list, scales_list, 777, handle,
         )
         assert events == ["main.wait_stream:aux"]
+        projection_overlap._join_attn_aux_indexed(
+            query_low, layer_angles, dep, q_vb, None, q_mb, q_out, workspace, 777, handle,
+        )
 
         # Calling finish without finish_indexer clears any pending index event.
         projection_overlap._AUX_INDEXED_OWNERS[handle] = owner
@@ -296,7 +303,9 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
         assert handle not in projection_overlap._PENDING_INDEX_EVENTS
         assert events == ["main.wait_stream:aux"]
 
-        # An exception during q_b after recording the event clears the pending event.
+        # The early event does not cover q_b. A failed q_b must drain the whole fork.
+        events.clear()
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         def _boom(*args, **kwargs):
             if (args[6] if preencoded else args[8]) == 101:
                 raise RuntimeError("injected q_b failure")
@@ -317,6 +326,7 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
                 [404], [0], [rows], workspace,
                 512, 128, 64, iw_scale, 777, handle,
             )
+        assert events[-2:] == ["main.wait_stream:aux", "main.query"]
         assert handle not in projection_overlap._PENDING_INDEX_EVENTS
     finally:
         projection_overlap._AUX_INDEXED_OWNERS.pop(handle, None)

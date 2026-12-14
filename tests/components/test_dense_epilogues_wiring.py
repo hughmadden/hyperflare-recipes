@@ -1328,6 +1328,7 @@ def test_concurrent_shared_expert_allocates_padded_mma_scales_for_fused_swiglu_d
     ) = [], [], [], [], []
     owner.plans, owner.encoding_offsets, owner.quantizers = [], [0, 0, 3], [0, 0]
     owner.activation, owner.limit, owner.round_silu = "swiglu", float("inf"), False
+    owner.handle = 1
     owner.stream_handle, owner.launch_order = 1, 0
     captured = []
     monkeypatch.setattr(

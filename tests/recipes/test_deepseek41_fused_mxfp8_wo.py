@@ -222,8 +222,16 @@ def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypa
     mla_op.scratch_layout = (((4096,), torch.uint8),)
 
     wo_op = object.__new__(attention_output.PreparedGroupedOutputProjection)
-    wo_op.plan = SimpleNamespace(handle=2)
     wo_op.weights = _fake_wo_weights(groups=groups, group_width=group_width)
+    if has_native_wo:
+        # The public WO wrapper checks the query against the weights before FX dispatch.
+        caps = wo_projection.Caps(
+            device=wo_op.weights.wo_a.values.device, max_tokens=tokens, groups=groups,
+            group_width=group_width, rank=wo_op.weights.rank, hidden=hidden,
+        )
+        wo_op.plan = wo_projection.plan(caps, invocation={"operation": "prequantized"})
+    else:
+        wo_op.plan = SimpleNamespace(handle=2)
     wo_op.prequantized = True
     wo_op._fused_inv_rope = False
     wo_op.inv_rope = False

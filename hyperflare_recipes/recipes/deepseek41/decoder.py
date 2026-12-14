@@ -20,7 +20,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedChunkedGatherShards, PreparedGatherShards, PreparedReduceScatter, _roce_reserve_sms,
     row_shard_surfaces,
 )
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -35,6 +35,7 @@ from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.stream_fork import forward_execution
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
@@ -49,6 +50,11 @@ from .config import DFly2Config
 from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
 from .steering import LayerSteering, steer_attention, steer_shared_expert
 from .trellismx import has_trellismx_p8_attachment
+
+
+def _row_shard_dma_alignment(world: int) -> int:
+    """Keep 128-row shards except on Ada TP8, whose 32-row shards still tile 128-row halves."""
+    return 2 * world * (32 if world == 8 else 128)
 
 
 @dataclass(frozen=True)
@@ -849,6 +855,8 @@ class PreparedLayer:
             and supports_split_lagged(
                 source.device, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype)
         )
+        fused_catalog = getattr(session, "fused_mhc", None)
+        require_fusion = fused_catalog is not None and fused_catalog.required
         self.attn_fused_mhc = None
         self.ffn_fused_mhc = None
         self.defer_mlp_reduce = False
@@ -876,10 +884,10 @@ class PreparedLayer:
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"),
                 session=session, workspace=workspace, **split_attn_kwargs, **options)
-            if carry and PreparedFusedMhcAllReducePostYNorm.fits(
+            if carry and (require_fusion or PreparedFusedMhcAllReducePostYNorm.fits(
                 runtime, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype,
                 device=source.device,
-            ):
+            )):
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
                     incoming, _mhc_weights(weights, "attn", "attn_norm"),
                     runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
@@ -896,7 +904,7 @@ class PreparedLayer:
             st = self.shard_tokens
             dev = s.attention_hc.normalized.device
             hidden = s.attention_hc.normalized.shape[1]
-            if dev.type == "cuda" and st % 128 == 0 and h % 128 == 0 and h > 28 and hidden % 128 == 0:
+            if dev.type == "cuda" and st % 32 == 0 and h % 128 == 0 and h > 28 and hidden % 128 == 0:
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from b12x.quantization import mxfp8
                 from hyperflare_recipes.components import sm103_projection
@@ -1053,7 +1061,7 @@ class PreparedLayer:
             ffn_experts_source = s.ffn_hc.normalized[:h]
             ffn_experts_scales = None
             ffn_shared_encoded = None
-            if (dev.type == "cuda" and st % 128 == 0 and h % 128 == 0
+            if (dev.type == "cuda" and st % 32 == 0 and h % 128 == 0
                     and ffn_hc_scratch.normalized.shape[1] % 128 == 0):
                 from b12x.gemm.blockscaled import MXFP8LinearWeight
                 from hyperflare_recipes.components import sm103_projection
@@ -1438,10 +1446,10 @@ class PreparedLayer:
             self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
             use_ffn_fused_mhc = (
                 self.split_mhc
-                and PreparedFusedMhcAllReducePostYNorm.fits(
+                and (require_fusion or PreparedFusedMhcAllReducePostYNorm.fits(
                     runtime, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype,
                     device=source.device,
-                )
+                ))
             )
             self.attention_reduce = (
                 None if use_ffn_fused_mhc
@@ -1499,6 +1507,8 @@ class PreparedLayer:
 
         if self.attention_hc is not None:
             self.attention_hc.functional()
+        if self.split_mhc and fused_catalog is not None:
+            fused_catalog.record(name, self)
         if self.attn_fused_mhc is not None:
             self.attn_fused_mhc.functional(session=session)
         if self.row_shard_dma:
@@ -2368,7 +2378,14 @@ class PreparedLayer:
                     else (mlp_sh, residual, post, comb))
         return incoming, next_mix, records, selection
 
-    def __call__(self, incoming, pre_mix, metadata, indices, selection, *, boundary=None, window_cache=None,
+    def __call__(self, *args, **kwargs):
+        # Opaque calls register against the executing artifact, not the trace.
+        if torch.compiler.is_compiling() or getattr(self, "concurrent_shared", None) is None:
+            return PreparedLayer._run_layer(self, *args, **kwargs)
+        with forward_execution(self, args, kwargs):
+            return PreparedLayer._run_layer(self, *args, **kwargs)
+
+    def _run_layer(self, incoming, pre_mix, metadata, indices, selection, *, boundary=None, window_cache=None,
                  image_mask=None, engram_projected=None, engram_gathered=None, engram_overlap=None,
                  engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False):
         if getattr(self, "row_shard_dma", False):
@@ -2739,7 +2756,8 @@ class PreparedDecoder:
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
-                 suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
+                 suffix_runtime=None, kv_runtime=None, embedding_runtime=None,
+                 encoder_only=False, row_shard_prefill=False,
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
@@ -2818,8 +2836,22 @@ class PreparedDecoder:
             self.auxiliary_dtype = torch.bfloat16
             self.auxiliary = None if self.encoder_only else torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16, device=metadata.positions.device)
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
-        self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
-            num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
+        if weights.embedding.shape[1] != scratch.embedding.shape[1]:
+            if embedding_runtime is None:
+                raise ValueError("sharded token embedding requires an embedding collective runtime")
+            local_shape = (scratch.embedding.shape[0], weights.embedding.shape[1])
+            local_embedding = (
+                torch.zeros(local_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
+                if examples is None
+                else declaration_tensor(examples, "decoder.local_embedding", local_shape,
+                                        scratch.embedding.dtype, scratch.embedding.device)
+            )
+            self.embedding = PreparedShardedEmbedding(weights.embedding, self.safe_tokens, local_embedding,
+                scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
+                name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
+        else:
+            self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
+                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
         if mode == "verify":
@@ -2874,8 +2906,7 @@ class PreparedDecoder:
             and decoder_start is not None
             and encoder_tokens >= 1024
             and (not roce_overlap or encoder_tokens >= _min_roce_overlap_tokens(scratch.residual.device))
-            and encoder_tokens % (2 * world) == 0
-            and (encoder_tokens // (2 * world)) % 128 == 0
+            and encoder_tokens % _row_shard_dma_alignment(world) == 0
             and (
                 not roce_overlap
                 or all(
@@ -3046,8 +3077,11 @@ class PreparedDecoder:
             pipelined_attn_hc = prev_defer_mlp_b
             next_has_boundary = (self.packing is not None or self.encoder_only) and index + 1 == decoder_start
             next_engram_defer = False
-            if (layer_row_shard_dma and not defer and index + 1 < len(active_layers)
-                    and weights.layers[index + 1].engram is not None
+            next_engram = weights.layers[index + 1].engram if index + 1 < len(active_layers) else None
+            has_engram_full = next_engram is not None and (
+                not isinstance(next_engram, dict) or "projection_full" in next_engram
+            )
+            if (layer_row_shard_dma and not defer and has_engram_full
                     and index + 1 not in self.aux_layers
                     and layer_pipelined[index + 1] and not next_has_boundary
                     and _is_dma_runtime(_layer_runtime(index + 1)) and world > 1):
@@ -3536,7 +3570,7 @@ class PreparedDecoder:
                 elif self.engram_consumers[index][1]:
                     engram_gathered = engram_states[index]["chunks"]
                 else:
-                    engram_projected = torch.cat(engram_states[index]["chunks"], dim=0).view(incoming[0].shape[0], 25600)
+                    engram_projected = layer.engram.reduced_rows(torch.cat(engram_states[index]["chunks"], dim=0))
             engram_overlap = None
             if index in self.engram_overlaps:
                 consumer, prepare_engram, cr_part, bound, use_gather = self.engram_overlaps[index]

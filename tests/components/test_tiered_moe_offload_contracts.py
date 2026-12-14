@@ -1226,6 +1226,8 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         lambda snapshot, config, fn, **kw: ds41_seen.setdefault("config", config),
     )
     ds41_recipe.prepare(tmp_path, ds41_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert ds41_seen["config"].draft_checkpoint is None
+    assert ds41_seen["config"].draft_is_embedded is False
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_mode == "learned"
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
