@@ -103,8 +103,8 @@ def test_ordered_topk_reference_preserves_ties_nans_signed_zero_and_padding():
     # Row 0: inactive -> all -1
     # Row 1: total live <= topk -> input order with -1 tail
     # Row 2: strict cutoff ties -> left-to-right preserved
-    # Row 3: -0.0 and +0.0 tie equally
-    # Row 4: +NaN, -NaN, +inf, -inf, exceptional (id=-1, score=5.0), id=-2
+    # Row 3: alternating -0.0 and +0.0 across peers, 16 candidates (+0.0 strictly beats -0.0 per ordered_row_topk)
+    # Row 4: +NaN, -NaN, +inf, -inf, exceptional (id=-1, score=5.0), id=-2 (-NaN ranks below -inf; id=-2 -> -1)
     packed = torch.full((world, owner_rows, topk, 2), -torch.inf, dtype=torch.float32)
     ids = packed.view(torch.int32)[..., 1]
     ids.fill_(-1)
@@ -146,23 +146,29 @@ def test_ordered_topk_reference_preserves_ties_nans_signed_zero_and_padding():
     assert (actual[0] == -1).all()
     assert actual[1].tolist() == [1, 11, 31, -1, -1, -1, -1, -1]
     assert actual[2].tolist() == [100, 1, 2, 3, 101, 11, 102, 103]
-    assert actual[3].tolist() == [0, 1, 2, 3, 100, 101, 102, 103]
-    # Row 4: both NaNs (77, 88) rank above +inf (11) and exceptional score 5.0 (-1), in input order
+    # Only +0.0 entries (8 of 16) win top-8 under ordered_row_topk IEEE sign-magnitude ordering:
+    # (p=0,c=0,2), (p=1,c=1,3), (p=2,c=0,2), (p=3,c=1,3) -> [0, 2, 101, 103, 200, 202, 301, 303].
+    assert actual[3].tolist() == [0, 2, 101, 103, 200, 202, 301, 303]
+    # Row 4: +NaN (77), +inf (11), 5.0 (-1), and first -inf tails (-2 normalized -> -1) beat -NaN (88).
     row4 = actual[4].tolist()
-    assert 77 in row4 and 88 in row4 and 11 in row4 and -1 in row4
+    assert 77 in row4 and 11 in row4 and -1 in row4
+    assert 88 not in row4 and -2 not in row4
 
 
 def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock(monkeypatch):
     from hyperflare_recipes.components import published_candidates
     from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
+    from ignition.preparation.composition_tuning import plan_identity
 
     storage, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=0)
+    storage_r3, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=3)
     world, rows, topk = 8, 128, 2048
     packed_a = torch.zeros((rows, topk, 2), dtype=torch.float32)
     packed_b = torch.zeros((rows, topk, 2), dtype=torch.float32)
     packed_half = torch.zeros((64, topk, 2), dtype=torch.float32)
     active = torch.ones(rows, dtype=torch.bool)
     rank = torch.zeros(1, dtype=torch.int64)
+    rank3 = torch.tensor([3], dtype=torch.int64)
     out = torch.empty((rows, topk), dtype=torch.int32)
     op_a = PreparedPublishedTopK(
         packed_a, active, rank, out, storage=storage,
@@ -171,8 +177,8 @@ def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock
         name="a", buffers=SharedBuffers({}, "cpu"),
     )
     op_b = PreparedPublishedTopK(
-        packed_b, active, rank, out, storage=storage,
-        gather_runtime=SimpleNamespace(world_size=world, rank=0),
+        packed_b, active, rank3, out, storage=storage_r3,
+        gather_runtime=SimpleNamespace(world_size=world, rank=3),
         reduction_runtime=None, session=None, coordinator=None,
         name="b", buffers=SharedBuffers({}, "cpu"),
     )
@@ -182,8 +188,12 @@ def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock
         reduction_runtime=None, session=None, coordinator=None,
         name="half", buffers=SharedBuffers({}, "cpu"),
     )
+    assert op_a.rank_arg is rank
+    assert op_b.rank_arg is rank3
     assert op_a.plans() == op_b.plans()
+    assert plan_identity(op_a.plans()[0][1]) == plan_identity(op_b.plans()[0][1])
     assert op_a.plans() != op_half.plans()
+    assert plan_identity(op_a.plans()[0][1]) != plan_identity(op_half.plans()[0][1])
     with pytest.raises(RuntimeError, match="requires CUDA"):
         op_a(packed_a, active, dependencies=())
 
@@ -210,3 +220,94 @@ def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock
     )
     assert op_legacy._use_posted is False
     assert tuple(name for name, _ in op_legacy.plans()) == ("publication", "transport", "selection", "replication")
+
+
+def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(monkeypatch):
+    from hyperflare_recipes.components import published_candidates
+    from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    storage, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=0)
+    rank = torch.zeros(1, dtype=torch.int64)
+
+    # Mismatched world raises cleanly.
+    with pytest.raises(ValueError, match="world"):
+        PreparedPublishedTopK(
+            torch.zeros((16, 2048, 2)), torch.ones(16, dtype=torch.bool), rank,
+            torch.empty((16, 2048), dtype=torch.int32), storage=storage,
+            gather_runtime=SimpleNamespace(world_size=4, rank=0),
+            reduction_runtime=None, session=None, coordinator=None,
+            name="bad_world", buffers=SharedBuffers({}, "cpu"),
+        )
+
+    # Fallback on layout-backed storage rejects oversized payload that would overwrite signal_offset.
+    monkeypatch.setattr(published_candidates, "PreparedAllReduce", lambda *a, **k: SimpleNamespace(plan=object(), handle=1))
+    monkeypatch.setattr(published_candidates, "PreparedPeerRecordGather", lambda *a, **k: SimpleNamespace(plan=object(), functional=lambda **kw: None))
+    monkeypatch.setattr(published_candidates, "PreparedCandidateRows", lambda *a, **k: SimpleNamespace(functional=lambda: None))
+    monkeypatch.setattr(published_candidates, "PreparedOrderedRowTopK", lambda *a, **k: SimpleNamespace(plan=object(), functional=lambda **kw: None))
+    mock_gathered = lambda *a, **k: SimpleNamespace(gather=SimpleNamespace(plan=object()), functional=lambda **kw: None)
+    mock_gathered.fits = lambda selected, channel: channel
+    monkeypatch.setattr(published_candidates, "PreparedGatheredRows", mock_gathered)
+
+    with pytest.raises(ValueError, match="fallback buffer too small"):
+        PreparedPublishedTopK(
+            torch.zeros((256, 2048, 2)), torch.ones(256, dtype=torch.bool), rank,
+            torch.empty((256, 2048), dtype=torch.int32), storage=storage,
+            gather_runtime=SimpleNamespace(world_size=8, rank=0),
+            reduction_runtime=None, session=None, coordinator=None,
+            name="oversized_fb", buffers=SharedBuffers({}, "cpu"),
+        )
+
+    # Fallback when base FlashInfer lacks posted API stays strictly within P1 bank 0 (disjoint from signals).
+    orig_exchange = published_candidates.published_candidate_exchange
+    monkeypatch.setattr(published_candidates, "published_candidate_exchange", None)
+    op_fb = PreparedPublishedTopK(
+        torch.zeros((64, 2048, 2)), torch.ones(64, dtype=torch.bool), rank,
+        torch.empty((64, 2048), dtype=torch.int32), storage=storage,
+        gather_runtime=SimpleNamespace(world_size=8, rank=0),
+        reduction_runtime=None, session=None, coordinator=None,
+        name="base_fi_fb", buffers=SharedBuffers({}, "cpu"),
+    )
+    assert op_fb._use_posted is False
+    assert op_fb.stage.numel() == storage.layout.p1_bank_bytes
+    assert op_fb.stage.data_ptr() == storage.pages.tensor.data_ptr() + storage.layout.p1_off0
+    assert storage.layout.p1_off0 + op_fb.stage.numel() <= storage.layout.signal_offset
+    monkeypatch.setattr(published_candidates, "published_candidate_exchange", orig_exchange)
+
+    # Functional calls return caller-owned non-aliasing tensors while explicit output supports capture,
+    # and FX tracing preserves dependencies + rank tensor.
+    monkeypatch.setattr(published_candidates, "prepare_posted_kernels", lambda device: None)
+    with FakeTensorMode():
+        dev = torch.device("cuda", 0)
+        fk_pages = _DummyPages(dev, storage.layout.total_bytes, world=8)
+        fk_storage = SimpleNamespace(layout=storage.layout, pages=fk_pages, world=8, rank=0)
+        fk_rank = torch.zeros(1, dtype=torch.int64, device=dev)
+        fk_packed_a = torch.empty((16, 2048, 2), dtype=torch.float32, device=dev)
+        fk_packed_b = torch.empty((16, 2048, 2), dtype=torch.float32, device=dev)
+        fk_active = torch.ones(16, dtype=torch.bool, device=dev)
+        fk_out_cap = torch.empty((16, 2048), dtype=torch.int32, device=dev)
+        fk_dep = torch.empty((4,), dtype=torch.float32, device=dev)
+
+        op = PreparedPublishedTopK(
+            fk_packed_a, fk_active, fk_rank, fk_out_cap, storage=fk_storage,
+            gather_runtime=SimpleNamespace(world_size=8, rank=0),
+            reduction_runtime=None, session=None, coordinator=None,
+            name="fk", buffers=SharedBuffers({}, dev),
+        )
+        res_a = op(fk_packed_a, fk_active, dependencies=(fk_dep,))
+        res_b = op(fk_packed_b, fk_active, dependencies=(fk_dep,))
+        assert res_a is not res_b
+        assert res_a is not fk_out_cap and res_b is not fk_out_cap
+        cap_ret = op(fk_packed_a, fk_active, dependencies=(fk_dep,), output=fk_out_cap)
+        assert cap_ret is fk_out_cap
+
+        def traced(p, a, dep):
+            return op(p, a, dependencies=(dep,))
+
+        gm = make_fx(traced)(fk_packed_a, fk_active, fk_dep)
+        code = gm.code
+        assert "posted_candidate_exchange" in code
+        assert "dep" in code or "arg2" in code
+        op.functional()
+        assert op.output is None

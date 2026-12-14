@@ -412,11 +412,12 @@ def _prepare_ada_exlr8_channels(
         create_dma_all_reduce_runtime(
             group,
             device,
-            max_tokens=1024,
+            max_tokens=min(max_tokens, 1024),
             hidden_size=hidden_size,
             ipc=ipc,
+            fp8="0",
         )
-        if max_tokens >= 1024
+        if max_tokens >= 256
         else None
     )
     return decoder_collective, prefill_collective

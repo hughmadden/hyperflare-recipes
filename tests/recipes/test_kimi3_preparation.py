@@ -126,8 +126,40 @@ def test_bootstrap_sm89_tp8_avoids_island_rs_and_shares_dma_prefill_channel(reci
     assert (dec_rt, prefill_rt) == ("dec_rt", "prefill_rt")
     assert calls == [
         ("ar", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "algorithm_override": "socket_pairs"}),
-        ("dma", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc"}),
+        ("dma", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "fp8": "0"}),
     ]
+    for cap, expected_dma in ((128, None), (256, 256), (512, 512), (1024, 1024)):
+        calls.clear()
+        d_rt, p_rt = bootstrap._prepare_ada_exlr8_channels(
+            "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=cap, hidden_size=7168, ipc="ipc"
+        )
+        assert d_rt == "dec_rt"
+        if expected_dma is None:
+            assert p_rt is None
+            assert len(calls) == 1
+        else:
+            assert p_rt == "prefill_rt"
+            assert calls[-1] == ("dma", {"max_tokens": expected_dma, "hidden_size": 7168, "ipc": "ipc", "fp8": "0"})
+
     assert bootstrap._prepare_ada_exlr8_channels(
         "grp", "dev", ada_exlr8=True, row_shard_prefill=True, max_tokens=2048, hidden_size=7168, ipc="ipc"
     ) == (None, None)
+
+
+def test_create_dma_all_reduce_runtime_forwards_explicit_fp8_over_env(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import collectives
+    import sys
+
+    captured = {}
+
+    class _FakeDmaAllReduce:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    fake_pcie = SimpleNamespace(DmaAllReduce=_FakeDmaAllReduce)
+    monkeypatch.setitem(sys.modules, "b12x.comm.pcie", fake_pcie)
+    monkeypatch.setenv("B12X_PCIE_DMA_FP8", "ring")
+    collectives.create_dma_all_reduce_runtime("grp", "cpu", max_tokens=512, hidden_size=7168, ipc="ipc", fp8="0")
+    assert captured["fp8"] == "0"
+    assert captured["max_bytes"] == 512 * 7168 * 2

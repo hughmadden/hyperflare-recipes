@@ -7,7 +7,11 @@ from typing import NamedTuple
 
 import torch
 from b12x.attention import dense_mla
-from b12x.comm.peer_record_gather import posted_dedup_stage_records, prepare_posted_kernels
+try:
+    from b12x.comm.peer_record_gather import posted_dedup_stage_records, prepare_posted_kernels
+except ImportError:
+    posted_dedup_stage_records = None
+    prepare_posted_kernels = None
 
 from hyperflare_recipes.components.collectives import ConcurrentAllGather, PreparedAllGather
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
@@ -65,24 +69,32 @@ class _PostedDedupStage:
     """Posted-write prefix and cross-slice deduplicating prefill stage."""
 
     def __init__(self, cache, *, peer_bases, rank, world, page_size, slab_rows,
-                 max_rows, max_kv_tokens, layout, dedup_buffers, skip_prepare=False):
+                 max_rows, max_kv_tokens, layout, dedup_buffers=None, skip_prepare=False,
+                 stage=None):
+        if posted_dedup_stage_records is None:
+            raise RuntimeError("b12x posted dedup stage is unavailable in installed flashinfer")
         self.cache = cache
         self.peer_bases = peer_bases
-        self.rank = int(rank)
+        self.rank = rank if isinstance(rank, torch.Tensor) else int(rank)
         self.page_size = int(page_size)
         self.slab_rows = int(slab_rows)
         self.layout = layout
+        self.stage = stage
         num_blocks = (max_rows * TOPK + 511) // 512
+        # Dedup state spans graph capture and replay; never back it by a declaration arena.
+        if dedup_buffers is None or "__arena__" in dedup_buffers.values:
+            dedup_buffers = SharedBuffers({}, cache.device, prefix="dsa_dedup.")
         self.cache_map = dedup_buffers.buffer("cache_map", (max_kv_tokens,), torch.int64)
         self.winner_pos = dedup_buffers.buffer("winner_pos", (max_kv_tokens,), torch.int64)
         self.dedup_ctrl = dedup_buffers.buffer("ctrl", (64,), torch.int32)
         self.block_counts = dedup_buffers.buffer("block_counts", (num_blocks,), torch.int32)
         self.block_owner_counts = dedup_buffers.buffer("block_owner_counts", (num_blocks * world,), torch.int32)
         self.new_tokens = dedup_buffers.buffer("new_tokens", (max_rows * TOPK,), torch.int32)
+        self.declared_pages = dedup_buffers.buffer("declared_pages", (max_rows, TOPK), torch.int32)
         if not skip_prepare:
             prepare_posted_kernels(cache.device)
 
-    def __call__(self, table, visible_end, tokens, counts, record_slab, out_pages, *, first):
+    def __call__(self, table, visible_end, tokens, counts, record_slab, out_pages, *, first, dependencies=()):
         posted_dedup_stage_records(
             self.cache,
             table,
@@ -104,6 +116,8 @@ class _PostedDedupStage:
             capacity=self.slab_rows,
             first=first,
             record_bytes=RECORD_BYTES,
+            stage=self.stage,
+            dependencies=dependencies,
         )
         return record_slab, out_pages
 
@@ -190,17 +204,24 @@ class PreparedDSA(PreparedMLAProjection):
                     use_posted_dedup = (
                         self.chronological
                         and cache.is_cuda
+                        and posted_dedup_stage_records is not None
                         and pub_layout is not None
                         and max_kv_tokens <= 4_194_304
                         and max_bound_rows * TOPK <= self.slab_rows
                     )
                     if use_posted_dedup:
-                        dedup_buffers = SharedBuffers(buffers, cache.device, prefix="dsa_dedup.")
-                        dedup_buffers.buffer("declared_pages", (max_bound_rows, TOPK), torch.int32)
+                        persistent_values = getattr(published, "_dedup_state_buffers", None)
+                        if persistent_values is None:
+                            persistent_values = {}
+                            try:
+                                published._dedup_state_buffers = persistent_values
+                            except AttributeError:
+                                pass
+                        dedup_buffers = SharedBuffers(persistent_values, cache.device, prefix="dsa_dedup.")
                         part["posted_stage"] = _PostedDedupStage(
                             cache,
                             peer_bases=published.pages.addresses,
-                            rank=published.rank,
+                            rank=self.shards.index,
                             world=self.shards.world,
                             page_size=cache.shape[1],
                             slab_rows=self.slab_rows,
@@ -208,8 +229,9 @@ class PreparedDSA(PreparedMLAProjection):
                             max_kv_tokens=max_kv_tokens,
                             layout=pub_layout,
                             dedup_buffers=dedup_buffers,
+                            stage=published.pages.tensor,
                         )
-                        declared_pages = dedup_buffers.buffer("declared_pages", (rows, TOPK), torch.int32)
+                        declared_pages = part["posted_stage"].declared_pages[:rows]
                     else:
                         part["stage"] = PreparedPrefillRecordStage(peers, cache, metadata.page_table[0], owners,
                             slots, counts, declared, session=session, name=f"{name}.stage{start}")
@@ -375,9 +397,10 @@ class PreparedDSA(PreparedMLAProjection):
                 if self.reuse_records:
                     posted = part.get("posted_stage")
                     if posted is not None:
-                        pages = torch.empty((rows, TOPK), dtype=torch.int32, device=source.device)
+                        pages = posted.declared_pages[:rows]
                         records, pages = posted(
-                            metadata.page_table[0], visible_end, owners, counts, record_slab, pages, first=start == 0
+                            metadata.page_table[0], visible_end, owners, counts, record_slab, pages,
+                            first=start == 0, dependencies=(self.cache,),
                         )
                     else:
                         records = part["stage"](metadata.page_table[0], visible_end, owners, slots, counts,

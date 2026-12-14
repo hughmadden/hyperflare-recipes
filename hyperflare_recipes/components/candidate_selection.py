@@ -108,6 +108,8 @@ class PreparedCandidateSelection:
             self.fold.functional(session=session)
         if self.owner is not None:
             self.owner.functional(session=session)
+        if self.published is not None:
+            self.published.functional(session=session)
         register_finalizer(session, self._release_examples)
         return self
 
@@ -161,8 +163,7 @@ class PreparedCandidateSelection:
         else:
             self.active.copy_((self.positions if positions is None else positions) >= 0)
             if implementation == "published":
-                self.output.copy_(self.published(self.packed, self.active, dependencies=self.dependencies))
-                return self.output, None
+                return self.published(self.packed, self.active, dependencies=self.dependencies, output=self.output), None
             if implementation == "owner":
                 return self.owner(), None
             if implementation == "replicated":
