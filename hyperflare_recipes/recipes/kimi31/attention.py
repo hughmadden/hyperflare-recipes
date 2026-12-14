@@ -3,10 +3,12 @@
 
 """Gated sparse MLA over globally selected interleaved FP8 latent records."""
 
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
 from b12x.attention import dense_mla
+from b12x.preparation import make_fixed_contract
 try:
     from b12x.comm.peer_record_gather import posted_dedup_stage_records, prepare_posted_kernels
 except ImportError:
@@ -19,7 +21,12 @@ from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.peer_record_gather import PreparedPeerRecordGather
 from hyperflare_recipes.components.interleaved_history import PreparedInterleavedHistory
 from hyperflare_recipes.components.prefill_record_stage import PreparedPrefillRecordStage
-from hyperflare_recipes.components.published_candidates import validate_rank_arg
+from hyperflare_recipes.components.published_candidates import (
+    _posted_program_key,
+    declare_posted_plan,
+    ensure_posted_kernels_prepared,
+    validate_rank_arg,
+)
 from hyperflare_recipes.recipes.kimi3.attention import (
     FP8,
     MLAProjectionOutput,
@@ -66,12 +73,51 @@ def _record_pages(visible_end, capacity, logical_ids, selected_pages):
     return torch.where(visible_end <= capacity, logical_ids.clamp_min(0), selected_pages)
 
 
+_DEDUP_STAGE_KERNELS = (
+    "dedup_begin",
+    "dedup_claim_and_prefix_pages",
+    "dedup_count_blocks",
+    "dedup_scan_and_check_overflow",
+    "dedup_reclaim_on_reset",
+    "dedup_bucket_count_owners",
+    "dedup_scan_owner_offsets",
+    "dedup_commit_bucketed_tokens",
+    "dedup_remap_pages",
+    "posted_stage_records",
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class PostedDedupPlan:
+    """Fixed-contract query metadata for posted cross-slice dedup record staging."""
+
+    world: int
+    page_size: int
+    slab_rows: int
+    max_rows: int
+    max_kv_tokens: int
+    stage_chunk_records: int
+    program_key: str = ""
+
+    def __post_init__(self):
+        if not self.program_key:
+            object.__setattr__(self, "program_key", _posted_program_key())
+
+
+_DEDUP_CONTRACT = make_fixed_contract(
+    component_id="flare.posted_dedup_stage",
+    query_type=PostedDedupPlan,
+    backend="posted",
+)
+
+
 class _PostedDedupStage:
     """Posted-write prefix and cross-slice deduplicating prefill stage."""
 
     def __init__(self, cache, *, peer_bases, rank, world, page_size, slab_rows,
                  max_rows, max_kv_tokens, layout, dedup_buffers=None, skip_prepare=False,
-                 stage=None, expected_rank=None):
+                 stage=None, expected_rank=None, session=None, name=None):
+        del skip_prepare
         if posted_dedup_stage_records is None:
             raise RuntimeError("b12x posted dedup stage is unavailable in installed flashinfer")
         self.cache = cache
@@ -92,10 +138,46 @@ class _PostedDedupStage:
         self.block_owner_counts = dedup_buffers.buffer("block_owner_counts", (num_blocks * world,), torch.int32)
         self.new_tokens = dedup_buffers.buffer("new_tokens", (max_rows * TOPK,), torch.int32)
         self.declared_pages = dedup_buffers.buffer("declared_pages", (max_rows, TOPK), torch.int32)
-        if not skip_prepare:
-            prepare_posted_kernels(cache.device)
+        self._standalone_states = {}
+        program_key = _posted_program_key()
+        stage_chunk = int(getattr(layout, "record_stage_chunk_records", 0))
+        query = PostedDedupPlan(
+            world=int(world),
+            page_size=self.page_size,
+            slab_rows=self.slab_rows,
+            max_rows=int(max_rows),
+            max_kv_tokens=int(max_kv_tokens),
+            stage_chunk_records=stage_chunk,
+            program_key=program_key,
+        )
+        self.posted_plan = declare_posted_plan(
+            contract=_DEDUP_CONTRACT,
+            query=query,
+            invocation={
+                "world": int(world),
+                "page_size": self.page_size,
+                "slab_rows": self.slab_rows,
+                "max_rows": int(max_rows),
+                "max_kv_tokens": int(max_kv_tokens),
+                "stage_chunk_records": stage_chunk,
+                "program_key": program_key,
+            },
+            device=cache.device,
+            required_kernels=_DEDUP_STAGE_KERNELS,
+            session=session,
+            name=name,
+            prepare_fn=lambda dev: prepare_posted_kernels(dev),
+        )
 
     def __call__(self, table, visible_end, tokens, counts, record_slab, out_pages, *, first, dependencies=()):
+        ensure_posted_kernels_prepared(
+            self.posted_plan,
+            self._standalone_states,
+            self.cache,
+            record_slab,
+            required_kernels=_DEDUP_STAGE_KERNELS,
+            prepare_fn=lambda dev: prepare_posted_kernels(dev),
+        )
         posted_dedup_stage_records(
             self.cache,
             table,
@@ -219,6 +301,12 @@ class PreparedDSA(PreparedMLAProjection):
                             except AttributeError:
                                 pass
                         dedup_buffers = SharedBuffers(persistent_values, cache.device, prefix="dsa_dedup.")
+                        published_rank = getattr(published, "rank", None)
+                        if published_rank is not None and int(published_rank) != int(self.shards.rank):
+                            raise ValueError(
+                                f"Published storage rank={int(published_rank)} does not match shard rank={int(self.shards.rank)}"
+                            )
+                        expected_rank = self.shards.rank if published_rank is None else published_rank
                         part["posted_stage"] = _PostedDedupStage(
                             cache,
                             peer_bases=published.pages.addresses,
@@ -231,7 +319,9 @@ class PreparedDSA(PreparedMLAProjection):
                             layout=pub_layout,
                             dedup_buffers=dedup_buffers,
                             stage=published.pages.tensor,
-                            expected_rank=getattr(published, "rank", None),
+                            expected_rank=expected_rank,
+                            session=session,
+                            name=f"{name}.posted_stage{start}",
                         )
                         declared_pages = part["posted_stage"].declared_pages[:rows]
                     else:

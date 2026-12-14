@@ -92,6 +92,38 @@ def _runtime_accepts_chunk(runtime, tensor):
     return runtime.should_allreduce(tensor)
 
 
+DMA_PREFILL_MIN_TOKENS = 256
+DMA_PREFILL_MAX_ROWS = 1024
+
+
+def _use_dma_hidden_prefill(prefill_runtime, *, mode, row_shard_prefill, total_tokens):
+    return (
+        mode == "prefill"
+        and not row_shard_prefill
+        and _is_dma_runtime(prefill_runtime)
+        and total_tokens >= DMA_PREFILL_MIN_TOKENS
+    )
+
+
+def prefill_reduction_contract(
+    quant,
+    world_size,
+    *,
+    compute_capability,
+    row_shard_prefill=False,
+    dma_prefill=None,
+):
+    """Return the continuation reduction contract implied by the active prefill policy."""
+    dma_enabled = (
+        compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
+        if dma_prefill is None
+        else bool(dma_prefill) and compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
+    )
+    if (quant or {}).get("quant_method") == "exlr8" and dma_enabled:
+        return "kimi31.exlr8.dma-bf16.v1"
+    return "kimi31.exlr8.fp32.v1"
+
+
 def _select_hidden_prefill_runtime(
     runtime,
     prefill_runtime,
@@ -103,11 +135,12 @@ def _select_hidden_prefill_runtime(
 ):
     """Route large plain prefill hidden reductions onto a copy-engine ring when eligible."""
     if (
-        prefill_runtime is not None
-        and mode == "prefill"
-        and not row_shard_prefill
-        and _is_dma_runtime(prefill_runtime)
-        and total_tokens >= 256
+        _use_dma_hidden_prefill(
+            prefill_runtime,
+            mode=mode,
+            row_shard_prefill=row_shard_prefill,
+            total_tokens=total_tokens,
+        )
         and _runtime_accepts_chunk(prefill_runtime, source)
     ):
         return prefill_runtime
@@ -718,9 +751,15 @@ class PreparedDecoder:
         self.auxiliary = (None if not self.auxiliary_layers else declaration_tensor(examples, "auxiliary",
             (tokens, len(self.auxiliary_layers) * hidden), source.dtype, source.device))
         world = weights.shard.world_size
+        dma_hidden_prefill = _use_dma_hidden_prefill(
+            prefill_runtime,
+            mode=mode,
+            row_shard_prefill=row_shard_prefill,
+            total_tokens=tokens,
+        )
         rs_runtime = (
             prefill_runtime
-            if (prefill_runtime is not None and row_shard_prefill and mode == "prefill")
+            if (prefill_runtime is not None and mode == "prefill" and (row_shard_prefill or dma_hidden_prefill))
             else runtime
         )
         pipeline_chunk = None
@@ -911,19 +950,22 @@ class PreparedDecoder:
                             workspace.register_parallel(item.gather.plan, local_plan, reserve_sms=required_sms)
                 row_shard_ops = (rs_parts, ag_parts, crs, cag, crs_sm, cag_sm)
             else:
+                probe_rows = min(tokens, reduce_step or DMA_PREFILL_MAX_ROWS)
                 reduce_runtime = _select_hidden_prefill_runtime(
                     runtime,
                     prefill_runtime,
                     mode=mode,
                     row_shard_prefill=self.row_shard_prefill,
-                    source=source[: min(tokens, pipeline_chunk or 1024)],
+                    source=source[:probe_rows],
                     total_tokens=tokens,
                 )
+                step_limit = reduce_step if pipeline_chunk is not None else None
                 reduce = PreparedChunkedAllReduce(source, total, runtime=reduce_runtime, coordinator=coordinator,
-                    session=session, name=prefix + ".reduce")
+                    session=session, name=prefix + ".reduce", max_rows=step_limit)
                 mlp_reduce = (
                     PreparedChunkedAllReduce(source, total, runtime=reduce_runtime, coordinator=coordinator,
-                        session=session, name=prefix + ".mlp_reduce", has_addend=True).functional(session=session)
+                        session=session, name=prefix + ".mlp_reduce", has_addend=True,
+                        max_rows=step_limit).functional(session=session)
                     if isinstance(mlp, PreparedLatentMoE) and not mlp.pipelined else None
                 )
                 mlp_ready = isinstance(mlp, PreparedMLP) or (isinstance(mlp, PreparedLatentMoE) and mlp.pipelined)

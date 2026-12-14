@@ -1744,12 +1744,15 @@ class PreparedChunkedAllReduce:
     for decode can also reduce prefill activations; the chunks run in order on one stream.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False,
+                 max_rows=None):
         rows = source.shape[0]
-        step = rows
+        if max_rows is not None and max_rows <= 0:
+            raise ValueError(f"max_rows must be positive, got {max_rows}")
+        step = rows if max_rows is None else min(rows, max_rows)
         if runtime is not None and _roce(runtime):
             row_bytes = source[0].numel() * source.element_size()
-            step = min(rows, max(runtime.max_size, runtime.pipe_bytes) // row_bytes)
+            step = min(step, max(runtime.max_size, runtime.pipe_bytes) // row_bytes)
             if step < 1:
                 raise ValueError("one reduction row exceeds the RoCE channel capacity")
         elif runtime is not None:
@@ -1757,7 +1760,7 @@ class PreparedChunkedAllReduce:
 
             if isinstance(runtime, pcie.DmaAllReduce):
                 row_bytes = source[0].numel() * source.element_size()
-                step = min(rows, runtime.max_bytes // row_bytes)
+                step = min(step, runtime.max_bytes // row_bytes)
                 while step > 1 and not runtime.should_allreduce(source[:step]):
                     step -= 1
             else:

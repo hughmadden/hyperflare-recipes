@@ -106,8 +106,22 @@ def test_bootstrap_sm89_tp8_avoids_island_rs_and_shares_dma_prefill_channel(reci
         ("exit", "control", "s0"),
     ]
 
-    assert bootstrap._all_reduce_runtime_kwargs(8, (8, 9)) == {"algorithm_override": "socket_pairs"}
+    assert bootstrap._all_reduce_runtime_kwargs(8, (8, 9)) == {"algorithm_override": "auto"}
     assert bootstrap._all_reduce_runtime_kwargs(16, (12, 0))["algorithm_override"] == "island_rs"
+
+    # R2: SM89 TP8 shared control/signal reductions must stay off socket_pairs (1-2 pack payloads fail baseline check_call).
+    try:
+        from b12x.comm.pcie._socket_pairs import check_call as socket_pair_check_call
+    except ImportError:
+        socket_pair_check_call = None
+    if socket_pair_check_call is not None:
+        for packs in (1, 2, 3):  # e.g. (1, 8) c=1 validation / stage_signals, (1, 10)..(1, 16) c=5..8
+            with pytest.raises(ValueError, match="four complete quarters"):
+                socket_pair_check_call(
+                    {"stage_input": True, "dtype": "bfloat16", "size_packs": packs},
+                    world=8,
+                    capacity=4096,
+                )
 
     calls = []
     monkeypatch.setattr(
@@ -140,6 +154,13 @@ def test_bootstrap_sm89_tp8_avoids_island_rs_and_shares_dma_prefill_channel(reci
         else:
             assert p_rt == "prefill_rt"
             assert calls[-1] == ("dma", {"max_tokens": expected_dma, "hidden_size": 7168, "ipc": "ipc", "fp8": "0"})
+
+    # Prefill token threshold applies to prefill_tokens independently of decode/max_tokens.
+    calls.clear()
+    assert bootstrap._prepare_ada_exlr8_channels(
+        "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=2048, hidden_size=7168, ipc="ipc",
+        prefill_tokens=128,
+    ) == ("dec_rt", None)
 
     assert bootstrap._prepare_ada_exlr8_channels(
         "grp", "dev", ada_exlr8=True, row_shard_prefill=True, max_tokens=2048, hidden_size=7168, ipc="ipc"

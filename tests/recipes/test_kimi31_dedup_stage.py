@@ -214,8 +214,61 @@ def test_posted_dedup_stage_survives_arena_release_and_preserves_deps_and_import
             layout=layout, expected_rank=0, skip_prepare=True,
         )
 
+    # R6: Concrete torch.Tensor subclasses (e.g. torch.nn.Parameter or custom subclasses) must still be validated.
+    class _CustomDedupRank(torch.Tensor):
+        pass
+
+    for bad_rank, pattern in (
+        (torch.nn.Parameter(torch.tensor([8], dtype=torch.int64), requires_grad=False), "rank="),
+        (torch.nn.Parameter(torch.tensor([3], dtype=torch.int64), requires_grad=False), "disagrees with group rank"),
+        (torch.tensor([9], dtype=torch.int64).as_subclass(_CustomDedupRank), "rank="),
+        (torch.tensor([2], dtype=torch.int64).as_subclass(_CustomDedupRank), "disagrees with group rank"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            kimi31_attention._PostedDedupStage(
+                cache, peer_bases=peers, rank=bad_rank, world=world,
+                page_size=page_size, slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
+                layout=layout, expected_rank=0,
+            )
+
+    # R5: __init__ must NEVER eagerly invoke prepare_posted_kernels during declaration;
+    # mock session declares & materializes once per device retaining the module owner.
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    prep_calls = []
+    monkeypatch.setattr(kimi31_attention, "prepare_posted_kernels", lambda device: prep_calls.append(device) or {})
+    declared = []
+
+    class _MockSession(RecordedPreparationSession):
+        def __init__(self):
+            pass
+
+        def declare(self, requests, *, coordinator=None):
+            declared.extend(requests)
+
+    rec_stage = kimi31_attention._PostedDedupStage(
+        cache, peer_bases=peers, rank=torch.zeros(1, dtype=torch.int64), world=world,
+        page_size=page_size, slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
+        layout=layout, session=_MockSession(), name="layer0.posted_stage0",
+    )
+    assert prep_calls == []
+    assert len(declared) == 1
+    assert rec_stage.posted_plan.prepared is None
+    fake_mod = object()
+    fake_funcs = {k: object() for k in kimi31_attention._DEDUP_STAGE_KERNELS}
+    from hyperflare_recipes.components import published_candidates
+    monkeypatch.setattr(published_candidates._posted_mod, "_LOADED_MODULES", {1: (fake_mod, fake_funcs)})
+    monkeypatch.setattr(kimi31_attention, "prepare_posted_kernels", lambda dev: prep_calls.append(dev) or fake_funcs)
+    mat_state = rec_stage.posted_plan._materialize(None, SimpleNamespace(ordinal=1))
+    assert prep_calls == [1]
+    assert mat_state.module is fake_mod and mat_state.kernels is fake_funcs
+    call = declared[0].prepare_call(mat_state)
+    call.run()
+    assert call.owners == (mat_state,)
+
     # FakeTensor FX trace with DISTINCT cdep tensor verifies exact custom-op args, mutations, and multi-rank binding.
-    monkeypatch.setattr(kimi31_attention, "prepare_posted_kernels", lambda device: None)
+    prep_calls.clear()
+    monkeypatch.setattr(kimi31_attention, "prepare_posted_kernels", lambda device: prep_calls.append(device) or {})
     with FakeTensorMode():
         dev = torch.device("cuda", 0)
         fk_cache = torch.empty((4096, page_size, RECORD_BYTES), dtype=torch.float8_e4m3fn, device=dev)
@@ -263,6 +316,27 @@ def test_posted_dedup_stage_survives_arena_release_and_preserves_deps_and_import
         r0_attr = getattr(gm0, n0.args[16].target)
         r3_attr = getattr(gm3, n3.args[16].target)
         assert r0_attr is fk_rank_0 and r3_attr is fk_rank_3 and r0_attr is not r3_attr
+        assert prep_calls == []
+
+    # Standalone (session=None) binds lazily once per device before first non-symbolic CUDA launch.
+    standalone = kimi31_attention._PostedDedupStage(
+        cache, peer_bases=peers, rank=torch.zeros(1, dtype=torch.int64), world=world,
+        page_size=page_size, slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
+        layout=layout, session=None,
+    )
+    assert prep_calls == []
+    fake_cuda = SimpleNamespace(is_cuda=True, is_meta=False, device=torch.device("cuda", 3))
+    published_candidates.ensure_posted_kernels_prepared(
+        standalone.posted_plan, standalone._standalone_states, fake_cuda,
+        required_kernels=kimi31_attention._DEDUP_STAGE_KERNELS,
+        prepare_fn=lambda dev: kimi31_attention.prepare_posted_kernels(dev),
+    )
+    published_candidates.ensure_posted_kernels_prepared(
+        standalone.posted_plan, standalone._standalone_states, fake_cuda,
+        required_kernels=kimi31_attention._DEDUP_STAGE_KERNELS,
+        prepare_fn=lambda dev: kimi31_attention.prepare_posted_kernels(dev),
+    )
+    assert prep_calls == [3]
 
     # Guarded import fallback when base FlashInfer omits posted_dedup_stage_records.
     orig_op = kimi31_attention.posted_dedup_stage_records

@@ -180,3 +180,55 @@ def test_concurrent_all_reduce_and_chunked_support_clone_false(monkeypatch):
         (10, src[:4].data_ptr(), out[:4].data_ptr()),
         (11, src[4:8].data_ptr(), out[4:8].data_ptr()),
     ]
+
+
+def test_prepared_chunked_all_reduce_honors_max_rows_for_dma_and_oneshot(monkeypatch):
+    from types import SimpleNamespace
+    from b12x.comm import pcie
+    import torch
+    from hyperflare_recipes.components import collectives
+
+    class FakeDma(pcie.DmaAllReduce):
+        def __init__(self, max_bytes):
+            self.max_bytes = max_bytes
+
+        def should_allreduce(self, tensor):
+            return tensor.nbytes <= self.max_bytes
+
+    seen = []
+
+    class FakePart:
+        def __init__(self, source, output, *, runtime, **kwargs):
+            seen.append((source.shape[0], runtime))
+            self.fused_addend = False
+            self.bounds = (0, source.shape[0])
+
+    monkeypatch.setattr(collectives, "PreparedAllReduce", FakePart)
+
+    hidden = 7168
+    dma = FakeDma(1024 * hidden * 2)
+    src_2304 = torch.empty((2304, hidden), dtype=torch.bfloat16)
+    out_2304 = torch.empty_like(src_2304)
+    chunked = collectives.PreparedChunkedAllReduce(
+        src_2304, out_2304, runtime=dma, session=None, coordinator=None, name="dma2304", max_rows=576
+    )
+    assert chunked.bounds == [(0, 576), (576, 1152), (1152, 1728), (1728, 2304)]
+    assert seen == [(576, dma)] * 4
+
+    seen.clear()
+    oneshot = SimpleNamespace(
+        algorithm="oneshot",
+        for_stream=lambda: SimpleNamespace(should_allreduce=lambda t: t.shape[0] <= 1024),
+    )
+    src_2560 = torch.empty((2560, hidden), dtype=torch.bfloat16)
+    out_2560 = torch.empty_like(src_2560)
+    chunked_os = collectives.PreparedChunkedAllReduce(
+        src_2560, out_2560, runtime=oneshot, session=None, coordinator=None, name="os2560", max_rows=640
+    )
+    assert chunked_os.bounds == [(0, 640), (640, 1280), (1280, 1920), (1920, 2560)]
+    assert seen == [(640, oneshot)] * 4
+
+    with pytest.raises(ValueError, match="max_rows"):
+        collectives.PreparedChunkedAllReduce(
+            src_2304, out_2304, runtime=dma, session=None, coordinator=None, name="bad", max_rows=0
+        )

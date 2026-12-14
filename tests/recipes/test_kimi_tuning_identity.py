@@ -129,6 +129,7 @@ def test_exlr8_continuation_includes_draft_layout_and_digests_only_if_active(mon
 
 def test_exlr8_continuation_separates_target_arithmetic_and_active_draft_settings():
     from hyperflare_recipes.recipes.kimi3.bootstrap import target_state_identity
+    from hyperflare_recipes.recipes.kimi3.decoder import prefill_reduction_contract
 
     config, headers = fixture()
 
@@ -138,17 +139,28 @@ def test_exlr8_continuation_separates_target_arithmetic_and_active_draft_setting
 
     assert identity() == identity(native_dense_activations=True, compute_capability=(8, 9))
     config.text["quantization_config"] = {"quant_method": "exlr8", "stage": "full"}
-    assert identity(compute_capability=(8, 9), row_shard_prefill=False) != identity(
-        compute_capability=(8, 9), row_shard_prefill=True
+    assert identity(compute_capability=(8, 9), row_shard_prefill=False, dma_prefill=True) != identity(
+        compute_capability=(8, 9), row_shard_prefill=False, dma_prefill=False
     )
+    assert identity(compute_capability=(8, 9), row_shard_prefill=False, dma_prefill=False) != identity(
+        compute_capability=(8, 9), row_shard_prefill=True, dma_prefill=False
+    )
+    assert prefill_reduction_contract(
+        {"quant_method": "exlr8"}, 8, compute_capability=(8, 9), row_shard_prefill=False, dma_prefill=True
+    ) == "kimi31.exlr8.dma-bf16.v1"
+    assert prefill_reduction_contract(
+        {"quant_method": "exlr8"}, 8, compute_capability=(8, 9), row_shard_prefill=False, dma_prefill=False
+    ) == "kimi31.exlr8.fp32.v1"
     assert len({
         identity(), identity(native_dense_activations=True), identity(online_mxfp8=True),
-        identity(compute_capability=(8, 9)), identity(compute_capability=(12, 0)),
+        identity(compute_capability=(8, 9), dma_prefill=True),
+        identity(compute_capability=(8, 9), dma_prefill=False),
+        identity(compute_capability=(12, 0)),
         identity(row_shard_prefill=True),
         identity(draft_layout=(4, None, None, None, "dspark")),
         identity(draft_layout=(4, None, None, "fp8", "dspark")),
         identity(draft_layout=(4, None, None, None, "mtp")),
-    }) == 9
+    }) == 10
 
 
 def test_only_paired_ada_prefill_with_larger_slabs_changes_the_continuation_namespace():

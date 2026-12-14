@@ -210,9 +210,15 @@ def test_ordered_topk_reference_preserves_ties_nans_signed_zero_and_padding():
 
 @pytest.mark.skipif(not _POSTED_AVAILABLE, reason="posted FlashInfer API unavailable")
 def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock(monkeypatch):
+    from b12x.preparation.types import _Prepared
     from hyperflare_recipes.components import published_candidates
     from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
     from ignition.preparation.composition_tuning import plan_identity
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    # R5: __init__ must NEVER compile/load posted CUDA kernels eagerly during declaration.
+    prep_calls = []
+    monkeypatch.setattr(published_candidates, "prepare_posted_kernels", lambda dev: prep_calls.append(dev) or {})
 
     storage, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=0)
     storage_r3, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=3)
@@ -224,30 +230,87 @@ def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock
     rank = torch.zeros(1, dtype=torch.int64)
     rank3 = torch.tensor([3], dtype=torch.int64)
     out = torch.empty((rows, topk), dtype=torch.int32)
+
+    declared_reqs = []
+
+    class _FakeRecordedSession(RecordedPreparationSession):
+        def __init__(self):
+            pass
+
+        def declare(self, requests, *, coordinator=None):
+            declared_reqs.extend(requests)
+
+    rec_session = _FakeRecordedSession()
     op_a = PreparedPublishedTopK(
         packed_a, active, rank, out, storage=storage,
         gather_runtime=SimpleNamespace(world_size=world, rank=0),
-        reduction_runtime=None, session=None, coordinator=None,
+        reduction_runtime=None, session=rec_session, coordinator=None,
         name="a", buffers=SharedBuffers({}, "cpu"),
     )
     op_b = PreparedPublishedTopK(
         packed_b, active, rank3, out, storage=storage_r3,
         gather_runtime=SimpleNamespace(world_size=world, rank=3),
-        reduction_runtime=None, session=None, coordinator=None,
+        reduction_runtime=None, session=rec_session, coordinator=None,
         name="b", buffers=SharedBuffers({}, "cpu"),
     )
     op_half = PreparedPublishedTopK(
         packed_half, active[:64], rank, out[:64], storage=storage,
         gather_runtime=SimpleNamespace(world_size=world, rank=0),
-        reduction_runtime=None, session=None, coordinator=None,
+        reduction_runtime=None, session=rec_session, coordinator=None,
         name="half", buffers=SharedBuffers({}, "cpu"),
     )
+    assert prep_calls == []
+    assert [req.name for req in declared_reqs] == ["a.posted", "b.posted", "half.posted"]
     assert op_a.rank_arg is rank
     assert op_b.rank_arg is rank3
-    assert op_a.plans() == op_b.plans()
+    # Unprepared fixed plans must not expose synthetic prepared metadata before session preparation.
+    for op in (op_a, op_b, op_half):
+        assert op.posted_plan.prepared is None
+        assert op.posted_plan.selection is None
+        with pytest.raises(ValueError, match="requires prepared child plans"):
+            plan_identity(op.plans()[0][1])
+    assert op_a.posted_plan.query == op_b.posted_plan.query
+    assert op_a.posted_plan.query != op_half.posted_plan.query
+
+    # Session materialization loads module once per device during preparation and retains actual module owner.
+    fake_module = object()
+    fake_funcs = {k: object() for k in published_candidates._EXCHANGE_KERNELS}
+    fake_modules_map = {0: (fake_module, fake_funcs)}
+    monkeypatch.setattr(published_candidates._posted_mod, "_LOADED_MODULES", fake_modules_map)
+    monkeypatch.setattr(published_candidates, "prepare_posted_kernels", lambda dev: prep_calls.append(dev) or fake_funcs)
+    for req in declared_reqs:
+        plan = req.plan
+        selection = plan.contract.default_selection(plan.query, None) if hasattr(plan.contract, "default_selection") else None
+        if selection is None:
+            from b12x.preparation import FrozenMapping, Selection
+            cfg = plan.contract.default_config(plan.query, None)
+            selection = Selection(
+                component_id=plan.component_id,
+                query=FrozenMapping(plan.contract.encode_query(plan.query)),
+                config=cfg,
+                source="fixed",
+            )
+        state = plan._materialize(selection, SimpleNamespace(ordinal=0))
+        assert state.module is fake_module and state.kernels is fake_funcs
+        call = req.prepare_call(state)
+        call.run()
+        assert call.owners == (state,)
+        plan._install(
+            _Prepared(
+                state=state,
+                selection=selection,
+                programs=frozenset(),
+                retained=None,
+                owners=call.owners,
+                closers=(),
+                device=SimpleNamespace(ordinal=0),
+            )
+        )
+    assert prep_calls == [0, 0, 0]
+    assert op_a.posted_plan.prepared is not None
     assert plan_identity(op_a.plans()[0][1]) == plan_identity(op_b.plans()[0][1])
-    assert op_a.plans() != op_half.plans()
     assert plan_identity(op_a.plans()[0][1]) != plan_identity(op_half.plans()[0][1])
+
     with pytest.raises(RuntimeError, match="requires CUDA"):
         op_a(packed_a, active, dependencies=())
 
@@ -306,6 +369,26 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
             name="mismatch_rank_tensor", buffers=SharedBuffers({}, "cpu"),
         )
 
+    # R6: Concrete torch.Tensor subclasses (e.g. torch.nn.Parameter or custom subclasses) must still be validated.
+    class _CustomRank(torch.Tensor):
+        pass
+
+    for bad_rank, pattern in (
+        (torch.nn.Parameter(torch.tensor([8], dtype=torch.int64), requires_grad=False), "rank="),
+        (torch.nn.Parameter(torch.tensor([2], dtype=torch.int64), requires_grad=False), "disagrees with group rank"),
+        (torch.tensor([9], dtype=torch.int64).as_subclass(_CustomRank), "rank="),
+        (torch.tensor([3], dtype=torch.int64).as_subclass(_CustomRank), "disagrees with group rank"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            PreparedPublishedTopK(
+                torch.zeros((16, 2048, 2)), torch.ones(16, dtype=torch.bool),
+                bad_rank,
+                torch.empty((16, 2048), dtype=torch.int32), storage=storage,
+                gather_runtime=SimpleNamespace(world_size=8, rank=0),
+                reduction_runtime=None, session=None, coordinator=None,
+                name="bad_rank_subclass", buffers=SharedBuffers({}, "cpu"),
+            )
+
     # Mismatched world raises cleanly.
     with pytest.raises(ValueError, match="world"):
         PreparedPublishedTopK(
@@ -351,13 +434,16 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
     monkeypatch.setattr(published_candidates, "published_candidate_exchange", orig_exchange)
 
     # Functional calls return caller-owned non-aliasing tensors while explicit output supports capture,
-    # and FX tracing preserves dependencies + rank tensor.
-    monkeypatch.setattr(published_candidates, "prepare_posted_kernels", lambda device: None)
+    # FX tracing preserves dependencies + exact multi-rank tensor binding (R9), and FakeTensor skips prepare_posted_kernels.
+    eager_prep_calls = []
+    monkeypatch.setattr(published_candidates, "prepare_posted_kernels", lambda device: eager_prep_calls.append(device) or {})
     with FakeTensorMode():
         dev = torch.device("cuda", 0)
         fk_pages = _DummyPages(dev, storage.layout.total_bytes, world=8)
         fk_storage = SimpleNamespace(layout=storage.layout, pages=fk_pages, world=8, rank=0)
-        fk_rank = torch.zeros(1, dtype=torch.int64, device=dev)
+        fk_storage_r3 = SimpleNamespace(layout=storage.layout, pages=fk_pages, world=8, rank=3)
+        fk_rank_0 = torch.zeros(1, dtype=torch.int64, device=dev)
+        fk_rank_3 = torch.full((1,), 3, dtype=torch.int64, device=dev)
         fk_packed_a = torch.empty((16, 2048, 2), dtype=torch.float32, device=dev)
         fk_packed_b = torch.empty((16, 2048, 2), dtype=torch.float32, device=dev)
         fk_active = torch.ones(16, dtype=torch.bool, device=dev)
@@ -365,11 +451,18 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
         fk_dep = torch.empty((4,), dtype=torch.float32, device=dev)
 
         op = PreparedPublishedTopK(
-            fk_packed_a, fk_active, fk_rank, fk_out_cap, storage=fk_storage,
+            fk_packed_a, fk_active, fk_rank_0, fk_out_cap, storage=fk_storage,
             gather_runtime=SimpleNamespace(world_size=8, rank=0),
             reduction_runtime=None, session=None, coordinator=None,
             name="fk", buffers=SharedBuffers({}, dev),
         )
+        op_r3 = PreparedPublishedTopK(
+            fk_packed_a, fk_active, fk_rank_3, fk_out_cap, storage=fk_storage_r3,
+            gather_runtime=SimpleNamespace(world_size=8, rank=3),
+            reduction_runtime=None, session=None, coordinator=None,
+            name="fk3", buffers=SharedBuffers({}, dev),
+        )
+        assert eager_prep_calls == []
         res_a = op(fk_packed_a, fk_active, dependencies=(fk_dep,))
         res_b = op(fk_packed_b, fk_active, dependencies=(fk_dep,))
         assert res_a is not res_b
@@ -377,21 +470,35 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
         cap_ret = op(fk_packed_a, fk_active, dependencies=(fk_dep,), output=fk_out_cap)
         assert cap_ret is fk_out_cap
 
-        def traced(p, a, dep):
+        def traced_r0(p, a, dep):
             return op(p, a, dependencies=(dep,))
 
-        gm = make_fx(traced)(fk_packed_a, fk_active, fk_dep)
-        call_nodes = [
-            n for n in gm.graph.nodes
+        def traced_r3(p, a, dep):
+            return op_r3(p, a, dependencies=(dep,))
+
+        gm0 = make_fx(traced_r0)(fk_packed_a, fk_active, fk_dep)
+        gm3 = make_fx(traced_r3)(fk_packed_a, fk_active, fk_dep)
+        nodes0 = [
+            n for n in gm0.graph.nodes
             if n.op == "call_function" and "posted_candidate_exchange" in str(n.target)
         ]
-        assert len(call_nodes) == 1
-        node = call_nodes[0]
-        placeholders = {n.name: n for n in gm.graph.nodes if n.op == "placeholder"}
-        dep_node = list(placeholders.values())[2]
-        assert isinstance(node.args[5], (list, tuple)) and dep_node in node.args[5]
-        assert node.args[4] is not None and node.args[6] is not fk_out_cap
-        mutated = {a.name for a in node.target._schema.arguments if a.is_write}
+        nodes3 = [
+            n for n in gm3.graph.nodes
+            if n.op == "call_function" and "posted_candidate_exchange" in str(n.target)
+        ]
+        assert len(nodes0) == 1 and len(nodes3) == 1
+        node0, node3 = nodes0[0], nodes3[0]
+        placeholders0 = {n.name: n for n in gm0.graph.nodes if n.op == "placeholder"}
+        dep_node = list(placeholders0.values())[2]
+        arg_names = [arg.name for arg in node0.target._schema.arguments]
+        deps_idx = arg_names.index("dependencies")
+        rank_idx = arg_names.index("rank_tensor")
+        assert isinstance(node0.args[deps_idx], (list, tuple)) and dep_node in node0.args[deps_idx]
+        assert node0.args[arg_names.index("stage")] is not None
+        r0_attr = getattr(gm0, node0.args[rank_idx].target)
+        r3_attr = getattr(gm3, node3.args[rank_idx].target)
+        assert r0_attr is fk_rank_0 and r3_attr is fk_rank_3 and r0_attr is not r3_attr
+        mutated = {a.name for a in node0.target._schema.arguments if a.is_write}
         assert {"output", "stage"} <= mutated
 
         # CandidateSelection.exchange_with_scores reuses persistent _published_output (zero allocation on serving path).
@@ -405,7 +512,7 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
         fk_pos = torch.arange(16, dtype=torch.int64, device=dev)
         fk_sel_out = torch.empty((16, 2048), dtype=torch.int32, device=dev)
         sel = PreparedCandidateSelection(
-            fk_indices, fk_scores, fk_pos, fk_rank, fk_sel_out,
+            fk_indices, fk_scores, fk_pos, fk_rank_0, fk_sel_out,
             world=8, gather_runtime=SimpleNamespace(world_size=8, rank=0),
             owner_runtime=None, reduction_runtime=None, session=None, coordinator=None,
             name="sel", buffers=SharedBuffers({}, dev), alternatives=("published",),
@@ -420,3 +527,26 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
         assert s_out_a is sel._published_output and s_out_b is sel._published_output
         op.functional()
         assert op.output is None
+
+    # Standalone (session=None) lazy binding materializes once per device on first non-symbolic CUDA call.
+    lazy_calls = []
+    monkeypatch.setattr(published_candidates, "prepare_posted_kernels", lambda dev: lazy_calls.append(dev) or {})
+    standalone_op = PreparedPublishedTopK(
+        torch.zeros((16, 2048, 2)), torch.ones(16, dtype=torch.bool),
+        torch.zeros(1, dtype=torch.int64),
+        torch.empty((16, 2048), dtype=torch.int32), storage=storage,
+        gather_runtime=SimpleNamespace(world_size=8, rank=0),
+        reduction_runtime=None, session=None, coordinator=None,
+        name="standalone", buffers=SharedBuffers({}, "cpu"),
+    )
+    assert lazy_calls == []
+    fake_cuda_ref = SimpleNamespace(is_cuda=True, is_meta=False, device=torch.device("cuda", 2))
+    published_candidates.ensure_posted_kernels_prepared(
+        standalone_op.posted_plan, standalone_op._standalone_states, fake_cuda_ref,
+        required_kernels=published_candidates._EXCHANGE_KERNELS,
+    )
+    published_candidates.ensure_posted_kernels_prepared(
+        standalone_op.posted_plan, standalone_op._standalone_states, fake_cuda_ref,
+        required_kernels=published_candidates._EXCHANGE_KERNELS,
+    )
+    assert lazy_calls == [2]

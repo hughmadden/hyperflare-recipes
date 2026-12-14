@@ -107,25 +107,29 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
 
 def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, context_parallel_size,
                           extra_fields, draft_layout=None, native_dense_activations=False,
-                          online_mxfp8=False, compute_capability=None, row_shard_prefill=False):
+                          online_mxfp8=False, compute_capability=None, row_shard_prefill=False,
+                          dma_prefill=None):
     """Separate cached continuations from operator tuning on Ada EXLR8.
 
     Forward state includes the rounded index keys, the residual order,
     vision weights and, on a complete target, optional draft state.
     """
-    if (config.text.get("quantization_config") or {}).get("quant_method") == "exlr8":
+    quant = config.text.get("quantization_config") or {}
+    if quant.get("quant_method") == "exlr8":
+        from .decoder import prefill_reduction_contract
         from hyperflare_recipes.recipes.kimi31.exlr8_snapshot import DRAFT_CONFIG, DRAFT_WEIGHTS, VISION
         extra_fields = {
             **extra_fields,
             "residual_contract": "kimi31.exlr8.add.v1",
             "index_key_contract": "fp32.e4m3.rn.satfinite.v1",
             "dsa_selection_contract": "kimi31.logical-position.v1",
-            "prefill_exchange_rows": _stage_prefill_rows(config.text["quantization_config"],
-                                                        world_size, compute_capability),
-            "prefill_reduction_contract": (
-                "kimi31.exlr8.dma-bf16.v1"
-                if compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
-                else "kimi31.exlr8.fp32.v1"
+            "prefill_exchange_rows": _stage_prefill_rows(quant, world_size, compute_capability),
+            "prefill_reduction_contract": prefill_reduction_contract(
+                quant,
+                world_size,
+                compute_capability=compute_capability,
+                row_shard_prefill=row_shard_prefill,
+                dma_prefill=dma_prefill,
             ),
             "native_dense_activations": native_dense_activations,
             "online_mxfp8": online_mxfp8,
@@ -384,7 +388,7 @@ class _DecoderChannels:
 def _all_reduce_runtime_kwargs(world_size, capability):
     """Select collective options matching the rank count and GPU architecture."""
     if world_size == 8 and capability == (8, 9):
-        return dict(algorithm_override="socket_pairs")
+        return dict(algorithm_override="auto")
     return dict(
         algorithm_override="island_rs",
         hierarchical_deferred_consumption=True,
@@ -401,28 +405,32 @@ def _prepare_ada_exlr8_channels(
     max_tokens,
     hidden_size,
     ipc,
+    prefill_tokens=None,
 ):
     """Allocate separate socket-pair and copy-engine prefill channels for SM89 EXLR8 TP8."""
+    from .decoder import DMA_PREFILL_MAX_ROWS, DMA_PREFILL_MIN_TOKENS
+
     if not (ada_exlr8 and not row_shard_prefill):
         return None, None
     decoder_collective = create_all_reduce_runtime(
         group,
         device,
-        max_tokens=min(max_tokens, 1024),
+        max_tokens=min(max_tokens, DMA_PREFILL_MAX_ROWS),
         hidden_size=hidden_size,
         ipc=ipc,
         algorithm_override="socket_pairs",
     )
+    prefill_capacity = max_tokens if prefill_tokens is None else prefill_tokens
     prefill_collective = (
         create_dma_all_reduce_runtime(
             group,
             device,
-            max_tokens=min(max_tokens, 1024),
+            max_tokens=min(prefill_capacity, DMA_PREFILL_MAX_ROWS),
             hidden_size=hidden_size,
             ipc=ipc,
             fp8="0",
         )
-        if max_tokens >= 256
+        if prefill_capacity >= DMA_PREFILL_MIN_TOKENS
         else None
     )
     return decoder_collective, prefill_collective
@@ -611,6 +619,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         dcp_kwargs = dict(threads=dcp_threads, block_limit=dcp_block_limit)
         collective = create_all_reduce_runtime(group, device, max_tokens=reduce_rows,
             hidden_size=weights.config.hidden, ipc=core_storage.peer_storage, **all_reduce_kwargs)
+        prefill_sizes, batch_sizes = generation_capacities(
+            config.prefill_chunk_size, config.max_active, quant_method, config.benchmark_selection)
+        max_prefill_tokens = max(prefill_sizes, default=config.prefill_chunk_size)
         # Keep decoder data separate from DCP signals and vocabulary
         # reductions. The socket-pair kernel owns both staging slabs.
         decoder_collective, prefill_collective = _prepare_ada_exlr8_channels(
@@ -621,6 +632,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             max_tokens=max_tokens,
             hidden_size=weights.config.hidden,
             ipc=core_storage.peer_storage,
+            prefill_tokens=max_prefill_tokens,
         )
         capture_group = (
             collective
@@ -771,6 +783,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             online_mxfp8=config.online_mxfp8,
             compute_capability=torch.cuda.get_device_capability(device),
             row_shard_prefill=config.row_shard_prefill,
+            dma_prefill=prefill_collective is not None,
             draft_layout=(config.draft_tokens, config.draft_head_quantization, config.draft_body_quantization,
                           config.markov_head_quantization, config.speculative_method) if drafting else None)
         session = RecordedPreparationSession(
@@ -860,9 +873,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         ):
             decoder_buffers = replace(decoder_buffers, row_tuning=RowReductionTuning(
                 coordinator, device, weights.config.text["rms_norm_eps"], config.kernel_cache))
-    prefill_sizes, batch_sizes = generation_capacities(
-        config.prefill_chunk_size, config.max_active,
-        weights.config.text.get("quantization_config", {}).get("quant_method"), config.benchmark_selection)
     collectives = dict(runtime=decoder_collective if decoder_collective is not None else collective,
         embedding_runtime=embedding_collective, router_runtime=router_collective,
         route_runtime=route_collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,

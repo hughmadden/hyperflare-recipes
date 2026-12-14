@@ -526,3 +526,141 @@ def test_pipelined_decoder_passes_clone_false_and_selects_dma_hidden_prefill(mon
     dec(meta)
     assert all(c.clone_flags for c in collectives_seen)
     assert all(all(flag is False for flag in c.clone_flags) for c in collectives_seen)
+
+
+def test_dma_hidden_prefill_consistent_across_overlap_at_2304_and_2560(monkeypatch):
+    from b12x.comm import pcie
+    from hyperflare_recipes.components import collectives as coll_mod
+
+    class FakeDma(pcie.DmaAllReduce):
+        def __init__(self, max_bytes):
+            self.max_bytes = max_bytes
+            self.shard_capacity = max_bytes
+
+        def should_allreduce(self, tensor):
+            return tensor.nbytes <= self.max_bytes
+
+    class _FakeAllReduceOp:
+        def __init__(self, source, output, **kwargs):
+            self.source = source
+            self.output = output
+            self.runtime = kwargs.get("runtime")
+            self.fused_addend = False
+            self.plan = object()
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeConcurrentAR:
+        def __init__(self, part, *, workspace, session, parallel_plans):
+            self.reduce = part
+            self.bounds = (0, part.source.shape[0])
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeEmb:
+        def __init__(self, *args, **kwargs):
+            self.plan = object()
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeAttn:
+        def __init__(self, *args, **kwargs):
+            self.chunk_rows = kwargs.get("chunk_rows")
+            self.plan = object()
+
+        def output_plans(self):
+            return (object(),)
+
+        def input_plans(self):
+            return (object(),)
+
+    class _FakeMLP:
+        def __init__(self, *args, **kwargs):
+            self.all_plans = (object(),)
+
+    monkeypatch.setattr(coll_mod, "PreparedAllReduce", _FakeAllReduceOp)
+    monkeypatch.setattr(decoder, "PreparedShardedEmbedding", _FakeEmb)
+    monkeypatch.setattr(decoder, "PreparedMLA", _FakeAttn)
+    monkeypatch.setattr(decoder, "PreparedMLP", _FakeMLP)
+    monkeypatch.setattr(decoder, "ConcurrentAllReduce", _FakeConcurrentAR)
+    monkeypatch.setattr(decoder, "PreparedVocabularyProjection", _FakeEmb)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **k: None)
+
+    hidden, latent, num_experts, world = 7168, 2048, 384, 8
+    dma = FakeDma(1024 * hidden * 2)
+    socket_rt = SimpleNamespace(
+        algorithm="oneshot",
+        for_stream=lambda: SimpleNamespace(should_allreduce=lambda t: t.shape[0] <= 1024),
+    )
+
+    config = SimpleNamespace(
+        text={
+            "attn_res_block_size": 2,
+            "rms_norm_eps": 1e-5,
+            "routed_expert_hidden_size": latent,
+            "num_experts": num_experts,
+        },
+        layers=("mla",),
+        mla_norm_eps=1e-5,
+        draft=None,
+    )
+    weights = SimpleNamespace(
+        config=config,
+        shard=SimpleNamespace(world_size=world, rank=0),
+        embedding=torch.empty((16, hidden), dtype=torch.bfloat16),
+        layers=({"attention": object(), "mlp": object()},),
+        head=torch.empty((16, hidden), dtype=torch.bfloat16),
+        draft=None,
+    )
+    pool = SimpleNamespace(attention=lambda idx: object())
+    buffers = SimpleNamespace(row_tuning=None)
+    recorded_chunks = []
+    orig_chunked = decoder.PreparedChunkedAllReduce
+
+    class _SpyChunked(orig_chunked):
+        def __init__(self, source, output, *, runtime, **kwargs):
+            super().__init__(source, output, runtime=runtime, **kwargs)
+            recorded_chunks.append((source.shape[0], runtime, tuple(self.bounds), kwargs.get("max_rows")))
+
+    monkeypatch.setattr(decoder, "PreparedChunkedAllReduce", _SpyChunked)
+
+    for tokens, expected_step in ((2304, 576), (2560, 640)):
+        meta = Metadata.allocate(tokens, 1, 4, "cpu")
+        meta.lengths.fill_(tokens)
+        scratch = SimpleNamespace(
+            activations=torch.empty((tokens, hidden), dtype=torch.bfloat16),
+            hidden=torch.empty((tokens, hidden), dtype=torch.bfloat16),
+            local_logits=torch.empty((tokens, 16), dtype=torch.bfloat16),
+            logits=torch.empty((tokens, 16), dtype=torch.bfloat16),
+        )
+        for overlap in (True, False):
+            recorded_chunks.clear()
+            ws = SimpleNamespace(overlap=overlap, register_parallel=lambda *a, **k: None)
+            dec = decoder.PreparedDecoder(
+                weights, scratch, meta, pool,
+                mode="prefill", runtime=socket_rt, vocabulary_runtime=None,
+                embedding_runtime=None, router_runtime=None, vision_state=None,
+                coordinator=None, session=None, name=f"d_{tokens}_{overlap}",
+                workspace=ws, buffers=buffers, prefill_route_runtime=dma, prefill_runtime=dma,
+                sample=False,
+            )
+            _, _, _, reduce_op, concurrent_op, _ = dec.layers[0]
+            rows_seen, rt_seen, bounds_seen, max_rows_seen = recorded_chunks[-1]
+            assert rows_seen == tokens
+            assert rt_seen is dma
+            if overlap:
+                assert dec.pipeline_chunk == tokens // 2
+                assert dec.reduce_step == expected_step
+                assert max_rows_seen == expected_step
+                assert len(bounds_seen) == tokens // expected_step
+                assert all(end - start == expected_step for start, end in bounds_seen)
+                assert concurrent_op is not None and len(concurrent_op) == tokens // expected_step
+            else:
+                assert dec.pipeline_chunk is None
+                assert dec.reduce_step is None
+                assert max_rows_seen is None
+                assert concurrent_op is None
+                assert all(end - start <= 1024 for start, end in reduce_op.bounds)

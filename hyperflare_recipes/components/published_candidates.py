@@ -2,10 +2,10 @@
 
 """Select complete query rows via posted-write candidate exchange or peer reads."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
@@ -24,14 +24,29 @@ except ImportError:
     published_candidate_exchange = None
     _posted_mod = None
 
-from b12x.preparation import FrozenMapping, Knob, Selection, TuningContract
-from ignition.preparation.tuning import register_finalizer
+from b12x.preparation import (
+    FrozenMapping,
+    MemoryRequirements,
+    Plan,
+    PreparedCall,
+    custom_plan,
+    make_fixed_contract,
+)
+from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _all_reduce
 from hyperflare_recipes.components.ordered_row_topk import PreparedOrderedRowTopK
 from hyperflare_recipes.components.peer_record_gather import PreparedPeerRecordGather
 from hyperflare_recipes.components.row_ownership import PreparedGatheredRows
 from hyperflare_recipes.components.shared_pages import SharedPages
+
+
+_EXCHANGE_KERNELS = (
+    "posted_push_candidates",
+    "fused_owner_topk_push_selected",
+    "wait_and_unpack_selected",
+    "advance_candidate_step",
+)
 
 
 def _posted_program_key() -> str:
@@ -43,72 +58,160 @@ def _posted_program_key() -> str:
     return "builtin"
 
 
-_POSTED_PROGRAM_KEY = _posted_program_key()
-_POSTED_CONTRACT = TuningContract(
-    component_id="flare.published_candidate_exchange",
-    query_schema_version=1,
-    config_schema_version=1,
-    query_fields=frozenset(("rows", "topk", "world", "max_rows", "chunk_records")),
-    config_fields=frozenset(("implementation",)),
-    encode_query=lambda q: q,
-    encode_config=lambda c: c,
-    decode_config=FrozenMapping,
-    validate_query=lambda q, device: None,
-    validate_config=lambda q, c, device: None,
-    default_config=lambda q, device: FrozenMapping({"implementation": "posted"}),
-    knobs=(Knob(name="implementation", values=("posted",)),),
-)
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class PublishedExchangePlan:
-    """Plan identity for posted-write candidate exchange."""
+    """Fixed-contract query metadata for posted-write candidate exchange."""
 
     rows: int
     topk: int
     world: int
     max_rows: int
     chunk_records: int
+    program_key: str = ""
 
-    @property
-    def component_id(self) -> str:
-        return _POSTED_CONTRACT.component_id
+    def __post_init__(self):
+        if not self.program_key:
+            object.__setattr__(self, "program_key", _posted_program_key())
 
-    @property
-    def contract(self) -> TuningContract:
-        return _POSTED_CONTRACT
 
-    @property
-    def selection(self) -> Selection:
-        q = FrozenMapping({
-            "rows": self.rows,
-            "topk": self.topk,
-            "world": self.world,
-            "max_rows": self.max_rows,
-            "chunk_records": self.chunk_records,
-        })
-        return Selection(
-            component_id=self.component_id,
-            query=q,
-            config=FrozenMapping({"implementation": "posted"}),
-            source="fixed",
+_POSTED_CONTRACT = make_fixed_contract(
+    component_id="flare.published_candidate_exchange",
+    query_type=PublishedExchangePlan,
+    backend="posted",
+)
+
+
+@dataclass(frozen=True)
+class _PostedKernelState:
+    """Retains the loaded CUDA module owner and entrypoints for one device."""
+
+    device_index: int | None
+    module: object
+    kernels: dict[str, object]
+    required_kernels: tuple[str, ...]
+    program_key: str
+    __b12x_dependencies__: tuple[object, ...] = ()
+
+    def verify(self) -> None:
+        if self.device_index is not None:
+            missing = [name for name in self.required_kernels if name not in self.kernels]
+            if missing:
+                raise RuntimeError(
+                    f"posted CUDA kernels missing on device {self.device_index}: {missing}"
+                )
+
+
+def _is_symbolic_tensor(tensor: torch.Tensor) -> bool:
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    return isinstance(tensor, FakeTensor) or bool(tensor.is_meta)
+
+
+def _materialize_posted_state(
+    ordinal: int | None,
+    *,
+    required_kernels: tuple[str, ...],
+    prepare_fn=None,
+) -> _PostedKernelState:
+    fn = prepare_posted_kernels if prepare_fn is None else prepare_fn
+    if fn is None:
+        raise RuntimeError("posted FlashInfer kernels unavailable")
+    if ordinal is None:
+        return _PostedKernelState(
+            device_index=None,
+            module=None,
+            kernels={},
+            required_kernels=tuple(required_kernels),
+            program_key=_posted_program_key(),
+        )
+    funcs = fn(ordinal)
+    loaded = None if _posted_mod is None else getattr(_posted_mod, "_LOADED_MODULES", {}).get(ordinal)
+    module = None if loaded is None else loaded[0]
+    if not isinstance(funcs, dict):
+        funcs = {} if funcs is None else dict(funcs)
+    return _PostedKernelState(
+        device_index=ordinal,
+        module=module,
+        kernels=funcs,
+        required_kernels=tuple(required_kernels),
+        program_key=_posted_program_key(),
+    )
+
+
+def declare_posted_plan(
+    *,
+    contract,
+    query,
+    invocation: Mapping | FrozenMapping,
+    device: torch.device,
+    required_kernels: tuple[str, ...],
+    session,
+    name: str | None,
+    prepare_fn=None,
+) -> Plan:
+    """Register one fixed posted-CUDA operation via b12x custom_plan without eager compilation."""
+    resolved_device = torch.device(device)
+    req_kernels = tuple(required_kernels)
+
+    def materialize(selection, detected):
+        del selection
+        return _materialize_posted_state(
+            detected.ordinal,
+            required_kernels=req_kernels,
+            prepare_fn=prepare_fn,
         )
 
-    @property
-    def invocation(self) -> FrozenMapping:
-        return FrozenMapping({
-            "rows": self.rows,
-            "topk": self.topk,
-            "world": self.world,
-            "max_rows": self.max_rows,
-            "chunk_records": self.chunk_records,
-        })
-
-    @property
-    def prepared(self) -> SimpleNamespace:
-        return SimpleNamespace(
-            programs=(SimpleNamespace(dialect="cuda", key=_POSTED_PROGRAM_KEY),)
+    plan = custom_plan(
+        contract=contract,
+        query=query,
+        invocation=FrozenMapping(invocation),
+        compile_jobs=lambda config, detected: (),
+        memory_requirements=lambda config, detected: MemoryRequirements(),
+        materialize=materialize,
+        device=resolved_device,
+    )
+    if session is not None:
+        request_name = name if name is not None else f"{contract.component_id}.{id(plan)}"
+        declare(
+            session,
+            (
+                plan.request(
+                    name=request_name,
+                    prepare_call=lambda state: PreparedCall(run=state.verify, owners=(state,)),
+                ),
+            ),
         )
+    return plan
+
+
+def ensure_posted_kernels_prepared(
+    posted_plan: Plan | None,
+    standalone_cache: dict[int, _PostedKernelState],
+    *tensors: torch.Tensor,
+    required_kernels: tuple[str, ...],
+    prepare_fn=None,
+) -> _PostedKernelState | None:
+    """Verify prepared session state or lazily bind posted kernels once per device without session."""
+    if any(_is_symbolic_tensor(t) for t in tensors):
+        return None
+    prepared = None if posted_plan is None else posted_plan.prepared
+    if prepared is not None:
+        return prepared.state
+    ref = next((t for t in tensors if t.is_cuda), None)
+    if ref is None:
+        return None
+    idx = ref.device.index
+    if idx is None:
+        idx = torch.cuda.current_device()
+    state = standalone_cache.get(idx)
+    if state is None:
+        state = _materialize_posted_state(
+            idx,
+            required_kernels=tuple(required_kernels),
+            prepare_fn=prepare_fn,
+        )
+        standalone_cache[idx] = state
+    return state
 
 
 class PublishedCandidateStorage:
@@ -165,8 +268,8 @@ def validate_rank_arg(
             or not rank.is_contiguous()
         ):
             raise ValueError("rank tensor must be a contiguous 1-element int64 tensor on target device")
-        if type(rank) is torch.Tensor and not rank.is_meta:
-            rank_val = int(rank.item())
+        if not _is_symbolic_tensor(rank):
+            rank_val = int(rank.as_subclass(torch.Tensor).item())
             if rank_val < 0 or rank_val >= world:
                 raise ValueError(f"rank={rank_val} must be in [0, {world})")
             if expected_rank is not None and rank_val != int(expected_rank):
@@ -241,18 +344,36 @@ class PreparedPublishedTopK:
                 and raw_stage.numel() >= layout.total_bytes
             )
 
+        self._standalone_states: dict[int, _PostedKernelState] = {}
         if posted_eligible:
             self._use_posted = True
             self.stage = raw_stage
-            self.posted_plan = PublishedExchangePlan(
+            program_key = _posted_program_key()
+            query = PublishedExchangePlan(
                 rows=rows,
                 topk=topk,
                 world=world,
                 max_rows=layout.max_rows,
                 chunk_records=layout.record_stage_chunk_records,
+                program_key=program_key,
             )
-            if output.is_cuda:
-                prepare_posted_kernels(output.device)
+            self.posted_plan = declare_posted_plan(
+                contract=_POSTED_CONTRACT,
+                query=query,
+                invocation={
+                    "rows": rows,
+                    "topk": topk,
+                    "world": world,
+                    "max_rows": layout.max_rows,
+                    "chunk_records": layout.record_stage_chunk_records,
+                    "program_key": program_key,
+                },
+                device=output.device,
+                required_kernels=_EXCHANGE_KERNELS,
+                session=session,
+                name=f"{name}.posted",
+                prepare_fn=lambda dev: prepare_posted_kernels(dev),
+            )
             return
 
         self._use_posted = False
@@ -320,6 +441,14 @@ class PreparedPublishedTopK:
         if self._use_posted:
             if not packed.is_cuda:
                 raise RuntimeError("posted candidate exchange requires CUDA")
+            ensure_posted_kernels_prepared(
+                self.posted_plan,
+                self._standalone_states,
+                packed,
+                output if output is not None else packed,
+                required_kernels=_EXCHANGE_KERNELS,
+                prepare_fn=lambda dev: prepare_posted_kernels(dev),
+            )
             if output is None:
                 out = torch.empty((self.rows, self.topk), dtype=torch.int32, device=packed.device)
             else:
