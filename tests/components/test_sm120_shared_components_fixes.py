@@ -907,19 +907,9 @@ def test_mhc_inplace_post_pre_with_emit_mxfp8_prepare_and_benchmark_calls(monkey
     assert oop_bench_kw["fp8_scale_mma"] is fixture.fp8_smma
 
 
-def test_attention_output_benchmark_inputs_shared_via_benchmark_resource(monkeypatch):
-    """WO declarations with matching shapes share one _WOBenchmarkInputs via benchmark_resource."""
-    cache: dict[object, object] = {}
-    factory_calls: list[object] = []
-
-    def fake_benchmark_resource(_session, key, factory):
-        if key not in cache:
-            factory_calls.append(key)
-            cache[key] = factory()
-        return cache[key]
-
+def test_attention_output_benchmark_inputs_shared_via_candidate_inputs(monkeypatch):
+    """WO benchmark candidates share one weak-referenced _BenchmarkFixture via candidate_inputs."""
     captured_requests: list = []
-    monkeypatch.setattr(attention_output, "benchmark_resource", fake_benchmark_resource)
     monkeypatch.setattr(attention_output, "declare", lambda _session, reqs: captured_requests.extend(reqs))
     monkeypatch.setattr(attention_output, "register_finalizer", lambda *_a, **_kw: None)
     monkeypatch.setattr(attention_output, "planned_scratch", lambda _specs, _ws: torch.zeros(16, dtype=torch.uint8))
@@ -940,15 +930,14 @@ def test_attention_output_benchmark_inputs_shared_via_benchmark_resource(monkeyp
     source = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
     output = torch.zeros((4, 128), dtype=torch.bfloat16)
     ws = torch.zeros(64, dtype=torch.uint8)
-    for idx in range(2):
-        attention_output.PreparedGroupedOutputProjection(
-            source, weights, output, session=None, name=f"wo.{idx}", workspace=ws
-        )
-    assert len(captured_requests) == 2
+    attention_output.PreparedGroupedOutputProjection(
+        source, weights, output, session=None, name="wo.0", workspace=ws
+    )
+    assert len(captured_requests) == 1
     fake_state = SimpleNamespace(scratch_specs=lambda: (), bind=lambda **_kw: SimpleNamespace(), run=lambda _b: None)
     c0 = captured_requests[0].benchmark_call(fake_state)
-    c1 = captured_requests[1].benchmark_call(fake_state)
-    assert len(factory_calls) == 1
+    c1 = captured_requests[0].benchmark_call(fake_state)
+    assert isinstance(c0.owners[0], attention_output._BenchmarkFixture)
     assert c0.owners[0] is c1.owners[0]
 
 

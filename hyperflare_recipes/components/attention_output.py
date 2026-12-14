@@ -10,40 +10,12 @@ import torch
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 
-from hyperflare_recipes.fixtures.resources import restore_seed
+from hyperflare_recipes.fixtures.resources import candidate_inputs
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+from ignition.preparation.tuning import declare, register_finalizer
 
 _WO_MICRO_CHUNK_MIN_ROWS = 3072
-
-
-class _WOBenchmarkInputs:
-    """Shared benchmark fixture for grouped WO tuning (pinned CPU seed avoids GPU OOM)."""
-
-    def __init__(self, source_like, out_like, *, positions=None, cos_sin_cache=None, rope_dim: int = 0):
-        generator = torch.Generator(device=source_like.device).manual_seed(4121)
-        self.values = torch.empty_like(source_like)
-        self.values.normal_(generator=generator).mul_(0.125)
-        self.seed = torch.empty_strided(
-            source_like.shape,
-            source_like.stride(),
-            dtype=source_like.dtype,
-            device="cpu",
-            pin_memory=source_like.is_cuda,
-        )
-        self.seed.copy_(self.values)
-        self.out = torch.empty_like(out_like)
-        if positions is not None and cos_sin_cache is not None:
-            self.pos = torch.arange(source_like.shape[0], dtype=positions.dtype, device=source_like.device)
-            self.cs = torch.zeros(cos_sin_cache.shape, dtype=cos_sin_cache.dtype, device=source_like.device)
-            self.cs[:, : rope_dim // 2].fill_(1.0)
-        else:
-            self.pos = None
-            self.cs = None
-
-    def produce(self):
-        restore_seed(self.values, self.seed)
 
 
 class _BenchmarkFixture:
@@ -223,37 +195,26 @@ class PreparedGroupedOutputProjection:
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)),
                 )
 
-            def _acquire_benchmark_inputs():
-                key = (
-                    "wo_projection",
-                    tuple(plan_source.shape),
-                    tuple(plan_source.stride()),
-                    plan_source.dtype,
-                    plan_source.device,
-                    tuple(plan_output.shape),
-                    tuple(plan_output.stride()),
-                    plan_output.dtype,
-                    None if positions is None else positions.dtype,
-                    None if cos_sin_cache is None else (tuple(cos_sin_cache.shape), cos_sin_cache.dtype),
-                    int(self.rope_dim),
+            def _make_inv_rope_fixture():
+                generator = torch.Generator(device=plan_source.device).manual_seed(4121)
+                seed = (
+                    torch.randn(
+                        plan_source.shape, dtype=plan_source.dtype, device=plan_source.device, generator=generator
+                    )
+                    * 0.125
                 )
-                return benchmark_resource(
-                    session,
-                    key,
-                    lambda: _WOBenchmarkInputs(
-                        plan_source,
-                        plan_output,
-                        positions=positions,
-                        cos_sin_cache=cos_sin_cache,
-                        rope_dim=self.rope_dim,
-                    ),
-                )
+                values, out = torch.empty_like(plan_source), torch.empty_like(plan_output)
+                pos = torch.arange(plan_source.shape[0], dtype=positions.dtype, device=plan_source.device)
+                cs = torch.zeros(cos_sin_cache.shape, dtype=cos_sin_cache.dtype, device=plan_source.device)
+                cs[:, : self.rope_dim // 2].fill_(1.0)
+                return _BenchmarkFixture(values, out, seed, pos, cs)
+
+            inv_rope_fixture = candidate_inputs(_make_inv_rope_fixture, session=session)
 
             def benchmark(state):
-                inputs = _acquire_benchmark_inputs()
-                return call(
-                    state, inputs.values, inputs.pos, inputs.cs, inputs.out, produce=inputs.produce, owners=(inputs,)
-                )
+                holder = inv_rope_fixture()
+                values, out, seed, pos, cs = holder.items
+                return call(state, values, pos, cs, out, produce=lambda: values.copy_(seed), owners=(holder,))
 
             declare(
                 session,
@@ -282,29 +243,23 @@ class PreparedGroupedOutputProjection:
                     owners=(*owners, weights, *prime_owners(workspace, scratch, binding)),
                 )
 
-            def _acquire_benchmark_inputs():
-                key = (
-                    "wo_projection",
-                    tuple(plain_source.shape),
-                    tuple(plain_source.stride()),
-                    plain_source.dtype,
-                    plain_source.device,
-                    tuple(plan_output.shape),
-                    tuple(plan_output.stride()),
-                    plan_output.dtype,
-                    None,
-                    None,
-                    0,
+            def _make_plain_fixture():
+                generator = torch.Generator(device=plain_source.device).manual_seed(4121)
+                seed = (
+                    torch.randn(
+                        plain_source.shape, dtype=plain_source.dtype, device=plain_source.device, generator=generator
+                    )
+                    * 0.125
                 )
-                return benchmark_resource(
-                    session,
-                    key,
-                    lambda: _WOBenchmarkInputs(plain_source, plan_output),
-                )
+                values, out = torch.empty_like(plain_source), torch.empty_like(plan_output)
+                return _BenchmarkFixture(values, out, seed)
+
+            plain_fixture = candidate_inputs(_make_plain_fixture, session=session)
 
             def benchmark(state):
-                inputs = _acquire_benchmark_inputs()
-                return call(state, inputs.values, inputs.out, produce=inputs.produce, owners=(inputs,))
+                holder = plain_fixture()
+                values, out, seed = holder.items
+                return call(state, values, out, produce=lambda: values.copy_(seed), owners=(holder,))
 
             declare(
                 session,

@@ -2597,7 +2597,7 @@ class PreparedVocabularySoftmax:
         score_blocks = triton.cdiv(local, self.score_block)
         self.raw_tiles = score_blocks if self.has_raw_lse else 0
         summary_rows = b if sample else b * w
-        self.fused_summary = bool(fused_summary)
+        self.fused_summary = bool(fused_summary) and not (not sample and apply_filters)
         if self.use_batched_markov and self.markov_batched_opt == 2 and b >= 8:
             self.fused_summary = False
         self.arrival_counts = (
@@ -3107,7 +3107,7 @@ class PreparedVocabularySoftmax:
         active_gate = filter_scores(
             scores, indices, scratch["partials"], records, self.slots, self.state.parameters,
             self.state.top_k, self.filter_gather, width=self.width,
-            vocabulary=self.state.vocab_size, world=self.world,
+            vocabulary=self.state.vocab_size, world=self.world, block=self.score_block,
         )
         launch(summary)
         self.filter_gather(scratch["summary"], output=scratch["gathered"], gate=active_gate)

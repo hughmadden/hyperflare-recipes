@@ -1783,8 +1783,8 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
             return hidden, 3 * hidden
         raise AssertionError(f"unexpected linear prefix: {prefix}")
 
-    def _fake_init_direct(self, manifest, device, *, progress=None, prefixes=None):
-        del manifest, progress, prefixes
+    def _fake_init_direct(self, manifest, device, *, progress=None, prefixes=None, progress_label="Load weights"):
+        del manifest, progress, prefixes, progress_label
         self.device = device
         self._sources = {
             k: SimpleNamespace(shape=sh, dtype=dt) for k, (sh, dt) in source_shapes.items()
