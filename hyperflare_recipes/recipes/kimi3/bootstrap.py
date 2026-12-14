@@ -122,6 +122,11 @@ def target_state_identity(config, headers, world_size, *, online_mxfp8_scope, co
             "dsa_selection_contract": "kimi31.logical-position.v1",
             "prefill_exchange_rows": _stage_prefill_rows(config.text["quantization_config"],
                                                         world_size, compute_capability),
+            "prefill_reduction_contract": (
+                "kimi31.exlr8.dma-bf16.v1"
+                if compute_capability == (8, 9) and world_size == 8 and not row_shard_prefill
+                else "kimi31.exlr8.fp32.v1"
+            ),
             "native_dense_activations": native_dense_activations,
             "online_mxfp8": online_mxfp8,
             "compute_capability": compute_capability,
@@ -421,6 +426,18 @@ def _prepare_ada_exlr8_channels(
         else None
     )
     return decoder_collective, prefill_collective
+
+
+def _published_zero_tensors(context):
+    """Return peer-visible exchange buffers and mutable dedup/output scratch for export zeroing."""
+    published = None if context is None else getattr(context, "published_candidates", None)
+    if published is None:
+        return ()
+    return (
+        published.pages.tensor,
+        *getattr(published, "_dedup_state_buffers", {}).values(),
+        *getattr(published, "_output_buffers", {}).values(),
+    )
 
 
 def _paired_ada_exlr8(quant, world_size, capability):
@@ -1125,8 +1142,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                            *storage_ranges([
                                *(() if context is None or getattr(context, "staging", None) is None
                                  else (context.staging.tensor, context.index_staging.tensor)),
-                               *(() if context is None or getattr(context, "published_candidates", None) is None
-                                 else (context.published_candidates.pages.tensor,)),
+                               *_published_zero_tensors(context),
                                *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges(),
                            *tiered.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,

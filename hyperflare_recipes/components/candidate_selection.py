@@ -85,6 +85,14 @@ class PreparedCandidateSelection:
             self.published = PreparedPublishedTopK(self.packed, self.active, rank, output, storage=published,
                 gather_runtime=gather_runtime, reduction_runtime=reduction_runtime,
                 session=session, coordinator=coordinator, name=name+".published", buffers=published_buffers)
+            out_map = getattr(published, "_output_buffers", None)
+            if out_map is not None:
+                self._published_output = out_map.get((rows, topk))
+                if self._published_output is None:
+                    self._published_output = torch.empty((rows, topk), dtype=torch.int32, device=output.device)
+                    out_map[(rows, topk)] = self._published_output
+            else:
+                self._published_output = torch.empty((rows, topk), dtype=torch.int32, device=output.device)
 
     def bind(self, implementation):
         if implementation not in self.alternatives:
@@ -151,7 +159,7 @@ class PreparedCandidateSelection:
         if packed is not None:
             active = positions >= 0
             if implementation == "published":
-                return self.published(packed, active, dependencies=dependencies), None
+                return self.published(packed, active, dependencies=dependencies, output=self._published_output), None
             if implementation == "owner":
                 return self.owner(packed[self.rows:].view(torch.int32), packed[:self.rows],
                                   active, dependencies=dependencies), None

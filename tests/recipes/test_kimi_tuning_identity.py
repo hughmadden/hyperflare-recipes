@@ -138,6 +138,9 @@ def test_exlr8_continuation_separates_target_arithmetic_and_active_draft_setting
 
     assert identity() == identity(native_dense_activations=True, compute_capability=(8, 9))
     config.text["quantization_config"] = {"quant_method": "exlr8", "stage": "full"}
+    assert identity(compute_capability=(8, 9), row_shard_prefill=False) != identity(
+        compute_capability=(8, 9), row_shard_prefill=True
+    )
     assert len({
         identity(), identity(native_dense_activations=True), identity(online_mxfp8=True),
         identity(compute_capability=(8, 9)), identity(compute_capability=(12, 0)),

@@ -8,13 +8,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from b12x.comm.peer_record_gather import (
-    PublishedBufferLayout,
-    build_published_layout,
-    ordered_topk_reference,
-    sm89_slow_links_avoided,
-    twin_link_schedule,
-)
+try:
+    from b12x.comm.peer_record_gather import (
+        PublishedBufferLayout,
+        build_published_layout,
+        ordered_topk_reference,
+        sm89_slow_links_avoided,
+        twin_link_schedule,
+    )
+    _POSTED_AVAILABLE = True
+except ImportError:
+    PublishedBufferLayout = None
+    build_published_layout = None
+    ordered_topk_reference = None
+    sm89_slow_links_avoided = None
+    twin_link_schedule = None
+    _POSTED_AVAILABLE = False
+
+from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection
 from hyperflare_recipes.components.published_candidates import (
     PreparedPublishedTopK,
     PublishedCandidateStorage,
@@ -47,6 +58,7 @@ def _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=0):
     return storage, created
 
 
+@pytest.mark.skipif(not _POSTED_AVAILABLE, reason="posted FlashInfer API unavailable")
 def test_published_layout_disjoint_and_within_vram_budget():
     layout = build_published_layout(max_rows=128, topk=2048, world=8)
     assert isinstance(layout, PublishedBufferLayout)
@@ -80,12 +92,52 @@ def test_published_candidate_storage_exposes_layout_and_closes(monkeypatch):
     storage, created = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=3)
     assert len(created) == 1
     assert storage.pages is created[0]
-    assert storage.pages.tensor.numel() == storage.layout.total_bytes
-    assert storage.layout.record_stage_chunk_records >= 1024
+    assert storage.zero.shape == (4, 8)
+    assert storage.ready.shape == (4, 8)
+    if _POSTED_AVAILABLE:
+        assert storage.pages.tensor.numel() == storage.layout.total_bytes
+        assert storage.layout.record_stage_chunk_records >= 1024
+    else:
+        assert storage.layout is None
     storage.close()
     assert created[0].closed
 
 
+def test_published_fallback_without_posted_flashinfer_collects_and_uses_4pack_fence(monkeypatch):
+    from hyperflare_recipes.components import published_candidates
+    from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
+
+    monkeypatch.setattr(published_candidates, "build_published_layout", None)
+    monkeypatch.setattr(published_candidates, "published_candidate_exchange", None)
+    storage, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=0)
+    assert storage.layout is None
+    assert storage.zero.shape == (4, 8)
+
+    ar_calls = []
+    monkeypatch.setattr(
+        published_candidates,
+        "PreparedAllReduce",
+        lambda zero, ready, **kw: ar_calls.append((tuple(zero.shape), tuple(ready.shape))) or SimpleNamespace(plan=object(), handle=1),
+    )
+    monkeypatch.setattr(published_candidates, "PreparedPeerRecordGather", lambda *a, **k: SimpleNamespace(plan=object(), functional=lambda **kw: None))
+    monkeypatch.setattr(published_candidates, "PreparedCandidateRows", lambda *a, **k: SimpleNamespace(functional=lambda: None))
+    monkeypatch.setattr(published_candidates, "PreparedOrderedRowTopK", lambda *a, **k: SimpleNamespace(plan=object(), functional=lambda **kw: None))
+    mock_gathered = lambda *a, **k: SimpleNamespace(gather=SimpleNamespace(plan=object()), functional=lambda **kw: None)
+    mock_gathered.fits = lambda selected, channel: channel
+    monkeypatch.setattr(published_candidates, "PreparedGatheredRows", mock_gathered)
+
+    op = PreparedPublishedTopK(
+        torch.zeros((64, 2048, 2)), torch.ones(64, dtype=torch.bool), torch.zeros(1, dtype=torch.int64),
+        torch.empty((64, 2048), dtype=torch.int32), storage=storage,
+        gather_runtime=SimpleNamespace(world_size=8, rank=0),
+        reduction_runtime=None, session=None, coordinator=None,
+        name="base_fallback", buffers=SharedBuffers({}, "cpu"),
+    )
+    assert op._use_posted is False
+    assert ar_calls == [((4, 8), (4, 8))]
+
+
+@pytest.mark.skipif(not _POSTED_AVAILABLE, reason="posted FlashInfer API unavailable")
 def test_sm89_twin_link_schedule_avoids_all_gpu19_and_gpu20_slow_links():
     twin, intra = twin_link_schedule(8)
     assert len(twin) == 8
@@ -98,6 +150,7 @@ def test_sm89_twin_link_schedule_avoids_all_gpu19_and_gpu20_slow_links():
     assert sm89_slow_links_avoided(twin)
 
 
+@pytest.mark.skipif(not _POSTED_AVAILABLE, reason="posted FlashInfer API unavailable")
 def test_ordered_topk_reference_preserves_ties_nans_signed_zero_and_padding():
     world, owner_rows, topk = 4, 5, 8
     # Row 0: inactive -> all -1
@@ -155,6 +208,7 @@ def test_ordered_topk_reference_preserves_ties_nans_signed_zero_and_padding():
     assert 88 not in row4 and -2 not in row4
 
 
+@pytest.mark.skipif(not _POSTED_AVAILABLE, reason="posted FlashInfer API unavailable")
 def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock(monkeypatch):
     from hyperflare_recipes.components import published_candidates
     from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
@@ -222,6 +276,7 @@ def test_prepared_published_topk_plans_match_shape_only_and_preserve_legacy_mock
     assert tuple(name for name, _ in op_legacy.plans()) == ("publication", "transport", "selection", "replication")
 
 
+@pytest.mark.skipif(not _POSTED_AVAILABLE, reason="posted FlashInfer API unavailable")
 def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(monkeypatch):
     from hyperflare_recipes.components import published_candidates
     from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
@@ -230,6 +285,26 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
 
     storage, _ = _fake_storage(monkeypatch, rows=128, topk=2048, world=8, rank=0)
     rank = torch.zeros(1, dtype=torch.int64)
+
+    # Concrete rank tensor out-of-range or mismatched against group rank raises cleanly.
+    with pytest.raises(ValueError, match="rank="):
+        PreparedPublishedTopK(
+            torch.zeros((16, 2048, 2)), torch.ones(16, dtype=torch.bool),
+            torch.tensor([8], dtype=torch.int64),
+            torch.empty((16, 2048), dtype=torch.int32), storage=storage,
+            gather_runtime=SimpleNamespace(world_size=8, rank=0),
+            reduction_runtime=None, session=None, coordinator=None,
+            name="oob_rank_tensor", buffers=SharedBuffers({}, "cpu"),
+        )
+    with pytest.raises(ValueError, match="disagrees with group rank"):
+        PreparedPublishedTopK(
+            torch.zeros((16, 2048, 2)), torch.ones(16, dtype=torch.bool),
+            torch.tensor([2], dtype=torch.int64),
+            torch.empty((16, 2048), dtype=torch.int32), storage=storage,
+            gather_runtime=SimpleNamespace(world_size=8, rank=0),
+            reduction_runtime=None, session=None, coordinator=None,
+            name="mismatch_rank_tensor", buffers=SharedBuffers({}, "cpu"),
+        )
 
     # Mismatched world raises cleanly.
     with pytest.raises(ValueError, match="world"):
@@ -306,8 +381,42 @@ def test_prepared_published_topk_bounds_fallback_disjoint_functional_and_deps(mo
             return op(p, a, dependencies=(dep,))
 
         gm = make_fx(traced)(fk_packed_a, fk_active, fk_dep)
-        code = gm.code
-        assert "posted_candidate_exchange" in code
-        assert "dep" in code or "arg2" in code
+        call_nodes = [
+            n for n in gm.graph.nodes
+            if n.op == "call_function" and "posted_candidate_exchange" in str(n.target)
+        ]
+        assert len(call_nodes) == 1
+        node = call_nodes[0]
+        placeholders = {n.name: n for n in gm.graph.nodes if n.op == "placeholder"}
+        dep_node = list(placeholders.values())[2]
+        assert isinstance(node.args[5], (list, tuple)) and dep_node in node.args[5]
+        assert node.args[4] is not None and node.args[6] is not fk_out_cap
+        mutated = {a.name for a in node.target._schema.arguments if a.is_write}
+        assert {"output", "stage"} <= mutated
+
+        # CandidateSelection.exchange_with_scores reuses persistent _published_output (zero allocation on serving path).
+        monkeypatch.setattr(
+            published_candidates,
+            "published_candidate_exchange",
+            lambda packed, active, bases, out, **kw: None,
+        )
+        fk_indices = torch.zeros((16, 2048), dtype=torch.int32, device=dev)
+        fk_scores = torch.zeros((16, 2048), dtype=torch.float32, device=dev)
+        fk_pos = torch.arange(16, dtype=torch.int64, device=dev)
+        fk_sel_out = torch.empty((16, 2048), dtype=torch.int32, device=dev)
+        sel = PreparedCandidateSelection(
+            fk_indices, fk_scores, fk_pos, fk_rank, fk_sel_out,
+            world=8, gather_runtime=SimpleNamespace(world_size=8, rank=0),
+            owner_runtime=None, reduction_runtime=None, session=None, coordinator=None,
+            name="sel", buffers=SharedBuffers({}, dev), alternatives=("published",),
+            published=fk_storage, published_buffers=SharedBuffers({}, dev, prefix="pub."),
+        )
+        sel.bind("published")
+        sel.published.functional()
+        sel._release_examples()
+        assert sel.output is None and sel.published.output is None
+        s_out_a = sel.exchange_with_scores(packed=fk_packed_a, positions=fk_pos, dependencies=(fk_dep,))[0]
+        s_out_b = sel.exchange_with_scores(packed=fk_packed_b, positions=fk_pos, dependencies=(fk_dep,))[0]
+        assert s_out_a is sel._published_output and s_out_b is sel._published_output
         op.functional()
         assert op.output is None

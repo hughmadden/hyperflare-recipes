@@ -19,6 +19,7 @@ from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.peer_record_gather import PreparedPeerRecordGather
 from hyperflare_recipes.components.interleaved_history import PreparedInterleavedHistory
 from hyperflare_recipes.components.prefill_record_stage import PreparedPrefillRecordStage
+from hyperflare_recipes.components.published_candidates import validate_rank_arg
 from hyperflare_recipes.recipes.kimi3.attention import (
     FP8,
     MLAProjectionOutput,
@@ -70,12 +71,12 @@ class _PostedDedupStage:
 
     def __init__(self, cache, *, peer_bases, rank, world, page_size, slab_rows,
                  max_rows, max_kv_tokens, layout, dedup_buffers=None, skip_prepare=False,
-                 stage=None):
+                 stage=None, expected_rank=None):
         if posted_dedup_stage_records is None:
             raise RuntimeError("b12x posted dedup stage is unavailable in installed flashinfer")
         self.cache = cache
         self.peer_bases = peer_bases
-        self.rank = rank if isinstance(rank, torch.Tensor) else int(rank)
+        self.rank = validate_rank_arg(rank, int(world), cache.device, expected_rank=expected_rank)
         self.page_size = int(page_size)
         self.slab_rows = int(slab_rows)
         self.layout = layout
@@ -230,6 +231,7 @@ class PreparedDSA(PreparedMLAProjection):
                             layout=pub_layout,
                             dedup_buffers=dedup_buffers,
                             stage=published.pages.tensor,
+                            expected_rank=getattr(published, "rank", None),
                         )
                         declared_pages = part["posted_stage"].declared_pages[:rows]
                     else:

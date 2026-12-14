@@ -163,3 +163,22 @@ def test_create_dma_all_reduce_runtime_forwards_explicit_fp8_over_env(monkeypatc
     collectives.create_dma_all_reduce_runtime("grp", "cpu", max_tokens=512, hidden_size=7168, ipc="ipc", fp8="0")
     assert captured["fp8"] == "0"
     assert captured["max_bytes"] == 512 * 7168 * 2
+
+
+def test_published_zero_tensors_includes_dedup_state_and_output_buffers(recipe_modules):
+    from types import SimpleNamespace
+    import torch
+
+    bootstrap, _ = recipe_modules
+    pages = torch.zeros(64, dtype=torch.uint8)
+    cmap = torch.zeros(16, dtype=torch.int64)
+    ctrl = torch.zeros(64, dtype=torch.int32)
+    out_buf = torch.zeros((16, 2048), dtype=torch.int32)
+    pub = SimpleNamespace(
+        pages=SimpleNamespace(tensor=pages),
+        _dedup_state_buffers={"dsa_dedup.cache_map": cmap, "dsa_dedup.ctrl": ctrl},
+        _output_buffers={(16, 2048): out_buf},
+    )
+    ctx = SimpleNamespace(published_candidates=pub)
+    zeroed = bootstrap._published_zero_tensors(ctx)
+    assert zeroed == (pages, cmap, ctrl, out_buf)

@@ -127,9 +127,11 @@ class PublishedCandidateStorage:
             self.layout = None
             nbytes = rows * topk * 8
         self.pages = SharedPages(group, device, nbytes, ipc=ipc)
-        self.zero = torch.zeros((1, 8), device=device, dtype=torch.bfloat16)
+        # Keep the fallback publication fence a multiple of 4 16B packs for base socket_pairs compatibility.
+        self.zero = torch.zeros((4, 8), device=device, dtype=torch.bfloat16)
         self.ready = torch.zeros_like(self.zero)
         self._dedup_state_buffers = {}
+        self._output_buffers = {}
 
     def gather_for_ids(self, selected, runtime):
         """Prefer full packets, using one ID row per packet for odd owner counts."""
@@ -140,9 +142,42 @@ class PublishedCandidateStorage:
 
     def close(self):
         self._dedup_state_buffers.clear()
+        self._output_buffers.clear()
         if self.id_gather is not None:
             self.id_gather.close()
         self.pages.close()
+
+
+def validate_rank_arg(
+    rank: int | torch.Tensor,
+    world: int,
+    device: torch.device,
+    *,
+    expected_rank: int | None = None,
+) -> int | torch.Tensor:
+    """Validate scalar or 1-element device rank descriptor against group world and expected rank."""
+    if isinstance(rank, torch.Tensor):
+        if (
+            rank.ndim not in (0, 1)
+            or rank.numel() != 1
+            or rank.dtype != torch.int64
+            or rank.device != device
+            or not rank.is_contiguous()
+        ):
+            raise ValueError("rank tensor must be a contiguous 1-element int64 tensor on target device")
+        if type(rank) is torch.Tensor and not rank.is_meta:
+            rank_val = int(rank.item())
+            if rank_val < 0 or rank_val >= world:
+                raise ValueError(f"rank={rank_val} must be in [0, {world})")
+            if expected_rank is not None and rank_val != int(expected_rank):
+                raise ValueError(f"rank tensor value {rank_val} disagrees with group rank {int(expected_rank)}")
+        return rank
+    rank_int = int(rank)
+    if rank_int < 0 or rank_int >= world:
+        raise ValueError(f"rank={rank_int} must be in [0, {world})")
+    if expected_rank is not None and rank_int != int(expected_rank):
+        raise ValueError(f"rank={rank_int} disagrees with group rank {int(expected_rank)}")
+    return rank_int
 
 
 @torch.library.custom_op("flare::publish_candidate_rows", mutates_args=("stage", "ready"))
@@ -172,17 +207,15 @@ class PreparedPublishedTopK:
             raise ValueError(f"packed shape {tuple(packed.shape)} incompatible with output shape {(rows, topk)}")
         if active.ndim != 1 or active.shape[0] < rows:
             raise ValueError(f"active must have at least {rows} entries")
-        if isinstance(rank, torch.Tensor):
-            if rank.ndim not in (0, 1) or rank.numel() != 1 or rank.dtype != torch.int64 or rank.device != output.device or not rank.is_contiguous():
-                raise ValueError("rank tensor must be a contiguous 1-element int64 tensor on output.device")
-            self.rank_arg = rank
-        else:
-            rank_int = int(rank)
-            if rank_int < 0 or rank_int >= gather_runtime.world_size:
-                raise ValueError(f"rank={rank_int} must be in [0, {gather_runtime.world_size})")
-            self.rank_arg = rank_int
-
         world = gather_runtime.world_size
+        storage_rank = getattr(storage, "rank", None)
+        runtime_rank = getattr(gather_runtime, "rank", None)
+        if storage_rank is not None and runtime_rank is not None and int(storage_rank) != int(runtime_rank):
+            raise ValueError(
+                f"Published storage rank={storage_rank} does not match gather runtime rank={runtime_rank}"
+            )
+        expected_rank = storage_rank if storage_rank is not None else runtime_rank
+        self.rank_arg = validate_rank_arg(rank, world, output.device, expected_rank=expected_rank)
         layout = getattr(storage, "layout", None)
         raw_stage = storage.pages.tensor
         self._functional = False

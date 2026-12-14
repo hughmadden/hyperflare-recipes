@@ -8,10 +8,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from b12x.comm.peer_record_gather import (
-    DedupSliceState,
-    deduplicate_slice_tokens_reference,
-)
+try:
+    from b12x.comm.peer_record_gather import (
+        DedupSliceState,
+        build_published_layout,
+        deduplicate_slice_tokens_reference,
+    )
+    _DEDUP_AVAILABLE = True
+except ImportError:
+    DedupSliceState = None
+    build_published_layout = None
+    deduplicate_slice_tokens_reference = None
+    _DEDUP_AVAILABLE = False
+
+from hyperflare_recipes.recipes.kimi31 import attention as kimi31_attention
 
 
 def _reference_records(kv_tokens: torch.Tensor, tokens: torch.Tensor, pages: torch.Tensor, counts: torch.Tensor, slab: torch.Tensor):
@@ -23,6 +33,7 @@ def _reference_records(kv_tokens: torch.Tensor, tokens: torch.Tensor, pages: tor
     assert torch.equal(slab[valid_slots], kv_tokens[valid_tokens])
 
 
+@pytest.mark.skipif(not _DEDUP_AVAILABLE, reason="posted FlashInfer dedup API unavailable")
 def test_dedup_prefix_mode_keeps_logical_ids_up_to_capacity():
     state = DedupSliceState(capacity=327_680, world=8, max_tokens=400_000)
     tokens = torch.arange(128 * 2048, dtype=torch.int32).remainder(100_000).view(128, 2048)
@@ -33,6 +44,7 @@ def test_dedup_prefix_mode_keeps_logical_ids_up_to_capacity():
     assert torch.equal(out.remapped_pages, tokens.clamp_min(0))
 
 
+@pytest.mark.skipif(not _DEDUP_AVAILABLE, reason="posted FlashInfer dedup API unavailable")
 def test_dedup_eliminates_327k_cliff_across_16_slices_and_preserves_kv_records():
     torch.manual_seed(7)
     end = 340_000
@@ -75,6 +87,7 @@ def test_dedup_eliminates_327k_cliff_across_16_slices_and_preserves_kv_records()
     assert total_copied == state.cursor
 
 
+@pytest.mark.skipif(not _DEDUP_AVAILABLE, reason="posted FlashInfer dedup API unavailable")
 def test_dedup_handles_capacity_overflow_with_automatic_epoch_reset():
     # Small capacity forces epoch reset on slice 2 while keeping per-slice <= capacity exact.
     capacity = 4096
@@ -101,6 +114,7 @@ def test_dedup_handles_capacity_overflow_with_automatic_epoch_reset():
     assert state.epoch >= 2
 
 
+@pytest.mark.skipif(not _DEDUP_AVAILABLE, reason="posted FlashInfer dedup API unavailable")
 def test_dedup_epoch_reset_on_first_slice_of_next_layer_invalidates_prior_layer():
     capacity = 4096
     end = 6000
@@ -115,6 +129,7 @@ def test_dedup_epoch_reset_on_first_slice_of_next_layer_invalidates_prior_layer(
     assert state.epoch == 2
 
 
+@pytest.mark.skipif(not _DEDUP_AVAILABLE, reason="posted FlashInfer dedup API unavailable")
 def test_posted_dedup_stage_shares_buffers_across_layers_within_vram_budget():
     from b12x.comm.peer_record_gather import build_published_layout
     from hyperflare_recipes.recipes.kimi31.attention import _PostedDedupStage
@@ -156,10 +171,9 @@ def test_posted_dedup_stage_shares_buffers_across_layers_within_vram_budget():
     assert total_vram_delta < 45 * (1 << 20)
 
 
+@pytest.mark.skipif(not _DEDUP_AVAILABLE, reason="posted FlashInfer dedup API unavailable")
 def test_posted_dedup_stage_survives_arena_release_and_preserves_deps_and_import_fallback(monkeypatch):
-    from b12x.comm.peer_record_gather import build_published_layout
     from hyperflare_recipes.recipes.kimi3.examples import ExampleArena
-    from hyperflare_recipes.recipes.kimi31 import attention as kimi31_attention
     from hyperflare_recipes.recipes.kimi31.dcp import RECORD_BYTES, TOPK
     from hyperflare_recipes.recipes.kimi31.indexer import SharedBuffers
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -186,18 +200,40 @@ def test_posted_dedup_stage_survives_arena_release_and_preserves_deps_and_import
         t = getattr(stage, attr)
         assert t.untyped_storage().nbytes() >= t.numel() * t.element_size()
 
-    # FakeTensor FX trace verifies persistent declared_pages, rank tensor, stage, and dependencies wiring.
+    # Rank validation rejects out-of-range and mismatched rank tensors before launch.
+    with pytest.raises(ValueError, match="rank="):
+        kimi31_attention._PostedDedupStage(
+            cache, peer_bases=peers, rank=torch.tensor([8], dtype=torch.int64), world=world,
+            page_size=page_size, slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
+            layout=layout, expected_rank=0, skip_prepare=True,
+        )
+    with pytest.raises(ValueError, match="disagrees with group rank"):
+        kimi31_attention._PostedDedupStage(
+            cache, peer_bases=peers, rank=torch.tensor([3], dtype=torch.int64), world=world,
+            page_size=page_size, slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
+            layout=layout, expected_rank=0, skip_prepare=True,
+        )
+
+    # FakeTensor FX trace with DISTINCT cdep tensor verifies exact custom-op args, mutations, and multi-rank binding.
     monkeypatch.setattr(kimi31_attention, "prepare_posted_kernels", lambda device: None)
     with FakeTensorMode():
         dev = torch.device("cuda", 0)
         fk_cache = torch.empty((4096, page_size, RECORD_BYTES), dtype=torch.float8_e4m3fn, device=dev)
+        fk_cdep = torch.empty((8,), dtype=torch.float32, device=dev)
         fk_peers = torch.zeros(world, dtype=torch.int64, device=dev)
-        fk_rank = torch.zeros(1, dtype=torch.int64, device=dev)
+        fk_rank_0 = torch.zeros(1, dtype=torch.int64, device=dev)
+        fk_rank_3 = torch.full((1,), 3, dtype=torch.int64, device=dev)
         fk_stage_buf = torch.zeros(layout.total_bytes, dtype=torch.uint8, device=dev)
-        fk_dedup = kimi31_attention._PostedDedupStage(
-            fk_cache, peer_bases=fk_peers, rank=fk_rank, world=world, page_size=page_size,
+        dedup_r0 = kimi31_attention._PostedDedupStage(
+            fk_cache, peer_bases=fk_peers, rank=fk_rank_0, world=world, page_size=page_size,
             slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
-            layout=layout, dedup_buffers=SharedBuffers({}, dev, prefix="dsa_dedup."),
+            layout=layout, dedup_buffers=SharedBuffers({}, dev, prefix="dsa_dedup_r0."),
+            stage=fk_stage_buf,
+        )
+        dedup_r3 = kimi31_attention._PostedDedupStage(
+            fk_cache, peer_bases=fk_peers, rank=fk_rank_3, world=world, page_size=page_size,
+            slab_rows=slab_rows, max_rows=max_rows, max_kv_tokens=max_kv_tokens,
+            layout=layout, dedup_buffers=SharedBuffers({}, dev, prefix="dsa_dedup_r3."),
             stage=fk_stage_buf,
         )
         fk_table = torch.empty((4096,), dtype=torch.int32, device=dev)
@@ -205,14 +241,28 @@ def test_posted_dedup_stage_survives_arena_release_and_preserves_deps_and_import
         fk_tokens = torch.empty((64, TOPK), dtype=torch.int32, device=dev)
         fk_counts = torch.empty((64,), dtype=torch.int32, device=dev)
         fk_slab = torch.empty((slab_rows, RECORD_BYTES), dtype=torch.float8_e4m3fn, device=dev)
-        pages_view = fk_dedup.declared_pages[:64]
+        pages_view_r0 = dedup_r0.declared_pages[:64]
+        pages_view_r3 = dedup_r3.declared_pages[:64]
 
-        def traced(tbl, vend, tok, cnt, slab, pg, cdep):
-            return fk_dedup(tbl, vend, tok, cnt, slab, pg, first=True, dependencies=(cdep,))
+        def traced_r0(tbl, vend, tok, cnt, slab, pg, cdep):
+            return dedup_r0(tbl, vend, tok, cnt, slab, pg, first=True, dependencies=(cdep,))
 
-        gm = make_fx(traced)(fk_table, fk_end, fk_tokens, fk_counts, fk_slab, pages_view, fk_cache)
-        assert "posted_dedup_stage" in gm.code
-        assert "fk_cache" in gm.code or "cdep" in gm.code or "arg6" in gm.code
+        def traced_r3(tbl, vend, tok, cnt, slab, pg, cdep):
+            return dedup_r3(tbl, vend, tok, cnt, slab, pg, first=True, dependencies=(cdep,))
+
+        gm0 = make_fx(traced_r0)(fk_table, fk_end, fk_tokens, fk_counts, fk_slab, pages_view_r0, fk_cdep)
+        gm3 = make_fx(traced_r3)(fk_table, fk_end, fk_tokens, fk_counts, fk_slab, pages_view_r3, fk_cdep)
+        nodes0 = [n for n in gm0.graph.nodes if n.op == "call_function" and "posted_dedup_stage" in str(n.target)]
+        nodes3 = [n for n in gm3.graph.nodes if n.op == "call_function" and "posted_dedup_stage" in str(n.target)]
+        assert len(nodes0) == 1 and len(nodes3) == 1
+        n0, n3 = nodes0[0], nodes3[0]
+        ph0 = [n for n in gm0.graph.nodes if n.op == "placeholder"]
+        assert isinstance(n0.args[15], (list, tuple)) and ph0[6] in n0.args[15]
+        mutated = {a.name for a in n0.target._schema.arguments if a.is_write}
+        assert {"out_pages", "stage", "cache_map", "winner_pos", "dedup_ctrl"} <= mutated
+        r0_attr = getattr(gm0, n0.args[16].target)
+        r3_attr = getattr(gm3, n3.args[16].target)
+        assert r0_attr is fk_rank_0 and r3_attr is fk_rank_3 and r0_attr is not r3_attr
 
     # Guarded import fallback when base FlashInfer omits posted_dedup_stage_records.
     orig_op = kimi31_attention.posted_dedup_stage_records
@@ -224,4 +274,21 @@ def test_posted_dedup_stage_survives_arena_release_and_preserves_deps_and_import
             layout=layout, skip_prepare=True,
         )
     monkeypatch.setattr(kimi31_attention, "posted_dedup_stage_records", orig_op)
+
+
+def test_posted_dedup_import_fallback_works_when_flashinfer_omits_posted_symbol(monkeypatch):
+    monkeypatch.setattr(kimi31_attention, "posted_dedup_stage_records", None)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        kimi31_attention._PostedDedupStage(
+            torch.empty((16, 128, 576), dtype=torch.uint8),
+            peer_bases=torch.arange(8, dtype=torch.int64),
+            rank=0,
+            world=8,
+            page_size=128,
+            slab_rows=1024,
+            max_rows=128,
+            max_kv_tokens=4096,
+            layout=SimpleNamespace(record_stage_chunk_records=1024),
+            skip_prepare=True,
+        )
 
