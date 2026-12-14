@@ -671,14 +671,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             collective
             if (config.row_shard_prefill and shard.world_size == 16 and max_tokens >= 1024
                 and collective.island_rs is not None)
-            else (
-                prefill_collective
-                if prefill_collective is not None
-                else (create_head_exchange(group, device, max_rows=route_rows,
-                    heads=shard.world_size,
-                    head_dim=(weights.config.text["routed_expert_hidden_size"] + 2 * weights.config.text["num_experts"]) // shard.world_size,
-                    ipc=core_storage.peer_storage, **dcp_kwargs) if shard.world_size > 1 else None)
-            )
+            else (create_head_exchange(group, device, max_rows=route_rows,
+                heads=shard.world_size,
+                head_dim=(weights.config.text["routed_expert_hidden_size"] + 2 * weights.config.text["num_experts"]) // shard.world_size,
+                ipc=core_storage.peer_storage, **dcp_kwargs) if shard.world_size > 1 else None)
         )
         dcp_group, dcp_rank, dcp_reduction, dcp_groups = group, rank, collective, ()
         dcp_ipc = core_storage.peer_storage

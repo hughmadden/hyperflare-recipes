@@ -453,6 +453,8 @@ def test_pipelined_decoder_passes_clone_false_and_selects_dma_hidden_prefill(mon
     socket_rt = SimpleNamespace(algorithm="oneshot", for_stream=lambda: SimpleNamespace(should_allreduce=lambda t: t.shape[0] <= 1024))
 
     src_2048 = torch.empty((2048, 7168), dtype=torch.bfloat16)
+    src_1536 = torch.empty((1536, 7168), dtype=torch.bfloat16)
+    src_1024 = torch.empty((1024, 7168), dtype=torch.bfloat16)
     src_256 = torch.empty((256, 7168), dtype=torch.bfloat16)
     src_128 = torch.empty((128, 7168), dtype=torch.bfloat16)
     src_8 = torch.empty((8, 7168), dtype=torch.bfloat16)
@@ -461,8 +463,14 @@ def test_pipelined_decoder_passes_clone_false_and_selects_dma_hidden_prefill(mon
         socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_2048[:1024], total_tokens=2048
     ) is dma
     assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_1536[:1024], total_tokens=1536
+    ) is socket_rt
+    assert decoder._select_hidden_prefill_runtime(
+        socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_1024, total_tokens=1024
+    ) is socket_rt
+    assert decoder._select_hidden_prefill_runtime(
         socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_256, total_tokens=256
-    ) is dma
+    ) is socket_rt
     assert decoder._select_hidden_prefill_runtime(
         socket_rt, dma, mode="prefill", row_shard_prefill=False, source=src_128, total_tokens=128
     ) is socket_rt

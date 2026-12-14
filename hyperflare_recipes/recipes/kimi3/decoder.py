@@ -92,7 +92,7 @@ def _runtime_accepts_chunk(runtime, tensor):
     return runtime.should_allreduce(tensor)
 
 
-DMA_PREFILL_MIN_TOKENS = 256
+DMA_PREFILL_MIN_TOKENS = 2048
 DMA_PREFILL_MAX_ROWS = 1024
 
 

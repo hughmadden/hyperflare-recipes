@@ -142,7 +142,7 @@ def test_bootstrap_sm89_tp8_avoids_island_rs_and_shares_dma_prefill_channel(reci
         ("ar", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "algorithm_override": "socket_pairs"}),
         ("dma", {"max_tokens": 1024, "hidden_size": 7168, "ipc": "ipc", "fp8": "0"}),
     ]
-    for cap, expected_dma in ((128, None), (256, 256), (512, 512), (1024, 1024)):
+    for cap, expected_dma in ((128, None), (256, None), (512, None), (1024, None), (1536, None), (2048, 1024)):
         calls.clear()
         d_rt, p_rt = bootstrap._prepare_ada_exlr8_channels(
             "grp", "dev", ada_exlr8=True, row_shard_prefill=False, max_tokens=cap, hidden_size=7168, ipc="ipc"
