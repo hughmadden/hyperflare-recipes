@@ -239,7 +239,8 @@ def test_glm53_row_shard_prefill_capacities_align_pipelined_and_shard_rows():
     assert _glm53_cfg(world=2, chunk=4096, row_shard=True, stream_overlap=True).prefill_capacities == ignition_prefill_capacities(4096)
     assert _glm53_cfg(world=2, chunk=6144, row_shard=True, stream_overlap=False).prefill_capacities == ignition_prefill_capacities(6144)
 
-    # Multi-host RoCE TP4 cannot take _prefill_pipelined (DmaAllReduce only), so it uses the
+    # Multi-host RoCE TP4 stays serial below PIPELINED_PREFILL_TOKENS_ROCE (8192) and pipelines
+    # at >= 8192 (whose default capacities are already 1024-aligned), so chunk=4096 uses the
     # 512-token _prefill_shard_rows quantum and retains default 1536/2560/3584 buckets.
     roce_tp4 = _glm53_cfg(
         world=4,

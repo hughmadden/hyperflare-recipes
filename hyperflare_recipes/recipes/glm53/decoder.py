@@ -278,11 +278,14 @@ class PreparedGlmLayer:
             self.mlp_gather_b = PreparedGatherShards(scratch.mlp_hc.normalized, mlp_buf,
                 name=f"{name}.mlp_gather.1", **collective)
         if isinstance(mlp_weights, MoEWeights):
-            # Reserve at least 8 SMs (or the collective runtime's requirement if larger) for
-            # concurrent auxiliary-stream DMA / collective / weight-gather kernels so resident
-            # cooperative MoE cannot deadlock them.
+            # Reserve SMs for concurrent auxiliary-stream DMA / collective / weight-gather kernels
+            # so resident cooperative MoE cannot deadlock them. On PCIe reserve at least 8 SMs; on
+            # RoCE reserve the runtime's exact pipe_blocks requirement (4 on GB10) to avoid cutting
+            # SM count unnecessarily on 48-SM integrated GPUs.
             moe_reserve_sms = (
-                max(8, _collective_reserve_sms(collective["runtime"]))
+                (_collective_reserve_sms(collective["runtime"])
+                 if _roce(collective["runtime"])
+                 else max(8, _collective_reserve_sms(collective["runtime"])))
                 if (mode == "prefill" and workspace.overlap)
                 else 0
             )
@@ -301,10 +304,11 @@ class PreparedGlmLayer:
             )
             self.mlp_reduce_a = self.mlp_reduce_b = None
         else:
+            mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
             self.mlp_reduce_a = PreparedReduceScatter(scratch.mlp.output, scratch.mlp_output,
-                name=f"{name}.mlp_scatter.0", **collective)
+                name=f"{name}.mlp_scatter.0", **mlp_reduce_kwargs, **collective)
             self.mlp_reduce_b = PreparedReduceScatter(scratch.mlp.output, scratch.mlp_output,
-                name=f"{name}.mlp_scatter.1", **collective)
+                name=f"{name}.mlp_scatter.1", **mlp_reduce_kwargs, **collective)
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
             scratch.mlp_hc.post, scratch.mlp_hc.comb, output, session=session, name=f"{name}.post")
 
@@ -763,15 +767,23 @@ class PreparedGlmLayer:
         mres_a, mpost_a, mcomb_a, ffn_a_sh = self.mlp_hc(att_a, res_a, post_a, comb_a)
         att_b = self.cr_attention_reduce_b.finish(p_rs_b, ffn_a_sh)
 
-        p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=(att_b,))
+        p_w2a = (
+            weight_gather.start_input_all(next_layer_index, [att_b], channel_token=channel_token)
+            if weight_gather is not None and next_layer_index is not None else None
+        )
+        if p_w2a is not None:
+            order_barrier(att_b, [channel_token])
+
+        ffn_deps = (att_b, *p_w2a.buffers, *p_w2a.o_buffers) if p_w2a is not None else (att_b,)
+        p_ffn_a = self.cr_mlp_gather_a.start(ffn_a_sh, channel_token, dependencies=ffn_deps)
         att_b = self._apply_attention_steering(att_b, scale_b)
         mres_b, mpost_b, mcomb_b, ffn_b_sh = self.mlp_hc(att_b, res_b, post_b, comb_b)
         ffn_a = self.cr_mlp_gather_a.finish(p_ffn_a, ffn_b_sh)
 
-        out, pend_b, _ = self._finish_pipelined_ffn(
+        out, pend_b, pending_next_w = self._finish_pipelined_ffn(
             ffn_a, ffn_b_sh, (mres_a, mpost_a, mcomb_a), (mres_b, mpost_b, mcomb_b),
-            channel_token=channel_token)
-        return out, pend_b
+            weight_gather=weight_gather, p_w2a=p_w2a, channel_token=channel_token)
+        return (out, pend_b, pending_next_w) if weight_gather is not None else (out, pend_b)
 
     def _forward_pipelined_row_shard_kda(self, incoming, metadata, *, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
@@ -1112,17 +1124,27 @@ class PreparedGlmLayer:
 
     def _finish_pipelined_ffn(self, ffn_a, ffn_b_sh, carry_a, carry_b, *,
                               weight_gather=None, p_w2a=None, channel_token=None):
+        fuse_addend = isinstance(self.mlp, PreparedGlmMoe) and getattr(self.mlp_reduce_a, "fused_addend", False)
         p_ffn_b = self.cr_mlp_gather_b.start(ffn_b_sh, channel_token, dependencies=(ffn_a,))
-        mlp_out_a = self.mlp(ffn_a)
-        ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, mlp_out_a)
+        if fuse_addend:
+            routed_a, shared_a = self.mlp(ffn_a, combine_output=False)
+            ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, (routed_a, shared_a))
+            p_mlp_a = self.cr_mlp_reduce_a.start(routed_a, channel_token, dependencies=(ffn_b,), addend=shared_a)
+            routed_b, shared_b = self.mlp(ffn_b, combine_output=False)
+            mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, (routed_b, shared_b))
+            p_mlp_b = self.cr_mlp_reduce_b.start(routed_b, channel_token, dependencies=(mlp_a,), addend=shared_b)
+            phase2b_deps = [routed_b, shared_b, mlp_a]
+        else:
+            mlp_out_a = self.mlp(ffn_a)
+            ffn_b = self.cr_mlp_gather_b.finish(p_ffn_b, mlp_out_a)
+            p_mlp_a = self.cr_mlp_reduce_a.start(mlp_out_a, channel_token, dependencies=(ffn_b,))
+            mlp_out_b = self.mlp(ffn_b)
+            mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, mlp_out_b)
+            p_mlp_b = self.cr_mlp_reduce_b.start(mlp_out_b, channel_token, dependencies=(mlp_a,))
+            phase2b_deps = [mlp_out_b, mlp_a]
 
-        p_mlp_a = self.cr_mlp_reduce_a.start(mlp_out_a, channel_token, dependencies=(ffn_b,))
-        mlp_out_b = self.mlp(ffn_b)
-        mlp_a = self.cr_mlp_reduce_a.finish(p_mlp_a, mlp_out_b)
-
-        p_mlp_b = self.cr_mlp_reduce_b.start(mlp_out_b, channel_token, dependencies=(mlp_a,))
         pending_next_w = (
-            weight_gather.start_phase2b(p_w2a, [mlp_out_b, mlp_a], channel_token=channel_token)
+            weight_gather.start_phase2b(p_w2a, phase2b_deps, channel_token=channel_token)
             if weight_gather is not None and p_w2a is not None else None
         )
         if pending_next_w is not None:

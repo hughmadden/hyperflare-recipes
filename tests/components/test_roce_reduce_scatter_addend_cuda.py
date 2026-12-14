@@ -21,7 +21,11 @@ import torch
 import torch.distributed as dist
 
 from hyperflare_recipes.components import collectives
-from hyperflare_recipes.components.collectives import PreparedReduceScatter
+from hyperflare_recipes.components.collectives import (
+    AsyncOrderedCollective,
+    PreparedReduceScatter,
+    StreamEventSlot,
+)
 from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
 from ignition.preparation.aot import ForwardCache
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
@@ -40,16 +44,19 @@ pytestmark = pytest.mark.skipif(
 class _ReduceScatterPairForward:
     """Compiled test forward comparing unfused torch.add + reduce-scatter against fused addend."""
 
-    def __init__(self, op_unfused, op_fused, rows: int, hidden: int, shard_rows: int, device: torch.device):
+    def __init__(self, op_unfused, op_fused, async_fused, rows: int, hidden: int, shard_rows: int, device: torch.device):
         self.op_unfused = op_unfused
         self.op_fused = op_fused
+        self.async_fused = async_fused
         self.routed = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
         self.shared = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
         self.channel_u = torch.zeros(1, dtype=torch.int32, device=device)
         self.channel_f = torch.zeros(1, dtype=torch.int32, device=device)
+        self.channel_a = torch.zeros(1, dtype=torch.int32, device=device)
         self.out_unfused = torch.empty((shard_rows, hidden), dtype=torch.bfloat16, device=device)
         self.out_fused_sync = torch.empty((shard_rows, hidden), dtype=torch.bfloat16, device=device)
         self.out_fused_direct = torch.empty((shard_rows, hidden), dtype=torch.bfloat16, device=device)
+        self.out_fused_async = torch.empty((shard_rows, hidden), dtype=torch.bfloat16, device=device)
 
     def __call__(self):
         combined = torch.add(self.routed, self.shared)
@@ -64,6 +71,8 @@ class _ReduceScatterPairForward:
                 PreparedGlmLayer._sync_reduce(self.op_fused, combined, self.channel_f)
             )
             self.out_fused_direct.copy_(self.op_fused(self.routed, addend=self.shared))
+        pending_async = self.async_fused.start(self.routed, self.channel_a, addend=self.shared)
+        self.out_fused_async.copy_(self.async_fused.finish(pending_async, (self.routed, self.shared)))
 
 
 @torch.no_grad()
@@ -173,7 +182,10 @@ def test_roce_reduce_scatter_addend_forward_cache_and_cudagraph_parity(tmp_path)
                 ).functional(session=session)
                 assert op_u.fused_addend is False
                 assert op_f.fused_addend is collectives._roce_supports_reduce_scatter_addend(runtime, src)
-                ops[rows] = (op_u, op_f)
+                async_f = AsyncOrderedCollective(
+                    op_f, kind="reduce", stream_handle=arena.auxiliary_stream.cuda_stream, handoff_ev=StreamEventSlot(),
+                )
+                ops[rows] = (op_u, op_f, async_f)
 
             session.tune(show_progress=False)
             arena.release_preparation()
@@ -188,7 +200,7 @@ def test_roce_reduce_scatter_addend_forward_cache_and_cudagraph_parity(tmp_path)
             for restored in (False, True):
                 forwards = {
                     f"rs_{rows}": _ReduceScatterPairForward(
-                        ops[rows][0], ops[rows][1], rows, hidden, rows // world_size, device,
+                        ops[rows][0], ops[rows][1], ops[rows][2], rows, hidden, rows // world_size, device,
                     )
                     for rows in shapes
                 }
@@ -221,6 +233,7 @@ def test_roce_reduce_scatter_addend_forward_cache_and_cudagraph_parity(tmp_path)
                         fwd.out_unfused.zero_()
                         fwd.out_fused_sync.zero_()
                         fwd.out_fused_direct.zero_()
+                        fwd.out_fused_async.zero_()
                         torch.cuda.synchronize(device)
                         dist.barrier()
                         before = torch.cuda.memory_stats(device)
@@ -232,6 +245,7 @@ def test_roce_reduce_scatter_addend_forward_cache_and_cudagraph_parity(tmp_path)
 
                         torch.testing.assert_close(fwd.out_fused_sync, fwd.out_unfused, rtol=0, atol=0)
                         torch.testing.assert_close(fwd.out_fused_direct, fwd.out_unfused, rtol=0, atol=0)
+                        torch.testing.assert_close(fwd.out_fused_async, fwd.out_unfused, rtol=0, atol=0)
                         for counter in (
                             "allocation.all.allocated", "allocation.all.freed",
                             "segment.all.allocated", "segment.all.freed",

@@ -11,7 +11,10 @@ import torch
 
 from hyperflare_recipes.components import collectives
 from hyperflare_recipes.components.collectives import (
+    AsyncOrderedCollective,
     PreparedReduceScatter,
+    StreamEventSlot,
+    dma_reduce_addend_enqueue,
     ordered_reduce_scatter_addend,
 )
 from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
@@ -353,6 +356,7 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
         return real_ordered_rs_addend(*args)
 
     monkeypatch.setattr(decoder, "_install_mhc", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder, "_collect_plans", lambda *args: ())
     monkeypatch.setattr(decoder, "PreparedMHC", _StubMHC)
     monkeypatch.setattr(decoder, "PreparedMHCPost", _StubPost)
     monkeypatch.setattr(decoder, "PreparedGlmMLA", _StubAttn)
@@ -432,6 +436,7 @@ def test_glm53_serial_layer_wires_moe_addend_through_reduce_scatter(
     ("case", "expect_fused"),
     [
         ("ring_rs_unfused", False),
+        ("ring_rs_fused", True),
         ("ring_rs_kwonly_operation", False),
         ("ring_rs_legacy_sig", False),
         ("ring_rs_below_threshold", True),
@@ -441,6 +446,9 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
     declared, _ = patched_roce
     runtime = _roce_runtime(world=2, supports_addend=True)
     if case == "ring_rs_unfused":
+        runtime._uses_ring_rs_ag = lambda nbytes, operation="ring_rs": operation == "ring_rs" and nbytes >= 1024
+    elif case == "ring_rs_fused":
+        runtime.supports_ring_rs_addend = True
         runtime._uses_ring_rs_ag = lambda nbytes, operation="ring_rs": operation == "ring_rs" and nbytes >= 1024
     elif case == "ring_rs_kwonly_operation":
         def _kwonly_uses_ring_rs(nbytes, *, operation="ring_rs"):
@@ -479,10 +487,11 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
         (2, False, False, False, (4096, 4096), True),
         # 3-node open ring: fused scatter-gather
         (3, False, True, False, (3072, 4096), True),
-        # 4-node closed ring: below 4 MiB threshold uses fused scatter-gather; >= 4 MiB uses unfused ring_rs
+        # 4-node closed ring: below 4 MiB threshold uses fused scatter-gather;
+        # at/above 4 MiB uses fused ring_rs iff the live runtime advertises supports_ring_rs_addend.
         (4, True, False, True, (256, 4096), True),
-        (4, True, False, True, (1024, 4096), False),
-        (4, True, False, True, (4096, 4096), False),
+        (4, True, False, True, (1024, 4096), None),
+        (4, True, False, True, (4096, 4096), None),
     ],
 )
 def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
@@ -500,9 +509,10 @@ def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
     runtime._ring_ag_min_bytes = 4 << 20
 
     source = torch.empty(shape, dtype=torch.bfloat16)
+    expected = bool(getattr(runtime, "supports_ring_rs_addend", False)) if expect_fused is None else expect_fused
     assert collectives._accepts_keyword(RoceOneshotAllReduce.reduce_scatter, "addend") is True
     assert collectives._accepts_keyword(roce_prep._PreparedRoce.reduce_scatter, "addend") is True
-    assert collectives._roce_supports_reduce_scatter_addend(runtime, source) is expect_fused
+    assert collectives._roce_supports_reduce_scatter_addend(runtime, source) is expected
 
 
 def test_reduce_scatter_addend_defensive_guards(patched_roce):
@@ -562,3 +572,268 @@ def test_shared_zero_addend_releases_via_session_finalizer_before_session_gc(pat
     session.finalizers[0]()
     assert session not in collectives._ZERO_ADDENDS
     assert session not in collectives._ZERO_ADDEND_MAX
+
+
+def _patch_cpu_cuda_streams(monkeypatch):
+    from contextlib import nullcontext
+
+    events_recorded = []
+    events_waited = []
+
+    class _FakeEvent:
+        def record(self, stream):
+            events_recorded.append(stream)
+
+    class _FakeStream:
+        def __init__(self, stream_id=0, device=None):
+            self.cuda_stream = stream_id
+            self.device = device
+
+        def wait_event(self, event):
+            events_waited.append((self.cuda_stream, event))
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda stream, device=None: _FakeStream(stream, device))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    return events_recorded, events_waited
+
+
+def test_async_ordered_collective_addend_paths_guards_and_fullgraph_compile(monkeypatch, patched_roce):
+    _patch_cpu_cuda_streams(monkeypatch)
+    source = torch.randn((8, 64), dtype=torch.bfloat16)
+    addend = torch.randn_like(source)
+    channel = torch.zeros(1, dtype=torch.int32)
+    handoff = StreamEventSlot()
+
+    # 1. Single-rank op uses dma_reduce_addend_enqueue (3-tuple pending) and adds in place.
+    single_out = torch.empty_like(source)
+    single_op = PreparedReduceScatter(
+        source, single_out, runtime=None, session=None, coordinator=None, name="single.async", has_addend=True,
+    ).functional(session=SimpleNamespace())
+    async_single = AsyncOrderedCollective(single_op, kind="reduce", stream_handle=11, handoff_ev=handoff)
+    pending_single = async_single.start(source, channel, addend=addend)
+    assert len(pending_single) == 3
+    out_single = async_single.finish(pending_single, (source, addend))
+    torch.testing.assert_close(out_single, source + addend, rtol=0, atol=0)
+
+    # 2. Fused multi-rank RoCE op dispatches dma_reduce_addend_enqueue -> runtime.reduce_scatter(..., addend=...).
+    rt_fused = _roce_runtime(world=2, supports_addend=True)
+    shard = torch.empty((4, 64), dtype=torch.bfloat16)
+    op_fused = PreparedReduceScatter(
+        source, shard, runtime=rt_fused, session=_Session(),
+        coordinator=SimpleNamespace(hosts=()), name="fused.async", has_addend=True,
+    ).functional(session=SimpleNamespace())
+    assert op_fused.fused_addend is True
+    async_fused = AsyncOrderedCollective(op_fused, kind="reduce", stream_handle=12, handoff_ev=handoff)
+    pending_fused = async_fused.start(source, channel, addend=addend)
+    assert len(pending_fused) == 3
+    out_fused = async_fused.finish(pending_fused, (source, addend))
+    torch.testing.assert_close(out_fused, (source + addend)[:4], rtol=0, atol=0)
+    assert rt_fused.calls[-1][2] is not None
+
+    # 3. Unfused multi-rank RoCE op falls back to source + addend + dma_reduce_enqueue (2-tuple pending),
+    #    and direct misuse of dma_reduce_addend_enqueue fails closed with ValueError.
+    rt_unfused = _roce_runtime(world=2, supports_addend=False)
+    op_unfused = PreparedReduceScatter(
+        source, shard, runtime=rt_unfused, session=_Session(),
+        coordinator=SimpleNamespace(hosts=()), name="unfused.async", has_addend=True,
+    ).functional(session=SimpleNamespace())
+    assert op_unfused.fused_addend is False
+    async_unfused = AsyncOrderedCollective(op_unfused, kind="reduce", stream_handle=13, handoff_ev=handoff)
+    pending_unfused = async_unfused.start(source, channel, addend=addend)
+    assert len(pending_unfused) == 2
+    out_unfused = async_unfused.finish(pending_unfused, source)
+    torch.testing.assert_close(out_unfused, (source + addend)[:4], rtol=0, atol=0)
+    assert rt_unfused.calls[-1][2] is None
+
+    with pytest.raises(ValueError, match="fused_addend"):
+        dma_reduce_addend_enqueue(
+            source, addend, torch.empty_like(shard), channel, [], op_unfused.handle, 13, handoff.handle, -1,
+        )
+
+    # 4. Defensive guards: gather rejects addend, and mismatched/non-contiguous addends fail fast.
+    async_gather = AsyncOrderedCollective(op_fused, kind="gather", stream_handle=14, handoff_ev=handoff)
+    with pytest.raises(ValueError, match="gather does not accept an addend"):
+        async_gather.start(source, channel, addend=addend)
+    with pytest.raises(ValueError, match="contiguous"):
+        async_fused.start(source, channel, addend=torch.randn((4, 64), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="contiguous"):
+        async_fused.start(source, channel, addend=torch.randn((8, 64), dtype=torch.float32))
+    with pytest.raises(ValueError, match="contiguous"):
+        async_fused.start(source, channel, addend=torch.randn((8, 128), dtype=torch.bfloat16)[:, ::2])
+
+    # 5. Fullgraph torch.compile traces dma_reduce_addend_enqueue and stream_event_wait cleanly.
+    @torch.compile(backend="eager", fullgraph=True)
+    def run_compiled(x, y, tok):
+        p = async_fused.start(x, tok, addend=y)
+        return async_fused.finish(p, (x, y))
+
+    out_compiled = run_compiled(source, addend, channel)
+    torch.testing.assert_close(out_compiled, (source + addend)[:4], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fused_addend", [True, False])
+@pytest.mark.parametrize("mlp_quarters", [False, True])
+def test_glm53_pipelined_ffn_wires_moe_addend_and_quarter_ops(monkeypatch, patched_roce, fused_addend, mlp_quarters):
+    from hyperflare_recipes.components.mhc import MHCScratch
+    from hyperflare_recipes.recipes.glm53 import decoder
+    from hyperflare_recipes.recipes.glm53.weights import MoEWeights
+
+    _patch_cpu_cuda_streams(monkeypatch)
+    mlp_calls = []
+
+    class _StubMHC:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class _StubPost:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, mlp, res, post, comb):
+            return mlp
+
+    class _StubAttn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class _StubGather:
+        single = True
+        handle = 0
+
+        def __init__(self, source, destination, **kwargs):
+            self.output = destination
+
+        def functional(self, *, session):
+            self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+            self.output = None
+            return self
+
+    class _StubGlmMoe:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, x, *, combine_output=True):
+            mlp_calls.append(combine_output)
+            routed = x * 2
+            shared = x * 3
+            return (routed, shared) if not combine_output else (routed + shared)
+
+    monkeypatch.setattr(decoder, "_install_mhc", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder, "_collect_plans", lambda *args: ())
+    monkeypatch.setattr(decoder, "PreparedMHC", _StubMHC)
+    monkeypatch.setattr(decoder, "PreparedMHCPost", _StubPost)
+    monkeypatch.setattr(decoder, "PreparedGlmMLA", _StubAttn)
+    monkeypatch.setattr(decoder, "PreparedGatherShards", _StubGather)
+    monkeypatch.setattr(decoder, "PreparedGlmMoe", _StubGlmMoe)
+
+    runtime = _roce_runtime(world=2, supports_addend=fused_addend)
+    runtime.pipe_blocks = 4
+    rows = 4
+    half = 8
+    hc_rows = rows // 2 if mlp_quarters else rows
+    mlp_tokens = half // 2 if mlp_quarters else half
+    hidden = 4096
+    layer_scratch = SimpleNamespace(
+        attention_hc=MHCScratch.allocate(hc_rows, hidden, "cpu"),
+        mlp_hc=MHCScratch.allocate(hc_rows, hidden, "cpu"),
+        attention=SimpleNamespace(output=torch.zeros((half * 2, hidden), dtype=torch.bfloat16)),
+        mlp=SimpleNamespace(output=torch.zeros((mlp_tokens, hidden), dtype=torch.bfloat16)),
+        attention_output=torch.zeros((hc_rows, hidden), dtype=torch.bfloat16),
+        mlp_output=torch.zeros((hc_rows, hidden), dtype=torch.bfloat16),
+    )
+    module = SimpleNamespace(
+        block_type="indexed_attention",
+        self_attn=SimpleNamespace(),
+        mlp=SimpleNamespace(),
+        attn_hc=SimpleNamespace(input_norm=SimpleNamespace(eps=1e-6), hc_eps=1e-6, hc_sinkhorn_iters=20),
+        input_layernorm=SimpleNamespace(variance_epsilon=1e-6),
+        ffn_hc=SimpleNamespace(),
+        post_attention_layernorm=SimpleNamespace(),
+    )
+    mlp_weights = MoEWeights(
+        router=None, correction=None, shared=None, experts=None, experts_a4_prefill=False,
+    )
+    workspace = SimpleNamespace(
+        overlap=True,
+        auxiliary_stream=SimpleNamespace(cuda_stream=99),
+        register_parallel=lambda *args, **kwargs: None,
+    )
+    extra_kwargs = {}
+    if mlp_quarters:
+        extra_kwargs.update(
+            row_shard_attention=True,
+            replicated_attention=SimpleNamespace(),
+            context=SimpleNamespace(records=object(), shards=SimpleNamespace(world=2)),
+            row_shard_buffers=SimpleNamespace(
+                attn_norm=torch.zeros((rows, hidden), dtype=torch.bfloat16),
+                cache_sh=torch.zeros((rows, 768), dtype=torch.bfloat16),
+                cache_full=torch.zeros((half, 768), dtype=torch.bfloat16),
+            ),
+        )
+    layer = decoder.PreparedGlmLayer(
+        module, SimpleNamespace(), mlp_weights, SimpleNamespace(),
+        torch.zeros((hc_rows, 4, hidden), dtype=torch.bfloat16),
+        torch.zeros((hc_rows, 4, hidden), dtype=torch.bfloat16),
+        layer_scratch, None, None,
+        mode="prefill", runtime=runtime, coordinator=SimpleNamespace(hosts=()), session=_Session(),
+        name="layer0", workspace=workspace,
+        gathered_input=torch.zeros((half, hidden), dtype=torch.bfloat16),
+        full_attention_input=torch.zeros((half * 2, hidden), dtype=torch.bfloat16),
+        gathered_mlp=torch.zeros((mlp_tokens, hidden), dtype=torch.bfloat16) if mlp_quarters else None,
+        pipelined=True,
+        mlp_quarters=mlp_quarters,
+        **extra_kwargs,
+    )
+
+    if mlp_quarters:
+        # Quarter-MLP never passes an addend, so quarter reduce-scatters must not enable fused_addend.
+        assert all(op.fused_addend is False for op in layer.mlp_reduce_q)
+        return
+
+    layer.cr_mlp_gather_b.functional(session=SimpleNamespace())
+    layer.cr_mlp_reduce_a.functional(session=SimpleNamespace())
+    layer.cr_mlp_reduce_b.functional(session=SimpleNamespace())
+
+    assert layer.mlp_reduce_a.fused_addend is fused_addend
+    assert layer.mlp_reduce_b.fused_addend is fused_addend
+
+    # Spy on AsyncOrderedCollective start/finish inside _finish_pipelined_ffn.
+    finish_deps = []
+    start_addends = []
+    orig_start = AsyncOrderedCollective.start
+    orig_finish = AsyncOrderedCollective.finish
+
+    def _spy_start(self, src, tok, *, dependencies=(), addend=None):
+        start_addends.append((self.kind, addend is not None))
+        return orig_start(self, src, tok, dependencies=dependencies, addend=addend)
+
+    def _spy_finish(self, pending, dependency):
+        finish_deps.append((self.kind, isinstance(dependency, tuple), len(dependency) if isinstance(dependency, tuple) else 1))
+        return orig_finish(self, pending, dependency)
+
+    monkeypatch.setattr(AsyncOrderedCollective, "start", _spy_start)
+    monkeypatch.setattr(AsyncOrderedCollective, "finish", _spy_finish)
+    monkeypatch.setattr(
+        collectives, "dma_gather_enqueue",
+        lambda src, out, *args: out.copy_(torch.cat([src, src], dim=0)),
+    )
+
+    ffn_a = torch.full((half, hidden), 1.0, dtype=torch.bfloat16)
+    ffn_b_sh = torch.full((rows, hidden), 2.0, dtype=torch.bfloat16)
+    carry = (torch.zeros((rows, hidden)), torch.zeros((rows, hidden)), torch.zeros((rows, hidden)))
+    channel = torch.zeros(1, dtype=torch.int32)
+    (out_a, out_b), pend_b, pending_next_w = layer._finish_pipelined_ffn(
+        ffn_a, ffn_b_sh, carry, carry, channel_token=channel,
+    )
+    assert pend_b is None and pending_next_w is None
+    torch.testing.assert_close(out_a, torch.full((rows, hidden), 5.0, dtype=torch.bfloat16), rtol=0, atol=0)
+    torch.testing.assert_close(out_b, torch.full((rows, hidden), 10.0, dtype=torch.bfloat16), rtol=0, atol=0)
+    assert mlp_calls == [not fused_addend, not fused_addend]
+    assert start_addends == [("gather", False), ("reduce", fused_addend), ("reduce", fused_addend)]
+    # When fused, both routed and shared outputs anchor cr_mlp_gather_b.finish and cr_mlp_reduce_a.finish.
+    if fused_addend:
+        assert finish_deps[:2] == [("gather", True, 2), ("reduce", True, 2)]
+    else:
+        assert finish_deps[:2] == [("gather", False, 1), ("reduce", False, 1)]

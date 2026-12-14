@@ -351,9 +351,19 @@ def _roce_supports_reduce_scatter_addend(runtime, source) -> bool:
             if _accepts_keyword(uses_ring_rs, "operation")
             else uses_ring_rs(nbytes)
         )
-        if in_ring_rs:
+        if in_ring_rs and not getattr(runtime, "supports_ring_rs_addend", False):
             return False
     return True
+
+
+def _validate_reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor) -> None:
+    if (
+        addend.shape != source.shape
+        or addend.dtype != source.dtype
+        or addend.device != source.device
+        or not addend.is_contiguous()
+    ):
+        raise ValueError("reduce-scatter addend must be contiguous and match source shape, dtype, and device")
 
 
 def _roce_plan(runtime, coordinator, surface):
@@ -999,13 +1009,8 @@ class PreparedReduceScatter:
         return self
 
     def __call__(self, source, output=None, *, addend=None, dependencies=()):
-        if addend is not None and (
-            addend.shape != source.shape
-            or addend.dtype != source.dtype
-            or addend.device != source.device
-            or not addend.is_contiguous()
-        ):
-            raise ValueError("reduce-scatter addend must be contiguous and match source shape, dtype, and device")
+        if addend is not None:
+            _validate_reduce_scatter_addend(source, addend)
         if output is None:
             output = self.output
         if output is None:
@@ -2696,6 +2701,34 @@ def _fake_dma_reduce_enqueue(source, output, channel_token, dependencies, handle
     pass
 
 
+@torch.library.custom_op("flare::dma_reduce_addend_enqueue", mutates_args=("output", "channel_token"))
+def dma_reduce_addend_enqueue(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                              channel_token: torch.Tensor, dependencies: list[torch.Tensor],
+                              handle: int, stream: int, handoff_ev: int, done_ev: int) -> None:
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream, device=source.device)
+    if handoff_ev >= 0:
+        ev = _EVENTS[handoff_ev].get()
+        ev.record(main)
+        aux.wait_event(ev)
+    op = _OWNERS[handle]
+    with torch.cuda.stream(aux):
+        if op.single:
+            torch.add(source, addend, out=output)
+        elif getattr(op, "fused_addend", False):
+            op.runtime.reduce_scatter(source, out=output, addend=addend, plan=op.plan)
+        else:
+            raise ValueError("dma_reduce_addend_enqueue requires fused_addend or a single-rank op")
+        if done_ev >= 0:
+            _EVENTS[done_ev].get().record(aux)
+
+
+@dma_reduce_addend_enqueue.register_fake
+def _fake_dma_reduce_addend_enqueue(source, addend, output, channel_token, dependencies, handle,
+                                    stream, handoff_ev, done_ev):
+    pass
+
+
 class AsyncOrderedCollective:
     """Ordered asynchronous gather or reduce-scatter on an auxiliary CUDA stream.
 
@@ -2715,22 +2748,38 @@ class AsyncOrderedCollective:
         self.op.functional(session=session)
         return self
 
-    def start(self, source: torch.Tensor, channel_token: torch.Tensor, *, dependencies=()):
+    def start(self, source: torch.Tensor, channel_token: torch.Tensor, *, dependencies=(), addend=None):
         if getattr(self.op, "output", None) is not None:
             output = self.op.output
         else:
             shape, stride, dtype = self.op.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        deps = [source, *dependencies]
         if self.kind == "gather":
+            if addend is not None:
+                raise ValueError("AsyncOrderedCollective gather does not accept an addend")
+            deps = [source, *dependencies]
             dma_gather_enqueue(source, output, channel_token, deps, 0, -1, self.op.handle,
                                self.stream_handle, self.handoff_ev.handle, self.done_ev.handle, 0)
-        else:
-            dma_reduce_enqueue(source, output, channel_token, deps, self.op.handle,
-                               self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
+            return (source, output)
+        if addend is not None:
+            _validate_reduce_scatter_addend(source, addend)
+            if self.op.single or getattr(self.op, "fused_addend", False):
+                deps = [source, addend, *dependencies]
+                dma_reduce_addend_enqueue(source, addend, output, channel_token, deps, self.op.handle,
+                                          self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
+                return (source, addend, output)
+            source = source + addend
+        deps = [source, *dependencies]
+        dma_reduce_enqueue(source, output, channel_token, deps, self.op.handle,
+                           self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
         return (source, output)
 
     def finish(self, pending, dependency):
+        extra = list(dependency) if isinstance(dependency, (tuple, list)) else [dependency]
+        if len(pending) == 3:
+            source, addend, output = pending
+            stream_event_wait([output], [source, addend, *extra], self.done_ev.handle)
+            return output
         source, output = pending
-        stream_event_wait([output], [source, dependency], self.done_ev.handle)
+        stream_event_wait([output], [source, *extra], self.done_ev.handle)
         return output

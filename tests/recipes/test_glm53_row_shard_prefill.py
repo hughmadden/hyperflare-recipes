@@ -311,6 +311,7 @@ def test_contiguous_shard_reconstruction_and_deinterleave():
 
 def test_quarter_mlp_prefill_threshold():
     assert stack.QUARTER_MLP_PREFILL_TOKENS == 10240
+    assert stack.QUARTER_MLP_ROCE_MAX_HALF_TOKENS == 8192
     for tok in (10240, 12288, 14336, 16384):
         assert tok >= stack.QUARTER_MLP_PREFILL_TOKENS
         assert tok % (4 * 128 * 4) == 0
@@ -388,6 +389,35 @@ def test_roce_serial_row_shard_eligibility_and_reconstruction(monkeypatch):
     assert decoder.shard_rows is not None and decoder.shard_rows.numel() == 1024
     assert decoder.final_gather is not None
     assert all(not layer.pipelined and layer.gathered_input is not None for layer in decoder.layers)
+
+
+def test_roce_pipelined_row_shard_eligibility_8k_and_16k(monkeypatch):
+    class FakeRoceRuntime:
+        def __init__(self, *, pipe_bytes=128 << 20):
+            self.world_size = 4
+            self.pipe_bytes = pipe_bytes
+            self.rank = 0
+            self.should_reduce_scatter = lambda source: True
+            self.should_gather_shards = lambda source: True
+
+    monkeypatch.setattr(stack, "_roce", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack, "row_shard_surfaces", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack.PreparedReduceScatter, "fits",
+                        staticmethod(lambda rt, src, dst: isinstance(rt, FakeRoceRuntime)))
+    monkeypatch.setattr(stack.PreparedGatherShards, "fits",
+                        staticmethod(lambda rt, src, dst: isinstance(rt, FakeRoceRuntime)))
+
+    class DummyGather(stack.PreparedGatherShards):
+        def __init__(self, source, destination, *, runtime, name, **kwargs):
+            self.name = name
+
+    monkeypatch.setattr(stack, "PreparedGatherShards", DummyGather)
+    for tokens in (8192, 16384):
+        decoder = prepare(monkeypatch, tokens, FakeRoceRuntime(), workspace=FakeArena(overlap=True))
+        assert decoder.pipelined
+        assert decoder.half_tokens == tokens // 2
+        assert not decoder.mlp_quarters
+        assert all(layer.pipelined for layer in decoder.layers)
 
 
 def test_tp2_roce_and_dma_row_shard_eligibility(monkeypatch):
@@ -1008,3 +1038,486 @@ def test_bootstrap_pcie_cp1_single_segment_and_dma_downsize():
     assert bootstrap._pcie_prefill_dma_tokens(cfg(context_parallel=False), 4) == 8192
     assert bootstrap._pcie_prefill_dma_tokens(cfg(context_parallel=True), 4) == 8192
     assert bootstrap._pcie_prefill_dma_tokens(cfg(context_parallel=False, stream_overlap=False), 4) == 32768
+
+
+def test_roce_quarter_mlp_eligibility_matches_mlp_quarters_when_pipe_fits_quarter_only(monkeypatch):
+    class FakeRoceRuntime:
+        def __init__(self, *, pipe_bytes):
+            self.world_size = 4
+            self.pipe_bytes = pipe_bytes
+            self.rank = 0
+            self.should_reduce_scatter = lambda source: source.numel() * source.element_size() <= self.pipe_bytes
+            self.should_gather_shards = lambda source: source.numel() * source.element_size() * self.world_size <= self.pipe_bytes
+
+    def _fits_rs(rt, src, dst):
+        del dst
+        return isinstance(rt, FakeRoceRuntime) and src.numel() * src.element_size() <= rt.pipe_bytes
+
+    def _fits_ag(rt, src, dst):
+        return isinstance(rt, FakeRoceRuntime) and dst.numel() * dst.element_size() <= rt.pipe_bytes
+
+    monkeypatch.setattr(stack, "_roce", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack, "row_shard_surfaces", lambda rt: isinstance(rt, FakeRoceRuntime))
+    monkeypatch.setattr(stack.PreparedReduceScatter, "fits", staticmethod(_fits_rs))
+    monkeypatch.setattr(stack.PreparedGatherShards, "fits", staticmethod(_fits_ag))
+    monkeypatch.setattr(stack, "_row_shard_capacity_bytes", lambda rt: rt.pipe_bytes)
+    monkeypatch.setattr(stack, "MLAScratch", SimpleNamespace(
+        allocate_row_shard=lambda *args, **kwargs: SimpleNamespace(rows_row_shard=lambda *a: None),
+    ))
+    monkeypatch.setattr(stack, "RowShardExchangeScratch", SimpleNamespace(
+        allocate=lambda *args, **kwargs: SimpleNamespace(
+            scan_sh=torch.zeros((1, 1), dtype=torch.bfloat16),
+            scan_full=torch.zeros((4, 1), dtype=torch.bfloat16),
+            mla_scratch=None,
+            kda_scratch=SimpleNamespace(rows=lambda n: None),
+            kda_rank_index=None,
+            kda_segment_eye=None,
+            kda_segment_pool=None,
+            kda_local_conv=None,
+        ),
+    ))
+
+    class DummyGather(stack.PreparedGatherShards):
+        def __init__(self, source, destination, *, runtime, name, **kwargs):
+            self.name = name
+
+    monkeypatch.setattr(stack, "PreparedGatherShards", DummyGather)
+    monkeypatch.setattr(stack, "ScratchArena", FakeArena)
+    monkeypatch.setattr(stack, "PreparedEmbedding", lambda *a, **kw: lambda **k: k["token_ids"][:, None].clone())
+    monkeypatch.setattr(stack, "PreparedVocabularyProjection", lambda *a, **kw: lambda h: h)
+    monkeypatch.setattr(stack, "PreparedGlmLayer", lambda *a, **kw: SimpleNamespace(
+        pipelined=kw.get("pipelined", False), attention=None, mlp_hc=None, mlp=None,
+    ))
+    monkeypatch.setattr(stack, "AttentionWeightGatherer", lambda *a, **kw: SimpleNamespace(
+        layer_is_gathered=lambda i: False,
+        layer_replicated=lambda i: None,
+        register_parallel=lambda *a, **kw: None,
+    ))
+    monkeypatch.setattr(stack, "full_mla_template", lambda *a, **kw: {})
+    monkeypatch.setattr(stack, "full_kda_template", lambda *a, **kw: {})
+
+    def _build_decoder(tokens, pipe_bytes):
+        full = torch.empty((tokens, 4096), dtype=torch.bfloat16)
+        hc = MHCScratch.allocate(tokens, 4096, "cpu")
+        branch = SimpleNamespace(
+            output=torch.empty_like(full),
+            index=SimpleNamespace(page_table=torch.empty(1, 1)),
+            slab=torch.empty((0, 528), dtype=torch.uint8),
+            rows=lambda n: SimpleNamespace(output=full[:n]),
+        )
+        scratch = stack.DecoderScratch(
+            embedding=full, residual=torch.empty_like(hc.residual),
+            selected_residual=hc.residual[:1], hidden=full[:1], local_logits=None, logits=None,
+            attention_hc=hc, mlp_hc=MHCScratch.allocate(tokens, 4096, "cpu"), kda=branch, mla=branch,
+            dense=branch, moe=branch, attention_output=torch.empty_like(full), mlp_output=torch.empty_like(full),
+        )
+        layers = [SimpleNamespace(block_type="indexed_attention")] + [SimpleNamespace(block_type="linear_attention")] * 44
+        language = SimpleNamespace(
+            layers=layers, embed_tokens=SimpleNamespace(weight=None),
+            hc_head=lambda v: v[:, :, 0], norm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
+        )
+        weights = SimpleNamespace(
+            tree=SimpleNamespace(model=SimpleNamespace(language_model=language)),
+            layers=[SimpleNamespace(attention={"input_proj": object()}, mlp=None, residual=None)] * 45,
+            head=None, shard=TensorParallelShard(0, 4),
+            replicated_attention={i: SimpleNamespace() for i in range(45)},
+        )
+        recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
+        recurrent.num_seqs.fill_(1)
+        recurrent.num_tokens.fill_(tokens)
+        recurrent.query_start_loc[1] = tokens
+        metadata = SimpleNamespace(
+            token_ids=torch.arange(tokens), sample_indices=torch.zeros(1, dtype=torch.int64),
+            recurrent=recurrent, indexed=None,
+        )
+        context = SimpleNamespace(records=object(), remote=True, shards=SimpleNamespace(world=4))
+        rt = FakeRoceRuntime(pipe_bytes=pipe_bytes)
+        return stack.PreparedDecoder(
+            weights, scratch, SimpleNamespace(layers=[None] * 45), metadata,
+            mode="prefill", runtime=rt, vocabulary_runtime=None, coordinator=None, session=None,
+            workspace=FakeArena(overlap=True), name="text", context=context,
+            row_shard_prefill=True, row_shard_attention=True, boundary_runtime=rt,
+        )
+
+    # 16384 with 32 MiB pipe_bytes fits quarter (4096) but not half (8192); because RoCE keeps
+    # half <= 8192 out of quarter-MLP, quarter_mlp_eligible must also be False so pipelining
+    # falls back cleanly rather than enabling pipelined=True with mlp_quarters=False.
+    dec_16k = _build_decoder(16384, 32 << 20)
+    assert not dec_16k.pipelined
+    assert not dec_16k.mlp_quarters
+
+    dec_12k = _build_decoder(12288, 24 << 20)
+    assert not dec_12k.pipelined
+    assert not dec_12k.mlp_quarters
+
+    # 32768 (half=16384 > 8192) with 64 MiB pipe_bytes fits quarter (8192 = 64 MiB) and enables quarter-MLP.
+    dec_32k = _build_decoder(32768, 64 << 20)
+    assert dec_32k.pipelined
+    assert dec_32k.mlp_quarters
+
+
+def test_forward_pipelined_row_shard_mla_matches_real_finish_select_shards_signature():
+    import inspect
+    from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
+    from hyperflare_recipes.recipes.glm53.mla import PreparedGlmMLA
+
+    real_sig = inspect.signature(PreparedGlmMLA.finish_select_shards)
+    bound_calls = []
+
+    class _RealSigMLA:
+        def project_shard(self, src, *, weights=None):
+            n = src.shape[0]
+            return (
+                torch.zeros((n, 1536), dtype=torch.bfloat16),
+                torch.zeros((n, 32, 128), dtype=torch.bfloat16),
+                torch.zeros((n, 32), dtype=torch.bfloat16),
+                torch.zeros((n, 768), dtype=torch.bfloat16),
+            )
+
+        def prepare_query_shard(self, qres, *, weights=None):
+            return torch.zeros((qres.shape[0], 64, 512), dtype=torch.bfloat16)
+
+        def start_query_shard(self, *args, **kwargs):
+            return None
+
+        def finish_query_shard(self, pending, qres, dep, *, weights=None):
+            return torch.zeros((qres.shape[0], 64, 512), dtype=torch.bfloat16)
+
+        def write_and_gather_pools(self, cache_all, metadata):
+            return torch.zeros((4, 64, 132), dtype=torch.uint8), torch.tensor([8], dtype=torch.int64)
+
+        def start_select_shards(self, *args, **kwargs):
+            return None
+
+        def gather_slab(self, metadata, end):
+            return torch.zeros((8, 528), dtype=torch.uint8)
+
+        def finish_select_shards(self, *args, **kwargs):
+            # Enforce exact runtime compatibility with PreparedGlmMLA.finish_select_shards.
+            bound = real_sig.bind(self, *args, **kwargs)
+            bound_calls.append(bound.arguments)
+            n = bound.arguments["pos_a"].shape[0]
+            return (
+                (torch.zeros((n, 2051), dtype=torch.int32), torch.zeros(n, dtype=torch.int32)),
+                (torch.zeros((n, 2051), dtype=torch.int32), torch.zeros(n, dtype=torch.int32)),
+            )
+
+        def attend_prepared_shard(self, absorbed, phys, sel, pos, slab, *, weights=None):
+            return torch.zeros((absorbed.shape[0], 4096), dtype=torch.bfloat16)
+
+    class _StubAsync:
+        def start(self, src, tok, *, dependencies=(), addend=None):
+            return (src, torch.cat([src, src], dim=0))
+
+        def finish(self, pending, dep):
+            return pending[-1]
+
+    layer = object.__new__(PreparedGlmLayer)
+    layer.attention = _RealSigMLA()
+    layer.attention_hc = lambda x: (x, x, x, x)
+    layer.mlp_hc = lambda att, *c: (att, att, att, att)
+    layer.cr_cache_gather_a = _StubAsync()
+    layer.cache_gather_b = SimpleNamespace()
+    layer._sync_gather = lambda op, src, tok, dependencies=(): torch.cat([src, src], dim=0)
+    layer.cr_mlp_gather_a = _StubAsync()
+    layer.has_carry = False
+    layer.mlp_quarters = False
+    layer.contiguous_shards = False
+    layer.half_tokens = 4
+    layer.shard_tokens = 2
+    layer.steering = None
+    layer._finish_pipelined_ffn = lambda *args, **kwargs: (("out_a", "out_b"), None, None)
+
+    src_a = torch.zeros((2, 4096), dtype=torch.bfloat16)
+    src_b = torch.zeros((2, 4096), dtype=torch.bfloat16)
+    pos_a = torch.arange(2, dtype=torch.int64)
+    pos_b = torch.arange(2, 4, dtype=torch.int64)
+    meta = SimpleNamespace(positions=torch.arange(4, dtype=torch.int64))
+    out, pend = layer._forward_pipelined_row_shard_mla(
+        (src_a, src_b), meta, pos_a=pos_a, pos_b=pos_b,
+        pending_mlp_b=None, channel_token=torch.zeros(1, dtype=torch.int32),
+    )
+    assert out == ("out_a", "out_b") and pend is None
+    assert len(bound_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("sequence", "contiguous_shards"),
+    [
+        pytest.param(
+            # Matches CP=1 + --row-shard-prefill --row-shard-attention on RoCE:
+            # row-sharded KDA -> row-sharded KDA -> head-parallel MLA -> row-sharded KDA.
+            [
+                ("linear_attention", True),
+                ("linear_attention", True),
+                ("indexed_attention", False),
+                ("linear_attention", True),
+            ],
+            True,
+            id="kda-head-parallel-mla-kda",
+        ),
+        pytest.param(
+            # Symmetric case: head-parallel KDA prefetching a row-sharded MLA layer
+            # with pre-allocated split o_buffers carried from start_input_all to start_phase2b.
+            [
+                ("linear_attention", False),
+                ("indexed_attention", True),
+                ("linear_attention", False),
+            ],
+            False,
+            id="head-parallel-kda-rs-mla",
+        ),
+    ],
+)
+def test_call_pipelined_prefetches_weights_across_head_parallel_transition(sequence, contiguous_shards):
+    from hyperflare_recipes.recipes.glm53.decoder import PreparedGlmLayer
+
+    tokens = 16
+    half = tokens // 2
+    world = 2
+    rows = half // world
+    hidden = 8
+
+    class _StubAsync:
+        def __init__(self, name, *, gather_to_half=True):
+            self.name = name
+            self.gather_to_half = gather_to_half
+            self.start_deps = []
+
+        def start(self, src, tok, *, dependencies=(), addend=None):
+            del tok, addend
+            self.start_deps.append(tuple(dependencies))
+            if self.gather_to_half:
+                out = torch.cat([src, src], dim=0)
+            else:
+                out = src[:rows].clone()
+            return (src, out)
+
+        def finish(self, pending, dep):
+            del dep
+            return pending[-1]
+
+    class _StubWeightGather:
+        def __init__(self):
+            self.events = []
+
+        def gather_sync(self, layer_index, *, channel_token=None):
+            assert channel_token is not None
+            self.events.append(("gather_sync", layer_index))
+            return SimpleNamespace(layer_index=layer_index, o_proj=f"o_{layer_index}")
+
+        def start_input_all(self, layer_index, dependencies, *, channel_token=None):
+            assert channel_token is not None and len(dependencies) >= 1
+            self.events.append(("start_input_all", layer_index))
+            buf = torch.full((1,), float(layer_index))
+            # Populate o_buffers when target is indexed_attention to exercise split-o dependency threading.
+            o_bufs = (torch.full((1,), float(layer_index + 100)),) if sequence[layer_index][0] == "indexed_attention" else ()
+            return SimpleNamespace(layer_index=layer_index, buffers=(buf,), o_buffers=o_bufs, has_o=False)
+
+        def start_phase2b(self, pending2a, dependencies, *, channel_token=None):
+            assert channel_token is not None and len(dependencies) >= 1
+            self.events.append(("start_phase2b", pending2a.layer_index))
+            return SimpleNamespace(
+                layer_index=pending2a.layer_index,
+                buffers=pending2a.buffers,
+                o_buffers=(*pending2a.o_buffers, torch.full((1,), float(pending2a.layer_index + 200))),
+                has_o=True,
+            )
+
+        def finish_input(self, pending, dependencies=()):
+            assert len(dependencies) >= 1
+            self.events.append(("finish_input", pending.layer_index))
+            return SimpleNamespace(layer_index=pending.layer_index, o_proj=None)
+
+        def attach_o(self, weights, pending, dependencies=()):
+            assert pending is not None and pending.has_o
+            assert weights.layer_index == pending.layer_index
+            self.events.append(("attach_o", pending.layer_index))
+            return SimpleNamespace(layer_index=weights.layer_index, o_proj=f"o_{pending.layer_index}")
+
+    observed_rs = []
+
+    class _RowShardLayer:
+        def __init__(self, idx, block_type, *, has_carry, is_last):
+            self.idx = idx
+            self.module = SimpleNamespace(block_type=block_type)
+            self.row_shard_kda = block_type == "linear_attention"
+            self.row_shard_mla = block_type == "indexed_attention"
+            self.has_carry = has_carry
+            self.is_last = is_last
+
+        def forward_pipelined(self, incoming, metadata, *, pending_mlp_b=None, attn_weights=None,
+                              weight_gather=None, next_layer_index=None, pending_cur_o=None,
+                              channel_token=None, **kwargs):
+            del metadata, kwargs
+            assert attn_weights is not None, f"layer {self.idx} received None attn_weights"
+            assert attn_weights.layer_index == self.idx, (
+                f"layer {self.idx} received stale weights from layer {attn_weights.layer_index}"
+            )
+            if self.idx > 0:
+                assert pending_cur_o is not None and pending_cur_o.layer_index == self.idx
+                attn_weights = weight_gather.attach_o(attn_weights, pending_cur_o, dependencies=(incoming[0],))
+            assert attn_weights.o_proj == f"o_{self.idx}"
+            observed_rs.append((self.idx, attn_weights.layer_index, attn_weights.o_proj, next_layer_index))
+
+            if self.has_carry:
+                mlp_a, ra, pa, ca, rb, pb, cb = incoming
+                prev_cr, p_prev_b = pending_mlp_b
+                mlp_b = prev_cr.finish(p_prev_b, mlp_a)
+                out_a, out_b = mlp_a, mlp_b
+            else:
+                src_a, src_b = incoming
+                out_a = src_a[:, 0, :]
+                out_b = src_b[:, 0, :]
+
+            p_next = None
+            if next_layer_index is not None:
+                p2a = weight_gather.start_input_all(next_layer_index, [out_a], channel_token=channel_token)
+                p_next = weight_gather.start_phase2b(p2a, [out_b], channel_token=channel_token)
+
+            if self.is_last:
+                return (out_a[:, None, :].expand(-1, 4, -1).contiguous(),
+                        out_b[:, None, :].expand(-1, 4, -1).contiguous()), None, p_next
+            carry = (out_a, out_a, out_a, out_b, out_b, out_b)
+            cr = _StubAsync(f"layer{self.idx}.mlp_reduce_b", gather_to_half=False)
+            pend = cr.start(torch.cat([out_b, out_b], dim=0), channel_token)
+            return (out_a, *carry), (cr, pend), p_next
+
+    def _make_head_parallel_layer(idx, block_type, *, has_carry, is_last):
+        layer = object.__new__(PreparedGlmLayer)
+        layer.module = SimpleNamespace(block_type=block_type)
+        layer.row_shard_kda = False
+        layer.row_shard_mla = False
+        layer.has_carry = has_carry
+        layer.mlp_quarters = False
+        layer.contiguous_shards = contiguous_shards
+        layer.half_tokens = half
+        layer.shard_tokens = rows
+        layer.steering = None
+        if has_carry:
+            layer.attention_hc = lambda mlp, r, p, c: (r, p, c, mlp)
+        else:
+            layer.attention_hc = lambda src: (src[:, 0, :], src[:, 0, :], src[:, 0, :], src[:, 0, :])
+        layer.mlp_hc = lambda att, r, p, c: (r, p, c, att)
+        layer.attention = (
+            (lambda x, meta, records=None: x.clone())
+            if block_type == "linear_attention"
+            else (lambda x, meta: x.clone())
+        )
+        layer.mlp = lambda x: x.clone()
+        layer.mlp_reduce_a = SimpleNamespace(fused_addend=False)
+        layer.cr_attention_gather_a = _StubAsync(f"l{idx}.ag_a", gather_to_half=True)
+        layer.cr_attention_gather_b = _StubAsync(f"l{idx}.ag_b", gather_to_half=True)
+        layer.attention_gather_b = SimpleNamespace()
+        layer._sync_gather = lambda op, src, tok, dependencies=(): torch.cat([src, src], dim=0)
+        layer.cr_attention_reduce_a = _StubAsync(f"l{idx}.ar_a", gather_to_half=False)
+        layer.cr_attention_reduce_b = _StubAsync(f"l{idx}.ar_b", gather_to_half=False)
+        layer.cr_mlp_gather_a = _StubAsync(f"l{idx}.mg_a", gather_to_half=True)
+        layer.cr_mlp_gather_b = _StubAsync(f"l{idx}.mg_b", gather_to_half=True)
+        layer.cr_mlp_reduce_a = _StubAsync(f"l{idx}.mr_a", gather_to_half=False)
+        layer.cr_mlp_reduce_b = _StubAsync(f"l{idx}.mr_b", gather_to_half=False)
+        layer.post = (
+            (lambda mlp, r, p, c: mlp[:, None, :].expand(-1, 4, -1).contiguous())
+            if is_last else None
+        )
+        return layer
+
+    layers = []
+    for idx, (block_type, is_rs) in enumerate(sequence):
+        is_last = idx == len(sequence) - 1
+        if is_rs:
+            layers.append(_RowShardLayer(idx, block_type, has_carry=idx > 0, is_last=is_last))
+        else:
+            layers.append(_make_head_parallel_layer(idx, block_type, has_carry=idx > 0, is_last=is_last))
+
+    wg = _StubWeightGather()
+    decoder = object.__new__(stack.PreparedDecoder)
+    decoder.device = torch.device("cpu")
+    decoder.layers = layers
+    decoder.weight_gather = wg
+    decoder.mlp_quarters = False
+    decoder.half_tokens = half
+    decoder.shard_rows_a = torch.arange(0, rows)
+    decoder.shard_rows_b = torch.arange(rows, 2 * rows) if contiguous_shards else torch.arange(half, half + rows)
+    decoder.need_final_norm = False
+
+    recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
+    recurrent.num_seqs.fill_(1)
+    recurrent.num_tokens.fill_(tokens)
+    recurrent.query_start_loc[1] = tokens
+    indexed = SimpleNamespace(positions=torch.arange(tokens, dtype=torch.int64))
+    metadata = SimpleNamespace(recurrent=recurrent, indexed=indexed)
+    embedded = torch.randn((tokens, hidden), dtype=torch.bfloat16)
+
+    out = decoder._call_pipelined(SimpleNamespace(), embedded, metadata)
+    assert out == (None, None, None, None)
+
+    rs_indices = [idx for idx, (_, is_rs) in enumerate(sequence) if is_rs]
+    assert [row[0] for row in observed_rs] == rs_indices
+    assert [row[1] for row in observed_rs] == rs_indices
+    assert [row[2] for row in observed_rs] == [f"o_{i}" for i in rs_indices]
+
+    # Verify the head-parallel layer that precedes a row-sharded layer prefetched its weights
+    # and threaded p_w2a buffers/o_buffers into cr_mlp_gather_a dependencies.
+    for idx, (_, is_rs) in enumerate(sequence):
+        if not is_rs and idx + 1 < len(sequence) and sequence[idx + 1][1]:
+            hp_layer = layers[idx]
+            assert ("start_input_all", idx + 1) in wg.events
+            assert ("start_phase2b", idx + 1) in wg.events
+            assert len(hp_layer.cr_mlp_gather_a.start_deps) == 1
+            deps = hp_layer.cr_mlp_gather_a.start_deps[0]
+            # att_b + p_w2a.buffers (+ p_w2a.o_buffers when target is MLA)
+            expected_min_deps = 3 if sequence[idx + 1][0] == "indexed_attention" else 2
+            assert len(deps) >= expected_min_deps
+
+
+def test_call_pipelined_fails_closed_instead_of_reusing_stale_weights():
+    tokens = 16
+    half = tokens // 2
+    rows = half // 2
+
+    class _StubWeightGather:
+        def gather_sync(self, layer_index, *, channel_token=None):
+            del channel_token
+            return SimpleNamespace(layer_index=layer_index, o_proj=f"o_{layer_index}")
+
+    class _RsLayer:
+        def __init__(self, idx):
+            self.idx = idx
+            self.module = SimpleNamespace(block_type="linear_attention")
+            self.row_shard_kda = True
+            self.row_shard_mla = False
+
+        def forward_pipelined(self, incoming, metadata, *, attn_weights=None, **kwargs):
+            del metadata, kwargs
+            assert attn_weights is not None and attn_weights.layer_index == self.idx
+            return incoming, None, None
+
+    class _BrokenTwoTupleLayer:
+        module = SimpleNamespace(block_type="indexed_attention")
+        row_shard_kda = False
+        row_shard_mla = False
+
+        def forward_pipelined(self, incoming, metadata, **kwargs):
+            del metadata, kwargs
+            return incoming, None
+
+    decoder = object.__new__(stack.PreparedDecoder)
+    decoder.device = torch.device("cpu")
+    decoder.layers = [_RsLayer(0), _BrokenTwoTupleLayer(), _RsLayer(2)]
+    decoder.weight_gather = _StubWeightGather()
+    decoder.mlp_quarters = False
+    decoder.half_tokens = half
+    decoder.shard_rows_a = torch.arange(0, rows)
+    decoder.shard_rows_b = torch.arange(rows, 2 * rows)
+    decoder.need_final_norm = False
+
+    recurrent = DeltaMetadata.allocate(1, torch.device("cpu"))
+    recurrent.num_seqs.fill_(1)
+    recurrent.num_tokens.fill_(tokens)
+    recurrent.query_start_loc[1] = tokens
+    metadata = SimpleNamespace(recurrent=recurrent, indexed=SimpleNamespace(positions=torch.arange(tokens)))
+    embedded = torch.randn((tokens, 8), dtype=torch.bfloat16)
+
+    with pytest.raises(RuntimeError, match="missing prefetched attention weights for row-sharded pipelined layer 2"):
+        decoder._call_pipelined(SimpleNamespace(), embedded, metadata)

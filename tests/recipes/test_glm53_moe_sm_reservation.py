@@ -289,6 +289,7 @@ def test_glm53_stack_passes_next_row_shard_attention_per_layer(
     ("is_roce", "pipe_blocks", "expected_floor", "expected_moe_reserve"),
     [
         pytest.param(False, 4, 2, 8, id="pcie"),
+        pytest.param(True, 4, 4, 4, id="roce-pipe4"),
         pytest.param(True, 10, 10, 10, id="roce-pipe10"),
     ],
 )

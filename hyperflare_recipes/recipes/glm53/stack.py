@@ -43,6 +43,8 @@ from .weights import ModelWeights, MoEWeights
 
 DMA_PREFILL_TOKENS = 1024
 PIPELINED_PREFILL_TOKENS = 2048
+PIPELINED_PREFILL_TOKENS_ROCE = 8192
+QUARTER_MLP_ROCE_MAX_HALF_TOKENS = 8192
 ROW_SHARD_ATTENTION_MIN_TOKENS = 4096
 ROW_SHARD_ATTENTION_MIN_TOKENS_PCIE = 12288
 ROW_SHARD_ATTENTION_MIN_TOKENS_ROCE_BF16 = 8192
@@ -201,10 +203,22 @@ def _prefill_shard_rows(enabled, mode, shard, runtime, scratch):
     return persistent_copy(torch.arange(first, last, device=scratch.embedding.device))
 
 
+def _quarter_mlp_allowed(runtime, tokens: int, world_size: int) -> bool:
+    """Whether quarter-MLP pipelining is eligible for this runtime and chunk size."""
+    return (
+        tokens >= QUARTER_MLP_PREFILL_TOKENS
+        and tokens % (4 * 128 * world_size) == 0
+        and not (_roce(runtime) and tokens // 2 <= QUARTER_MLP_ROCE_MAX_HALF_TOKENS)
+    )
+
+
 def _prefill_pipelined(enabled, mode, shard, runtime, workspace, scratch, *, quarter_mlp_eligible=False):
     tokens = scratch.embedding.shape[0]
-    if (not enabled or mode != "prefill" or shard.world_size not in (2, 4) or tokens < PIPELINED_PREFILL_TOKENS
-            or tokens % (2 * 128 * shard.world_size) or not isinstance(runtime, pcie.DmaAllReduce)
+    is_roce = _roce(runtime)
+    min_tokens = PIPELINED_PREFILL_TOKENS_ROCE if is_roce else PIPELINED_PREFILL_TOKENS
+    if (not enabled or mode != "prefill" or shard.world_size not in (2, 4) or tokens < min_tokens
+            or tokens % (2 * 128 * shard.world_size)
+            or not (isinstance(runtime, pcie.DmaAllReduce) or is_roce)
             or not row_shard_surfaces(runtime)
             or not isinstance(workspace, ScratchArena) or not workspace.overlap):
         return False
@@ -367,8 +381,7 @@ class PreparedDecoder:
             and (context is None or context.records is not None)
             and any(m.block_type == "indexed_attention" for m in language.layers)
             and any(m.block_type == "linear_attention" for m in language.layers)
-            and self.tokens >= QUARTER_MLP_PREFILL_TOKENS
-            and self.tokens % (4 * 128 * weights.shard.world_size) == 0
+            and _quarter_mlp_allowed(runtime, self.tokens, weights.shard.world_size)
             and scoring is None and self.sample_rows == 1
             and boundary_runtime is not None
             and (not self.full_feedback or sharded_feedback)
@@ -432,8 +445,7 @@ class PreparedDecoder:
             self.contiguous_shards = bool(use_row_shard_kda)
             self.mlp_quarters = (
                 use_row_shard_mla and use_row_shard_kda
-                and self.tokens >= QUARTER_MLP_PREFILL_TOKENS
-                and self.tokens % (4 * 128 * weights.shard.world_size) == 0
+                and _quarter_mlp_allowed(runtime, self.tokens, weights.shard.world_size)
             )
             if self.contiguous_shards:
                 base = weights.shard.rank * (rows * 2)
@@ -753,11 +765,16 @@ class PreparedDecoder:
         for index, layer in enumerate(self.layers):
             layer_records = None if records is None or index not in records.layers else records.layer(index)
             indexed = layer.module.block_type == "indexed_attention"
+            layer_needs_w = getattr(layer, "row_shard_kda", False) or getattr(layer, "row_shard_mla", False)
             cur_pending_o = None
             if pending_weights is not None:
                 cur_weights = self.weight_gather.finish_input(pending_weights, dependencies=(incoming[0],))
                 cur_pending_o = pending_weights
                 pending_weights = None
+            if self.weight_gather is not None and layer_needs_w and cur_weights is None:
+                raise RuntimeError(
+                    f"missing prefetched attention weights for row-sharded pipelined layer {index}"
+                )
             next_idx = (
                 index + 1
                 if (self.weight_gather is not None and index + 1 < n_layers
@@ -773,7 +790,7 @@ class PreparedDecoder:
                 pos_b=pos_b if indexed else None,
                 pending_mlp_b=pending_mlp_b,
                 records=layer_records,
-                attn_weights=cur_weights if (getattr(layer, "row_shard_kda", False) or getattr(layer, "row_shard_mla", False)) else None,
+                attn_weights=cur_weights if layer_needs_w else None,
                 weight_gather=self.weight_gather,
                 next_layer_index=next_idx,
                 pending_cur_o=cur_pending_o,
@@ -781,10 +798,12 @@ class PreparedDecoder:
                 scale_a=scale_a,
                 scale_b=scale_b,
             )
+            cur_weights = None
             if len(result) == 3:
                 incoming, pending_mlp_b, pending_weights = result
             else:
                 incoming, pending_mlp_b = result
+                pending_weights = None
         order_barrier(incoming[0], [channel_token])
         if not self.need_final_norm:
             return None, None, None, records
