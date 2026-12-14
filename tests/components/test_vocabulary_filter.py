@@ -228,7 +228,7 @@ def _rank(rank, world, pipe):
     top_k = torch.tensor([k for k, _, _, _ in reversed(policy)], dtype=torch.int32)
     grammar = torch.zeros(rows, dtype=torch.int32)
     scores = torch.empty_like(raw)
-    partials = torch.empty(rows, 6, 2)
+    partials = torch.empty(rows, 5, 2)
     summary = torch.empty(rows, 32)
     valid = torch.zeros(rows, dtype=torch.bool)
     masses = torch.empty(rows, 2)
@@ -238,18 +238,18 @@ def _rank(rank, world, pipe):
         None, None, None, None, local, local, vocabulary, 1,
         LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
         BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256)
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     records = exchange(summary)
     records_before = records.clone()
     active_gate = filter_scores(scores, None, partials, records, slots, params, top_k, exchange,
                                 width=1, vocabulary=vocabulary, world=world)
     assert bool(active_gate[0]) is True
     assert torch.equal(records.view(torch.int32), records_before.view(torch.int32))
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     post_records = exchange(summary, output=records, gate=active_gate)
     v._finish_distribution[(2, rows)](
         offset, scores, post_records, valid, None, masses, None, None, slots, epochs,
-        live, epochs, status, params, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
+        live, epochs, status, params, None, None, None, None, None, LOCAL=local, VOCAB=vocabulary, WIDTH=1,
         STEP=0, WORLD=world, CAPACITY=rows, BATCH=rows, RUNNING=1, SAMPLE=False, BLOCK=256,
         BLOCKS=2, RANK_PAD=world, HAS_MASSES=True)
     assert valid.tolist() == [True] * (rows - 2) + [False, False]
@@ -275,7 +275,7 @@ def _rank(rank, world, pipe):
         None, None, None, None, local, local, vocabulary, 1,
         LOCAL=local, VOCAB=vocabulary, WIDTH=1, DRAFTS=0, PREFIX=0, BLOCKS=2, CAPACITY=rows,
         BATCH=rows, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=256)
-    v._softmax_records[(rows,)](partials, summary, None, BLOCKS=2, PAD=2)
+    v._softmax_records[(rows,)](partials, summary, None, None, None, None, None, BLOCKS=2, PAD=2)
     records = exchange(summary)
     records_before = records.clone()
     active_gate = filter_scores(scores, None, partials, records, slots, unfiltered_params, unfiltered_top_k,
