@@ -165,3 +165,68 @@ def test_row_shard_prefill_alignment_min_shard_align_and_tp8_bootstrap(monkeypat
         assert caps[-1] == 4096
         expected_quantum = 512 if overlap else 256
         assert all(cap % expected_quantum == 0 for cap in caps if cap >= expected_quantum)
+
+
+def test_dense_epilogues_sm89_audit_preserves_b12x_281_and_tp8_contracts(monkeypatch):
+    """Lock in audited SM89 dense_epilogues invariants on top of #281 b12x blockscaled refactoring."""
+    from b12x.gemm import blockscaled
+    from b12x.quantization.mxfp8 import MXFP8Rows
+
+    # #281 clean refactoring into b12x.gemm.blockscaled (no dead duplicate query/state classes).
+    assert dense_epilogues.FUSED_SWIGLU_DOWN_COMPONENT == blockscaled.SWIGLU_DOWN_COMPONENT
+    assert dense_epilogues.FusedSwiGLUDownQuery is blockscaled.SwiGLUDownQuery
+    assert dense_epilogues._FusedSwiGLUDownState is blockscaled.SwiGLUDownState
+    assert dense_epilogues.supports_swiglu_quantize_rows() is True
+    assert dense_epilogues.supports_k_alignment_64() is True
+    assert dense_epilogues.supports_dense_residual_epilogue() is True
+    assert dense_epilogues.supports_dense_rope_epilogue() is True
+
+    # SM89 3D linear scale_mma storage passes through without 6D swizzle repack.
+    scales_3d = torch.full((1, 5120, 10), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    phys = dense_epilogues._scale_mma_physical_base(scales_3d)
+    assert phys.shape == (1, 5120, 10) and phys.dtype == torch.uint8
+    assert phys.data_ptr() == scales_3d.data_ptr()
+    view = dense_epilogues._scale_mma_view_from_physical(phys)
+    assert view.shape == (1, 5120, 10) and view.dtype == torch.float8_e8m0fnu
+
+    # SM89 TP8 shared-expert (K=288->320, 114/128 SMs) and dense MLP (K=2304) qualify for fused SwiGLU+down.
+    monkeypatch.setattr(dense_epilogues, "is_sm89", lambda _d: True)
+    monkeypatch.setattr(dense_epilogues.sm103_projection, "is_sm103", lambda _d: False)
+    assert dense_epilogues.should_pack_unpadded_k64(288, torch.device("cuda", 0)) is True
+    for sm_count in (114, 128):
+        session = SimpleNamespace(device_identity=SimpleNamespace(sm_count=sm_count))
+        for width, padded_k in ((288, 320), (2304, 2304)):
+            w_vals = torch.zeros((5120, padded_k), dtype=torch.float8_e4m3fn)
+            w_scales = torch.full((1, 5120, padded_k // 32), 127, dtype=torch.uint8).view(
+                torch.float8_e8m0fnu
+            )
+            down_w = blockscaled.MXFP8LinearWeight(
+                MXFP8Rows(values=w_vals, scale_rows=w_scales, scale_mma=w_scales),
+                width,
+                padded_k,
+                5120,
+            )
+            for rows in (29, 64, 512, 2048, 4096):
+                inter = torch.empty((rows, width), dtype=torch.bfloat16)
+                out = torch.empty((rows, 5120), dtype=torch.bfloat16)
+                assert dense_epilogues.supports_fused_swiglu_down(
+                    inter,
+                    down_w,
+                    out,
+                    activation_mode="auto",
+                    down_bias=None,
+                    session=session,
+                ) is True
+
+    # register_dense_gemm_rope uses _plan_device(plan) to allow M=4096 on SM89 while capping SM120 at 1280.
+    lowering_4096 = SimpleNamespace(m=4096, mma_tiler_mn=(64, 128))
+    fake_runner = SimpleNamespace(lowering=lowering_4096)
+    monkeypatch.setattr(blockscaled, "dense_rope_lowering", lambda _plan: lowering_4096)
+    monkeypatch.setattr(blockscaled, "prepare_dense_rope", lambda *_a, **_kw: fake_runner)
+    plan_sm89 = SimpleNamespace(handle=987654, device=torch.device("cuda", 0))
+    try:
+        assert dense_epilogues.register_dense_gemm_rope(plan_sm89, head_dim=512) is True
+        monkeypatch.setattr(dense_epilogues, "is_sm89", lambda _d: False)
+        assert dense_epilogues.register_dense_gemm_rope(plan_sm89, head_dim=512) is False
+    finally:
+        dense_epilogues._DENSE_ROPE_RUNNERS.pop((987654, 512, 64, True, False), None)
