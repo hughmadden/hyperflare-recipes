@@ -87,7 +87,13 @@ from hyperflare_recipes.components.sm89 import is_sm89
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
-from .decoder import PreparedDecoder, Scratch, DraftScratch, _row_shard_dma_alignment
+from .decoder import (
+    PreparedDecoder,
+    Scratch,
+    DraftScratch,
+    _row_shard_dma_alignment,
+    _row_shard_min_shard_align,
+)
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
@@ -435,14 +441,20 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self):
+        world = len(self.devices)
+        supported = self.parameters.row_shard_prefill_world_sizes
+        min_shard_align = None
+        if world == 8:
+            min_shard_align = _row_shard_min_shard_align()
+            if supported is not None and len(supported) > 0 and 8 not in supported:
+                supported = (*supported, 8)
         alignment = row_shard_prefill_alignment(
             row_shard_prefill=self.row_shard_prefill,
-            world_size=len(self.devices),
+            world_size=world,
             stream_overlap=self.stream_overlap,
-            supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
+            supported_world_sizes=supported,
+            min_shard_align=min_shard_align,
         )
-        if self.row_shard_prefill and self.stream_overlap and len(self.devices) == 8:
-            alignment = _row_shard_dma_alignment(len(self.devices))
         return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
 
     @property

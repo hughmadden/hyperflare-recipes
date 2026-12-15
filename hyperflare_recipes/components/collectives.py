@@ -15,6 +15,7 @@ output its consumers read.
 import inspect
 import itertools
 from math import prod
+import os
 import weakref
 from dataclasses import dataclass
 
@@ -23,6 +24,7 @@ import triton
 import triton.language as tl
 from b12x.preparation import CollectiveRequirement, PreparedCall
 
+from hyperflare_recipes.components.sm89 import is_sm89
 from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
@@ -217,6 +219,25 @@ def create_result_broadcast_runtime(group, device, *, layouts, ipc=None):
         columns=256 * dist.get_world_size(group), ipc=ipc)
 
 
+def _sm89_tp8_dma_fp8_mode(group, device) -> str | None:
+    """Resolve the explicit SM89 TP8 DMA wire mode ('i6_ring' default, env-overrideable)."""
+    if not is_sm89(device):
+        return None
+    import torch.distributed as dist
+
+    world_size = 0
+    try:
+        world_size = int(dist.get_world_size(group))
+    except Exception:
+        size_fn = getattr(group, "size", None)
+        if callable(size_fn):
+            world_size = int(size_fn())
+    if world_size != 8:
+        return None
+    raw = os.environ.get("B12X_PCIE_DMA_FP8", "").strip()
+    return raw if raw else "i6_ring"
+
+
 def create_dma_all_reduce_runtime(
     group,
     device,
@@ -233,11 +254,14 @@ def create_dma_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
+    fp8 = _sm89_tp8_dma_fp8_mode(group, device)
+    kwargs = {"fp8": fp8} if fp8 is not None else {}
     return DmaAllReduce(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
+        **kwargs,
     )
 
 

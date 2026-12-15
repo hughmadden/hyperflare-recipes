@@ -7,6 +7,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 import inspect
+import math
+import os
 
 import torch
 import triton
@@ -52,9 +54,64 @@ from .steering import LayerSteering, steer_attention, steer_shared_expert
 from .trellismx import has_trellismx_p8_attachment
 
 
+def _row_shard_min_shard_align() -> int:
+    """Minimum per-rank half-shard row alignment for row-sharded prefill.
+
+    Defaults to 32 (matching PreparedLayer's MXFP8 shard quantization and
+    compressed DMA ring 128-element block alignment while keeping gathered
+    half-batches 128-aligned). Override with FLARE_ROW_SHARD_MIN_SHARD_ALIGN
+    (e.g. 128 to restore the legacy alignment floor for A/B checks).
+    """
+    raw = os.environ.get("FLARE_ROW_SHARD_MIN_SHARD_ALIGN", "").strip().lower()
+    if not raw or raw == "auto":
+        return 32
+    try:
+        align = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_ROW_SHARD_MIN_SHARD_ALIGN must be a positive multiple of 32 or 'auto', got {raw!r}"
+        ) from exc
+    if align < 32 or align % 32 != 0:
+        raise ValueError(
+            f"FLARE_ROW_SHARD_MIN_SHARD_ALIGN must be a positive multiple of 32 or 'auto', got {raw!r}"
+        )
+    return align
+
+
 def _row_shard_dma_alignment(world: int) -> int:
-    """Keep 128-row shards except on Ada TP8, whose 32-row shards still tile 128-row halves."""
-    return 2 * world * (32 if world == 8 else 128)
+    """Token alignment quantum for two-half row-sharded DMA prefill.
+
+    On Ada TP8, defaults to FLARE_ROW_SHARD_MIN_SHARD_ALIGN (32 -> 512 tokens)
+    so gathered half-batches stay 128-aligned while per-rank half-shards align
+    to 32. Other world sizes keep 128-row shards unless FLARE_ROW_SHARD_MIN_SHARD_ALIGN
+    is explicitly set to a numeric override.
+    """
+    raw = os.environ.get("FLARE_ROW_SHARD_MIN_SHARD_ALIGN", "").strip().lower()
+    if world == 8 or (raw and raw != "auto"):
+        shard_align = _row_shard_min_shard_align()
+    else:
+        shard_align = 128
+    return math.lcm(256, 2 * world * shard_align)
+
+
+def _p2p_kv_gather_mode() -> str:
+    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', or '1')."""
+    raw = os.environ.get("FLARE_SM89_P2P_KV_GATHER", "").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw in ("0", "false", "off", "no"):
+        return "0"
+    if raw in ("1", "true", "on", "yes"):
+        return "1"
+    raise ValueError(
+        f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', or '1', got {raw!r}"
+    )
+
+
+def _p2p_kv_gather_enabled(mode: str | None = None) -> bool:
+    """Whether P2P 4-band RingGather (DcpAllToAll) KV gather is enabled over CE-DMA."""
+    resolved = _p2p_kv_gather_mode() if mode is None else mode
+    return resolved != "0"
 
 
 @dataclass(frozen=True)
@@ -981,7 +1038,8 @@ class PreparedLayer:
                 kv_cols = self.attention.kv_pack_cols
                 kv_factor = kv_cols // 512
                 self.p2p_kv_gather = bool(
-                    self.pipelined_attn in ("full", "mla_wo")
+                    _p2p_kv_gather_enabled()
+                    and self.pipelined_attn in ("full", "mla_wo")
                     and self.pipelined_attn_hc
                     and kv_runtime is not None
                     and kv_cols % 512 == 0
@@ -3010,9 +3068,11 @@ class PreparedDecoder:
                 self.row_shard_roce_attn = True
                 roce_attn_scratch = AttentionScratch.allocate(
                     encoder_tokens, world, dev, shard_rows=roce_shard_tokens, examples=examples)
+        p2p_kv_gather_enabled = _p2p_kv_gather_enabled()
         kv_layer_runtime = (
             kv_runtime
-            if (self.row_shard_attention
+            if (p2p_kv_gather_enabled
+                and self.row_shard_attention
                 and kv_runtime is not None
                 and getattr(kv_runtime, "world_size", 0) == world
                 and 0 < self.shard_tokens <= getattr(kv_runtime, "max_batch_size", 0)

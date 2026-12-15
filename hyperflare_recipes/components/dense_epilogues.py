@@ -33,6 +33,7 @@ from hyperflare_recipes.components.sm89 import is_sm89
 # cost more than a standalone Triton grouped rotary kernel.
 # 1280 covers TP3 PREFILL=7680 row-sharded attention shards (st = 7680 / (2 * 3) = 1280).
 DENSE_ROPE_MAX_ROWS_QB = 1280
+DENSE_ROPE_MAX_ROWS_QB_SM89 = 4096
 DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 
 # In auto activation mode, M <= 28 uses MXFP8 A16 TC-GEMV without quantizing activations.
@@ -74,12 +75,34 @@ def supports_wo_quantize_c_multirow() -> bool:
     return bool(getattr(wo_projection, "SUPPORTS_QUANTIZE_C_MULTIROW", False))
 
 
-def should_fuse_dense_rope(rows: int, *, head_dim: int, rope_dim: int = 64) -> bool:
+def _plan_device(plan):
+    """Extract the target CUDA device from a prepared GEMM plan if available."""
+    dev = getattr(plan, "device", None)
+    if dev is not None:
+        return dev
+    prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
+    state = getattr(prepared, "state", prepared) if prepared is not None else None
+    if state is None:
+        return None
+    core = getattr(state, "core", None)
+    if core is not None and getattr(core, "device", None) is not None:
+        return core.device
+    return getattr(state, "device", None)
+
+
+def should_fuse_dense_rope(
+    rows: int, *, head_dim: int, rope_dim: int = 64, device=None
+) -> bool:
     """Gate DenseGemmKernel tail-64 Q-RoPE strictly to measured winning regimes."""
     if type(rows) is not int or rows <= 0 or int(rope_dim) != 64:
         return False
     if int(head_dim) == 512:
-        return rows <= DENSE_ROPE_MAX_ROWS_QB
+        max_rows = (
+            DENSE_ROPE_MAX_ROWS_QB_SM89
+            if (device is not None and is_sm89(device))
+            else DENSE_ROPE_MAX_ROWS_QB
+        )
+        return rows <= max_rows
     if int(head_dim) == 128:
         return rows <= DENSE_ROPE_MAX_ROWS_INDEX_Q
     return False
@@ -199,7 +222,12 @@ def register_dense_gemm_rope(
     if (
         lowering is None
         or tuple(getattr(lowering, "mma_tiler_mn", ()) or ()) == (128, 256)
-        or not should_fuse_dense_rope(int(lowering.m), head_dim=head_dim, rope_dim=rope_dim)
+        or not should_fuse_dense_rope(
+            int(lowering.m),
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            device=_plan_device(plan),
+        )
     ):
         if key is not None:
             _DENSE_ROPE_RUNNERS.pop(key, None)
