@@ -1720,7 +1720,7 @@ class PreparedLayer:
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
             if steering is not None:
-                shared = steer_shared_expert(shared, steering, token_scale)
+                return steer_shared_expert(shared, steering, token_scale, residual=routed), route_ids
             return routed + shared, route_ids
         full_rows = vals_full_bf16.shape[0]
         if self.ffn_quantizer_plan is not None:
@@ -1742,7 +1742,7 @@ class PreparedLayer:
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
             if steering is not None:
-                shared = steer_shared_expert(shared, steering, token_scale)
+                return steer_shared_expert(shared, steering, token_scale, residual=routed), route_ids
             return routed + shared, route_ids
         route_words = meta_full.contiguous().view(torch.int32)
         top_k = route_words.shape[1] // 2
@@ -1755,7 +1755,7 @@ class PreparedLayer:
             return self.shared(vals_full_bf16, residual=routed), route_ids
         shared = self.shared(vals_full_bf16)
         if steering is not None:
-            shared = steer_shared_expert(shared, steering, token_scale)
+            return steer_shared_expert(shared, steering, token_scale, residual=routed), route_ids
         return routed + shared, route_ids
 
     def _run_row_shard_dma(self, incoming, pre_mix, metadata, indices, selection, *,
@@ -2661,8 +2661,9 @@ class PreparedLayer:
             else:
                 shared_a = self.shared(norm_a)
                 if steering is not None:
-                    shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
-                partial_a = routed_a + shared_a
+                    partial_a = steer_shared_expert(shared_a, steering, token_scale[:h], residual=routed_a)
+                else:
+                    partial_a = routed_a + shared_a
             att_b = self.cr_att_1.finish(p_att_b, partial_a)
 
             p_mlp_a = self.cr_mlp_0.start(partial_a, dependencies=(att_b,), anchors=(att_b,))
@@ -2682,8 +2683,9 @@ class PreparedLayer:
             else:
                 shared_b = self.shared(norm_b)
                 if steering is not None:
-                    shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
-                partial_b = routed_b + shared_b
+                    partial_b = steer_shared_expert(shared_b, steering, token_scale[h:], residual=routed_b)
+                else:
+                    partial_b = routed_b + shared_b
             mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
 
             mlp1_anchors = (mlp_a,) if (self.defer_mlp_b or self.post is not None) else (res_a,)
@@ -2765,12 +2767,18 @@ class PreparedLayer:
                 else:
                     shared = (self.shared(normalized) if self.concurrent_shared is None
                               else self.concurrent_shared.finish(pending, routed))
-                    if steering is not None:
-                        shared = steer_shared_expert(shared, steering, token_scale)
-                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
-                    output = (self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
-                              if getattr(self.mlp_reduce, "fused_addend", False)
-                              else self.mlp_reduce(routed + shared, dependencies=(pending_ffn_hc.pre_out,)))
+                    if getattr(self.mlp_reduce, "fused_addend", False):
+                        if steering is not None:
+                            shared = steer_shared_expert(shared, steering, token_scale)
+                        pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
+                        output = self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
+                    elif steering is not None:
+                        summed = steer_shared_expert(shared, steering, token_scale, residual=routed)
+                        pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
+                        output = self.mlp_reduce(summed, dependencies=(pending_ffn_hc.pre_out,))
+                    else:
+                        pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
+                        output = self.mlp_reduce(routed + shared, dependencies=(pending_ffn_hc.pre_out,))
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
                 incoming = ((self.post(output, residual, post, comb),) if self.post is not None
                             else (output, residual, post, comb))
@@ -2801,10 +2809,14 @@ class PreparedLayer:
         else:
             shared = (self.shared(normalized) if self.concurrent_shared is None
                       else self.concurrent_shared.finish(pending, routed))
-            if steering is not None:
-                shared = steer_shared_expert(shared, steering, token_scale)
-            output = (self.mlp_reduce(routed, addend=shared)
-                      if getattr(self.mlp_reduce, "fused_addend", False) else self.mlp_reduce(routed + shared))
+            if getattr(self.mlp_reduce, "fused_addend", False):
+                if steering is not None:
+                    shared = steer_shared_expert(shared, steering, token_scale)
+                output = self.mlp_reduce(routed, addend=shared)
+            elif steering is not None:
+                output = self.mlp_reduce(steer_shared_expert(shared, steering, token_scale, residual=routed))
+            else:
+                output = self.mlp_reduce(routed + shared)
         incoming = ((self.post(output, residual, post, comb),) if self.post is not None
                     else (output, residual, post, comb))
         return incoming, next_mix, records, selection

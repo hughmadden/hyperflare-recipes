@@ -120,16 +120,19 @@ def _project_subspace_steering_kernel(
     GainPtr,
     ScalePtr,
     StrengthPtr,
+    ResPtr,
     strength,
     in_row_stride,
     out_row_stride,
     basis_row_stride,
     scale_row_stride,
+    res_row_stride,
     HIDDEN: tl.constexpr,
     RANK: tl.constexpr,
     HAS_STRENGTH: tl.constexpr,
     STRENGTH_IS_TENSOR: tl.constexpr,
     HAS_GAIN: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -138,14 +141,23 @@ def _project_subspace_steering_kernel(
     out_base = OutPtr + row * out_row_stride
 
     if s == 0.0:
-        # Preserve BF16 signed zeros and NaN payloads without reading any layer weights.
-        in_bits = in_base.to(tl.pointer_type(tl.uint16))
-        out_bits = out_base.to(tl.pointer_type(tl.uint16))
-        for start in tl.static_range(0, HIDDEN, BLOCK_D):
-            cols = start + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN
-            raw = tl.load(in_bits + cols, mask=mask, other=0)
-            tl.store(out_bits + cols, raw, mask=mask)
+        if HAS_RESIDUAL:
+            res_base = ResPtr + row * res_row_stride
+            for start in tl.static_range(0, HIDDEN, BLOCK_D):
+                cols = start + tl.arange(0, BLOCK_D)
+                mask = cols < HIDDEN
+                x = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
+                r = tl.load(res_base + cols, mask=mask, other=0.0).to(tl.float32)
+                tl.store(out_base + cols, (r + x).to(tl.bfloat16), mask=mask)
+        else:
+            # Preserve BF16 signed zeros and NaN payloads without reading any layer weights.
+            in_bits = in_base.to(tl.pointer_type(tl.uint16))
+            out_bits = out_base.to(tl.pointer_type(tl.uint16))
+            for start in tl.static_range(0, HIDDEN, BLOCK_D):
+                cols = start + tl.arange(0, BLOCK_D)
+                mask = cols < HIDDEN
+                raw = tl.load(in_bits + cols, mask=mask, other=0)
+                tl.store(out_bits + cols, raw, mask=mask)
     else:
         if HAS_STRENGTH:
             c0 = tl.full((), 0.0, tl.float32)
@@ -169,6 +181,8 @@ def _project_subspace_steering_kernel(
             coeff0 = s_strength * c0
             coeff1 = s_strength * c1
 
+        if HAS_RESIDUAL:
+            res_base = ResPtr + row * res_row_stride
         for start in tl.static_range(0, HIDDEN, BLOCK_D):
             cols = start + tl.arange(0, BLOCK_D)
             mask = cols < HIDDEN
@@ -182,7 +196,13 @@ def _project_subspace_steering_kernel(
             if HAS_GAIN:
                 gd = tl.load(GainPtr + cols, mask=mask, other=0.0).to(tl.float32)
                 x = x * (1.0 + s * gd)
-            tl.store(out_base + cols, x.to(tl.bfloat16), mask=mask)
+            steered = x.to(tl.bfloat16)
+            if HAS_RESIDUAL:
+                r = tl.load(res_base + cols, mask=mask, other=0.0).to(tl.float32)
+                out_val = (r + steered.to(tl.float32)).to(tl.bfloat16)
+            else:
+                out_val = steered
+            tl.store(out_base + cols, out_val, mask=mask)
 
 
 def _project_subspace_steering_torch(
@@ -192,6 +212,7 @@ def _project_subspace_steering_torch(
     token_scale: torch.Tensor,
     *,
     gain_delta: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     projected = output.float()
     if isinstance(strength, torch.Tensor) or strength != 0.0:
@@ -201,7 +222,10 @@ def _project_subspace_steering_torch(
     if gain_delta is not None:
         projected = projected * (1.0 + token_scale * gain_delta.unsqueeze(0))
     steered = projected.to(output.dtype)
-    return torch.where(token_scale == 0.0, output, steered)
+    result = torch.where(token_scale == 0.0, output, steered)
+    if residual is not None:
+        return residual + result
+    return result
 
 
 def project_subspace_steering(
@@ -211,25 +235,35 @@ def project_subspace_steering(
     token_scale: torch.Tensor,
     *,
     gain_delta: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply scaled orthonormal-subspace removal and optional row-gain rescaling.
+    """Apply scaled orthonormal-subspace removal, optional row-gain rescaling, and optional fused residual add.
 
     A positive layer strength can be bound as FP32[1] to share a compiled forward
     across layers without specializing on its value. Only a Python scalar can
     disable projection at compile time.
 
     Uses a single-launch fused Triton kernel on CUDA BF16 2D activations for rank 1 or 2
-    bases (eliminating temporary FP32 activation allocations and skipping basis/gain loads
-    when ``token_scale == 0.0``), falling back to a pure PyTorch FP32 implementation on CPU
-    or non-BF16 / higher-rank inputs. When the CUDA Triton kernel launches, returns a newly allocated contiguous
-    tensor and never mutates or aliases ``output`` in place (the early
-    scalar ``strength == 0.0 and gain_delta is None`` no-op returns ``output``). Rows
-    whose ``token_scale`` equals ``0.0`` (including ``-0.0``) retain exact input bits.
+    bases (eliminating temporary FP32 activation allocations, skipping basis/gain loads
+    when ``token_scale == 0.0``, and fusing ``residual + steered(output)`` in one pass
+    when ``residual`` is provided), falling back to a pure PyTorch FP32 implementation on
+    CPU or non-BF16 / higher-rank inputs. When the CUDA Triton kernel launches, returns a
+    newly allocated contiguous tensor and never mutates or aliases ``output`` or
+    ``residual`` in place (the early scalar ``strength == 0.0 and gain_delta is None``
+    no-op returns ``output`` when ``residual is None`` and ``residual + output``
+    otherwise). Rows whose ``token_scale`` equals ``0.0`` (including ``-0.0``) retain
+    exact input bits when ``residual is None`` and compute exact ``residual + output``
+    otherwise.
     """
     strength_is_tensor = isinstance(strength, torch.Tensor)
     has_strength = strength_is_tensor or strength != 0.0
+    if residual is not None:
+        if residual.device != output.device:
+            raise ValueError("subspace steering operands must reside on the same device as output")
+        if residual.shape != output.shape or residual.dtype != output.dtype:
+            raise ValueError("subspace steering residual must match output shape and dtype")
     if not has_strength and gain_delta is None:
-        return output
+        return output if residual is None else residual + output
     if strength_is_tensor and (strength.dtype != torch.float32 or strength.shape != (1,)):
         raise ValueError("subspace steering strength tensor must be FP32[1]")
     basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
@@ -262,15 +296,26 @@ def project_subspace_steering(
                 and gain_delta.is_contiguous()
             )
         )
+        and (
+            residual is None
+            or (
+                residual.dtype == torch.bfloat16
+                and residual.ndim == 2
+                and residual.shape == output.shape
+                and residual.stride(-1) == 1
+            )
+        )
     ):
         tokens, hidden = output.shape
         if tokens == 0 or hidden == 0:
-            return output
+            return output if residual is None else residual + output
         out = torch.empty_like(output, memory_format=torch.contiguous_format)
         block_d = min(1024, triton.next_power_of_2(hidden))
         num_warps = 8 if block_d >= 1024 else 4
         gain_ptr = basis_2d if gain_delta is None else gain_delta
         strength_ptr = strength if strength_is_tensor else basis_2d
+        res_ptr = output if residual is None else residual
+        res_row_stride = output.stride(0) if residual is None else residual.stride(0)
         torch.library.wrap_triton(_project_subspace_steering_kernel)[(tokens,)](
             output,
             out,
@@ -278,20 +323,28 @@ def project_subspace_steering(
             gain_ptr,
             token_scale,
             strength_ptr,
+            res_ptr,
             0.0 if strength_is_tensor else float(strength),
             output.stride(0),
             out.stride(0),
             basis_2d.stride(0),
             token_scale.stride(0),
+            res_row_stride,
             HIDDEN=hidden,
             RANK=basis_2d.shape[0],
             HAS_STRENGTH=has_strength,
             STRENGTH_IS_TENSOR=strength_is_tensor,
             HAS_GAIN=gain_delta is not None,
+            HAS_RESIDUAL=residual is not None,
             BLOCK_D=block_d,
             num_warps=num_warps,
         )
         return out
     return _project_subspace_steering_torch(
-        output, basis_2d, strength, token_scale, gain_delta=gain_delta
+        output,
+        basis_2d,
+        strength,
+        token_scale,
+        gain_delta=gain_delta,
+        residual=residual,
     )
