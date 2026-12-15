@@ -230,3 +230,68 @@ def test_dense_epilogues_sm89_audit_preserves_b12x_281_and_tp8_contracts(monkeyp
         assert dense_epilogues.register_dense_gemm_rope(plan_sm89, head_dim=512) is False
     finally:
         dense_epilogues._DENSE_ROPE_RUNNERS.pop((987654, 512, 64, True, False), None)
+
+
+def test_sm89_w2c_linear_scale_passthrough_and_mhc_mma_guard(monkeypatch):
+    """Verify SM89 skips redundant 6D pack_mxfp8_scale_mma and guards emit_mxfp8_mma."""
+    from hyperflare_recipes.components import mhc_overlap
+
+    # _sm89_linear_mxfp8_scales is True only on SM89 CUDA, False on SM120 and CPU.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 9))
+    assert decoder._sm89_linear_mxfp8_scales(torch.device("cuda", 0)) is True
+    assert decoder._sm89_linear_mxfp8_scales(torch.device("cpu")) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    assert decoder._sm89_linear_mxfp8_scales(torch.device("cuda", 0)) is False
+
+    # _unpack_attn_gathered passes 3D linear scale_rows directly on SM89 without calling pack_mxfp8_scale_mma.
+    layer = decoder.PreparedLayer.__new__(decoder.PreparedLayer)
+    layer.attn_quantizer_plan = object()
+    hidden = 5120
+    rows = 16
+    layer.attn_vals_bf16_cols = hidden // 2
+    packed = torch.zeros((rows, hidden // 2 + (hidden // 32) // 2), dtype=torch.bfloat16)
+
+    def _forbid_pack(*_a, **_kw):
+        raise AssertionError("pack_mxfp8_scale_mma must not run on SM89")
+
+    monkeypatch.setattr(decoder, "_sm89_linear_mxfp8_scales", lambda _d: True)
+    monkeypatch.setattr(decoder, "pack_mxfp8_scale_mma", _forbid_pack)
+    vals, bases = layer._unpack_attn_gathered(packed)
+    assert vals.shape == (rows, hidden)
+    assert bases[1].shape == (1, rows, hidden // 32)
+    assert bases[2] is bases[1]
+
+    # SplitLaggedMHC._finalize disables native emit_mxfp8_mma on SM89 (8, 9) even if compile supports it.
+    import b12x.norm.mhc as b12x_mhc
+    import b12x.preparation as b12x_prep
+
+    fake_op = mhc_overlap.SplitLaggedMHC.__new__(mhc_overlap.SplitLaggedMHC)
+    fake_op.experts = None
+    fake_op.emit_mxfp8 = True
+    fake_op.emit_mxfp8_mma = True
+    fake_op.device = torch.device("cuda", 0)
+    fake_op.compile_post_y = False
+    fake_op.tokens = 64
+    fake_op.hidden = 5120
+    fake_op.dtype = torch.bfloat16
+    fake_op.rms_eps = 1e-6
+    fake_op.hc_eps = 1e-6
+    fake_op.sinkhorn_iters = 4
+    fake_op.norm_eps = 1e-6
+    fake_op.pre_only = False
+    fake_op.workspace = SimpleNamespace(overlap=False, auxiliary_stream=None)
+    monkeypatch.setattr(
+        b12x_mhc,
+        "compile_cluster_post_y_norm",
+        lambda ordinal, hidden, pre_only, eps, dtype, *, cluster_size=None, emit_mxfp8=False, emit_mxfp8_mma=False: None,
+    )
+    monkeypatch.setattr(b12x_prep, "load_programs", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mhc_overlap, "_compile_fn_sinkhorn", lambda *_a, **_kw: ("fn", 128))
+    monkeypatch.setattr(mhc_overlap, "_SPLIT_MHC_RUNNERS", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 9))
+    fake_op._finalize()
+    assert fake_op._native_mxfp8_mma is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    fake_op._finalize()
+    assert fake_op._native_mxfp8_mma is True

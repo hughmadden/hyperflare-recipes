@@ -227,6 +227,13 @@ def _mhc_weights(weights, kind, norm):
 _mxfp8_scale_mma = pack_mxfp8_scale_mma
 
 
+def _sm89_linear_mxfp8_scales(device: torch.device) -> bool:
+    """True on SM89 CUDA where b12x mxfp8_mm_bases natively consumes 3D linear scales."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device) == (8, 9)
+
+
 _CONCURRENT_INIT_COPY_INPUT: dict[type, bool] = {}
 _CONCURRENT_START_COPY_INPUT: dict[type, bool] = {}
 
@@ -1660,7 +1667,11 @@ class PreparedLayer:
         hidden = full_vals.shape[1]
         full_srows_2d = packed_full[:, self.attn_vals_bf16_cols:].contiguous().view(torch.uint8)
         full_srows = full_srows_2d.view(1, full_rows, hidden // 32)
-        full_smma = pack_mxfp8_scale_mma(full_srows_2d, hidden)
+        full_smma = (
+            full_srows
+            if _sm89_linear_mxfp8_scales(packed_full.device)
+            else pack_mxfp8_scale_mma(full_srows_2d, hidden)
+        )
         return full_vals, (full_vals, full_srows, full_smma)
 
     def _prepare_ffn_shard(self, normalized, mask, num_valid_tokens):
@@ -1731,7 +1742,11 @@ class PreparedLayer:
             hidden = full_vals.shape[1]
             full_srows_2d = meta_full[:, :self.ffn_meta_scale_cols].contiguous().view(torch.uint8)
             full_srows = full_srows_2d.view(1, full_rows, hidden // 32)
-            full_smma = pack_mxfp8_scale_mma(full_srows_2d, hidden)
+            full_smma = (
+                full_srows
+                if _sm89_linear_mxfp8_scales(meta_full.device)
+                else pack_mxfp8_scale_mma(full_srows_2d, hidden)
+            )
             ffn_encoded_bases = (full_vals, full_srows, full_smma)
             route_words = meta_full[:, self.ffn_meta_scale_cols:].contiguous().view(torch.int32)
             top_k = route_words.shape[1] // 2
@@ -2651,7 +2666,11 @@ class PreparedLayer:
                 qkv_smma = (
                     attn_prequant_smma
                     if attn_prequant_smma is not None
-                    else pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                    else (
+                        qkv_srows
+                        if _sm89_linear_mxfp8_scales(normalized.device)
+                        else pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                    )
                 )
                 attn_kwargs["qkv_encoded_bases"] = (
                     attn_prequant_v.view(torch.float8_e4m3fn),

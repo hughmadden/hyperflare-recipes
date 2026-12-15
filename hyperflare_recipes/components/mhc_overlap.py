@@ -670,6 +670,11 @@ class SplitLaggedMHC:
         self._native_mxfp8_mma = bool(
             self.emit_mxfp8
             and getattr(self, "emit_mxfp8_mma", False)
+            and not (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(self.device)[0] < 10
+            )
             and _compile_supports_emit_mxfp8_mma(compile_cluster_post_y_norm)
         )
         ordinal = int(self.device.index or 0)
