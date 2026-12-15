@@ -45,7 +45,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import (
     AttentionGeometry, AttentionIndices, AttentionScratch, PreparedAttention,
-    PreparedGlobalKV, Rotary, ShardAttentionInputs, normalize,
+    PreparedGlobalKV, Rotary, ShardAttentionInputs, _slice_shard_page_table, normalize,
 )
 from .decoder_prefill import PreparedDecoderSuffix
 from .config import DFly2Config
@@ -937,7 +937,10 @@ class PreparedLayer:
         elif self.split_mhc:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
             attn_qkv_encoded = _split_mhc_qkv_encoded(weights, source, tokens, session, examples)
-            split_attn_kwargs = {"emit_mxfp8": True} if attn_qkv_encoded is not None else {}
+            fused_attn_kwargs = {"emit_mxfp8": True} if attn_qkv_encoded is not None else {}
+            split_attn_kwargs = (
+                {"emit_mxfp8": True, "emit_mxfp8_mma": True} if attn_qkv_encoded is not None else {}
+            )
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"),
                 session=session, workspace=workspace, **split_attn_kwargs, **options)
@@ -948,7 +951,7 @@ class PreparedLayer:
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
                     incoming, _mhc_weights(weights, "attn", "attn_norm"),
                     runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                    has_addend=True, release_dependents=True, **split_attn_kwargs,
+                    has_addend=True, release_dependents=True, **fused_attn_kwargs,
                 )
         else:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
@@ -1803,10 +1806,20 @@ class PreparedLayer:
                 incoming = (mixed[:s_tok], mixed[s_tok:])
         pre_mix_a, pre_mix_b = pre_mix
         if self.has_image_mask:
-            if image_mask is None:
-                image_mask = metadata.token_ids >= 129280
-            mask_a = torch.index_select(image_mask, 0, self.shard_rows_a)
-            mask_b = torch.index_select(image_mask, 0, self.shard_rows_b)
+            if isinstance(image_mask, tuple):
+                if len(image_mask) != 2 or any(
+                    half_mask is not None and (half_mask.ndim != 1 or half_mask.shape[0] != s_tok)
+                    for half_mask in image_mask
+                ):
+                    raise ValueError(
+                        f"pre-sharded row_shard_dma image_mask must be a 2-tuple of 1D length-{s_tok} tensors or None"
+                    )
+                mask_a, mask_b = image_mask
+            else:
+                if image_mask is None:
+                    image_mask = metadata.token_ids >= 129280
+                mask_a = torch.index_select(image_mask, 0, self.shard_rows_a)
+                mask_b = torch.index_select(image_mask, 0, self.shard_rows_b)
         else:
             mask_a = mask_b = None
         valid_a = (metadata.live_counts[:1] - self.shard_offset_a).clamp(0, s_tok).to(torch.int32)
@@ -2445,13 +2458,18 @@ class PreparedLayer:
 
     def _run_layer(self, incoming, pre_mix, metadata, indices, selection, *, boundary=None, window_cache=None,
                  image_mask=None, engram_projected=None, engram_gathered=None, engram_overlap=None,
-                 engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False):
+                 engram_project=None, ffn_engram_overlaps=None, shard_inputs=None, has_draft_ctx: bool = False,
+                 aux_capture: list[torch.Tensor] | None = None):
         if getattr(self, "row_shard_dma", False):
+            if aux_capture is not None:
+                raise ValueError("deferred aux capture requires non-pipelined full-row attention mHC")
             return self._run_row_shard_dma(incoming, pre_mix, metadata, indices, selection,
                 window_cache=window_cache, image_mask=image_mask, engram_projected=engram_projected,
                 engram_gathered=engram_gathered, engram_overlap=engram_overlap, engram_project=engram_project,
                 ffn_engram_overlaps=ffn_engram_overlaps, shard_inputs=shard_inputs)
         if getattr(self, "row_shard_roce", False):
+            if aux_capture is not None:
+                raise ValueError("deferred aux capture requires non-pipelined full-row attention mHC")
             return self._run_row_shard_roce(incoming, pre_mix, metadata, indices, selection,
                 window_cache=window_cache, image_mask=image_mask,
                 engram_projected=engram_projected, engram_gathered=engram_gathered,
@@ -2467,6 +2485,8 @@ class PreparedLayer:
         pipelined_attn = getattr(self, "pipelined_attn", None)
         pipelined_attn_hc = getattr(self, "pipelined_attn_hc", False)
         pipelined_ffn = getattr(self, "pipelined_ffn", False)
+        if pipelined_attn in ("full", "mla_wo") and aux_capture is not None:
+            raise ValueError("deferred aux capture requires non-pipelined full-row attention mHC")
         if pipelined_attn == "full":
             if pipelined_attn_hc:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
@@ -2551,7 +2571,7 @@ class PreparedLayer:
             att_a = self.cr_att_0.finish(p_att_a, out_b)
         else:
             pending_attn_hc = None
-            attn_prequant_v = attn_prequant_s = None
+            attn_prequant_v = attn_prequant_s = attn_prequant_smma = None
             if pipelined_attn_hc:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
@@ -2572,12 +2592,24 @@ class PreparedLayer:
                             prev_routed, prev_res, prev_post, prev_comb,
                             pre_mix=pre_mix, input_addend=prev_shared,
                         )
+                    elif getattr(self.attention_hc, "native_mxfp8_mma", False):
+                        (
+                            residual,
+                            normalized,
+                            attn_prequant_v,
+                            attn_prequant_s,
+                            attn_prequant_smma,
+                        ) = self.attention_hc.post_y_norm(*incoming, pre_mix=pre_mix, return_mma=True)
                     else:
                         residual, normalized, attn_prequant_v, attn_prequant_s = self.attention_hc.post_y_norm(
                             *incoming, pre_mix=pre_mix)
                     if getattr(self, "ffn_fused_mhc", None) is not None:
                         sinkhorn_anchors = (
-                            (attn_prequant_v, attn_prequant_s)
+                            (
+                                attn_prequant_v,
+                                attn_prequant_s,
+                                *(() if attn_prequant_smma is None else (attn_prequant_smma,)),
+                            )
                             if attn_prequant_v is not None and attn_prequant_s is not None
                             else ()
                         )
@@ -2590,6 +2622,10 @@ class PreparedLayer:
                     residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
             else:
                 (residual, post, comb, normalized), attn_mix = boundary
+            if aux_capture is not None:
+                if residual is None:
+                    raise ValueError("deferred aux capture requires materialized attention mHC residual")
+                aux_capture.append(residual)
             pending_engram = None
             if engram_overlap is not None:
                 prepare_engram, cr_engram, bounds, engram_state, use_gather = engram_overlap
@@ -2612,7 +2648,11 @@ class PreparedLayer:
             if attn_prequant_v is not None and attn_prequant_s is not None:
                 hidden = normalized.shape[1]
                 qkv_srows = attn_prequant_s.view(1, normalized.shape[0], hidden // 32)
-                qkv_smma = pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                qkv_smma = (
+                    attn_prequant_smma
+                    if attn_prequant_smma is not None
+                    else pack_mxfp8_scale_mma(attn_prequant_s, hidden)
+                )
                 attn_kwargs["qkv_encoded_bases"] = (
                     attn_prequant_v.view(torch.float8_e4m3fn),
                     qkv_srows,
@@ -3134,8 +3174,21 @@ class PreparedDecoder:
                         shard=weights.shard, runtime=runtime, coordinator=coordinator, examples=examples)
                     layer = replace(layer, attention={key: value for key, value in layer.attention.items()
                                                       if key not in ("compressor", "index_k", "index_norm")})
-            defer = (index + 1 < len(weights.layers) and weights.layers[index + 1].engram is None
-                     and index + 1 not in self.aux_layers)
+            next_is_aux = index + 1 in self.aux_layers
+            next_has_boundary = (self.packing is not None or self.encoder_only) and index + 1 == decoder_start
+            next_row_sharded = (self.row_shard_dma or self.row_shard_roce) and index + 1 < decoder_start
+            can_defer_into_aux = (
+                next_is_aux
+                and not next_has_boundary
+                and not layer_pipelined[index]
+                and not (index + 1 < len(active_layers) and layer_pipelined[index + 1])
+                and not next_row_sharded
+            )
+            defer = (
+                index + 1 < len(weights.layers)
+                and weights.layers[index + 1].engram is None
+                and (not next_is_aux or can_defer_into_aux)
+            )
             pipelined_ffn = layer_pipelined[index]
             layer_row_shard_dma = self.row_shard_dma and index < decoder_start and pipelined_ffn
             layer_row_shard_roce = self.row_shard_roce and index < decoder_start
@@ -3147,7 +3200,6 @@ class PreparedDecoder:
                 else:
                     pipelined_attn = "mla_wo"
             pipelined_attn_hc = prev_defer_mlp_b
-            next_has_boundary = (self.packing is not None or self.encoder_only) and index + 1 == decoder_start
             next_engram_defer = False
             next_engram = weights.layers[index + 1].engram if index + 1 < len(active_layers) else None
             has_engram_full = next_engram is not None and (
@@ -3544,10 +3596,13 @@ class PreparedDecoder:
                 r2 = indices.ratios[2]
                 sh_idx_len = (torch.index_select(r2.index_lengths, 0, ra), torch.index_select(r2.index_lengths, 0, rb))
                 sh_comp_len = (torch.index_select(r2.lengths, 0, ra), torch.index_select(r2.lengths, 0, rb))
-                sh_pt = (
-                    torch.index_select(metadata.token_page_table, 0, ra),
-                    torch.index_select(metadata.token_page_table, 0, rb),
+                pt_a = _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, ra)
+                pt_b = (
+                    pt_a
+                    if pt_a.stride() == (0, 1)
+                    else _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, rb)
                 )
+                sh_pt = (pt_a, pt_b)
                 active_a = r2.lengths[:self.half_tokens].amax().view(1)
             shard_inputs = ShardAttentionInputs(
                 window_indices=(
@@ -3580,7 +3635,10 @@ class PreparedDecoder:
                 ratio: torch.index_select(geom.lengths, 0, rs)
                 for ratio, geom in indices.ratios.items()
             }
-            sh_pt = torch.index_select(metadata.token_page_table, 0, rs) if indices.ratios else None
+            sh_pt = (
+                _slice_shard_page_table(metadata.token_page_table, self.shard_tokens, rs)
+                if indices.ratios else None
+            )
             needs_req = any(
                 getattr(getattr(layer, "attention", None), "use_request_page_table", False)
                 for layer in self.layers[:decoder_start]
@@ -3619,6 +3677,12 @@ class PreparedDecoder:
             if image_mask is not None and getattr(self, "row_shard_roce", False)
             else None
         )
+        image_mask_dma = (
+            (torch.index_select(image_mask, 0, self.shard_rows_a),
+             torch.index_select(image_mask, 0, self.shard_rows_b))
+            if image_mask is not None and getattr(self, "row_shard_dma", False)
+            else None
+        )
         engram_states = {consumer: {"partial": None, "chunks": []} for consumer in self.engram_consumers}
         decoder_start = self.weights.config.decoder_start
         for index, layer in enumerate(self.layers):
@@ -3632,8 +3696,12 @@ class PreparedDecoder:
                 selection = (torch.full((metadata.positions.numel(), 512), -1,
                                        dtype=torch.int32, device=embedding.device), None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
+            aux_slot = None
             if aux_inputs is not None and index in self.aux_layers:
-                aux_inputs[self.aux_layers.index(index)] = incoming[0]
+                if getattr(layer, "carry", False):
+                    aux_slot = []
+                else:
+                    aux_inputs[self.aux_layers.index(index)] = incoming[0]
             engram_projected = None
             engram_gathered = None
             if index in engram_states:
@@ -3664,11 +3732,20 @@ class PreparedDecoder:
                 layer_kw["shard_inputs"] = shard_inputs
             if has_draft_ctx:
                 layer_kw["has_draft_ctx"] = True
-            layer_image_mask = image_mask_sh if getattr(layer, "row_shard_roce", False) else image_mask
+            if aux_slot is not None:
+                layer_kw["aux_capture"] = aux_slot
+            if getattr(layer, "row_shard_dma", False):
+                layer_image_mask = image_mask_dma
+            elif getattr(layer, "row_shard_roce", False):
+                layer_image_mask = image_mask_sh
+            else:
+                layer_image_mask = image_mask
             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection,
                 boundary=boundary, window_cache=None if staging is None else staging[index],
                 image_mask=layer_image_mask, engram_projected=engram_projected, engram_gathered=engram_gathered,
                 engram_overlap=engram_overlap, engram_project=engram_project, **layer_kw)
+            if aux_slot is not None:
+                aux_inputs[self.aux_layers.index(index)] = aux_slot[0]
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])

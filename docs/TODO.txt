@@ -412,6 +412,20 @@
     supported configuration exports and passes native serving validation or
     remains explicitly rejected by planning.
 
+[ ] Complete isolated single-PR TP4 SM120 exported-core baseline-versus-PR
+    serving A/B for DeepSeek V4.1 stride-(0, 1) `token_page_table` slicing and
+    hoisted `row_shard_dma` `image_mask` sharding
+    (`hyperflare_recipes/recipes/deepseek41/{attention,decoder}.py`). A
+    combined-stack 4x RTX PRO 6000 SM120 TP4 export (`gb202-tp4-202612141516`,
+    `--row-shard-prefill --row-shard-attention`) passed live `flare run`
+    functional validation (21/21 streamed chat and responses multi-turn and
+    tool cases plus 1,698/1,698 BFCL v4 cases with zero server errors), and
+    single-GPU SM120 compiled `make_fx` and `torch.cuda.CUDAGraph`
+    `PreparedDecoder` parity passes, while an isolated baseline-versus-PR TP4
+    serving A/B remains pending while the four-GPU host serves live production
+    traffic. Close when matched TP4 SM120 PCIe baseline and PR cores pass
+    exported-core prefill parity and timing checks under `flare run`.
+
 [ ] Qualify a YaRN-scaled Qwen3.8 Flash Next context on SM103. Planning and
     preparation reject it because the SM103 sparse-attention score workspace
     grows with context and is unmeasured beyond 262144 tokens. Remove the
@@ -481,14 +495,16 @@
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
 
-[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
-    once `local-inference-lab/flashinfer#324` lands on FlashInfer `main` (or
-    via `Depends-On:` before merge). Run matched TP4 SM120 ignition export
-    and native flare run parity, latency, and fixed-VRAM comparisons against
-    unfused prefill, run SM121 hardware qualification, and document the
-    qualified path in docs/models/deepseek.md. Close once
-    `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
-    TP4 SM120 export and serving runs, and SM121 qualification pass.
+[ ] Qualify the fused inv-RoPE MXFP8 WO MLA epilogue across prefill and wide
+    `decode`/`verify` single-pass `extend` (`mla_tokens > 32` and
+    `mla_tokens * heads >= 1536`) in DeepSeek V4.1 (the companion
+    `local-inference-lab/flashinfer#324` plumbing is merged on FlashInfer
+    `main` at `6b037939`). Run matched SM120 (TP1/DP-EP, TP2, TP4) and SM121
+    `ignition export` and native `flare run` parity, latency, and fixed-VRAM
+    comparisons against unfused prefill/split-KV decode, run
+    `FLARE_RUN_CUDA_TESTS=1 pytest tests/recipes/test_deepseek41_fused_mxfp8_wo_cuda.py`,
+    and document the qualified paths in docs/models/deepseek.md. Close once
+    matched SM120/SM121 export, CUDA parity, and serving runs pass.
 
 [ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
     serving on `qwen38` and `qwen4_35b` (for example
@@ -552,3 +568,17 @@
     exported-core collective qualification across all variants (`E2B`, `E4B`,
     `12B`, `26B-A4B`, `31B`) on SM120 and SM103. Close when TP2/TP4 CUDA tests
     and exported-core serving match TP1 reference outputs.
+
+[ ] Complete isolated single-change TP4 qualification for DeepSeek V4.1 DSpark
+    auxiliary-tap post-mHC deferral (`can_defer_into_aux` and `aux_capture` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`): run
+    `FLARE_RUN_TP_CUDA_TESTS=1` multi-GPU `PreparedFusedMhcAllReducePostYNorm`
+    parity across `aux_layers = (37, 38, 39)` and matched baseline-versus-deferred
+    TP4 `ignition export` and `flare run` serving comparisons for decode/verify
+    latency and DSpark speculative acceptance rate. CPU/FX multi-rank parity,
+    single-GPU SM120 CUDA graph parity (decode/verify and bounded prefill), and
+    combined-stack 4x SM120 TP4 `DeepSeek-V4.1-Flash-1214` export and live
+    `flare run` functional serving are verified; isolated multi-GPU A/B and
+    `FLARE_RUN_TP_CUDA_TESTS=1` remain pending availability of unallocated TP
+    GPUs. Close once matched TP4 baseline-versus-deferred serving and multi-GPU
+    TP CUDA tests pass on SM120.
