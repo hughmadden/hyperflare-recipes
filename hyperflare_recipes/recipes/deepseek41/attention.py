@@ -768,7 +768,11 @@ def _use_sm89_verify_extend(*, mode: str, mla_tokens: int, heads: int, device) -
     if local_heads < 8 or local_heads % 8 != 0:
         return False
     min_tokens = _sm89_verify_extend_min_tokens()
-    return min_tokens is not None and int(mla_tokens) >= min_tokens
+    if min_tokens is None or int(mla_tokens) < min_tokens:
+        return False
+    # Never route below the shared wide-extend occupancy envelope (128 tokens at
+    # 16/24 heads, 192 tokens at SM89 TP8's 8 local heads).
+    return _is_wide_extend_stage(mode="verify", mla_tokens=mla_tokens, heads=local_heads)
 
 
 def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:

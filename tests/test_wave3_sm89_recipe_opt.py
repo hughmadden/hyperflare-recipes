@@ -738,14 +738,20 @@ def test_sm89_wide_verify_single_pass_extend_routing_and_env_toggle(monkeypatch)
 
     assert ds_attention._sm89_verify_extend_min_tokens() == 96
     assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=95, heads=8, device=dev) is False
-    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=96, heads=8, device=dev) is True
-    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=128, heads=8, device=dev) is True
-    assert ds_attention._use_sm89_verify_extend(mode="decode", mla_tokens=128, heads=8, device=dev) is False
-    assert ds_attention._use_sm89_verify_extend(mode="draft", mla_tokens=128, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=96, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=128, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=191, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=192, heads=8, device=dev) is True
+    assert ds_attention._use_sm89_verify_extend(mode="decode", mla_tokens=192, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="draft", mla_tokens=192, heads=8, device=dev) is False
 
+    # The env threshold is a lower bound; wide-extend occupancy still gates 8-head verify.
     monkeypatch.setenv("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", "48")
-    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=48, heads=8, device=dev) is True
-    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=47, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=192, heads=8, device=dev) is True
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=191, heads=8, device=dev) is False
+    monkeypatch.setenv("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", "256")
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=192, heads=8, device=dev) is False
+    assert ds_attention._use_sm89_verify_extend(mode="verify", mla_tokens=256, heads=8, device=dev) is True
 
     for off_val in ("0", "off", "false", "no"):
         monkeypatch.setenv("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", off_val)
@@ -815,10 +821,10 @@ def test_sm89_wide_verify_single_pass_extend_routing_and_env_toggle(monkeypatch)
     )
 
     for env_val, tokens, expected_mode, expected_cap in (
-        ("auto", 128, "extend", None),
-        ("auto", 96, "extend", None),
+        ("auto", 128, "decode", 128),
+        ("auto", 96, "decode", 96),
         ("auto", 64, "decode", 64),
-        ("48", 64, "extend", None),
+        ("48", 64, "decode", 64),
         ("off", 128, "decode", 128),
     ):
         monkeypatch.setenv("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", env_val)
