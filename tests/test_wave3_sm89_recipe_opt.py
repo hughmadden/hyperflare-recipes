@@ -824,6 +824,11 @@ def test_sm89_wide_verify_single_pass_extend_routing_and_env_toggle(monkeypatch)
         ("auto", 128, "decode", 128),
         ("auto", 96, "decode", 96),
         ("auto", 64, "decode", 64),
+        ("auto", 191, "decode", 191),
+        # Positive end-to-end wide-verify extend routing at the 8-head boundary:
+        # >=192 tokens switches PreparedAttention to single-pass extend with no
+        # split-KV decode row capacity.
+        ("auto", 192, "extend", None),
         ("48", 64, "decode", 64),
         ("off", 128, "decode", 128),
     ):
