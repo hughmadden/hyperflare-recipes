@@ -65,6 +65,11 @@ def _resolve_oneshot_channel(runtime):
     return None
 
 
+def _valid_peer_pointers(pointers, count: int) -> bool:
+    return (isinstance(pointers, tuple) and len(pointers) == count
+            and all(type(ptr) is int and 0 < ptr < 1 << 64 and ptr % 16 == 0 for ptr in pointers))
+
+
 def _channel_sentinel_capacity_bytes(channel) -> int | None:
     """Return the Lamport-sentinel payload capacity in bytes, or ``None`` if unavailable."""
     ext = getattr(channel, "_ext", None)
@@ -78,13 +83,64 @@ def _channel_sentinel_capacity_bytes(channel) -> int | None:
         state = get_state(ptr)
     except Exception:
         return None
-    if (
-        getattr(state, "eager_tables", None) is None
-        or getattr(state, "eager_buffer_bytes", None) is None
-        or int(getattr(state, "plain_payload_ready_region_packs", 0)) <= 0
+    # The captured kernel selects the second table by adding one table stride
+    # to the first address. Inspect both slots without advancing the channel.
+    try:
+        from b12x.comm.pcie.pcie_oneshot import _POINTER_TABLE_BYTES, _SIGNAL_BYTES
+    except ImportError:
+        return None
+
+    world = getattr(channel, "world_size", None)
+    rank = getattr(channel, "rank", None)
+    tables = getattr(state, "eager_tables", None)
+    peers = getattr(state, "eager_ptrs", None)
+    signals = getattr(state, "signal_ptrs", None)
+    signal_table = getattr(state, "signal_table_address", None)
+    cap = getattr(state, "eager_buffer_bytes", None)
+    ready_packs = getattr(state, "plain_payload_ready_region_packs", None)
+    identity_valid = (
+        type(world) is int
+        and world >= 2
+        and type(rank) is int
+        and 0 <= rank < world
+        and getattr(state, "rank", None) == rank
+        and getattr(state, "world_size", None) == world
+    )
+    tables_and_signals_valid = (
+        _valid_peer_pointers(tables, 2)
+        and tables[1] - tables[0] == _POINTER_TABLE_BYTES
+        and _valid_peer_pointers((signal_table,), 1)
+        and _valid_peer_pointers(signals, world)
+    )
+    peer_slots_agree = (
+        isinstance(peers, tuple)
+        and len(peers) == 2
+        and peers == getattr(channel, "_eager_ptrs", None)
+        and all(_valid_peer_pointers(slot, world) for slot in peers)
+    )
+    capacity_and_alignment_valid = (
+        type(cap) is int
+        and cap > 0
+        and cap % 16 == 0
+        and type(ready_packs) is int
+        and ready_packs > 0
+    )
+    if not (
+        identity_valid
+        and tables_and_signals_valid
+        and peer_slots_agree
+        and capacity_and_alignment_valid
     ):
         return None
-    cap = int(state.eager_buffer_bytes)
+    # Each slot includes the transport prefix and one incoming sentinel
+    # shard per rank. The launch limit only bounds bytes within one shard.
+    slot_bytes = ready_packs * 16 + world * cap
+    ranges = [(ptr, ptr + slot_bytes) for slot in peers for ptr in slot]
+    ranges.extend((ptr, ptr + _SIGNAL_BYTES) for ptr in signals)
+    ranges.extend((ptr, ptr + _POINTER_TABLE_BYTES) for ptr in (signal_table, *tables))
+    ranges.sort()
+    if ranges[-1][1] > 1 << 64 or any(end > start for (_, end), (start, _) in itertools.pairwise(ranges)):
+        return None
     channel_max = getattr(channel, "max_size", None)
     if channel_max is not None:
         cap = min(cap, int(channel_max))
@@ -121,8 +177,10 @@ def supports_fused_mhc_allreduce(
     if not (1 <= tokens <= max_tokens) or hidden <= 0 or hidden % 8 != 0:
         return False
 
-    world_size = getattr(runtime, "world_size", getattr(channel, "world_size", 0))
-    if not isinstance(world_size, int) or world_size < 2:
+    world_size = getattr(runtime, "world_size", None)
+    rank = getattr(runtime, "rank", None)
+    if (type(world_size) is not int or world_size != getattr(channel, "world_size", None)
+            or type(rank) is not int or rank != getattr(channel, "rank", None)):
         return False
 
     payload_bytes = tokens * hidden * 2
@@ -134,12 +192,9 @@ def supports_fused_mhc_allreduce(
     if sentinel_cap is None or payload_bytes > sentinel_cap:
         return False
 
-    target_device = (
-        device
-        if device is not None
-        else getattr(channel, "device", getattr(runtime, "device", None))
-    )
-    if target_device is None:
+    target_device = device if device is not None else getattr(channel, "device", None)
+    if (target_device is None or target_device != getattr(channel, "device", None)
+            or target_device != getattr(runtime, "device", None)):
         return False
 
     return bool(supports_fn(target_device, tokens, hidden, norm_dtype, world_size))
@@ -1201,6 +1256,11 @@ class PreparedFusedMhcAllReducePostYNorm:
                 f"PreparedFusedMhcAllReducePostYNorm payload ({payload_bytes} bytes) "
                 f"exceeds runtime max_size ({int(runtime_max)} bytes)"
             )
+        if (getattr(channel, "rank", None), getattr(channel, "world_size", None), getattr(channel, "device", None)) != (self.rank, self.world_size, self.device):
+            raise ValueError("fused mHC channel does not match the prepared rank and device")
+        required_phases = ((False, 0), (True, 0), (True, 1))
+        if any(self._runners.get(phase) is None for phase in required_phases):
+            raise RuntimeError("fused mHC requires all channel phases to be prepared before launch")
         sentinel_cap = _channel_sentinel_capacity_bytes(channel)
         if sentinel_cap is None:
             raise ValueError(
@@ -1252,10 +1312,7 @@ class PreparedFusedMhcAllReducePostYNorm:
             slot_bias,
         ) = oneshot_channel_sentinel_params(channel)
         key = (bool(device_slot_selection), int(slot_bias) & 1 if device_slot_selection else 0)
-        runner = self._runners.get(key)
-        if runner is None:
-            runner = self._compile_variant(key[0], key[1])
-            self._runners[key] = runner
+        runner = self._runners[key]
         stream = (
             torch.cuda.current_stream(residual.device)
             if residual.device.type == "cuda"
