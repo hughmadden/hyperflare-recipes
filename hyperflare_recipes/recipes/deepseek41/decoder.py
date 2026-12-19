@@ -35,6 +35,7 @@ from hyperflare_recipes.components.mhc_overlap import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.stream_fork import forward_execution
@@ -49,7 +50,7 @@ from .attention import (
 )
 from .decoder_prefill import PreparedDecoderSuffix
 from .config import DFly2Config
-from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
+from .engram import EngramScratch, PreparedEngram, PreparedTableRequests, engram_allgather_min_tokens
 from .steering import LayerSteering, steer_attention, steer_shared_expert
 from .trellismx import has_trellismx_p8_attachment
 
@@ -95,23 +96,105 @@ def _row_shard_dma_alignment(world: int) -> int:
 
 
 def _p2p_kv_gather_mode() -> str:
-    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', or '1')."""
+    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', 'sync', or 'overlap')."""
     raw = os.environ.get("FLARE_SM89_P2P_KV_GATHER", "").strip().lower()
     if not raw or raw == "auto":
         return "auto"
     if raw in ("0", "false", "off", "no"):
         return "0"
-    if raw in ("1", "true", "on", "yes"):
-        return "1"
+    if raw == "sync":
+        return "sync"
+    if raw in ("overlap", "1", "true", "on", "yes"):
+        return "overlap"
     raise ValueError(
-        f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', or '1', got {raw!r}"
+        f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', 'sync', or 'overlap', got {raw!r}"
     )
 
 
-def _p2p_kv_gather_enabled(mode: str | None = None) -> bool:
-    """Whether P2P 4-band RingGather (DcpAllToAll) KV gather is enabled over CE-DMA."""
+def _resolve_p2p_kv_gather_mode(mode: str | None = None, *, device=None) -> str:
+    """Resolve 'auto' to 'sync' (selective DcpAllToAll overlapping CE-DMA mlp_rs/ffn_ag)."""
     resolved = _p2p_kv_gather_mode() if mode is None else mode
-    return resolved != "0"
+    if resolved == "auto":
+        return "sync"
+    if resolved in ("0", "sync", "overlap"):
+        return resolved
+    raise ValueError(
+        f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', 'sync', or 'overlap', got {resolved!r}"
+    )
+
+
+def _p2p_kv_gather_max_factor(device=None) -> int:
+    """Max kv_factor (= kv_pack_cols // 512) routed to DcpAllToAll P2P KV gather.
+
+    Wave 3C 8-GPU SM89 proof: DcpAllToAll sync beats shared CE-DMA by -305 us/layer on
+    512 KiB (kv_factor=1) layers by letting SM P2P overlap CE-DMA mlp_rs/ffn_ag, whereas
+    2,560 KiB (kv_factor=5) compressor layers are 1,194 us faster on CE-DMA. Default 'auto'
+    resolves to 1 on SM89 (and shrinks the DCP IPC buffer 5x) and 5 on non-SM89 devices.
+    """
+    raw = os.environ.get("FLARE_SM89_P2P_KV_GATHER_MAX_FACTOR", "").strip().lower()
+    if not raw or raw == "auto":
+        if device is not None:
+            try:
+                if is_sm89(device):
+                    return 1
+            except (AttributeError, RuntimeError):
+                pass
+        return 5
+    try:
+        val = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"FLARE_SM89_P2P_KV_GATHER_MAX_FACTOR must be 'auto' or an integer >= 1, got {raw!r}"
+        ) from None
+    if val < 1:
+        raise ValueError(
+            f"FLARE_SM89_P2P_KV_GATHER_MAX_FACTOR must be >= 1, got {val}"
+        )
+    return val
+
+
+def _p2p_kv_gather_enabled(mode: str | None = None, *, device=None) -> bool:
+    """Whether P2P 4-band RingGather (DcpAllToAll) KV gather is enabled over CE-DMA."""
+    return _resolve_p2p_kv_gather_mode(mode, device=device) != "0"
+
+
+def _p2p_kv_gather_overlap_enabled(mode: str | None = None, *, device=None) -> bool:
+    """Whether P2P KV gather runs overlapped via ConcurrentAllGather instead of synchronously."""
+    return _resolve_p2p_kv_gather_mode(mode, device=device) == "overlap"
+
+
+def _sm89_embed_a2a_enabled(device) -> bool:
+    """Resolve FLARE_SM89_EMBED_A2A ('auto' = True on SM89 CUDA, False otherwise)."""
+    raw = os.environ.get("FLARE_SM89_EMBED_A2A", "auto").strip().lower()
+    if raw in ("", "auto"):
+        if device is None:
+            return False
+        dev = torch.device(device)
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return False
+        try:
+            return is_sm89(dev)
+        except (AttributeError, RuntimeError):
+            return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(
+        f"FLARE_SM89_EMBED_A2A must be 'auto', '1'/'on', or '0'/'off', got {raw!r}"
+    )
+
+
+def _row_shard_embed_send_perm(
+    world: int, half_tokens: int, shard_tokens: int, device: torch.device
+) -> torch.Tensor:
+    """Rank-grouped send permutation [world * 2 * shard_tokens]: peer p gets [shard_rows_a(p), shard_rows_b(p)]."""
+    parts = []
+    for peer in range(world):
+        p0 = peer * shard_tokens
+        parts.append(torch.arange(p0, p0 + shard_tokens, dtype=torch.int64, device=device))
+        parts.append(torch.arange(half_tokens + p0, half_tokens + p0 + shard_tokens, dtype=torch.int64, device=device))
+    return torch.cat(parts)
 
 
 @dataclass(frozen=True)
@@ -236,6 +319,7 @@ def _sm89_linear_mxfp8_scales(device: torch.device) -> bool:
 
 _CONCURRENT_INIT_COPY_INPUT: dict[type, bool] = {}
 _CONCURRENT_START_COPY_INPUT: dict[type, bool] = {}
+_CONCURRENT_START_CLONE: dict[type, bool] = {}
 
 
 def _class_init_supports_copy_input(cls: type) -> bool:
@@ -264,6 +348,21 @@ def _class_start_supports_copy_input(cls: type) -> bool:
     return supported
 
 
+def _class_start_supports_clone(cls: type) -> bool:
+    supported = _CONCURRENT_START_CLONE.get(cls)
+    if supported is None:
+        start = getattr(cls, "start", None)
+        if start is None:
+            supported = False
+        else:
+            try:
+                supported = "clone" in inspect.signature(start).parameters
+            except (TypeError, ValueError):
+                supported = False
+        _CONCURRENT_START_CLONE[cls] = supported
+    return supported
+
+
 for _cr_cls in (
     ConcurrentAllGather,
     ConcurrentAllReduce,
@@ -273,6 +372,7 @@ for _cr_cls in (
 ):
     _class_init_supports_copy_input(_cr_cls)
     _class_start_supports_copy_input(_cr_cls)
+    _class_start_supports_clone(_cr_cls)
 
 
 def _make_concurrent(cls, collective, *, workspace, session, parallel_plans, copy_input: bool = True):
@@ -289,6 +389,7 @@ def _start_concurrent(collective, source, *, dependencies=(), copy_input: bool =
     if anchors:
         kwargs["anchors"] = anchors
     return collective.start(source, **kwargs)
+
 
 
 @triton.jit
@@ -769,6 +870,44 @@ def _split_mhc_qkv_encoded(weights, source: torch.Tensor, tokens: int, session, 
     return mxfp8.dense_rows_from_bases(vals, srows, smma)
 
 
+def _sm89_ffn_shared_prequant_enabled() -> bool:
+    """Resolve FLARE_SM89_FFN_SHARED_PREQUANT (auto=True on SM89, off/0 disables)."""
+    raw = os.environ.get("FLARE_SM89_FFN_SHARED_PREQUANT", "auto").strip().lower()
+    if raw in ("", "auto", "1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(
+        f"FLARE_SM89_FFN_SHARED_PREQUANT must be 'auto', '1'/'on', or '0'/'off', got {raw!r}"
+    )
+
+
+def _split_mhc_ffn_shared_encoded(weights, source: torch.Tensor, tokens: int, session, examples):
+    """Allocate linear-scale MXFP8 bases so SM89 shared-expert gate_up reuses ffn_hc inline MXFP8."""
+    if not _sm89_ffn_shared_prequant_enabled() or not _sm89_linear_mxfp8_scales(source.device):
+        return None
+    hidden = source.shape[-1]
+    if hidden % 128 != 0:
+        return None
+    # Below 29 rows, auto activation_mode uses a16 BF16 GEMV (zero activation quantization).
+    if tokens <= 28 and not getattr(session, "native_dense_activations", False):
+        return None
+    shared = getattr(getattr(weights, "experts", None), "shared", None)
+    gate_up = getattr(shared, "gate_up", None)
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+
+    if (not isinstance(gate_up, MXFP8LinearWeight)
+            or not isinstance(getattr(gate_up, "weight", None), mxfp8.MXFP8Rows)
+            or gate_up.padded_in_features != hidden):
+        return None
+    shapes = mxfp8.dense_rows_storage_shapes(tokens, hidden)
+    vals = declaration_tensor(examples, "split_mhc.ffn_shared_vals", shapes[0], torch.float8_e4m3fn, source.device)
+    srows = declaration_tensor(examples, "split_mhc.ffn_shared_srows", shapes[1], torch.uint8, source.device)
+    smma = declaration_tensor(examples, "split_mhc.ffn_shared_smma", shapes[2], torch.uint8, source.device)
+    return mxfp8.dense_rows_from_bases(vals, srows, smma)
+
+
 def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
     """Return the BF16 mean across 4 hyperconnection streams matching ATen FP32 order."""
     if residual.ndim == 3 and residual.shape[1] == 4:
@@ -787,8 +926,8 @@ class PreparedLayer:
                  defer_mlp_b=False, defer_engram_reduce=False, pipelined_attn=None,
                  row_shard_dma=False, row_shard_roce=False, row_shard_attn=False,
                  shard_rows=None, replicated_attention=None,
-                 kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None,
-                 shard_attention_scratch=None, window_target=None,
+                 kv_runtime=None, engram_runtime=None, engram_min_gather_chunks=1, incoming_post=None,
+                 dfly_target_layer=None, shard_attention_scratch=None, window_target=None,
                  steering: LayerSteering | None = None):
         s, text = scratch, pool.config.text
         self.scratch, self.carry = s, carry
@@ -861,6 +1000,7 @@ class PreparedLayer:
         self.row_shard_attention = bool(
             self.row_shard_dma and self.pipelined_attn in ("full", "mla_wo") and replicated_attention is not None)
         self.p2p_kv_gather = False
+        self.p2p_kv_gather_overlap = False
         self.shard_prep_plans = ()
         self.ffn_compute_plans = ()
         self.ffn_packed_0 = self.ffn_packed_1 = None
@@ -892,7 +1032,7 @@ class PreparedLayer:
             self.engram = PreparedEngram(index, weights.engram, tables, s.residual, s.engram_residual,
                 metadata, pool,
                 scratch=s.engram, session=session, name=name + ".engram", workspace=workspace,
-                runtime=runtime, coordinator=coordinator, examples=examples,
+                runtime=runtime, gather_runtime=engram_runtime, coordinator=coordinator, examples=examples,
                 defer_reduce_functional=defer_engram_reduce, row_shard=engram_row_shard,
                 min_gather_chunks=engram_min_gather_chunks)
             if (self.row_shard_dma or self.row_shard_roce) and self.engram.row_shard is None:
@@ -1047,31 +1187,51 @@ class PreparedLayer:
                 self.cr_att_0 = self.cr_att_1 = None
                 kv_cols = self.attention.kv_pack_cols
                 kv_factor = kv_cols // 512
+                kv_dev = s.attention.window_values.device
+                kv_mode = _resolve_p2p_kv_gather_mode(device=kv_dev)
+                kv_max_factor = _p2p_kv_gather_max_factor(device=kv_dev)
                 self.p2p_kv_gather = bool(
-                    _p2p_kv_gather_enabled()
+                    kv_mode != "0"
                     and self.pipelined_attn in ("full", "mla_wo")
                     and self.pipelined_attn_hc
                     and kv_runtime is not None
                     and kv_cols % 512 == 0
+                    and kv_factor <= kv_max_factor
                     and 0 < st * kv_factor <= getattr(kv_runtime, "max_batch_size", 0)
                     and getattr(kv_runtime, "heads_per_rank", 0) * getattr(kv_runtime, "query_head_dim", 0) == 512
                 )
+                self.p2p_kv_gather_overlap = bool(
+                    self.p2p_kv_gather
+                    and kv_mode == "overlap"
+                    and isinstance(workspace, ScratchArena)
+                    and workspace.overlap
+                )
                 if self.p2p_kv_gather:
                     kv_rows = st * kv_factor
-                    dev = s.attention.window_values.device
-                    kv_in = (
-                        s.attention.window_values[:st] if kv_factor == 1
-                        else declaration_tensor(examples, f"row_shard.kv_p2p_in.{kv_factor}",
-                                                (kv_rows, 512), torch.bfloat16, dev)
-                    )
-                    kv_cols_out = declaration_tensor(
-                        examples, f"row_shard.kv_cols_out.{kv_factor}",
-                        (kv_rows, 512 * shard.world_size), torch.bfloat16, dev)
+                    if kv_factor == 1:
+                        kv_in_0 = s.attention.window_values[:st]
+                        kv_in_1 = (
+                            s.attention.window_values[st:2 * st]
+                            if 2 * st <= h
+                            else declaration_tensor(examples, "row_shard.kv_p2p_in_1.1",
+                                                    (kv_rows, 512), torch.bfloat16, kv_dev)
+                        )
+                    else:
+                        kv_in_0 = declaration_tensor(examples, f"row_shard.kv_p2p_in_0.{kv_factor}",
+                                                     (kv_rows, 512), torch.bfloat16, kv_dev)
+                        kv_in_1 = declaration_tensor(examples, f"row_shard.kv_p2p_in_1.{kv_factor}",
+                                                     (kv_rows, 512), torch.bfloat16, kv_dev)
+                    kv_cols_out_0 = declaration_tensor(
+                        examples, f"row_shard.kv_cols_out_0.{kv_factor}",
+                        (kv_rows, 512 * shard.world_size), torch.bfloat16, kv_dev)
+                    kv_cols_out_1 = declaration_tensor(
+                        examples, f"row_shard.kv_cols_out_1.{kv_factor}",
+                        (kv_rows, 512 * shard.world_size), torch.bfloat16, kv_dev)
                     self.kv_gather_0 = PreparedAllGather(
-                        kv_in, kv_cols_out,
+                        kv_in_0, kv_cols_out_0,
                         runtime=kv_runtime, coordinator=coordinator, session=session, name=name + ".kv_gather.0")
                     self.kv_gather_1 = PreparedAllGather(
-                        kv_in, kv_cols_out,
+                        kv_in_1, kv_cols_out_1,
                         runtime=kv_runtime, coordinator=coordinator, session=session, name=name + ".kv_gather.1")
                 else:
                     if kv_cols == 512:
@@ -1268,12 +1428,13 @@ class PreparedLayer:
             if self.engram is not None and getattr(self.engram, "mix_plan", None) is not None:
                 attn_parallel.append(self.engram.mix_plan)
             if self.row_shard_attention:
-                if self.p2p_kv_gather:
+                if self.p2p_kv_gather and not self.p2p_kv_gather_overlap:
                     ffn0_parallel = (*attn_parallel, self.kv_gather_1.plan, *shard_prep_plans)
                 else:
-                    self.cr_kv_gather_0 = _make_concurrent(ConcurrentGatherShards, self.kv_gather_0,
+                    cr_kv_cls = ConcurrentAllGather if self.p2p_kv_gather else ConcurrentGatherShards
+                    self.cr_kv_gather_0 = _make_concurrent(cr_kv_cls, self.kv_gather_0,
                         workspace=workspace, session=session, parallel_plans=attn_parallel, copy_input=False)
-                    self.cr_kv_gather_1 = _make_concurrent(ConcurrentGatherShards, self.kv_gather_1,
+                    self.cr_kv_gather_1 = _make_concurrent(cr_kv_cls, self.kv_gather_1,
                         workspace=workspace, session=session, parallel_plans=(*attn_parallel, *shard_prep_plans),
                         copy_input=False)
                     ffn0_parallel = (*attn_parallel, *shard_prep_plans)
@@ -1536,14 +1697,21 @@ class PreparedLayer:
             self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                 s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
                 router_plan=self.router.plan)
+            ffn_shared_encoded = (
+                _split_mhc_ffn_shared_encoded(weights, source, tokens, session, examples)
+                if (self.split_mhc and not use_ffn_fused_mhc) else None
+            )
+            self.ffn_shared_prequant = ffn_shared_encoded is not None
             if self.split_mhc:
                 ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
+                ffn_hc_extra = {"emit_mxfp8": True} if self.ffn_shared_prequant else {}
                 self.ffn_hc = SplitLaggedMHC(
                     (s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                     ffn_weights,
                     session=session, workspace=workspace,
                     experts=None if use_ffn_fused_mhc else self.experts,
                     compile_post_y=not use_ffn_fused_mhc,
+                    **ffn_hc_extra,
                     **options)
                 if use_ffn_fused_mhc:
                     self.ffn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
@@ -1558,9 +1726,10 @@ class PreparedLayer:
                 self.ffn_hc = PreparedMHC((s.attention_output, s.attention_hc.residual, s.attention_hc.post, s.attention_hc.comb),
                     _mhc_weights(weights, "ffn", "ffn_norm"), s.ffn_hc, session=session, name=name + ".ffn_hc", workspace=workspace,
                     pre_mix=s.attn_mix, pre_out=s.pre_mix, **options)
+            shared_extra = {"encoded": ffn_shared_encoded} if self.ffn_shared_prequant else {}
             self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared", workspace=workspace,
-                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto")
+                swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto", **shared_extra)
             self.concurrent_shared = None
             if mode in ("decode", "verify", "draft") and s.ffn_hc.normalized.shape[0] <= 128 and workspace.overlap:
                 rows = s.ffn_hc.normalized.shape[0]
@@ -1581,7 +1750,7 @@ class PreparedLayer:
             self.attn_fused_mhc.functional(session=session)
         if self.row_shard_dma:
             if self.row_shard_attention:
-                if self.p2p_kv_gather:
+                if self.p2p_kv_gather and not self.p2p_kv_gather_overlap:
                     self.kv_gather_0.functional(session=session)
                     self.kv_gather_1.functional(session=session)
                 else:
@@ -1701,12 +1870,9 @@ class PreparedLayer:
             return local_vals.view(torch.bfloat16), local_meta
         return normalized, packed_routes.packed
 
-    def _gather_kv_shard(self, gather, kv_sh, *, dependencies=()):
-        s_tok, kv_cols = kv_sh.shape
+    def _unpack_p2p_kv_cols(self, wv_cols, *, s_tok: int, kv_cols: int, single: bool):
         factor = kv_cols // 512
-        send = kv_sh if factor == 1 else kv_sh.view(s_tok * factor, 512)
-        wv_cols = gather(send, dependencies=dependencies)
-        if getattr(gather, "single", False):
+        if single:
             return wv_cols if factor == 1 else wv_cols.view(s_tok, kv_cols)
         if factor == 1:
             return wv_cols.view(s_tok, self.world_size, 512).permute(1, 0, 2).contiguous().view(self.half_tokens, 512)
@@ -1715,6 +1881,35 @@ class PreparedLayer:
             .permute(2, 0, 1, 3)
             .contiguous()
             .view(self.half_tokens, kv_cols)
+        )
+
+    def _gather_kv_shard(self, gather, kv_sh, *, dependencies=()):
+        s_tok, kv_cols = kv_sh.shape
+        factor = kv_cols // 512
+        send = kv_sh if factor == 1 else kv_sh.view(s_tok * factor, 512)
+        wv_cols = gather(send, dependencies=dependencies)
+        return self._unpack_p2p_kv_cols(
+            wv_cols, s_tok=s_tok, kv_cols=kv_cols, single=getattr(gather, "single", False)
+        )
+
+    def _start_kv_gather(self, cr_gather, kv_sh, *, dependencies=(), anchors=()):
+        if getattr(self, "p2p_kv_gather", False):
+            s_tok, kv_cols = kv_sh.shape
+            factor = kv_cols // 512
+            send = kv_sh if factor == 1 else kv_sh.view(s_tok * factor, 512)
+            return _start_concurrent(cr_gather, send, dependencies=dependencies, copy_input=False, anchors=anchors)
+        return _start_concurrent(cr_gather, kv_sh, dependencies=dependencies, copy_input=False, anchors=anchors)
+
+    def _finish_kv_gather(self, cr_gather, pending, dependency, *, kv_cols: int):
+        gathered = cr_gather.finish(pending, dependency)
+        if not getattr(self, "p2p_kv_gather", False):
+            return gathered
+        gather_op = getattr(cr_gather, "gather", None)
+        return self._unpack_p2p_kv_cols(
+            gathered,
+            s_tok=self.shard_tokens,
+            kv_cols=kv_cols,
+            single=getattr(gather_op, "single", False),
         )
 
     def _run_ffn_gathered(self, vals_full_bf16, meta_full=None, *, token_scale=None):
@@ -1734,7 +1929,7 @@ class PreparedLayer:
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
             if steering is not None:
-                return steer_shared_expert(shared, steering, token_scale, residual=routed), route_ids
+                return steer_shared_expert(shared, steering, token_scale, residual=routed, inplace=True), route_ids
             return routed + shared, route_ids
         full_rows = vals_full_bf16.shape[0]
         if self.ffn_quantizer_plan is not None:
@@ -1760,7 +1955,7 @@ class PreparedLayer:
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
             if steering is not None:
-                return steer_shared_expert(shared, steering, token_scale, residual=routed), route_ids
+                return steer_shared_expert(shared, steering, token_scale, residual=routed, inplace=True), route_ids
             return routed + shared, route_ids
         route_words = meta_full.contiguous().view(torch.int32)
         top_k = route_words.shape[1] // 2
@@ -1773,7 +1968,7 @@ class PreparedLayer:
             return self.shared(vals_full_bf16, residual=routed), route_ids
         shared = self.shared(vals_full_bf16)
         if steering is not None:
-            return steer_shared_expert(shared, steering, token_scale, residual=routed), route_ids
+            return steer_shared_expert(shared, steering, token_scale, residual=routed, inplace=True), route_ids
         return routed + shared, route_ids
 
     def _run_row_shard_dma(self, incoming, pre_mix, metadata, indices, selection, *,
@@ -1886,7 +2081,8 @@ class PreparedLayer:
             sh_kw_a = {"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
             sh_kw_b = {"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
             mla_kw = {"shard_inputs": shard_inputs} if shard_inputs is not None else {}
-            if self.pipelined_attn == "mla_wo" and getattr(self, "p2p_kv_gather", False):
+            sync_p2p_kv = getattr(self, "p2p_kv_gather", False) and not getattr(self, "p2p_kv_gather_overlap", False)
+            if self.pipelined_attn == "mla_wo" and sync_p2p_kv:
                 attn_mix_a = torch.empty_like(pre_mix_a)
                 if deferred_engram:
                     src_a = self.engram.mix_half(out_a, engram_proj[:s_tok], metadata, 0)
@@ -1909,7 +2105,7 @@ class PreparedLayer:
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a,
                     pending_compress=pending_compress, **mla_kw)
                 if steering is not None:
-                    att_a = steer_attention(att_a, steering, scale_a_sh)
+                    att_a = steer_attention(att_a, steering, scale_a_sh, inplace=True)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -1927,7 +2123,7 @@ class PreparedLayer:
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b,
                     pending_compress=pending_compress, **mla_kw)
                 if steering is not None:
-                    att_b = steer_attention(att_b, steering, scale_b_sh)
+                    att_b = steer_attention(att_b, steering, scale_b_sh, inplace=True)
                 if sel_a_sh is not None:
                     selection = ((sel_a_sh, sel_b_sh), selection[1], selection[2])
                 records = (wc, None)
@@ -1953,8 +2149,8 @@ class PreparedLayer:
                     q_a, kv_a_sh, iq_a, iw_a, angles_a = self.attention.run_shard_mla_wo_local(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
                     mlp_b = self.cr_mlp_1.finish(p_mlp_b, kv_a_sh)
-                    p_kv_a = _start_concurrent(
-                        self.cr_kv_gather_0, kv_a_sh, dependencies=(mlp_b,), copy_input=False, anchors=(mlp_b,)
+                    p_kv_a = self._start_kv_gather(
+                        self.cr_kv_gather_0, kv_a_sh, dependencies=(mlp_b,), anchors=(mlp_b,)
                     )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
@@ -1968,17 +2164,17 @@ class PreparedLayer:
                         src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
                     q_a, kv_a_sh, iq_a, iw_a, angles_a = self.attention.run_shard_mla_wo_local(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
-                    p_kv_a = _start_concurrent(
-                        self.cr_kv_gather_0, kv_a_sh, dependencies=(kv_a_sh,), copy_input=False, anchors=(src_b,)
+                    p_kv_a = self._start_kv_gather(
+                        self.cr_kv_gather_0, kv_a_sh, dependencies=(kv_a_sh,), anchors=(src_b,)
                     )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = self.attention_hc(
                         src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                     q_b, kv_b_sh, iq_b, iw_b, angles_b = self.attention.run_shard_mla_wo_local(
                         norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
-                kv_a_full = self.cr_kv_gather_0.finish(p_kv_a, kv_b_sh)
-                p_kv_b = _start_concurrent(
-                    self.cr_kv_gather_1, kv_b_sh, dependencies=(kv_a_full,), copy_input=False, anchors=(kv_a_full,)
+                kv_a_full = self._finish_kv_gather(self.cr_kv_gather_0, p_kv_a, kv_b_sh, kv_cols=kv_a_sh.shape[1])
+                p_kv_b = self._start_kv_gather(
+                    self.cr_kv_gather_1, kv_b_sh, dependencies=(kv_a_full,), anchors=(kv_a_full,)
                 )
                 wc = self.attention.init_window_cache(metadata, kv_a_full.device) if window_cache is None else window_cache
                 pending_compress = (
@@ -1990,19 +2186,21 @@ class PreparedLayer:
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a,
                     pending_compress=pending_compress, **mla_kw)
                 if steering is not None:
-                    att_a = steer_attention(att_a, steering, scale_a_sh)
+                    att_a = steer_attention(att_a, steering, scale_a_sh, inplace=True)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
                 ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
-                kv_b_full = self.cr_kv_gather_1.finish(p_kv_b, _ffn_shard_dep(ffn_a_sh))
+                kv_b_full = self._finish_kv_gather(
+                    self.cr_kv_gather_1, p_kv_b, _ffn_shard_dep(ffn_a_sh), kv_cols=kv_b_sh.shape[1]
+                )
                 p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_full, anchors=(kv_b_full,))
                 att_b, sel_b_sh = self.attention.run_shard_mla_wo_source(
                     q_b, kv_b_full, iq_b, iw_b, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b,
                     pending_compress=pending_compress, **mla_kw)
                 if steering is not None:
-                    att_b = steer_attention(att_b, steering, scale_b_sh)
+                    att_b = steer_attention(att_b, steering, scale_b_sh, inplace=True)
                 if sel_a_sh is not None:
                     selection = ((sel_a_sh, sel_b_sh), selection[1], selection[2])
                 records = (wc, None)
@@ -2014,7 +2212,7 @@ class PreparedLayer:
                 ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 attention_normalized = norm_a_sh
-            elif getattr(self, "p2p_kv_gather", False):
+            elif sync_p2p_kv:
                 attn_mix_a = torch.empty_like(pre_mix_a)
                 if deferred_engram:
                     src_a = self.engram.mix_half(out_a, engram_proj[:s_tok], metadata, 0)
@@ -2032,7 +2230,7 @@ class PreparedLayer:
                     q_a, wv_a_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a, **mla_kw)
                 if steering is not None:
-                    att_a = steer_attention(att_a, steering, scale_a_sh)
+                    att_a = steer_attention(att_a, steering, scale_a_sh, inplace=True)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -2049,7 +2247,7 @@ class PreparedLayer:
                     q_b, wv_b_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b, **mla_kw)
                 if steering is not None:
-                    att_b = steer_attention(att_b, steering, scale_b_sh)
+                    att_b = steer_attention(att_b, steering, scale_b_sh, inplace=True)
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
@@ -2073,8 +2271,8 @@ class PreparedLayer:
                     q_a, wv_a_sh, angles_a = self.attention.run_shard_qkv_q(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
                     mlp_b = self.cr_mlp_1.finish(p_mlp_b, wv_a_sh)
-                    p_kv_a = _start_concurrent(
-                        self.cr_kv_gather_0, wv_a_sh, dependencies=(mlp_b,), copy_input=False, anchors=(mlp_b,)
+                    p_kv_a = self._start_kv_gather(
+                        self.cr_kv_gather_0, wv_a_sh, dependencies=(mlp_b,), anchors=(mlp_b,)
                     )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = _run_attn_hc_half_b(
@@ -2088,35 +2286,37 @@ class PreparedLayer:
                         src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
                     q_a, wv_a_sh, angles_a = self.attention.run_shard_qkv_q(
                         norm_a_sh, indices=indices, shard_rows=self.shard_rows_a, **sh_kw_a)
-                    p_kv_a = _start_concurrent(
-                        self.cr_kv_gather_0, wv_a_sh, dependencies=(wv_a_sh,), copy_input=False, anchors=(src_b,)
+                    p_kv_a = self._start_kv_gather(
+                        self.cr_kv_gather_0, wv_a_sh, dependencies=(wv_a_sh,), anchors=(src_b,)
                     )
                     attn_mix_b = torch.empty_like(pre_mix_b)
                     res_b, post_b, comb_b, norm_b_sh = self.attention_hc(
                         src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
                     q_b, wv_b_sh, angles_b = self.attention.run_shard_qkv_q(
                         norm_b_sh, indices=indices, shard_rows=self.shard_rows_b, **sh_kw_b)
-                wv_a_full = self.cr_kv_gather_0.finish(p_kv_a, wv_b_sh)
-                p_kv_b = _start_concurrent(
-                    self.cr_kv_gather_1, wv_b_sh, dependencies=(wv_a_full,), copy_input=False, anchors=(wv_a_full,)
+                wv_a_full = self._finish_kv_gather(self.cr_kv_gather_0, p_kv_a, wv_b_sh, kv_cols=wv_a_sh.shape[1])
+                p_kv_b = self._start_kv_gather(
+                    self.cr_kv_gather_1, wv_b_sh, dependencies=(wv_a_full,), anchors=(wv_a_full,)
                 )
                 wc = self.attention.init_window_cache(metadata, wv_a_full.device) if window_cache is None else window_cache
                 att_a = self.attention.run_shard_mla_wo(
                     q_a, wv_a_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a, **mla_kw)
                 if steering is not None:
-                    att_a = steer_attention(att_a, steering, scale_a_sh)
+                    att_a = steer_attention(att_a, steering, scale_a_sh, inplace=True)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
                 ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
-                wv_b_full = self.cr_kv_gather_1.finish(p_kv_b, _ffn_shard_dep(ffn_a_sh))
+                wv_b_full = self._finish_kv_gather(
+                    self.cr_kv_gather_1, p_kv_b, _ffn_shard_dep(ffn_a_sh), kv_cols=wv_b_sh.shape[1]
+                )
                 p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=wv_b_full, anchors=(wv_b_full,))
                 att_b = self.attention.run_shard_mla_wo(
                     q_b, wv_b_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b, **mla_kw)
                 if steering is not None:
-                    att_b = steer_attention(att_b, steering, scale_b_sh)
+                    att_b = steer_attention(att_b, steering, scale_b_sh, inplace=True)
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
@@ -2380,7 +2580,7 @@ class PreparedLayer:
             attention_output = self.attention_reduce(attended)
         if steering is not None:
             scale_sh = torch.index_select(token_scale, 0, self.shard_rows)
-            attention_output = steer_attention(attention_output, steering, scale_sh)
+            attention_output = steer_attention(attention_output, steering, scale_sh, inplace=True)
         next_mix = torch.empty_like(attn_mix)
         residual, post, comb, ffn_norm_sh = self.ffn_hc(
             attention_output, residual, post, comb, pre_mix=attn_mix, pre_out=next_mix)
@@ -2720,7 +2920,7 @@ class PreparedLayer:
             else:
                 shared_a = self.shared(norm_a)
                 if steering is not None:
-                    partial_a = steer_shared_expert(shared_a, steering, token_scale[:h], residual=routed_a)
+                    partial_a = steer_shared_expert(shared_a, steering, token_scale[:h], residual=routed_a, inplace=True)
                 else:
                     partial_a = routed_a + shared_a
             att_b = self.cr_att_1.finish(p_att_b, partial_a)
@@ -2742,7 +2942,7 @@ class PreparedLayer:
             else:
                 shared_b = self.shared(norm_b)
                 if steering is not None:
-                    partial_b = steer_shared_expert(shared_b, steering, token_scale[h:], residual=routed_b)
+                    partial_b = steer_shared_expert(shared_b, steering, token_scale[h:], residual=routed_b, inplace=True)
                 else:
                     partial_b = routed_b + shared_b
             mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
@@ -2779,7 +2979,7 @@ class PreparedLayer:
                 if pending_attn_hc is None:
                     pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
                 if steering is not None:
-                    attended = steer_attention(attended, steering, token_scale)
+                    attended = steer_attention(attended, steering, token_scale, inplace=True)
                 post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attended)
                 residual, normalized, prequant_v, prequant_s = self.ffn_fused_mhc(
                     attended, residual, post, comb, pre_mix=attn_mix, dependencies=att_reduce_deps)
@@ -2792,12 +2992,30 @@ class PreparedLayer:
                 att_deps = (*att_reduce_deps, pending_attn_hc.pre_out)
                 attention_output = self.attention_reduce(attended, dependencies=att_deps)
                 if steering is not None:
-                    attention_output = steer_attention(attention_output, steering, token_scale)
+                    attention_output = steer_attention(attention_output, steering, token_scale, inplace=True)
                 post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attention_output)
                 residual, normalized, prequant_v, prequant_s = self.ffn_hc.post_y_norm(
                     attention_output, residual, post, comb, pre_mix=attn_mix)
                 pending_ffn_hc = None
-            pending = None if self.concurrent_shared is None else self.concurrent_shared.start(normalized)
+            shared_encoded_bases = None
+            if (prequant_v is not None and prequant_s is not None
+                    and getattr(self, "ffn_shared_prequant", False)):
+                hidden = normalized.shape[1]
+                shared_srows = prequant_s.view(1, normalized.shape[0], hidden // 32)
+                shared_encoded_bases = (
+                    prequant_v.view(torch.float8_e4m3fn),
+                    shared_srows,
+                    shared_srows,
+                )
+            if self.concurrent_shared is None:
+                pending = None
+            elif (shared_encoded_bases is not None
+                    and getattr(self.concurrent_shared, "supports_prequant_up", False)):
+                pending = self.concurrent_shared.start(
+                    normalized, up_encoded_bases=shared_encoded_bases
+                )
+            else:
+                pending = self.concurrent_shared.start(normalized)
             router_logits = self.router_projection(normalized)
             router_kwargs = ({"num_valid_tokens": metadata.live_counts[:1]}
                              if getattr(self, "has_valid_tokens", False) else {})
@@ -2808,11 +3026,12 @@ class PreparedLayer:
             routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                                   selected_logits=route.selected_logits, image_mask=image_mask,
                                   prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **expert_kwargs)
+            shared_kw = {} if shared_encoded_bases is None else {"encoded_bases": shared_encoded_bases}
             if pending_ffn_hc is not None:
-                shared = (self.shared(normalized) if self.concurrent_shared is None
+                shared = (self.shared(normalized, **shared_kw) if self.concurrent_shared is None
                           else self.concurrent_shared.finish(pending, routed))
                 if steering is not None:
-                    shared = steer_shared_expert(shared, steering, token_scale)
+                    shared = steer_shared_expert(shared, steering, token_scale, inplace=True)
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
                 incoming = (routed, shared, residual, post, comb)
             else:
@@ -2820,19 +3039,19 @@ class PreparedLayer:
                         and self.concurrent_shared is None
                         and not getattr(self.mlp_reduce, "fused_addend", False)
                         and getattr(self.shared, "supports_residual", False)):
-                    summed = self.shared(normalized, residual=routed)
+                    summed = self.shared(normalized, residual=routed, **shared_kw)
                     pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
                     output = self.mlp_reduce(summed, dependencies=(pending_ffn_hc.pre_out,))
                 else:
-                    shared = (self.shared(normalized) if self.concurrent_shared is None
+                    shared = (self.shared(normalized, **shared_kw) if self.concurrent_shared is None
                               else self.concurrent_shared.finish(pending, routed))
                     if getattr(self.mlp_reduce, "fused_addend", False):
                         if steering is not None:
-                            shared = steer_shared_expert(shared, steering, token_scale)
+                            shared = steer_shared_expert(shared, steering, token_scale, inplace=True)
                         pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
                         output = self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
                     elif steering is not None:
-                        summed = steer_shared_expert(shared, steering, token_scale, residual=routed)
+                        summed = steer_shared_expert(shared, steering, token_scale, residual=routed, inplace=True)
                         pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, summed)
                         output = self.mlp_reduce(summed, dependencies=(pending_ffn_hc.pre_out,))
                     else:
@@ -2846,7 +3065,7 @@ class PreparedLayer:
         attention_output = (self.attention_reduce(attended, dependencies=att_reduce_deps)
                             if att_reduce_deps else self.attention_reduce(attended))
         if steering is not None:
-            attention_output = steer_attention(attention_output, steering, token_scale)
+            attention_output = steer_attention(attention_output, steering, token_scale, inplace=True)
         next_mix = torch.empty_like(attn_mix)
         residual, post, comb, normalized = self.ffn_hc(attention_output, residual, post, comb,
             pre_mix=attn_mix, pre_out=next_mix)
@@ -2870,10 +3089,10 @@ class PreparedLayer:
                       else self.concurrent_shared.finish(pending, routed))
             if getattr(self.mlp_reduce, "fused_addend", False):
                 if steering is not None:
-                    shared = steer_shared_expert(shared, steering, token_scale)
+                    shared = steer_shared_expert(shared, steering, token_scale, inplace=True)
                 output = self.mlp_reduce(routed, addend=shared)
             elif steering is not None:
-                output = self.mlp_reduce(steer_shared_expert(shared, steering, token_scale, residual=routed))
+                output = self.mlp_reduce(steer_shared_expert(shared, steering, token_scale, residual=routed, inplace=True))
             else:
                 output = self.mlp_reduce(routed + shared)
         incoming = ((self.post(output, residual, post, comb),) if self.post is not None
@@ -2885,7 +3104,7 @@ class PreparedDecoder:
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
-                 suffix_runtime=None, kv_runtime=None, embedding_runtime=None,
+                 suffix_runtime=None, kv_runtime=None, embedding_runtime=None, engram_runtime=None,
                  encoder_only=False, row_shard_prefill=False,
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
@@ -2964,23 +3183,6 @@ class PreparedDecoder:
             self.auxiliary_shape = (0, 0) if self.encoder_only else (self.output_metadata.token_ids.numel(), len(self.aux_layers) * 5120)
             self.auxiliary_dtype = torch.bfloat16
             self.auxiliary = None if self.encoder_only else torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16, device=metadata.positions.device)
-        self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
-        if weights.embedding.shape[1] != scratch.embedding.shape[1]:
-            if embedding_runtime is None:
-                raise ValueError("sharded token embedding requires an embedding collective runtime")
-            local_shape = (scratch.embedding.shape[0], weights.embedding.shape[1])
-            local_embedding = (
-                torch.zeros(local_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
-                if examples is None
-                else declaration_tensor(examples, "decoder.local_embedding", local_shape,
-                                        scratch.embedding.dtype, scratch.embedding.device)
-            )
-            self.embedding = PreparedShardedEmbedding(weights.embedding, self.safe_tokens, local_embedding,
-                scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
-                name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
-        else:
-            self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
-                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
         if mode == "verify":
@@ -3139,7 +3341,7 @@ class PreparedDecoder:
                 self.row_shard_roce_attn = True
                 roce_attn_scratch = AttentionScratch.allocate(
                     encoder_tokens, world, dev, shard_rows=roce_shard_tokens, examples=examples)
-        p2p_kv_gather_enabled = _p2p_kv_gather_enabled()
+        p2p_kv_gather_enabled = _p2p_kv_gather_enabled(device=scratch.residual.device)
         kv_layer_runtime = (
             kv_runtime
             if (p2p_kv_gather_enabled
@@ -3171,6 +3373,62 @@ class PreparedDecoder:
         else:
             self.shard_rows_a = self.shard_rows_b = self.shard_offset_a = self.shard_offset_b = None
             shared_shard_rows = None
+        embed_a2a_enabled = _sm89_embed_a2a_enabled(scratch.embedding.device)
+        self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
+        self.embedding = self.embedding_lookup = self.embedding_a2a = self.embed_send_perm = None
+        if weights.embedding.shape[1] != scratch.embedding.shape[1]:
+            local_dim = weights.embedding.shape[1]
+            local_shape = (scratch.embedding.shape[0], local_dim)
+            local_embedding = (
+                torch.zeros(local_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
+                if examples is None
+                else declaration_tensor(examples, "decoder.local_embedding", local_shape,
+                                        scratch.embedding.dtype, scratch.embedding.device)
+            )
+            use_embed_a2a = False
+            if (self.row_shard_dma
+                    and embed_a2a_enabled
+                    and _is_dma_runtime(runtime)
+                    and scratch.embedding.shape[0] == encoder_tokens
+                    and local_dim * world == scratch.embedding.shape[1]):
+                a2a_shape = (world, 2 * self.shard_tokens, local_dim)
+                send_buf = (
+                    torch.zeros(a2a_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
+                    if examples is None
+                    else declaration_tensor(examples, "decoder.embedding_a2a_send", a2a_shape,
+                                            scratch.embedding.dtype, scratch.embedding.device)
+                )
+                recv_buf = (
+                    torch.zeros(a2a_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
+                    if examples is None
+                    else declaration_tensor(examples, "decoder.embedding_a2a_recv", a2a_shape,
+                                            scratch.embedding.dtype, scratch.embedding.device)
+                )
+                if PreparedAllToAll.fits(runtime, send_buf, recv_buf):
+                    self.embed_send_perm = persistent_copy(
+                        _row_shard_embed_send_perm(
+                            world, self.half_tokens, self.shard_tokens, scratch.embedding.device
+                        )
+                    )
+                    self.embedding_lookup = PreparedEmbedding(
+                        weights.embedding, self.safe_tokens, local_embedding,
+                        num_rows=metadata.live_counts[:1], session=session,
+                        name=name + ".embedding.lookup",
+                    ).functional(session=session, dynamic_inputs=True)
+                    self.embedding_a2a = PreparedAllToAll(
+                        send_buf, recv_buf, runtime=runtime, coordinator=coordinator,
+                        session=session, name=name + ".embedding.a2a",
+                    ).functional(session=session)
+                    use_embed_a2a = True
+            if not use_embed_a2a:
+                if embedding_runtime is None:
+                    raise ValueError("sharded token embedding requires an embedding collective runtime")
+                self.embedding = PreparedShardedEmbedding(weights.embedding, self.safe_tokens, local_embedding,
+                    scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
+                    name=name + ".embedding", num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
+        else:
+            self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
+                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.layers, carry, prev_defer_mlp_b = [], False, False
         self.engram_overlaps = {}
         self.ffn_engram_overlaps = {}
@@ -3221,8 +3479,11 @@ class PreparedDecoder:
             pipelined_attn_hc = prev_defer_mlp_b
             next_engram_defer = False
             next_engram = weights.layers[index + 1].engram if index + 1 < len(active_layers) else None
-            has_engram_full = next_engram is not None and (
-                not isinstance(next_engram, dict) or "projection_full" in next_engram
+            engram_min_tokens = engram_allgather_min_tokens(scratch.residual.device, world_size=world)
+            has_engram_full = (
+                next_engram is not None
+                and encoder_tokens >= engram_min_tokens
+                and (not isinstance(next_engram, dict) or "projection_full" in next_engram)
             )
             if (layer_row_shard_dma and not defer and has_engram_full
                     and index + 1 not in self.aux_layers
@@ -3274,11 +3535,13 @@ class PreparedDecoder:
             layer_kv_factor = 1
             if pipelined_attn == "mla_wo" and "compressor" in layer.attention:
                 layer_kv_factor = 5 if ratios[index] == 2 else 2
+            kv_max_factor = _p2p_kv_gather_max_factor(device=scratch.residual.device)
             layer_kv_runtime = (
                 kv_layer_runtime
                 if (kv_layer_runtime is not None
                     and self.row_shard_attention and layer_row_shard_dma
                     and pipelined_attn in ("full", "mla_wo") and pipelined_attn_hc
+                    and layer_kv_factor <= kv_max_factor
                     and self.shard_tokens * layer_kv_factor <= getattr(kv_layer_runtime, "max_batch_size", 0))
                 else None
             )
@@ -3308,6 +3571,7 @@ class PreparedDecoder:
                     else None
                 ),
                 kv_runtime=layer_kv_runtime,
+                engram_runtime=engram_runtime,
                 engram_min_gather_chunks=engram_min_chunks,
                 incoming_post=incoming_post,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
@@ -3327,7 +3591,7 @@ class PreparedDecoder:
                 if pipelined_attn == "full" or getattr(prepared_layer, "row_shard_attention", False):
                     for plan in prepared_layer.attention.plans():
                         workspace.register_parallel(prev_plan, plan, reserve_sms=prev_reserve_sms)
-                if getattr(prepared_layer, "p2p_kv_gather", False):
+                if getattr(prepared_layer, "p2p_kv_gather", False) and not getattr(prepared_layer, "p2p_kv_gather_overlap", False):
                     workspace.register_parallel(prev_plan, prepared_layer.kv_gather_0.plan,
                                                 reserve_sms=prev_reserve_sms)
                     for plan in getattr(prepared_layer, "shard_prep_plans", ()):
@@ -3480,6 +3744,9 @@ class PreparedDecoder:
         self.compact_head = scratch.hidden.shape[0] > self.output_metadata.token_ids.numel()
         head_rows = self.output_metadata.token_ids.numel() if self.compact_head else scratch.hidden.shape[0]
         self.head_hidden = scratch.hidden[:head_rows]
+        head_activation_mode = (
+            "auto" if (not isinstance(weights.head, torch.Tensor) and is_sm89(self.head_hidden.device)) else "a16"
+        )
         self.compact_logits = bool(
             getattr(self, "_compact_logits_requested", False) and vocabulary_parallel and self.compact_head
         )
@@ -3487,7 +3754,8 @@ class PreparedDecoder:
             local_slice = scratch.local_logits[:head_rows]
             self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, local_slice,
                 local_slice, runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".head", row_indices=None, gather=False, workspace=workspace)
+                name=name + ".head", activation_mode=head_activation_mode, row_indices=None, gather=False,
+                workspace=workspace)
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
@@ -3497,6 +3765,7 @@ class PreparedDecoder:
             head_output = scratch.logits.view(-1)[:scratch.local_logits.numel()].view_as(scratch.local_logits)
         self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, scratch.local_logits[:head_rows],
             head_output, runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+            activation_mode=head_activation_mode,
             row_indices=self.output_metadata.sample_indices if self.compact_head else None, gather=not vocabulary_parallel,
             workspace=workspace)
 
@@ -3567,40 +3836,66 @@ class PreparedDecoder:
         raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
                   if self.vision is not None else metadata.token_ids)
-        embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
-        if self.vision is not None:
-            self.vision.inject(metadata, embedding)
-        offload_runtime = getattr(self, "_offload_runtime", None)
-        if offload_runtime is not None and self.mode in ("decode", "verify"):
-            offload_runtime.prepare_step_context(
-                embedding,
-                metadata.live_counts[:1],
-                draft_ctx=draft_ctx,
-                draft_surv=draft_surv,
-                skip_embed_prefetch=skip_embed_prefetch,
-            )
         has_draft_ctx = draft_ctx is not None
-        if getattr(self, "row_shard_dma", False):
+        if getattr(self, "embedding_a2a", None) is not None:
             s_tok = self.shard_tokens
-            res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
-            res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
+            world = self.weights.shard.world_size
+            local_dim = self.weights.embedding.shape[1]
+            local_emb = self.embedding_lookup(token_ids=tokens, num_rows=metadata.live_counts[:1])
+            send = torch.index_select(local_emb, 0, self.embed_send_perm).view(world, 2 * s_tok, local_dim).contiguous()
+            recv = self.embedding_a2a(send)
+            gathered = recv.permute(1, 0, 2).reshape(2 * s_tok, world * local_dim).contiguous()
+            emb_a = gathered[:s_tok]
+            emb_b = gathered[s_tok:]
+            if self.vision is not None:
+                self.vision.inject_rows(metadata, emb_a, self.shard_rows_a)
+                self.vision.inject_rows(metadata, emb_b, self.shard_rows_b)
+            res_a = emb_a[:, None, :].expand(-1, 4, -1).contiguous()
+            res_b = emb_b[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (res_a, res_b)
-            pre_mix_a = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
+            embed_device = emb_a.device
+            embed_rows = 2 * self.half_tokens
+            pre_mix_a = torch.zeros((s_tok, 4), dtype=torch.float32, device=embed_device)
             pre_mix_a[:, 0].fill_(1)
-            pre_mix_b = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
+            pre_mix_b = torch.zeros((s_tok, 4), dtype=torch.float32, device=embed_device)
             pre_mix_b[:, 0].fill_(1)
             pre_mix = (pre_mix_a, pre_mix_b)
-        elif getattr(self, "row_shard_roce", False):
-            s_tok = self.shard_tokens
-            res_sh = torch.index_select(embedding, 0, self.shard_rows)[:, None, :].expand(-1, 4, -1).contiguous()
-            incoming = (res_sh,)
-            pre_mix = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix[:, 0].fill_(1)
         else:
-            residual = embedding[:, None, :].expand(-1, 4, -1).contiguous()
-            pre_mix = torch.zeros((embedding.shape[0], 4), dtype=torch.float32, device=embedding.device)
-            pre_mix[:, 0].fill_(1)
-            incoming = (residual,)
+            embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
+            if self.vision is not None:
+                self.vision.inject(metadata, embedding)
+            offload_runtime = getattr(self, "_offload_runtime", None)
+            if offload_runtime is not None and self.mode in ("decode", "verify"):
+                offload_runtime.prepare_step_context(
+                    embedding,
+                    metadata.live_counts[:1],
+                    draft_ctx=draft_ctx,
+                    draft_surv=draft_surv,
+                    skip_embed_prefetch=skip_embed_prefetch,
+                )
+            embed_device = embedding.device
+            embed_rows = embedding.shape[0]
+            if getattr(self, "row_shard_dma", False):
+                s_tok = self.shard_tokens
+                res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
+                res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
+                incoming = (res_a, res_b)
+                pre_mix_a = torch.zeros((s_tok, 4), dtype=torch.float32, device=embed_device)
+                pre_mix_a[:, 0].fill_(1)
+                pre_mix_b = torch.zeros((s_tok, 4), dtype=torch.float32, device=embed_device)
+                pre_mix_b[:, 0].fill_(1)
+                pre_mix = (pre_mix_a, pre_mix_b)
+            elif getattr(self, "row_shard_roce", False):
+                s_tok = self.shard_tokens
+                res_sh = torch.index_select(embedding, 0, self.shard_rows)[:, None, :].expand(-1, 4, -1).contiguous()
+                incoming = (res_sh,)
+                pre_mix = torch.zeros((s_tok, 4), dtype=torch.float32, device=embed_device)
+                pre_mix[:, 0].fill_(1)
+            else:
+                residual = embedding[:, None, :].expand(-1, 4, -1).contiguous()
+                pre_mix = torch.zeros((embed_rows, 4), dtype=torch.float32, device=embed_device)
+                pre_mix[:, 0].fill_(1)
+                incoming = (residual,)
         indices = self.window_metadata(metadata)
         shard_inputs = None
         if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
@@ -3675,15 +3970,15 @@ class PreparedDecoder:
         if getattr(self, "row_shard_attention", False):
             selection = ((None, None), None, None)
         else:
-            selection_rows = self.shard_tokens if getattr(self, "row_shard_roce_attn", False) else embedding.shape[0]
-            selection = (torch.full((selection_rows, 512), -1, dtype=torch.int32, device=embedding.device), None, None)
+            selection_rows = self.shard_tokens if getattr(self, "row_shard_roce_attn", False) else embed_rows
+            selection = (torch.full((selection_rows, 512), -1, dtype=torch.int32, device=embed_device), None, None)
         staging = (None if self.staging_shape is None else torch.empty(
-            self.staging_shape, dtype=torch.uint8, device=embedding.device))
+            self.staging_shape, dtype=torch.uint8, device=embed_device))
         if self.encoder_only:
             auxiliary = None
             aux_inputs = None
         elif self.dfly2_indices or not self.aux_layers:
-            auxiliary = torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=embedding.device)
+            auxiliary = torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=embed_device)
             aux_inputs = None
         else:
             auxiliary = None
@@ -3713,7 +4008,7 @@ class PreparedDecoder:
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
                 boundary = state, attn_mix
                 selection = (torch.full((metadata.positions.numel(), 512), -1,
-                                       dtype=torch.int32, device=embedding.device), None, None)
+                                       dtype=torch.int32, device=embed_device), None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
             aux_slot = None
             if aux_inputs is not None and index in self.aux_layers:

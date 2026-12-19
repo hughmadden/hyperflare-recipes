@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -91,6 +92,8 @@ from .decoder import (
     PreparedDecoder,
     Scratch,
     DraftScratch,
+    _p2p_kv_gather_enabled,
+    _p2p_kv_gather_max_factor,
     _row_shard_dma_alignment,
     _row_shard_min_shard_align,
 )
@@ -98,7 +101,7 @@ from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
-from .engram import LookaheadInputs, Tables
+from .engram import LookaheadInputs, Tables, engram_allgather_min_tokens
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -114,6 +117,20 @@ _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 
 def _has_terminal_prefill_op() -> bool:
     return has_terminal_prefill_op()
+
+
+def _sm89_shared_mxfp8_head_enabled(*, sm89: bool, world_size: int) -> bool:
+    """Resolve opt-in FLARE_SM89_SHARED_MXFP8_HEAD toggle (default False on SM89 TP8)."""
+    if not (sm89 and world_size == 8):
+        return False
+    raw = os.environ.get("FLARE_SM89_SHARED_MXFP8_HEAD", "").strip().lower()
+    if not raw or raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    raise ValueError(
+        f"FLARE_SM89_SHARED_MXFP8_HEAD must be '0' or '1', got {raw!r}"
+    )
 
 
 def _default_parameters() -> DeepSeek41Parameters:
@@ -149,16 +166,18 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
 
 
 def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
-                   logit_slice=None, backbone=None, **kwargs):
+                   logit_slice=None, backbone=None, draft_block=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
     return PreparedDraft(*args, vocabulary_runtime=runtime,
-                         logit_slice=logit_slice, backbone=backbone, **kwargs)
+                         logit_slice=logit_slice, backbone=backbone,
+                         draft_block=draft_block, **kwargs)
 
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, embedding_runtime=None,
-                       examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False):
+                       engram_runtime=None, examples=None, row_shard_prefill=False,
+                       row_shard_attention=False, dfly2=False):
     """Bind attention arithmetic and the proposal head's BF16 gather channel."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
@@ -168,7 +187,8 @@ def _forward_factories(mla_compute_mode, *, vision,
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, embedding_runtime=embedding_runtime,
-                    examples=examples, row_shard_prefill=row_shard_prefill,
+                    engram_runtime=engram_runtime, examples=examples,
+                    row_shard_prefill=row_shard_prefill,
                     row_shard_attention=row_shard_attention),
             draft_factory)
 
@@ -408,9 +428,10 @@ class PreparationConfig(BasePreparationConfig):
             if (self.is_dfly2 or self.tiered_moe_offload.uses_shared_extents
                     or self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None):
                 raise ValueError("DeepSeek V4.1 TP8 requires resident experts without DFly2 or TrellisMX")
-        if len(self.devices) == 8 and (self.mla_compute_mode != "auto" or self.draft_head_quantization is not None
+        if len(self.devices) == 8 and (self.mla_compute_mode != "auto"
+                or self.draft_head_quantization not in (None, "mxfp8")
                 or self.markov_head_quantization not in (None, "fp8")):
-            raise ValueError("SM89 TP8 requires auto MLA, a BF16 draft head and BF16 or FP8 Markov weights")
+            raise ValueError("SM89 TP8 requires auto MLA, a BF16 or MXFP8 draft head and BF16 or FP8 Markov weights")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -530,10 +551,33 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.speculative_widths) if self.dspark else 1
 
 
-def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
+def _sm89_packed_proposal_cap_enabled(device=None) -> bool:
+    raw = os.environ.get("FLARE_SM89_PACKED_PROPOSAL_CAP", "auto").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("", "auto"):
+        if device is None:
+            return False
+        dev = torch.device(device)
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return False
+        return tuple(torch.cuda.get_device_capability(dev)) == (8, 9)
+    raise ValueError(f"unsupported FLARE_SM89_PACKED_PROPOSAL_CAP={raw!r}")
+
+
+def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int, *, device=None) -> int:
     if batch < 1 or packed_tokens <= batch or max_drafts < 1:
         raise ValueError("packed proposal depth requires batch >= 1, packed_tokens > batch, and max_drafts >= 1")
-    return min(max_drafts, packed_tokens - 1)
+    full = min(max_drafts, packed_tokens - 1)
+    if batch >= 8 and _sm89_packed_proposal_cap_enabled(device):
+        # Match proposal depth to ceil((packed_tokens - batch) / batch) + 1 skew headroom
+        # (floor 2) so batch * (1 + eff_drafts) >= packed_tokens without running wasted
+        # 7-step DSpark + lm_head loops on B=8/16/32 packed verification shapes.
+        min_uniform = (packed_tokens - 1) // batch
+        return min(full, max(2, min_uniform + 1))
+    return full
 
 
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
@@ -568,28 +612,43 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                 source.prepare()
                 proposals[(batch, depth)] = source
         else:
+            sm89_cap = _sm89_packed_proposal_cap_enabled(device)
             for batch in sorted(packed_batches, reverse=True):
                 depths = sorted(
                     {
-                        _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+                        _packed_proposal_depth(batch, packed_tokens, config.draft_tokens, device=device)
                         for b, packed_tokens in config.packed_speculative_shapes
                         if b == batch
                     },
                     reverse=True,
                 )
-                widest = depths[0]
-                widest_name = f"proposal{batch}x{widest + 1}"
-                source = PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
-                    proposal_only=True)
-                source.prepare()
-                proposals[(batch, widest)] = source
-                backbone = getattr(source, "draft", None)
-                for eff_drafts in depths[1:]:
-                    name = f"proposal{batch}x{eff_drafts + 1}"
-                    narrower = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
-                        proposal_only=True, draft_backbone=backbone)
-                    narrower.prepare()
-                    proposals[(batch, eff_drafts)] = narrower
+                if batch >= 8 and sm89_cap:
+                    # Truncated-block DSpark: size the 3-layer draft backbone to B * eff_drafts
+                    # instead of running B * max_drafts (224 at B=32) and discarding future slots.
+                    for eff_drafts in depths:
+                        name = f"proposal{batch}x{eff_drafts + 1}"
+                        proposal_kwargs = {"proposal_only": True}
+                        if eff_drafts < config.draft_tokens:
+                            proposal_kwargs["draft_block"] = eff_drafts
+                        source = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
+                            **proposal_kwargs)
+                        source.prepare()
+                        proposals[(batch, eff_drafts)] = source
+                else:
+                    widest = depths[0]
+                    widest_name = f"proposal{batch}x{widest + 1}"
+                    source = PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
+                        proposal_only=True)
+                    source.prepare()
+                    proposals[(batch, widest)] = source
+                    backbone = getattr(source, "draft", None)
+                    for eff_drafts in depths[1:]:
+                        name = f"proposal{batch}x{eff_drafts + 1}"
+                        narrower = PreparedParallelDraftRound(speculation, batch, eff_drafts + 1, name,
+                            proposal_only=True, draft_backbone=backbone)
+                        narrower.prepare()
+                        proposals[(batch, eff_drafts)] = narrower
+
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
         forward = PreparedParallelDraftRound(speculation, batch, 1, name)
@@ -601,7 +660,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         eff_drafts = (
             config.draft_tokens
             if config.is_dfly2
-            else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+            else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens, device=device)
         )
         eff_width = eff_drafts + 1
         target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
@@ -1477,7 +1536,8 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
             or coordinator is None
             or coordinator.spans_hosts
             or not config.row_shard_attention
-            or config.prefill_chunk_size < 1024):
+            or config.prefill_chunk_size < 1024
+            or not _p2p_kv_gather_enabled(device=device)):
         return None
     from b12x.comm.pcie.pcie_dcp_a2a import (
         DCP_A2A_REQUIRED_SMS, SUPPORTED_WORLD_SIZES as _DCP_WORLD_SIZES,
@@ -1489,8 +1549,9 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
             or max_kv_shard_rows <= 0
             or torch.cuda.get_device_properties(device).multi_processor_count < DCP_A2A_REQUIRED_SMS):
         return None
+    kv_max_factor = min(5, _p2p_kv_gather_max_factor(device=device))
     return create_all_gather_runtime(
-        group, device, max_rows=5 * max_kv_shard_rows,
+        group, device, max_rows=kv_max_factor * max_kv_shard_rows,
         columns=512 * world, ipc=core_storage.peer_storage)
 
 
@@ -1674,14 +1735,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     sm89 = (8, 9) in (config.preparation_capabilities or ()) and is_sm89(device)
     if sm89 != (shard.world_size == 8):
         raise ValueError("DeepSeek V4.1 TP8 requires eight SM89 GPUs on one host")
+    sm89_engram_min_tokens = engram_allgather_min_tokens(device, world_size=shard.world_size) if sm89 else 512
     load_engram_full = (
-        1 < shard.world_size < 8
+        shard.world_size > 1
         and not config.tiered_moe_offload.enabled
-        and max(config.prefill_capacities, default=0) >= 512
+        and (
+            max(config.prefill_capacities, default=0) >= (sm89_engram_min_tokens if sm89 else 512)
+            or (sm89 and config.decode_tokens >= sm89_engram_min_tokens)
+        )
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
     from hyperflare_recipes.components.sm103 import is_sm103
     sharded_embedding = sm89
+    shared_mxfp8_head = _sm89_shared_mxfp8_head_enabled(sm89=sm89, world_size=shard.world_size)
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
@@ -1753,6 +1819,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     row_shard_attention=config.row_shard_attention,
                                     tiered_packer=tiered.packer,
                                     sharded_embedding=sharded_embedding,
+                                    shared_mxfp8_head=shared_mxfp8_head,
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
@@ -1809,7 +1876,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         release_unused()
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
-        progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
+        progress(
+            "Target head: shared MXFP8 weights with BF16-widened FP32 target logits"
+            if shared_mxfp8_head
+            else "Target head: BF16 checkpoint weights with FP32 accumulation and logits"
+        )
     if progress is not None:
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
@@ -1923,6 +1994,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
             kv_runtime=kv_collective, embedding_runtime=embedding_collective,
+            engram_runtime=prefill_collective,
             examples=examples,
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
@@ -2130,10 +2202,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             mode_weights = weights if enabled else replace(weights, draft=None)
             for capacity in config.batch_capacities:
                 name = f"resume{capacity}" + suffix
+                resume_act_mode = (
+                    "auto" if (not isinstance(mode_weights.head, torch.Tensor) and sm89) else "a16"
+                )
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
-                    coordinator=coordinator, session=session, name=name, logits_dtype=torch.float32,
-                    workspace=arena)
+                    coordinator=coordinator, session=session, name=name, activation_mode=resume_act_mode,
+                    logits_dtype=torch.float32, workspace=arena)
                 add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
@@ -2277,6 +2352,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "sharded_embedding": sharded_embedding,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
+        "shared_mxfp8_head": shared_mxfp8_head,
         "draft_head_quantization": config.draft_head_quantization,
         "markov_head_quantization": config.markov_head_quantization,
         "vocabulary_parallel_sampling": use_vp_sampling,

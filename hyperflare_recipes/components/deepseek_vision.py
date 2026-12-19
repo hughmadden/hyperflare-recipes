@@ -262,6 +262,19 @@ class VisionState:
         )
         embedding.copy_(torch.where((tokens >= self.token_base)[:, None], value, embedding))
 
+    def inject_rows(self, metadata, embedding, row_indices):
+        slot = self.feature_slot.long().clamp(0, self.arena.shape[0] - 1)
+        tokens = torch.index_select(metadata.token_ids, 0, row_indices)
+        index = torch.index_select(
+            self.prefill.vision_token_indices[: metadata.token_ids.numel()], 0, row_indices
+        ).long().clamp(0, self.arena.shape[1] - 1)
+        value = torch.where(
+            (tokens == self.feature_token)[:, None],
+            self.arena[slot, index],
+            self.sentinels[(tokens - self.token_base).clamp(0, self.sentinels.shape[0] - 1)],
+        )
+        embedding.copy_(torch.where((tokens >= self.token_base)[:, None], value, embedding))
+
 
 class PreparedVisionGeneration:
     compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")

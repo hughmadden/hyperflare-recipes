@@ -367,8 +367,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 or _is_exl3_checkpoint(context.checkpoint)
             ):
                 raise UsageError("DeepSeek V4.1 TP8 requires resident experts without TrellisMX or EXL3")
-            if self.draft_quantization.draft_head_quantization is not None:
-                raise UsageError("DeepSeek V4.1 SM89 TP8 shares the BF16 target head with DSpark")
+            if self.draft_quantization.draft_head_quantization not in (None, "mxfp8"):
+                raise UsageError("DeepSeek V4.1 SM89 TP8 requires a BF16 or MXFP8 draft head")
             if self.draft_quantization.markov_head_quantization not in (None, "fp8"):
                 raise UsageError("DeepSeek V4.1 SM89 TP8 requires BF16 or FP8 Markov weights")
             if self.mla_compute_mode != "auto":
@@ -479,6 +479,22 @@ class DeepSeek41Parameters(RecipeParameters):
             # tuning at concurrency 64; _TUNING_GROWTH_BYTES (1 GiB) reserves base physical
             # headroom while plan.reserve_bytes adds on top, so subtract only the base planning
             # headroom and preserve chunk-size headroom above 4,096 tokens.
+            return max(0, headroom_bytes - planning.HEADROOM_BYTES)
+        if (
+            not self.tiered_moe_offload.enabled
+            and context.world_size == 8
+            and context.gpus
+            and all(
+                gpu.capability == (8, 9) and not getattr(gpu, "integrated", False)
+                for gpu in context.gpus
+            )
+            and min(gpu.total_bytes for gpu in context.gpus) <= (52 << 30)
+            and self.prefill_chunk > planning.HEADROOM_CHUNK_TOKENS
+        ):
+            # TP=8 on 48 GiB discrete SM89 GPUs with prefill_chunk > 4096 (e.g. 8192) keeps
+            # ~2.42 GiB free before tuning; _TUNING_GROWTH_BYTES (1 GiB) already reserves base
+            # physical headroom while plan.reserve_bytes adds on top, so subtract only base
+            # planning headroom and preserve chunk-size headroom above 4,096 tokens.
             return max(0, headroom_bytes - planning.HEADROOM_BYTES)
         return headroom_bytes
 

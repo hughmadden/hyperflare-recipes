@@ -324,9 +324,49 @@ def _roce_reserve_sms(runtime) -> int:
     return pipe_blocks
 
 
+def _dcp_all_to_all(runtime) -> bool:
+    """True for a PCIe DcpAllToAll (BAR1 RingGather / DCP) runtime."""
+    if runtime is None:
+        return False
+    dcp_types = []
+    try:
+        from b12x.comm import pcie
+
+        for attr in ("DcpAllToAll", "PCIeDCPA2A", "PCIeDCPA2APool"):
+            cls = getattr(pcie, attr, None)
+            if isinstance(cls, type):
+                dcp_types.append(cls)
+    except ImportError:
+        pass
+    try:
+        from b12x.comm.pcie import pcie_dcp_a2a
+
+        for attr in ("DcpAllToAll", "PCIeDCPA2A", "PCIeDCPA2APool"):
+            cls = getattr(pcie_dcp_a2a, attr, None)
+            if isinstance(cls, type):
+                dcp_types.append(cls)
+    except ImportError:
+        pass
+    return bool(dcp_types) and isinstance(runtime, tuple(dcp_types))
+
+
+def _dcp_reserve_sms(runtime) -> int:
+    """Minimum SMs to reserve for concurrent BAR1 DcpAllToAll / RingGather kernels."""
+    required = getattr(runtime, "required_sms", None)
+    if required is None:
+        return 8
+    if isinstance(required, bool) or not isinstance(required, int) or required <= 0:
+        raise ValueError(f"DcpAllToAll runtime required_sms must be a positive integer, got {required!r}")
+    return max(8, required)
+
+
 def _collective_reserve_sms(runtime) -> int:
     """Minimum SMs cooperative kernels must leave free alongside a concurrent collective."""
-    return _roce_reserve_sms(runtime) if _roce(runtime) else 2
+    if _roce(runtime):
+        return _roce_reserve_sms(runtime)
+    if _dcp_all_to_all(runtime):
+        return _dcp_reserve_sms(runtime)
+    return 2
 
 
 def _accepts_keyword(fn, name: str) -> bool:

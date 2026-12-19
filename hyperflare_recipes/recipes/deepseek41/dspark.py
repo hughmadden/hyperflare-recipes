@@ -7,6 +7,7 @@
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -18,13 +19,25 @@ from .decoder import PreparedLayer, _link_fused_mhc_layers
 class PreparedDraft:
     logit_slice = None
     logit_pre_sliced = False
+    draft_block = None
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
-                 embedding_runtime=None):
+                 draft_block: int | None = None, embedding_runtime=None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
+        rows = metadata.starts.numel()
+        if draft_block is not None:
+            if type(draft_block) is not int or draft_block < 1:
+                raise ValueError(f"draft_block must be a positive integer, got {draft_block!r}")
+            if (rows <= 0 or metadata.positions.numel() != rows * draft_block
+                    or metadata.max_query_tokens != draft_block):
+                raise ValueError(
+                    f"draft_block {draft_block} must match metadata ({rows} rows, "
+                    f"{metadata.positions.numel()} positions, max_query_tokens={metadata.max_query_tokens})"
+                )
+        self.draft_block = metadata.positions.numel() // rows if rows > 0 and metadata.positions.numel() % rows == 0 else None
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         self.head_hidden_shape = tuple(scratch.hidden.shape)
         if backbone is not None:
@@ -91,8 +104,12 @@ class PreparedDraft:
         self.logit_shape, self.logit_dtype = tuple(head_out.shape), head_out.dtype
         self.local_logit_shape, self.local_logit_dtype = tuple(head_local_out.shape), head_local_out.dtype
         head = weights.head if weights.draft.draft_head is None else weights.draft.draft_head
+        head_activation_mode = (
+            "auto" if (not isinstance(head, torch.Tensor) and is_sm89(head_scratch_in.device)) else "a16"
+        )
         self.head = PreparedVocabularyProjection(head_scratch_in, head, head_local_out, head_out,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head", workspace=workspace, gather=not vocabulary_parallel).functional(session=session)
+            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+            activation_mode=head_activation_mode, workspace=workspace, gather=not vocabulary_parallel).functional(session=session)
         if backbone is None:
             self.window_metadata.functional()
         register_finalizer(session, self.release_outputs)
@@ -114,11 +131,12 @@ class PreparedDraft:
                        * pre_mix[metadata.sample_indices, :, None]).sum(1).bfloat16()
         features = {"head_hidden": head_hidden.view(metadata.starts.numel(), -1, head_hidden.shape[-1])}
         logit_slice = getattr(self, "logit_slice", None)
-        if logit_slice is not None:
+        if logit_slice is not None and logit_slice != (0, features["head_hidden"].shape[1]):
             start, stop = logit_slice
             head_input = features["head_hidden"][:, start:stop].reshape(-1, head_hidden.shape[-1])
         else:
             head_input = head_hidden
+
         hidden = torch.empty_like(head_input)
         normalize(head_input, self.weights.draft.norm, hidden, self.weights.config.text["rms_norm_eps"])
         return self.head(hidden), None, features

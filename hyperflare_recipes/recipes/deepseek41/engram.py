@@ -7,6 +7,7 @@
 from dataclasses import dataclass, field
 from functools import cached_property
 import inspect
+import os
 
 import torch
 from b12x.norm import hyperconnection
@@ -20,6 +21,7 @@ from hyperflare_recipes.components.linear import QuantizedProjection
 from hyperflare_recipes.components.collectives import (
     PreparedAllGather, PreparedAllToAll, PreparedChunkedAllReduce, PreparedGatherShards, row_shard_surfaces,
 )
+from hyperflare_recipes.components.sm89 import is_sm89
 from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.runtime_core import FileSource
 from ignition.preparation.persistent import persistent_copy
@@ -36,6 +38,32 @@ def _supports_compact_heads() -> bool:
 
 def _supports_advisory_prefetch() -> bool:
     return hasattr(PreparedEngramRequests, "publish_lookahead")
+
+
+def engram_allgather_min_tokens(device=None, *, world_size: int, sm89: bool | None = None) -> int:
+    """Return the minimum token count for Engram AllGather + full projection.
+
+    On SM89 TP8, defaults to 64 (controllable via FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS;
+    set to 512 to revert decode/verify graphs to W2C chunked all-reduce behavior).
+    All other topologies keep the 512-token threshold.
+    """
+    is_ada = (device is not None and is_sm89(device)) if sm89 is None else bool(sm89)
+    if not (is_ada and world_size == 8):
+        return 512
+    raw = os.environ.get("FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS", "").strip().lower()
+    if not raw or raw == "auto":
+        return 64
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS must be a positive integer or 'auto', got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS must be a positive integer or 'auto', got {raw!r}"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -326,8 +354,8 @@ class EngramScratch:
 
 class PreparedEngram:
     def __init__(self, layer, weights, tables, source, output, metadata, pool, *, scratch, session, name, workspace,
-                 runtime=None, coordinator=None, examples=None, defer_reduce_functional=False, row_shard=None,
-                 min_gather_chunks: int = 1):
+                 runtime=None, gather_runtime=None, coordinator=None, examples=None, defer_reduce_functional=False,
+                 row_shard=None, min_gather_chunks: int = 1):
         self.pool = pool
         tokens, device = metadata.token_ids.numel(), source.device
         self.tokens = tokens
@@ -344,27 +372,33 @@ class PreparedEngram:
             raise ValueError("Engram staged head width must match full or rank-local heads")
         self.compact_lookup = self.sharded and staged_heads == expected_local_heads
         from b12x.comm import pcie
-        # For prefills >= 512 tokens on local PCIe DMA runtimes (and RoCE row-sharded
-        # prefills with full projection), gather the 6144-col Engram activations first
-        # and run one full projection (`projection_full`).
+        # Gather the 6144-col Engram activations first and run one full projection
+        # (`projection_full`) whenever tokens meet the topology's threshold (512 by
+        # default; 64 on SM89 TP8 via FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS) and a
+        # compatible DMA (or RoCE row-shard) gather channel is available.
         # Note: the full projection accumulates across all 24 heads in FP32 before a
-        # single BF16 round, whereas the sharded <512-token path rounds each rank's
-        # partial sum to BF16 before the all-reduce. The two paths share identical
-        # weights/precision but are not bit-identical across the 512-token boundary.
+        # single BF16 round, whereas the sharded path below threshold rounds each
+        # rank's partial sum to BF16 before the all-reduce.
+        gather_rt = gather_runtime if gather_runtime is not None else runtime
         is_dma = isinstance(runtime, pcie.DmaAllReduce)
+        is_dma_gather = isinstance(gather_rt, pcie.DmaAllReduce)
+        min_gather_tokens = engram_allgather_min_tokens(device, world_size=tables.shard.world_size)
         use_roce_gather = (
             self.sharded
-            and not is_dma
+            and not is_dma_gather
             and row_shard is not None
-            and row_shard_surfaces(runtime)
+            and row_shard_surfaces(gather_rt)
             and "projection_full" in weights
-            and tokens >= 512
+            and tokens >= min_gather_tokens
         )
         self.use_all_gather = (
             self.sharded
             and "projection_full" in weights
-            and tokens >= 512
-            and (is_dma or use_roce_gather)
+            and tokens >= min_gather_tokens
+            and (
+                (is_dma_gather and gather_rt.should_all_gather(self.local[:1]))
+                or use_roce_gather
+            )
         )
         needs_gathered = (not self.compact_lookup) or self.use_all_gather
         checks = [(self.mask, (tokens,), torch.bool),
@@ -431,12 +465,12 @@ class PreparedEngram:
                 raise ValueError("Engram min_gather_chunks must be a positive integer")
             world = self.world_size
             local_cols = self.local_cols
-            if is_dma:
+            if is_dma_gather:
                 if self.row_shard is not None and PreparedAllToAll is not None:
                     total_a2a_rows = 2 * self.shard_rows
                     max_a2a_rows = min(
-                        runtime.shard_capacity // (local_cols * 2),
-                        runtime.max_bytes // (world * local_cols * 2),
+                        gather_rt.shard_capacity // (local_cols * 2),
+                        gather_rt.max_bytes // (world * local_cols * 2),
                     )
                     if max_a2a_rows >= 1:
                         a2a_chunks = min(
@@ -450,7 +484,7 @@ class PreparedEngram:
                         )
                         if all(
                             PreparedAllToAll.fits(
-                                runtime,
+                                gather_rt,
                                 self.local[:world * (end - begin)].view(world, end - begin, local_cols),
                                 self.gathered[:end - begin].view(world, end - begin, local_cols),
                             )
@@ -462,13 +496,13 @@ class PreparedEngram:
                                 PreparedAllToAll(
                                     self.local[:world * (end - begin)].view(world, end - begin, local_cols),
                                     self.gathered[:end - begin].view(world, end - begin, local_cols),
-                                    runtime=runtime, session=session, coordinator=coordinator,
+                                    runtime=gather_rt, session=session, coordinator=coordinator,
                                     name=name + ".a2a" if len(a2a_bounds) == 1 else f"{name}.a2a.{index}",
                                 )
                                 for index, (begin, end) in enumerate(a2a_bounds)
                             )
                 if not self.use_all_to_all:
-                    max_rows = runtime.shard_capacity // (local_cols * 2)
+                    max_rows = gather_rt.shard_capacity // (local_cols * 2)
                     if max_rows < 1:
                         raise ValueError("DMA runtime shard capacity is too small for Engram all-gather")
                     chunks = max(min_gather_chunks, (tokens + max_rows - 1) // max_rows)
@@ -478,13 +512,13 @@ class PreparedEngram:
                         PreparedAllGather(
                             self.local[begin:end],
                             self.gathered[begin:end].view(world, end - begin, local_cols),
-                            runtime=runtime, session=session, coordinator=coordinator,
+                            runtime=gather_rt, session=session, coordinator=coordinator,
                             name=name + ".gather" if len(self.gather_bounds) == 1 else f"{name}.gather.{index}",
                         )
                         for index, (begin, end) in enumerate(self.gather_bounds)
                     )
             else:
-                max_rows = runtime.pipe_bytes // (world * local_cols * 2)
+                max_rows = gather_rt.pipe_bytes // (world * local_cols * 2)
                 if max_rows < 1:
                     raise ValueError("RoCE runtime pipe capacity is too small for Engram shard gather")
                 chunks = max(min_gather_chunks, (tokens + max_rows - 1) // max_rows)
@@ -494,7 +528,7 @@ class PreparedEngram:
                     PreparedGatherShards(
                         self.local[begin:end],
                         self.gathered[begin:end].view(world * (end - begin), local_cols),
-                        runtime=runtime, session=session, coordinator=coordinator,
+                        runtime=gather_rt, session=session, coordinator=coordinator,
                         name=name + ".gather" if len(self.gather_bounds) == 1 else f"{name}.gather.{index}",
                     )
                     for index, (begin, end) in enumerate(self.gather_bounds)

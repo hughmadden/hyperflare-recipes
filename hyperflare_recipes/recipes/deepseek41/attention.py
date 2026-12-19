@@ -6,6 +6,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import os
 
 import torch
 from b12x.gemm import wo_projection
@@ -16,6 +17,7 @@ from b12x.attention import mla_compress
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards
 from hyperflare_recipes.components.compressed_mla import (
     PreparedCompressedCacheWriter,
@@ -728,6 +730,45 @@ def _should_use_request_page_table(
 
 
 _EXTEND_HEAD_TOKEN_THRESHOLD = 1536
+_SM89_VERIFY_EXTEND_DEFAULT_MIN_TOKENS = 96
+
+
+def _sm89_verify_extend_min_tokens() -> int | None:
+    """Resolve FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS (auto=96, off/0 disables single-pass verify)."""
+    raw = os.environ.get("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", "auto").strip().lower()
+    if raw in ("", "auto"):
+        return _SM89_VERIFY_EXTEND_DEFAULT_MIN_TOKENS
+    if raw in ("0", "off", "false", "no"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS must be 'auto', 'off'/'0', or a positive integer, got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS must be >= 1 when enabled, got {raw!r}"
+        )
+    return value
+
+
+def _use_sm89_verify_extend(*, mode: str, mla_tokens: int, heads: int, device) -> bool:
+    """Return True when SM89 wide-verify should run single-pass Sm89PrefillMGKernel (unfused).
+
+    On SM89 TP8 (8 local heads, 114 SMs), Sm89PrefillMGKernel launches ``grid=(mla_tokens,)``
+    without KV splitting; for wide packed verification (``mla_tokens >= 96`` by default,
+    tunable via ``FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS``), it fills ~1 wave and eliminates
+    split-KV partial buffer traffic and 40 merge launches/step while keeping WO unfused
+    (fused MLA->MXFP8 WO in b12x is SM120/SM121-only).
+    """
+    if mode != "verify" or not is_sm89(device):
+        return False
+    local_heads = int(heads)
+    if local_heads < 8 or local_heads % 8 != 0:
+        return False
+    min_tokens = _sm89_verify_extend_min_tokens()
+    return min_tokens is not None and int(mla_tokens) >= min_tokens
 
 
 def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:
@@ -928,9 +969,20 @@ class PreparedAttention:
             mode=mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
         )
-        # Switch decode/verify to single-pass extend only when fused MXFP8 WO activates
-        # so unfused builds (pre-flashinfer#324, SM103, or mla_tokens <= 32) stay on split-KV decode.
-        mla_mode = "extend" if (mode == "prefill" or self.fused_mxfp8_wo) else "decode"
+        self.sm89_verify_extend = (
+            not self.fused_mxfp8_wo
+            and _use_sm89_verify_extend(
+                mode=mode, mla_tokens=mla_tokens, heads=local_heads, device=device,
+            )
+        )
+        # Switch decode/verify to single-pass extend when fused MXFP8 WO activates (SM120/SM121)
+        # or on SM89 wide-verify where Sm89PrefillMGKernel avoids split-KV partial writes + merge.
+        mla_mode = (
+            "extend"
+            if (mode == "prefill" or self.fused_mxfp8_wo or self.sm89_verify_extend)
+            else "decode"
+        )
+
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
             val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(

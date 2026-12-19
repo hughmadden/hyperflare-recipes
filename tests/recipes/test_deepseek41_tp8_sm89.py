@@ -105,11 +105,17 @@ def test_tp8_requires_homogeneous_ada_and_resident_vision_model():
         (replace(params, vision=replace(params.vision, language_model_only=True)), "vision encoder"),
         (replace(params, vision=None), "MoonViT"),
         (replace(params, draft_quantization=replace(params.draft_quantization, draft_head_quantization="nvfp4")),
-         "BF16 target head"),
+         "BF16 or MXFP8 draft head"),
         (replace(params, speculation=replace(params.speculation, method="dfly2", draft_tokens=5)), "DFly2"),
     ):
         with pytest.raises(UsageError, match=message):
             planning.fit(model, ckpt, _sm89_gpus(), parameters=bad)
+    # SM89 TP8 accepts MXFP8 draft head quantization while still rejecting NVFP4.
+    mxfp8_draft_params = replace(
+        params,
+        draft_quantization=replace(params.draft_quantization, draft_head_quantization="mxfp8"),
+    )
+    assert planning.fit(model, ckpt, _sm89_gpus(), parameters=mxfp8_draft_params, reserve_bytes=0).fits
 
 
 def test_tp8_embedding_shards_reassemble_original_rows_while_tp4_replicates(monkeypatch):

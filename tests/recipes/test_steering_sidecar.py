@@ -256,7 +256,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             if residual is not None:
                 self.saw_residual = True
                 return self.out + residual
-            return self.out
+            return self.out.clone()
 
     shared_mock = _ResidualShared(shared_fixed)
     ffn_stub = SimpleNamespace(
@@ -315,8 +315,8 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             mode="decode",
             init_window_cache=lambda meta, dev: None,
             run_shard_qkv_q=lambda norm, **kw: (norm, norm, None),
-            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: raw_att_a if half_idx == 0 else raw_att_b,
-            run_half=lambda src, *a, half_idx=0, **kw: raw_att_a if half_idx == 0 else raw_att_b,
+            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: (raw_att_a if half_idx == 0 else raw_att_b).clone(),
+            run_half=lambda src, *a, half_idx=0, **kw: (raw_att_a if half_idx == 0 else raw_att_b).clone(),
         )
         dma_stub = SimpleNamespace(
             shard_tokens=s_tok,
@@ -334,6 +334,9 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             pipelined_attn="full",
             pipelined_attn_hc=False,
             p2p_kv_gather=False,
+            p2p_kv_gather_overlap=False,
+            _start_kv_gather=lambda cr, x, *, dependencies=(), anchors=(): cr.start(x, dependencies=dependencies, anchors=anchors),
+            _finish_kv_gather=lambda cr, pending, anchor, *, kv_cols: cr.finish(pending, anchor),
             defer_mlp_b=False,
             post=None,
             attention_hc=lambda src, *, pre_mix=None, pre_out=None: (src, src, src, src),
@@ -412,7 +415,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             shared=roce_shared_mock,
             attention_hc=lambda src, *, pre_mix=None, pre_out=None: (src, src, src, src),
             attn_gather=lambda x: x,
-            attention=lambda norm, *a, **kw: (raw_roce_att, (), None),
+            attention=lambda norm, *a, **kw: (raw_roce_att.clone(), (), None),
             attention_reduce=lambda x: x,
             ffn_hc=lambda att, r, p, c, *, pre_mix=None, pre_out=None: (seen_roce_att.append(att) or (r, p, c, att)),
             _prepare_ffn_shard=lambda norm, mask, valid: (norm, norm),
@@ -707,7 +710,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
             start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
-        attention=lambda norm, meta, sel, **kw: (raw_attended_0, (), sel),
+        attention=lambda norm, meta, sel, **kw: (raw_attended_0.clone(), (), sel),
         ffn_hc=SimpleNamespace(
             start_sinkhorn=lambda r, dep, *, anchors=(): "ffn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
@@ -715,7 +718,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         router_projection=lambda x: x,
         router=lambda logits, **kw: SimpleNamespace(ids=None, weights=None, selected_logits=None),
         experts=lambda norm, ids, w, **kw: raw_routed_0,
-        shared=lambda norm: raw_shared_0,
+        shared=lambda norm: raw_shared_0.clone(),
     )
     layer1 = SimpleNamespace(
         row_shard_dma=False,
@@ -739,7 +742,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
             start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_1",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
-        attention=lambda norm, meta, sel, **kw: (raw_attended_1, (), sel),
+        attention=lambda norm, meta, sel, **kw: (raw_attended_1.clone(), (), sel),
         ffn_hc=SimpleNamespace(
             start_sinkhorn=lambda r, dep, *extra, anchors=(): SimpleNamespace(pre_out=None),
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
@@ -786,7 +789,9 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "StrengthPtr": "*fp32",
         "ResPtr": "*bf16",
         "strength": "fp64",  # Whole-forward compilation may widen Python floats.
+        "num_rows": "i32",
         "in_row_stride": "i32",
+
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
         "scale_row_stride": "i32",
@@ -794,23 +799,31 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
     }
     for arch in (89, 120, 121):
         target = GPUTarget("cuda", arch, 32)
-        for hidden, rank, has_strength, has_gain, tensor_strength, has_residual in (
-            (5120, 1, True, True, True, False),
-            (5120, 1, True, False, True, False),
-            (5120, 1, True, False, True, True),
-            (5120, 1, True, True, True, True),
-            (5120, 1, True, True, False, False),
-            (5120, 1, True, False, False, True),
-            (5120, 1, False, True, False, False),
-            (5120, 1, False, True, False, True),
-            (2560, 2, True, False, False, False),
-            (2560, 2, True, False, False, True),
-            (4096, 1, True, False, False, False),
-            (4096, 2, True, False, False, False),
+        for hidden, rank, has_strength, has_gain, tensor_strength, has_residual, inplace in (
+            (5120, 1, True, True, True, False, False),
+            (5120, 1, True, True, True, False, True),
+            (5120, 1, True, False, True, False, False),
+            (5120, 1, True, False, True, False, True),
+            (5120, 1, True, False, True, True, False),
+            (5120, 1, True, False, True, True, True),
+            (5120, 1, True, True, True, True, False),
+            (5120, 1, True, True, False, False, False),
+            (5120, 1, True, False, False, True, False),
+            (5120, 1, False, True, False, False, False),
+            (5120, 1, False, True, False, True, False),
+            (2560, 2, True, False, False, False, False),
+            (2560, 2, True, False, False, True, False),
+            (4096, 1, True, False, False, False, False),
+            (4096, 2, True, False, False, False, False),
         ):
+            sig = dict(signature)
+            if inplace:
+                sig["InPtr"] = "*fp32"
+            if not has_residual:
+                sig["ResPtr"] = "*fp32"
             src = ASTSource(
                 fn=_project_subspace_steering_kernel,
-                signature=signature,
+                signature=sig,
                 constexprs={
                     "HIDDEN": hidden,
                     "RANK": rank,
@@ -819,6 +832,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
                     "HAS_GAIN": has_gain,
                     "HAS_RESIDUAL": has_residual,
                     "BLOCK_D": 1024,
+                    "INPLACE": inplace,
                 },
             )
             compiled = triton.compile(src, target=target, options={"num_warps": 8})
@@ -1873,9 +1887,9 @@ def test_deepseek41_decoder_fuses_routed_residual_into_steer_shared_expert(
     recorded_residuals: list[torch.Tensor | None] = []
     orig_steer_shared = ds_decoder.steer_shared_expert
 
-    def spy_steer_shared(out, st, scale, *, residual=None):
+    def spy_steer_shared(out, st, scale, *, residual=None, inplace=False):
         recorded_residuals.append(residual)
-        return orig_steer_shared(out, st, scale, residual=residual)
+        return orig_steer_shared(out, st, scale, residual=residual, inplace=inplace)
 
     monkeypatch.setattr(ds_decoder, "steer_shared_expert", spy_steer_shared)
 
@@ -1890,7 +1904,7 @@ def test_deepseek41_decoder_fuses_routed_residual_into_steer_shared_expert(
             if residual is not None:
                 self.saw_residual = True
                 return self._out[: x.shape[0]] + residual
-            return self._out[: x.shape[0]]
+            return self._out[: x.shape[0]].clone()
 
     # 1. _run_ffn_gathered (all 3 branches: ffn_packed_gather, ffn_quantizer_plan, and BF16)
     shared_mod = _SharedWithResidualSupport(shared)
@@ -2025,7 +2039,7 @@ def test_deepseek41_decoder_fuses_routed_residual_into_steer_shared_expert(
                     start_sinkhorn=lambda r, dep, *, anchors=(): SimpleNamespace(pre_out=None),
                     finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
                 ),
-                attention=lambda norm, m, sel, **kw: (att_raw, (), sel),
+                attention=lambda norm, m, sel, **kw: (att_raw.clone(), (), sel),
                 attention_reduce=lambda x, dependencies=(): x,
                 ffn_hc=SimpleNamespace(
                     __call__=lambda *a, **kw: (res_in, post_t, comb_t, norm_in),
@@ -2036,7 +2050,7 @@ def test_deepseek41_decoder_fuses_routed_residual_into_steer_shared_expert(
                 router_projection=lambda x: x,
                 router=lambda logits, **kw: SimpleNamespace(ids=None, weights=None, selected_logits=None),
                 experts=lambda norm, ids, w, **kw: routed,
-                shared=lambda norm: shared,
+                shared=lambda norm: shared.clone(),
                 mlp_reduce=_MockReduce(fused_addend),
             )
             if not split_mhc:
@@ -2057,7 +2071,7 @@ def test_deepseek41_decoder_fuses_routed_residual_into_steer_shared_expert(
     routed_a, routed_b = routed[:half], routed[half:]
     shared_a, shared_b = shared[:half], shared[half:]
     calls_exp = iter([routed_a, routed_b])
-    calls_sh = iter([shared_a, shared_b])
+    calls_sh = iter([shared_a.clone(), shared_b.clone()])
     seen_partials: list[torch.Tensor] = []
 
     class _MockCR:

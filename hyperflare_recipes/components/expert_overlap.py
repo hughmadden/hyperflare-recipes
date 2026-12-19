@@ -31,12 +31,19 @@ from ignition.preparation.tuning import register_finalizer
 
 def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                        workspace, plans, activation, limit, round_silu, auxiliary,
-                       encoded, encoding_offsets, quantizers):
+                       encoded, encoding_offsets, quantizers, prequant_up=None):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
     def project(value, index, output):
         bases = encoded[encoding_offsets[index]:encoding_offsets[index + 1]]
-        if quantizers[index]:
+        if index == 0 and prequant_up is not None:
+            from b12x import gemm
+            from b12x.preparation.types import plan_from_handle
+
+            gemm.mxfp8_mm_bases(prequant_up[0], prequant_up[1], weights[index], scales[index],
+                               output, workspace, plan=plan_from_handle(plans[index]))
+            return
+        if quantizers[index] > 0:
             from b12x import gemm
             from b12x.quantization import mxfp8
             from b12x.preparation.types import plan_from_handle
@@ -185,12 +192,94 @@ def _fake_join_shared_expert(source, routed, weights, scales, gains, activation_
     pass
 
 
+@torch.library.custom_op("flare::start_shared_expert_prequant", mutates_args=("outputs", "workspace", "encoded"))
+def _start_shared_expert_prequant(
+    source: torch.Tensor, up_values: torch.Tensor, up_scale_mma: torch.Tensor,
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None], gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int], outputs: list[torch.Tensor], workspace: torch.Tensor,
+    plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int], handle: int,
+) -> None:
+    work = StreamFork(source.device, auxiliary_stream, _SHARED_OWNERS[handle], source,
+                      up_values, up_scale_mma, weights, scales, gains, activation_scales,
+                      outputs, workspace, encoded)
+    pending = (work, launch_order)
+    if _PENDING_SHARED_WORK.setdefault(handle, pending) is not pending:
+        raise RuntimeError("shared expert already has pending work")
+    with work.submit(_abort_shared, handle, launch=not launch_order) as auxiliary:
+        if not launch_order:
+            _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+                               workspace, plans, activation, limit, round_silu, auxiliary,
+                               encoded, encoding_offsets, quantizers,
+                               prequant_up=(up_values, up_scale_mma))
+
+
+@_start_shared_expert_prequant.register_fake
+def _fake_start_shared_expert_prequant(
+    source, up_values, up_scale_mma, weights, scales, gains, activation_scales, scale_kinds, outputs,
+    workspace, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
+    encoded, encoding_offsets, quantizers, handle,
+):
+    pass
+
+
+@torch.library.custom_op("flare::join_shared_expert_prequant", mutates_args=("outputs", "workspace", "encoded"))
+def _join_shared_expert_prequant(
+    source: torch.Tensor, up_values: torch.Tensor, up_scale_mma: torch.Tensor,
+    routed: torch.Tensor, weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None], gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int], outputs: list[torch.Tensor], workspace: torch.Tensor,
+    plans: list[int], activation: str, limit: float, round_silu: bool, auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor], encoding_offsets: list[int], quantizers: list[int], handle: int,
+) -> None:
+    if handle not in _PENDING_SHARED_WORK:
+        raise RuntimeError("shared expert has no pending work")
+    work, expected_order = _PENDING_SHARED_WORK[handle]
+    try:
+        main, auxiliary = work.streams(source.device, auxiliary_stream)
+        if launch_order != expected_order:
+            raise RuntimeError("shared expert launch order changed before join")
+        if launch_order:
+            work.owners += (source, up_values, up_scale_mma, weights, scales, gains,
+                            activation_scales, outputs, workspace, encoded)
+            with work.submit(_abort_shared, handle, start=False):
+                _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
+                                   workspace, plans, activation, limit, round_silu, auxiliary,
+                                   encoded, encoding_offsets, quantizers,
+                                   prequant_up=(up_values, up_scale_mma))
+        main.wait_stream(auxiliary)
+    except BaseException as error:
+        if handle in _PENDING_SHARED_WORK and not cuda_work_quarantined():
+            quarantine_cuda_work(work)
+            retire_forward_abort(_abort_shared, handle)
+            error.add_note("shared expert join failed; process quarantined until exit")
+        raise
+    retire_forward_abort(_abort_shared, handle)
+    del _PENDING_SHARED_WORK[handle]
+
+
+@_join_shared_expert_prequant.register_fake
+def _fake_join_shared_expert_prequant(
+    source, up_values, up_scale_mma, routed, weights, scales, gains, activation_scales, scale_kinds, outputs,
+    workspace, plans, activation, limit, round_silu, auxiliary_stream, launch_order,
+    encoded, encoding_offsets, quantizers, handle,
+):
+    pass
+
+
 @dataclass(frozen=True)
 class PendingSharedExpert:
     source: torch.Tensor
     outputs: list[torch.Tensor]
     workspace: torch.Tensor
     encoded: list[torch.Tensor]
+    up_values: torch.Tensor | None = None
+    up_scale_mma: torch.Tensor | None = None
 
     @property
     def gate(self):
@@ -268,8 +357,17 @@ class ConcurrentSharedExpert:
         self.handle = next(_SHARED_HANDLES)
         _SHARED_OWNERS[self.handle] = self
         self.quantizers = [0] * len(self.projections)
+        self._supports_prequant_up = False
+        up = self.projections[0]
+        if getattr(up, "encoded", None) is not None and getattr(up, "quantizer_plan", None) is None:
+            self._supports_prequant_up = True
+            self.weights[0], self.scales[0] = up.parts[:2]
         self.fused_down_layout = None
         register_finalizer(session, partial(self.refresh, self.parallel_plans, workspace), workspace=workspace)
+
+    @property
+    def supports_prequant_up(self) -> bool:
+        return bool(self._supports_prequant_up)
 
     def functional(self, *, session):
         """Carry the private branch's local storage explicitly through its join."""
@@ -308,11 +406,15 @@ class ConcurrentSharedExpert:
             else:
                 layout = getattr(projection, "encoded_layout", None)
                 if layout is not None:
-                    self.encoded_layouts.extend(layout)
                     if projection.quantizer_plan is None:
-                        raise ValueError("shared expert overlap requires projection-owned activation encoding")
-                    self.quantizers[index] = projection.quantizer_plan.handle
-                    self.weights[index], self.scales[index] = projection.parts[:2]
+                        if index != 0:
+                            raise ValueError("shared expert overlap requires projection-owned activation encoding")
+                        self._supports_prequant_up = True
+                        self.weights[index], self.scales[index] = projection.parts[:2]
+                    else:
+                        self.encoded_layouts.extend(layout)
+                        self.quantizers[index] = projection.quantizer_plan.handle
+                        self.weights[index], self.scales[index] = projection.parts[:2]
                 if getattr(projection, "dense", False):
                     from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
 
@@ -348,7 +450,19 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
-    def start(self, source, *, anchors=()):
+    def start(self, source, *, anchors=(), up_encoded_bases=None):
+        prequant_up = self.supports_prequant_up
+        if prequant_up:
+            if up_encoded_bases is None:
+                raise ValueError("prequantized shared-expert overlap requires up_encoded_bases")
+            if len(up_encoded_bases) == 3:
+                up_values, _, up_scale_mma = up_encoded_bases
+            elif len(up_encoded_bases) == 2:
+                up_values, up_scale_mma = up_encoded_bases
+            else:
+                raise ValueError("up_encoded_bases must be a 2-tuple or 3-tuple of MXFP8 bases")
+        elif up_encoded_bases is not None:
+            raise ValueError("up_encoded_bases requires a prequantized shared-expert up projection")
         if self.outputs is None:
             outputs = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.output_layouts]
@@ -360,18 +474,38 @@ class ConcurrentSharedExpert:
                 encoded[offset:offset + 3] = list(
                     allocate_mxfp8_activation_bases(layout, int(source.shape[0]), source.device)
                 )
-            pending = PendingSharedExpert(source, outputs, workspace, encoded)
-            _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
-                self.scale_kinds, outputs, workspace, self.plans, self.activation, self.limit, self.round_silu,
-                self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers, self.handle)
+            if prequant_up:
+                pending = PendingSharedExpert(
+                    source, outputs, workspace, encoded, up_values=up_values, up_scale_mma=up_scale_mma
+                )
+                _start_shared_expert_prequant(
+                    source, up_values, up_scale_mma, self.weights, self.scales, self.gains,
+                    self.activation_scales, self.scale_kinds, outputs, workspace, self.plans,
+                    self.activation, self.limit, self.round_silu, self.stream_handle, self.launch_order,
+                    encoded, self.encoding_offsets, self.quantizers, self.handle,
+                )
+            else:
+                pending = PendingSharedExpert(source, outputs, workspace, encoded)
+                _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
+                    self.scale_kinds, outputs, workspace, self.plans, self.activation, self.limit, self.round_silu,
+                    self.stream_handle, self.launch_order, encoded, self.encoding_offsets, self.quantizers, self.handle)
             order_barrier(source, [outputs[2]])
             for anchor in anchors:
                 order_barrier(anchor, [outputs[2]])
             return pending
-        _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
-                            self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
-                            self.round_silu, self.stream_handle, self.launch_order,
-                            self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle)
+        if prequant_up:
+            self._bound_prequant_up = (up_values, up_scale_mma)
+            _start_shared_expert_prequant(
+                source, up_values, up_scale_mma, self.weights, self.scales, self.gains,
+                self.activation_scales, self.scale_kinds, self.outputs, self.workspace, self.plans,
+                self.activation, self.limit, self.round_silu, self.stream_handle, self.launch_order,
+                self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle,
+            )
+        else:
+            _start_shared_expert(source, self.weights, self.scales, self.gains, self.activation_scales,
+                                self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
+                                self.round_silu, self.stream_handle, self.launch_order,
+                                self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle)
         order_barrier(source, [self.outputs[2]])
         for anchor in anchors:
             order_barrier(anchor, [self.outputs[2]])
@@ -383,13 +517,33 @@ class ConcurrentSharedExpert:
             routed = routed.values
         if self.outputs is None:
             pending = source
-            _join_shared_expert(pending.source, routed, self.weights, self.scales, self.gains, self.activation_scales,
-                self.scale_kinds, pending.outputs, pending.workspace, self.plans, self.activation,
-                self.limit, self.round_silu, self.stream_handle, self.launch_order,
-                pending.encoded, self.encoding_offsets, self.quantizers, self.handle)
+            if pending.up_values is not None:
+                _join_shared_expert_prequant(
+                    pending.source, pending.up_values, pending.up_scale_mma, routed,
+                    self.weights, self.scales, self.gains, self.activation_scales,
+                    self.scale_kinds, pending.outputs, pending.workspace, self.plans, self.activation,
+                    self.limit, self.round_silu, self.stream_handle, self.launch_order,
+                    pending.encoded, self.encoding_offsets, self.quantizers, self.handle,
+                )
+            else:
+                _join_shared_expert(pending.source, routed, self.weights, self.scales, self.gains, self.activation_scales,
+                    self.scale_kinds, pending.outputs, pending.workspace, self.plans, self.activation,
+                    self.limit, self.round_silu, self.stream_handle, self.launch_order,
+                    pending.encoded, self.encoding_offsets, self.quantizers, self.handle)
             return pending.outputs[2]
-        _join_shared_expert(source, routed, self.weights, self.scales, self.gains, self.activation_scales,
-                           self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
-                           self.round_silu, self.stream_handle, self.launch_order,
-                           self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle)
+        if self.supports_prequant_up:
+            up_values, up_scale_mma = self._bound_prequant_up
+            _join_shared_expert_prequant(
+                source, up_values, up_scale_mma, routed,
+                self.weights, self.scales, self.gains, self.activation_scales,
+                self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
+                self.round_silu, self.stream_handle, self.launch_order,
+                self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle,
+            )
+        else:
+            _join_shared_expert(source, routed, self.weights, self.scales, self.gains, self.activation_scales,
+                               self.scale_kinds, self.outputs, self.workspace, self.plans, self.activation, self.limit,
+                               self.round_silu, self.stream_handle, self.launch_order,
+                               self.bound_encoded, self.encoding_offsets, self.quantizers, self.handle)
         return self.mlp.down_projection.output
+
