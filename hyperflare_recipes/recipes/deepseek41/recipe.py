@@ -728,8 +728,8 @@ RECIPE = Recipe(
             stored_bytes=510_286_023_000,
             device_bytes=306_557_453_640,
             draft_bytes=7_932_874_632,
-            # Estimate half of backbone scale bytes saved; retain the full draft budget.
-            scale_compressed_device_bytes={"csf": 298_063_988_040},
+            # Real 1-bit CSF compresses ~12.6 GiB out of 15.82 GiB routed scales; retain the full draft budget.
+            scale_compressed_device_bytes={"csf": 293_028_307_272},
         ),
         Checkpoint(
             alias="deepseek-v4.1-flash-1214",
@@ -739,8 +739,8 @@ RECIPE = Recipe(
             stored_bytes=510_286_023_000,
             device_bytes=306_557_453_640,
             draft_bytes=7_932_874_632,
-            # Estimate half of backbone scale bytes saved; retain the full draft budget.
-            scale_compressed_device_bytes={"csf": 298_063_988_040},
+            # Real 1-bit CSF compresses ~12.6 GiB out of 15.82 GiB routed scales; retain the full draft budget.
+            scale_compressed_device_bytes={"csf": 293_028_307_272},
         ),
     ),
     context=1048576,
