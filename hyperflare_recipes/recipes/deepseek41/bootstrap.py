@@ -2046,7 +2046,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 logit_offset=1 if config.is_dfly2 else 0)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     del manifest
     modes = serving_modes(config.dspark, config.mtp_only)
     has_terminal_op = _has_terminal_prefill_op()

@@ -1045,7 +1045,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     verification_width=max(config.speculative_widths), **collectives)
                 buffers.update(speculation.buffers())
         scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
-            runtime=collective, coordinator=coordinator)
+            runtime=collective, coordinator=coordinator, workspace=workspaces)
         graph_modes = serving_modes(config.mtp, config.mtp_only)
         terminal_capacities = _terminal_prefill_capacities(
             config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),

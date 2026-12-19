@@ -228,7 +228,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 generation=torch.zeros(slots, dtype=torch.int64, device=device),
                 sampling_scratch=None)
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     forwards, signatures, metadata = {}, {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
     modes = serving_modes(config.mtp, config.mtp_only)

@@ -517,6 +517,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         ipc=ipc,
         runtime=collective,
         coordinator=coordinator,
+        workspace=arena,
     )
     forwards, signatures = {}, {}
     prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)

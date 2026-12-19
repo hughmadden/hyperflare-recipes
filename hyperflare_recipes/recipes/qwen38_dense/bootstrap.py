@@ -412,7 +412,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             study_owners[study_width] = SpeculativePreparation(weights, pool, requests, inputs, decode_storage,
                 completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
                 study_width=study_width)
-    scoring = PromptScoring.allocate(config, device, buffers, frame=frame)
+    scoring = PromptScoring.allocate(config, device, buffers, frame=frame, workspace=arena)
     forwards, signatures = {}, {}
     prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
     if config.benchmark_selection is not None:

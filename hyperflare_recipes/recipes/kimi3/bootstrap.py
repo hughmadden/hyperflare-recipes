@@ -661,7 +661,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     forwards, signatures, metadata = {}, {}, {}
     decoder_buffers = DecoderStorage.allocate(weights.config, shard, device)
     if config.compile_decoder and (

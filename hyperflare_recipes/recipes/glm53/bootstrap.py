@@ -664,7 +664,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             forward_inputs += ("draft_page_tables",)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=ipc, runtime=collective, coordinator=coordinator)
+        ipc=ipc, runtime=collective, coordinator=coordinator, workspace=arena)
     graph_modes = serving_modes(config.mtp, config.mtp_only)
     terminal_capacities = set(
         terminal_prefill_capacities(
