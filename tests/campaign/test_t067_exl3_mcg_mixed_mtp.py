@@ -15,8 +15,12 @@ from safetensors.torch import save_file
 from hyperflare_recipes.recipes.deepseek41 import config as ds_config
 from hyperflare_recipes.recipes.deepseek41.config import ModelConfig
 from hyperflare_recipes.recipes.deepseek41.exl3 import (
+    EXL3_EXPERT_BITS,
+    _exl3_tile_bits,
+    _inspect_exl3_linear_sources,
     _inspect_local_exl3_layer_bits,
     estimate_exl3_checkpoint_bytes,
+    load_exl3_mul1_experts,
     validate_exl3_quantization,
 )
 
@@ -52,21 +56,25 @@ def _exl3_config(*, codebook: str = "mul1", avg_bits: float = 2.5,
     }
 
 
-def _write_exl3_header(metadata: Path, *, backbone_bits: int, mtp_bits: list[int],
+def _tile_words(bits: int | float) -> int:
+    return int(round(float(bits) * 16))
+
+
+def _write_exl3_header(metadata: Path, *, backbone_bits: int, mtp_bits: list[int | float],
                        shared_mtp_bits: int | None = None) -> None:
     metadata.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, torch.Tensor] = {}
     for layer in range(40):
         tensors[f"layers.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
-            (1, 1, 16 * backbone_bits), dtype=torch.int16
+            (1, 1, _tile_words(backbone_bits)), dtype=torch.int16
         )
     for layer, bits in enumerate(mtp_bits):
         tensors[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
-            (1, 1, 16 * bits), dtype=torch.int16
+            (1, 1, _tile_words(bits)), dtype=torch.int16
         )
     if shared_mtp_bits is not None:
         tensors["mtp.0.ffn.shared_experts.w1.trellis"] = torch.zeros(
-            (1, 1, 16 * shared_mtp_bits), dtype=torch.int16
+            (1, 1, _tile_words(shared_mtp_bits)), dtype=torch.int16
         )
     shard = "model-00001-of-00001.safetensors"
     save_file(tensors, str(metadata / shard))
@@ -105,21 +113,22 @@ def test_t067_mixed_mtp_routed_k4_shared_k8_accepted_and_accounted(tmp_path):
     # MTP routed experts at K4 with shared experts at K8 (convert.py -mb 4 -hq 2).
     delta = (tmp_path / "melted_mtp")
     _write_exl3_header(metadata, backbone_bits=3, mtp_bits=[4, 4, 4], shared_mtp_bits=8)
-    _write_exl3_header(delta, backbone_bits=3, mtp_bits=[8, 8, 8], shared_mtp_bits=8)
+    _write_exl3_header(delta, backbone_bits=3, mtp_bits=[6, 6, 6], shared_mtp_bits=8)
 
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(metadata, 40, 3)
     assert backbone_bits == [3] * 40
     assert draft_bits == [4, 4, 4]
     assert (metadata / "model.safetensors.index.json").is_file()
-    # The mixed-width pack must be admitted without a uniform-MTP-width rejection.
+    # Routed MTP K4 with dense shared-expert K8 must be admitted; the K6 delta
+    # measures routed-width accounting without asking the loader to execute K8.
     estimate = estimate_exl3_checkpoint_bytes(metadata, cfg)
-    estimate_k8 = estimate_exl3_checkpoint_bytes(delta, cfg)
+    estimate_k6 = estimate_exl3_checkpoint_bytes(delta, cfg)
     text = cfg["text_config"]
     draft_experts = int(text["dspark_n_routed_experts"])
     hidden = int(text["hidden_size"])
     inter = int(text["moe_intermediate_size"])
-    expected_delta = 3 * 3 * draft_experts * hidden * inter * (8 - 4) // 8
-    assert estimate_k8.draft_sharded_inter_bytes - estimate.draft_sharded_inter_bytes == expected_delta
+    expected_delta = 3 * 3 * draft_experts * hidden * inter * (6 - 4) // 8
+    assert estimate_k6.draft_sharded_inter_bytes - estimate.draft_sharded_inter_bytes == expected_delta
 
 
 def test_t067_mixed_mtp_unsupported_k17_rejected_with_diagnostics(tmp_path):
@@ -128,3 +137,106 @@ def test_t067_mixed_mtp_unsupported_k17_rejected_with_diagnostics(tmp_path):
     _write_exl3_header(metadata, backbone_bits=3, mtp_bits=[4, 4, 17], shared_mtp_bits=8)
     with pytest.raises(ValueError, match=r"(?i)(k2|bitrate|K17|mtp\.)"):
         estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+
+def test_t067_half_step_40_word_tile_is_explicitly_unsupported(tmp_path):
+    # A genuine K2.5 half-step trellis has 40 int16 words; it must be parsed as
+    # K2.5 (not "invalid width") and rejected with a clear unsupported message
+    # consistently by estimator/inspection and both dense/expert loaders.
+    with pytest.raises(ValueError, match=r"(?i)half-step.*K2\.5|K2\.5.*unsupported"):
+        _exl3_tile_bits(
+            40, name="mtp.0.ffn.experts.0.w1.trellis", allowed=EXL3_EXPERT_BITS
+        )
+
+    metadata = tmp_path / "k25_routed"
+    _write_exl3_header(
+        metadata, backbone_bits=3, mtp_bits=[4, 4, 2.5], shared_mtp_bits=8
+    )
+    with pytest.raises(ValueError, match=r"(?i)(K2\.5|half-step).*unsupported"):
+        _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    with pytest.raises(ValueError, match=r"(?i)(K2\.5|half-step).*unsupported"):
+        estimate_exl3_checkpoint_bytes(metadata, _exl3_config(mtp_bits=4.0))
+
+    hidden, inter = 128, 128
+    hidden_tiles, inter_tiles = hidden // 16, inter // 16
+    sentinel = torch.tensor([0x83DCD12D - 2**32], dtype=torch.int32)
+
+    def _dense_loader(marker: str, tile_words: int):
+        prefix = "layers.0.attn.wkv"
+        sources = {
+            f"{prefix}.trellis": torch.zeros(
+                (hidden_tiles, inter_tiles, tile_words), dtype=torch.int16
+            ),
+            f"{prefix}.suh": torch.zeros((hidden,), dtype=torch.float16),
+            f"{prefix}.svh": torch.zeros((inter,), dtype=torch.float16),
+            f"{prefix}.{marker}": sentinel,
+        }
+        return type("Loader", (), {"_sources": sources})()
+
+    with pytest.raises(ValueError, match=r"(?i)MCG dense.*unsupported"):
+        _inspect_exl3_linear_sources(_dense_loader("mcg", 40), "layers.0.attn.wkv")
+    with pytest.raises(ValueError, match=r"(?i)(K2\.5|half-step).*unsupported"):
+        _inspect_exl3_linear_sources(_dense_loader("mul1", 40), "layers.0.attn.wkv")
+    trellis, suh, svh, mul1, n_dim, k_dim, tile_i16 = _inspect_exl3_linear_sources(
+        _dense_loader("mul1", 96), "layers.0.attn.wkv"
+    )
+    assert (n_dim, k_dim, tile_i16) == (128, 128, 96)
+
+    expert_sources: dict[str, torch.Tensor] = {}
+    prefix = "layers.0.ffn.experts.0"
+    for proj in ("w1", "w3", "w2"):
+        base = f"{prefix}.{proj}"
+        expert_sources[f"{base}.trellis"] = torch.zeros(
+            (hidden_tiles, inter_tiles, 40), dtype=torch.int16
+        )
+        expert_sources[f"{base}.suh"] = torch.zeros((hidden,), dtype=torch.float16)
+        expert_sources[f"{base}.svh"] = torch.zeros((inter,), dtype=torch.float16)
+        expert_sources[f"{base}.mul1"] = sentinel
+    expert_loader = type(
+        "Loader",
+        (),
+        {
+            "_sources": expert_sources,
+            "_require_open": lambda self: None,
+            "device": torch.device("cpu"),
+        },
+    )()
+    with pytest.raises(ValueError, match=r"(?i)(K2\.5|half-step).*unsupported"):
+        load_exl3_mul1_experts(
+            expert_loader,
+            [prefix],
+            hidden_size=hidden,
+            intermediate_size=inter,
+            intermediate_range=None,
+            swiglu_limit=None,
+            layer=0,
+        )
+
+
+def test_t067_routed_expert_inspection_matches_loader_bitrates(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    for bits in (1, 7, 8):
+        metadata = tmp_path / f"routed_k{bits}"
+        _write_exl3_header(
+            metadata, backbone_bits=3, mtp_bits=[4, 4, bits], shared_mtp_bits=8
+        )
+        with pytest.raises(ValueError, match=rf"(?i)(K{bits}|bitrate)"):
+            _inspect_local_exl3_layer_bits(metadata, 40, 3)
+        with pytest.raises(ValueError, match=rf"(?i)(K{bits}|bitrate)"):
+            estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+    # MCG routed experts require K3+ (b12x TrellisSource rejects MCG below K3).
+    mcg_k2 = tmp_path / "mcg_k2"
+    _write_exl3_header(
+        mcg_k2, backbone_bits=3, mtp_bits=[4, 4, 2], shared_mtp_bits=8
+    )
+    with pytest.raises(ValueError, match=r"(?i)(K2|bitrate)"):
+        _inspect_local_exl3_layer_bits(mcg_k2, 40, 3, codebook="mcg")
+    # Shared-expert dense K8 does not make routed K4 inspection fail.
+    mixed = tmp_path / "routed_k4_shared_k8"
+    _write_exl3_header(
+        mixed, backbone_bits=3, mtp_bits=[4, 4, 4], shared_mtp_bits=8
+    )
+    backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(mixed, 40, 3)
+    assert backbone_bits == [3] * 40
+    assert draft_bits == [4, 4, 4]

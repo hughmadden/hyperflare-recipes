@@ -55,8 +55,25 @@ EXL3_CODEBOOK_SENTINELS = {
 }
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
-EXL3_EXPERT_BITS = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
-EXL3_DENSE_BITS = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
+# Integer-rate b12x/EXL3 execution paths only.  Half-step widths (e.g. a 40-word
+# K2.5 tile) are parsed by ``_exl3_tile_bits`` for diagnostics and rejected
+# explicitly until the half-bit dequant path is available.
+EXL3_EXPERT_BITS = (2, 3, 4, 5, 6)
+EXL3_DENSE_BITS = (1, 2, 3, 4, 5, 6, 7, 8)
+
+
+def _allowed_expert_bits(codebook: str | None = None) -> tuple[int, ...]:
+    if codebook is None:
+        return EXL3_EXPERT_BITS
+    normalized = str(codebook).strip().lower()
+    if normalized == "mul1":
+        return EXL3_EXPERT_BITS
+    if normalized == "mcg":
+        return tuple(bits for bits in EXL3_EXPERT_BITS if bits >= 3)
+    raise ValueError(
+        f"unsupported EXL3 codebook {codebook!r}; "
+        f"expected one of {tuple(EXL3_CODEBOOK_SENTINELS)}"
+    )
 _DEFAULT_CHUNK_N = 4096
 _EXPERT_COPY_BATCH = 64
 
@@ -413,13 +430,9 @@ def dequantize_mul1_tiles(
             f"EXL3 trellis must be 3D int16 [K/16, N/16, 16*bits], got {trellis.dtype} {tuple(trellis.shape)}"
         )
     k_tiles, n_tiles, tile_i16 = trellis.shape
-    if tile_i16 <= 0 or tile_i16 % 16 != 0:
-        raise ValueError(
-            f"EXL3 trellis tile width must be a positive multiple of 16, got {tile_i16}"
-        )
-    bits = tile_i16 // 16
-    if bits not in EXL3_DENSE_BITS:
-        raise ValueError(f"unsupported EXL3 MUL1 bitrate {bits}; expected 1..8")
+    bits = _exl3_tile_bits(
+        int(tile_i16), name="EXL3 trellis", allowed=EXL3_DENSE_BITS
+    )
     device = trellis.device
     table = mul1_codebook_lut(device, cache=cache) if lut is None else lut
     first_word, last_word, shift, k_local, n_local = _tile_index_tables(
@@ -592,6 +605,17 @@ def _validate_expected_exl3_shape(
 
 
 def _inspect_exl3_linear_sources(loader, prefix: str):
+    has_mul1 = f"{prefix}.mul1" in loader._sources
+    has_mcg = f"{prefix}.mcg" in loader._sources
+    if has_mul1 and has_mcg:
+        raise ValueError(
+            f"{prefix}: EXL3 dense linear carries both .mul1 and .mcg markers"
+        )
+    if has_mcg and not has_mul1:
+        raise ValueError(
+            f"{prefix}: EXL3 MCG dense linear dequantization is unsupported; "
+            "only MUL1 dense projections are executable (MCG is supported for routed experts)"
+        )
     keys = (f"{prefix}.trellis", f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.mul1")
     missing = [k for k in keys if k not in loader._sources]
     if missing:
@@ -601,9 +625,11 @@ def _inspect_exl3_linear_sources(loader, prefix: str):
         raise ValueError(
             f"{prefix}.trellis: expected 3D int16, got {trellis_src.dtype} {tuple(trellis_src.shape)}"
         )
-    k_tiles, n_tiles, tile_i16 = trellis_src.shape
-    if tile_i16 <= 0 or tile_i16 % 16 != 0 or (tile_i16 // 16) not in EXL3_DENSE_BITS:
-        raise ValueError(f"{prefix}.trellis: invalid tile width {tile_i16}")
+    k_tiles, n_tiles, tile_i16_raw = trellis_src.shape
+    tile_i16 = int(tile_i16_raw)
+    _exl3_tile_bits(
+        tile_i16, name=f"{prefix}.trellis", allowed=EXL3_DENSE_BITS
+    )
     k_dim, n_dim = k_tiles * 16, n_tiles * 16
     if k_dim % EXL3_HADAMARD_BLOCK_SIZE != 0 or n_dim % EXL3_HADAMARD_BLOCK_SIZE != 0:
         raise ValueError(
@@ -979,13 +1005,11 @@ def load_exl3_mul1_experts(
                     f"{base}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
                 )
             tile_i16 = int(t_src.shape[2])
-            if tile_i16 <= 0 or tile_i16 % 16 != 0:
-                raise ValueError(f"{base}.trellis: invalid tile width {tile_i16}")
-            bits = tile_i16 // 16
-            if bits not in EXL3_EXPERT_BITS:
-                raise ValueError(
-                    f"{base}.trellis: unsupported EXL3 expert bitrate K{bits}; expected 2..6"
-                )
+            bits = _exl3_tile_bits(
+                tile_i16,
+                name=f"{base}.trellis",
+                allowed=_allowed_expert_bits(codebook),
+            )
             if layer_bits is None:
                 layer_bits = bits
             elif bits != layer_bits:
@@ -1233,21 +1257,25 @@ def load_exl3_mul1_experts(
     return prepared
 
 
-def _exl3_tile_bits(tile_words: int, *, name: str, allowed) -> int | float:
-    """Return canonical integer or half-integer bitrate for a trellis tile width."""
+def _exl3_tile_bits(tile_words: int, *, name: str, allowed) -> int:
+    """Parse an integer-rate trellis tile width, rejecting half-step widths explicitly."""
     if (type(tile_words) is not int or tile_words <= 0
             or tile_words % 8 != 0 or (tile_words // 8) % 2 != 1 and tile_words % 16 != 0):
         raise ValueError(f"{name}: invalid EXL3 trellis width {tile_words}")
     if tile_words % 16 == 0:
-        bits: int | float = tile_words // 16
+        bits = tile_words // 16
     else:
-        bits = (tile_words // 8) / 2.0
-    canonical = int(bits) if float(bits).is_integer() else float(bits)
-    if canonical not in allowed:
+        half_bits = (tile_words // 8) / 2.0
+        canonical = int(half_bits) if float(half_bits).is_integer() else half_bits
         raise ValueError(
-            f"{name}: unsupported EXL3 bitrate K{canonical} (bitrate must be one of {allowed})"
+            f"{name}: half-step EXL3 bitrate K{canonical} (tile width {tile_words} words) "
+            f"is unsupported; only integer bitrates {tuple(allowed)} are executable"
         )
-    return canonical
+    if bits not in allowed:
+        raise ValueError(
+            f"{name}: unsupported EXL3 bitrate K{bits} (bitrate must be one of {tuple(allowed)})"
+        )
+    return bits
 
 
 def _exl3_routed_weight_bytes(layers: int, experts: int, hidden: int, inter: int, bits) -> int:
@@ -1256,9 +1284,14 @@ def _exl3_routed_weight_bytes(layers: int, experts: int, hidden: int, inter: int
 
 
 def _inspect_local_exl3_layer_bits(
-    metadata: Path, num_layers: int, draft_layers: int
-) -> tuple[list[int | float] | None, list[int | float] | None]:
+    metadata: Path,
+    num_layers: int,
+    draft_layers: int,
+    *,
+    codebook: str | None = None,
+) -> tuple[list[int] | None, list[int] | None]:
     """Read exact per-layer EXL3 expert bitrates from local safetensors headers when available."""
+    allowed_bits = _allowed_expert_bits(codebook)
     index_path = metadata / "model.safetensors.index.json"
     if not index_path.is_file():
         return None, None
@@ -1304,7 +1337,7 @@ def _inspect_local_exl3_layer_bits(
                     if len(shape) != 3:
                         return None, None
                     bits = _exl3_tile_bits(
-                        int(shape[2]), name=key, allowed=EXL3_DENSE_BITS
+                        int(shape[2]), name=key, allowed=allowed_bits
                     )
                     if is_draft:
                         assert draft_bits is not None
@@ -1430,7 +1463,10 @@ def estimate_exl3_checkpoint_bytes(
     )
 
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(
-        metadata, num_layers, draft_layers
+        metadata,
+        num_layers,
+        draft_layers,
+        codebook=str(quant.get("codebook", "mul1")).strip().lower(),
     )
     if backbone_bits is not None:
         routed_w_bytes = sum(
