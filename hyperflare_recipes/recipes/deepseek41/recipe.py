@@ -202,8 +202,9 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "packed prefill" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
-    # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
-    # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
+    # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
+    # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
+    # TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
@@ -217,7 +218,11 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
         sizes = list(self.vocabulary_parallel_world_sizes)
-        if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
+        if (
+            self.multi_host
+            or (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus))
+            or self._pcie_dcp_supports_tp3()
+        ):
             sizes.append(3)
         if self.tiered_moe_offload.enabled and not (
             self.speculation is not None and self.speculation.method == "dfly2"
@@ -226,7 +231,11 @@ class DeepSeek41Parameters(RecipeParameters):
         return tuple(sorted(set(sizes)))
 
     def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
-        if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
+        if (
+            self.multi_host
+            or (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus))
+            or self._pcie_dcp_supports_tp3()
+        ):
             return tuple(sorted({3, *self.row_shard_prefill_world_sizes}))
         return self.row_shard_prefill_world_sizes
 
@@ -349,12 +358,13 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
             if self.draft_quantization.markov_head_quantization == "nvfp4":
                 raise UsageError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
-            allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
-            if context.world_size is not None and context.world_size not in allowed_vocab:
-                allowed = " or ".join(map(str, allowed_vocab))
-                raise UsageError(
-                    f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
-                )
+            if context.world_size is not None:
+                allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
+                if context.world_size not in allowed_vocab:
+                    allowed = " or ".join(map(str, allowed_vocab))
+                    raise UsageError(
+                        f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
+                    )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():

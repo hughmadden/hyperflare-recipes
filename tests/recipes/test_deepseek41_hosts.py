@@ -338,3 +338,112 @@ def test_deepseek41_flash_1214_checkpoint_registration_and_resolution(tmp_path):
     assert csf_plan.weights_bytes == baseline_plan.weights_bytes
     assert csf_plan.weights_bytes < native_plan.weights_bytes
     assert csf_plan.parameters == baseline_plan.parameters
+
+
+def test_deepseek41_parameter_validation_skips_pcie_dcp_probe_for_unresolved_or_multi_host(monkeypatch):
+    from dataclasses import replace
+
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    def fail_probe():
+        raise AssertionError("_pcie_dcp_supports_tp3 must not be called")
+
+    monkeypatch.setattr(recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(fail_probe))
+
+    checkpoint = recipe.RECIPE.checkpoints[0]
+    unresolved_ctx = ParameterContext(recipe=recipe.RECIPE, checkpoint=checkpoint, gpus=(), world_size=None)
+    params = replace(
+        recipe.RECIPE.parameters,
+        vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+    )
+    params.validate(unresolved_ctx)
+
+    multi_host_params = replace(params, multi_host=True)
+    multi_host_params.validate(unresolved_ctx)
+    assert multi_host_params.filter_world_sizes((1, 2, 3, 4, 6), unresolved_ctx) == (3, 4)
+
+    sm120_tp3 = tuple(
+        planning.Gpu(index, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{index}", 96 << 30, 95 << 30, (12, 0))
+        for index in range(3)
+    )
+    tp3_ctx = ParameterContext(recipe=recipe.RECIPE, checkpoint=checkpoint, gpus=sm120_tp3, world_size=3)
+    assert 3 in multi_host_params._allowed_vocabulary_parallel_world_sizes(tp3_ctx)
+    assert 3 in multi_host_params._allowed_row_shard_prefill_world_sizes(tp3_ctx)
+    multi_host_params.validate(tp3_ctx)
+
+    probed = []
+
+    def false_probe():
+        probed.append(True)
+        return False
+
+    monkeypatch.setattr(recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(false_probe))
+    with pytest.raises(UsageError, match="--vocabulary-parallel-sampling has no TP3 gather"):
+        params.validate(tp3_ctx)
+    assert probed == [True]
+
+
+def test_deepseek41_tight_integrated_preparation_scopes(monkeypatch):
+    import torch
+
+    from ignition.preparation import compile_pool, host_memory
+
+    integrated = SimpleNamespace(is_integrated=True)
+    discrete = SimpleNamespace(is_integrated=False)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: integrated)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda _device: (11 << 30, 128 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda _device: (11 << 30, 128 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 11 << 30)
+
+    default_scratch = 2 << 30
+    tight_scratch = 3 << 30
+    default_min_worker = 4 << 30
+    tight_min_worker = (2 << 30) + bootstrap._TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES
+
+    assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == default_scratch
+    assert compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4).min_worker_bytes == (
+        default_min_worker
+    )
+
+    for is_exl3, world_size, expected_tight in (
+        (False, 3, True),
+        (True, 2, True),
+        (True, 3, True),
+        (False, 4, False),
+        (False, 6, False),
+    ):
+        with bootstrap._tuning_growth_scope(0, is_exl3=is_exl3, world_size=world_size):
+            expected_scratch = tight_scratch if expected_tight else default_scratch
+            assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == expected_scratch
+            _, race = host_memory.tuning_limits(0, 4, headroom_bytes=1 << 30)
+            assert race == expected_scratch // 4
+        assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == default_scratch
+
+        with bootstrap._compile_worker_scope(0, is_exl3=is_exl3, world_size=world_size):
+            resources = compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4)
+            if expected_tight:
+                assert resources.min_worker_bytes == tight_min_worker
+                assert compile_pool.allocate_workers([resources], [10], ["spark"]) == [1]
+            else:
+                assert resources.min_worker_bytes == default_min_worker
+                with pytest.raises(MemoryError, match="no capacity"):
+                    compile_pool.allocate_workers([resources], [10], ["spark"])
+        assert compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4).min_worker_bytes == (
+            default_min_worker
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: discrete)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda _device: (4 << 30, 96 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda _device: (4 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
+    with bootstrap._tuning_growth_scope(0, is_exl3=True, world_size=3):
+        assert host_memory.candidate_scratch_limit(0, headroom_bytes=1 << 30) == (2 << 30)
+    with bootstrap._compile_worker_scope(0, is_exl3=True, world_size=3):
+        discrete_resources = compile_pool.compiler_resources(0, headroom_bytes=1 << 30, compile_workers=4)
+        assert discrete_resources.capacity == 3
+

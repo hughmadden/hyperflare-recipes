@@ -48,6 +48,7 @@ from ignition.preparation.collectives import CollectivePreparation, create_roce_
 from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
+from ignition.preparation.compile_pool import worker_device_bytes_override
 from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
 from ignition.preparation.host_memory import (
     device_memory_info,
@@ -1572,6 +1573,29 @@ def _capture_w4a8_resident_repack(
     )
 
 
+_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
+
+
+def _is_tight_integrated_preparation(device, *, is_exl3: bool, world_size: int) -> bool:
+    """True on unified-memory GPUs whose resident DeepSeek V4.1 shards need tight preparation budgets."""
+    return bool(
+        torch.cuda.get_device_properties(device).is_integrated
+        and (is_exl3 or world_size == 3)
+    )
+
+
+def _tuning_growth_scope(device, *, is_exl3: bool, world_size: int):
+    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+        return tuning_growth_bytes_override(0)
+    return contextlib.nullcontext()
+
+
+def _compile_worker_scope(device, *, is_exl3: bool, world_size: int):
+    if _is_tight_integrated_preparation(device, is_exl3=is_exl3, world_size=world_size):
+        return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
+    return contextlib.nullcontext()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -2067,13 +2091,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        growth_scope = (
-            tuning_growth_bytes_override(0)
-            if (
-                weights.config.is_exl3
-                and torch.cuda.get_device_properties(device).is_integrated
-            )
-            else contextlib.nullcontext()
+        growth_scope = _tuning_growth_scope(
+            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
         )
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(), growth_scope:
             tuning = session.tune(show_progress=progress is not None and rank == 0,
@@ -2088,11 +2107,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
         arena.release_preparation()
         release_unused()
-        graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-            pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
-            progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
-            materialize=materialize, warmup_storage=core_storage,
-            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+        compile_scope = _compile_worker_scope(
+            device, is_exl3=weights.config.is_exl3, world_size=shard.world_size
+        )
+        with compile_scope:
+            graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+                pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
+                progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+                materialize=materialize, warmup_storage=core_storage,
+                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
         repack_tuning_graphs = None
         repack_tuned_bindings = None
         repack_scratch = None

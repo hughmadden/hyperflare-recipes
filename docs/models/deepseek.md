@@ -58,7 +58,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
-    cross-host SM121 RoCE or when PCIe `DcpAllToAll` supports TP3; also admits
+    cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
     TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
     executes single-GPU full-vocabulary sampling while retaining the
     vocabulary-parallel `markov_head` LCM partition layout). Requires positive
@@ -71,7 +71,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
     sequence-parallel attention when both are set; `--row-shard-attention`
     requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3
-    when cross-host SM121 RoCE or PCIe `DcpAllToAll` TP3 support is available.
+    on cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` TP3 support is available.
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
     and `--row-shard-attention` while resident entries retain them. Qualified for
