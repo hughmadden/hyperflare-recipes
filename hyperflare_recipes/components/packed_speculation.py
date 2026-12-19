@@ -311,6 +311,7 @@ class PreparedPackedSpeculativeRound:
                 confidence,
                 name=name + ".confidence_head",
                 bias=getattr(o.weights.draft, "confidence_bias", None),
+                temperature=getattr(o.weights.draft, "confidence_temperature", None),
             )
         else:
             if not getattr(s, "distribution_confidence", False):

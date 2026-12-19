@@ -70,7 +70,14 @@ def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
     return None
 
 
-@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
+def _loader_sources(loader):
+    sources = getattr(loader, "_sources", None)
+    if sources is not None:
+        return sources
+    return getattr(getattr(loader, "manifest", None), "tensors", {})
+
+
+@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'confidence_bias', 'confidence_temperature', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
     layers: tuple[LayerWeights, ...]
@@ -81,6 +88,8 @@ class DSparkWeights:
     markov_embedding: torch.Tensor
     markov_head: object
     confidence_head: torch.Tensor | None = None
+    confidence_bias: torch.Tensor | None = None
+    confidence_temperature: torch.Tensor | None = None
     draft_head: object | None = None
 
     @classmethod
@@ -102,7 +111,13 @@ class DSparkWeights:
             loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
                                       temporary=temporary) if vocabulary_parallel_sampling
             else loader.load_tensor(markov_name, temporary=temporary),
-            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None)
+            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None,
+            *((
+                loader.load_tensor(last + ".confidence_head.proj.bias", dtype=torch.float32)
+                if last + ".confidence_head.proj.bias" in _loader_sources(loader) else None,
+                loader.load_tensor(last + ".confidence_head.temperature", dtype=torch.float32)
+                if last + ".confidence_head.temperature" in _loader_sources(loader) else None,
+            ) if confidence else (None, None)))
 
 
 @dataclass(frozen=True)
@@ -1111,6 +1126,10 @@ def annotate_deepseek41_weights(
         annotate_partition(draft.markov_embedding, replicated)
         if draft.confidence_head is not None:
             annotate_partition(draft.confidence_head, replicated)
+        if draft.confidence_bias is not None:
+            annotate_partition(draft.confidence_bias, replicated)
+        if draft.confidence_temperature is not None:
+            annotate_partition(draft.confidence_temperature, replicated)
         markov = draft.markov_head
         if vocabulary_parallel_sampling:
             if isinstance(markov, torch.Tensor):

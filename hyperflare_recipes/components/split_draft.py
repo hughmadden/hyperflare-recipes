@@ -77,7 +77,7 @@ def allocate_draft_budget(confidences, budget):
 class PreparedDraftConfidence:
     """Compute FP32 confidence from proposal hidden and predecessor Markov features."""
 
-    def __init__(self, source, weight, output, *, name, bias=None):
+    def __init__(self, source, weight, output, *, name, bias=None, temperature=None):
         from .embedding import PreparedEmbedding
 
         owner, batch, width = source.owner, source.batch, source.width
@@ -115,6 +115,18 @@ class PreparedDraftConfidence:
             session=owner.session, name=name, bias=bias).functional(session=owner.session)
         self.batch, self.depth, self.offset = batch, width - 1, offset
         self.feature_dtype = weight.dtype
+        if temperature is not None:
+            temperature = torch.as_tensor(temperature, dtype=torch.float32)
+            if temperature.ndim != 1 or temperature.numel() < self.depth:
+                raise ValueError(
+                    f"confidence temperature requires at least {self.depth} per-step values, "
+                    f"got shape {tuple(temperature.shape)}"
+                )
+            if not bool((torch.isfinite(temperature) & (temperature > 0)).all()):
+                raise ValueError("confidence temperature values must be positive and finite")
+            self.temperature = temperature[:self.depth].clone()
+        else:
+            self.temperature = None
 
     def __call__(self, proposal):
         hidden = proposal.features["head_hidden"][:, self.offset:self.offset + self.depth]
@@ -134,4 +146,9 @@ class PreparedDraftConfidence:
                                    proposal.drafts[:, :self.depth - 1]), dim=1)
             embedded = self.embedding(token_ids=preceding.reshape(-1)).view(self.batch, self.depth, -1)
         features = torch.cat((hidden, embedded), dim=-1).to(self.feature_dtype)
-        return self.projection(features.view(self.batch * self.depth, -1)).view(self.batch, self.depth).sigmoid()
+        logits = self.projection(features.view(self.batch * self.depth, -1)).view(self.batch, self.depth)
+        temperature = getattr(self, "temperature", None)
+        if temperature is not None:
+            temperature = temperature.to(device=logits.device, dtype=torch.float32)
+            return (logits.float() / temperature).clamp(-60.0, 60.0).sigmoid()
+        return logits.sigmoid()
