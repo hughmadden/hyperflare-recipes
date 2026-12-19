@@ -855,8 +855,18 @@ def _restore_dynamic_regions(unbacked_dynamic):
         unbacked_dynamic.pop()
 
 
-def _bind_reference_draft_heads(model, config):
-    if model.draft is None or (config.draft_head_quantization is None and config.markov_head_quantization is None):
+def _bind_reference_draft_heads(model, config, *, shared_mxfp8_head=None):
+    if shared_mxfp8_head is None:
+        shared_mxfp8_head = getattr(config, "shared_mxfp8_head", None)
+    if shared_mxfp8_head is None:
+        shared_mxfp8_head = _sm89_shared_mxfp8_head_enabled(
+            sm89=(8, 9) in (getattr(config, "preparation_capabilities", None) or ()),
+            world_size=len(getattr(config, "devices", None) or ()),
+        )
+    if model.draft is None or (
+            not shared_mxfp8_head
+            and config.draft_head_quantization is None
+            and config.markov_head_quantization is None):
         return
     if model.draft_head is not None or model.target_head is not None or model.markov_head is not None:
         return
@@ -864,7 +874,9 @@ def _bind_reference_draft_heads(model, config):
     from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 
     draft_head = target_head = None
-    if config.draft_head_quantization == "nvfp4":
+    if shared_mxfp8_head:
+        target_head = draft_head = mxfp8_draft_head(model.lm_head.weight)
+    elif config.draft_head_quantization == "nvfp4":
         draft_head = nvfp4_draft_head(model.lm_head.weight)
     elif config.draft_head_quantization == "mxfp8":
         draft_head = mxfp8_draft_head(model.lm_head.weight)
@@ -1950,6 +1962,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuning_payload["dfly2"] = dfly_identity
         if getattr(weights, "steering", None) is not None:
             tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
+        if shared_mxfp8_head:
+            tuning_payload["shared_mxfp8_head"] = True
+        if config.draft_head_quantization is not None:
+            tuning_payload["draft_head_quantization"] = config.draft_head_quantization
+        if config.markov_head_quantization is not None:
+            tuning_payload["markov_head_quantization"] = config.markov_head_quantization
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
