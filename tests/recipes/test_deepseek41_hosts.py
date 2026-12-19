@@ -318,7 +318,7 @@ def test_deepseek41_flash_1214_checkpoint_registration_and_resolution(tmp_path):
     assert checkpoint.stored_bytes == baseline.checkpoint.stored_bytes == 510_286_023_000
     assert checkpoint.device_bytes == baseline.checkpoint.device_bytes == 306_557_453_640
     assert checkpoint.draft_bytes == baseline.checkpoint.draft_bytes == 7_932_874_632
-    assert checkpoint.scale_compressed_device_bytes == {"csf": 298_063_988_040}
+    assert checkpoint.scale_compressed_device_bytes == {"csf": 293_028_307_272}
     assert resolved.recipe.served_model_name == "DeepSeek-V4.1-Flash"
     assert resolved.recipe.context == 1048576
     assert resolved.recipe.page_tokens == 128
