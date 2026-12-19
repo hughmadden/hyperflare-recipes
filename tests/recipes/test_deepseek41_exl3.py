@@ -162,15 +162,19 @@ def test_exl3_config_and_mul1_sentinel_validation(tmp_path: Path) -> None:
             torch.tensor([(-2082680531), 0], dtype=torch.int32), name="vec"
         )
 
-    for bad_cb in ("mcg", "3inst", "lut_e4m3", ""):
+    for bad_cb in ("3inst", "lut_e4m3", ""):
         with pytest.raises(ValueError, match="mul1"):
             validate_exl3_quantization(
                 {"quant_method": "exl3", "codebook": bad_cb, "out_scales": "always"}
             )
 
+    # MCG checkpoints are admitted; unsupported codebooks fail closed.
+    validate_exl3_quantization(
+        {"quant_method": "exl3", "codebook": "mcg", "out_scales": "always"}
+    )
     bad_dir = tmp_path / "bad_cb"
     bad_dir.mkdir()
-    (bad_dir / "config.json").write_text(json.dumps(_base_exl3_config(codebook="mcg")))
+    (bad_dir / "config.json").write_text(json.dumps(_base_exl3_config(codebook="3inst")))
     with pytest.raises(ValueError, match="mul1"):
         ModelConfig.load(bad_dir)
 

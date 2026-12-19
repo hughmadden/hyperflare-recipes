@@ -22,9 +22,11 @@ from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
+    "EXL3_CODEBOOK_SENTINELS",
     "EXL3_DENSE_BITS",
     "EXL3_EXPERT_BITS",
     "EXL3_HADAMARD_BLOCK_SIZE",
+    "EXL3_MCG_SENTINEL",
     "EXL3_MUL1_SENTINEL",
     "EXL3_SLOT_CHANNELS",
     "Exl3CheckpointBytes",
@@ -41,14 +43,20 @@ __all__ = [
     "mul1_codebook_lut",
     "quantize_mul1_source_to_mxfp8_blocks",
     "validate_exl3_quantization",
+    "validate_exl3_sentinel",
     "validate_mul1_sentinel",
 ]
 
 EXL3_MUL1_SENTINEL = 0x83DCD12D
+EXL3_MCG_SENTINEL = 0xCBAC1FED
+EXL3_CODEBOOK_SENTINELS = {
+    "mul1": EXL3_MUL1_SENTINEL,
+    "mcg": EXL3_MCG_SENTINEL,
+}
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
-EXL3_EXPERT_BITS = (2, 3, 4, 5, 6)
-EXL3_DENSE_BITS = (1, 2, 3, 4, 5, 6, 7, 8)
+EXL3_EXPERT_BITS = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+EXL3_DENSE_BITS = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 _DEFAULT_CHUNK_N = 4096
 _EXPERT_COPY_BATCH = 64
 
@@ -248,9 +256,10 @@ def validate_exl3_quantization(quant: object) -> None:
         raise ValueError("expected EXL3 quantization_config with quant_method='exl3'")
     assert isinstance(quant, dict)
     codebook = str(quant.get("codebook", "")).strip().lower()
-    if codebook != "mul1":
+    if codebook not in EXL3_CODEBOOK_SENTINELS:
         raise ValueError(
-            f"DeepSeek V4.1 EXL3 requires codebook='mul1'; got {quant.get('codebook')!r}"
+            "DeepSeek V4.1 EXL3 requires codebook='mul1' or 'mcg'; "
+            f"got {quant.get('codebook')!r}"
         )
     out_scales = quant.get("out_scales")
     if out_scales not in (None, "always", "never", "auto"):
@@ -259,28 +268,50 @@ def validate_exl3_quantization(quant: object) -> None:
         )
 
 
-def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str) -> None:
-    """Reject any EXL3 tensor whose codebook sentinel does not equal MUL1 ``0x83DCD12D``."""
+def _validate_exl3_sentinel(
+    value: torch.Tensor | int, *, name: str, expected: int, codebook: str
+) -> None:
     if isinstance(value, torch.Tensor):
         if value.numel() != 1:
             raise ValueError(
-                f"{name}: expected scalar .mul1 sentinel, got shape {tuple(value.shape)}"
+                f"{name}: expected scalar .{codebook} sentinel, got shape {tuple(value.shape)}"
             )
         if value.dtype not in (torch.int32, torch.uint32, torch.int64):
             raise TypeError(
-                f"{name}: expected int32/uint32 .mul1 sentinel, got {value.dtype}"
+                f"{name}: expected int32/uint32 .{codebook} sentinel, got {value.dtype}"
             )
         raw = int(value.item())
     elif isinstance(value, int) and not isinstance(value, bool):
         raw = int(value)
     else:
-        raise TypeError(f"{name}: invalid .mul1 sentinel type {type(value).__name__}")
+        raise TypeError(f"{name}: invalid .{codebook} sentinel type {type(value).__name__}")
     masked = raw & 0xFFFFFFFF
-    if masked != EXL3_MUL1_SENTINEL:
+    if masked != expected:
         raise ValueError(
-            f"{name}: expected EXL3 MUL1 sentinel {EXL3_MUL1_SENTINEL:#010x}, "
+            f"{name}: expected EXL3 {codebook.upper()} sentinel {expected:#010x}, "
             f"got {masked:#010x}"
         )
+
+
+def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str) -> None:
+    """Reject any EXL3 tensor whose codebook sentinel does not equal MUL1 ``0x83DCD12D``."""
+    _validate_exl3_sentinel(
+        value, name=name, expected=EXL3_MUL1_SENTINEL, codebook="mul1"
+    )
+
+
+def validate_exl3_sentinel(
+    value: torch.Tensor | int, *, name: str, codebook: str = "mul1"
+) -> None:
+    """Reject any EXL3 tensor whose sentinel does not match its declared codebook."""
+    normalized = str(codebook).strip().lower()
+    expected = EXL3_CODEBOOK_SENTINELS.get(normalized)
+    if expected is None:
+        raise ValueError(
+            f"unsupported EXL3 codebook {codebook!r}; "
+            f"expected one of {tuple(EXL3_CODEBOOK_SENTINELS)}"
+        )
+    _validate_exl3_sentinel(value, name=name, expected=expected, codebook=normalized)
 
 
 def mul1_codebook_lut(
@@ -886,13 +917,23 @@ def load_exl3_mul1_experts(
     num_experts = len(prefixes)
     if num_experts <= 0:
         raise ValueError("EXL3 routed expert layer requires at least one expert")
+    probe = f"{prefixes[0]}.w1"
+    has_mul1 = f"{probe}.mul1" in loader._sources
+    has_mcg = f"{probe}.mcg" in loader._sources
+    if has_mul1 and has_mcg:
+        raise ValueError(
+            f"{prefixes[0]}: EXL3 expert carries both .mul1 and .mcg markers"
+        )
+    codebook = "mcg" if has_mcg and not has_mul1 else "mul1"
+    expected_sentinel = EXL3_CODEBOOK_SENTINELS[codebook]
+    cb_upper = codebook.upper()
     if hidden_size <= 0 or hidden_size % EXL3_HADAMARD_BLOCK_SIZE != 0:
         raise ValueError(
-            f"EXL3 MUL1 experts require hidden_size divisible by 128, got {hidden_size}"
+            f"EXL3 experts require hidden_size divisible by 128, got {hidden_size}"
         )
     if intermediate_size <= 0 or intermediate_size % EXL3_HADAMARD_BLOCK_SIZE != 0:
         raise ValueError(
-            f"EXL3 MUL1 experts require intermediate_size divisible by 128, got {intermediate_size}"
+            f"EXL3 experts require intermediate_size divisible by 128, got {intermediate_size}"
         )
 
     first, last = _aligned_range(
@@ -925,14 +966,14 @@ def load_exl3_mul1_experts(
     for exp_idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
             base = f"{prefix}.{proj}"
-            for suffix in ("trellis", "suh", "svh", "mul1"):
+            for suffix in ("trellis", "suh", "svh", codebook):
                 key = f"{base}.{suffix}"
                 if key not in loader._sources:
                     raise ValueError(f"{layer_label}: missing EXL3 expert tensor {key}")
             t_src = loader._sources[f"{base}.trellis"]
             suh_src = loader._sources[f"{base}.suh"]
             svh_src = loader._sources[f"{base}.svh"]
-            m_src = loader._sources[f"{base}.mul1"]
+            m_src = loader._sources[f"{base}.{codebook}"]
             if t_src.dtype != torch.int16 or len(t_src.shape) != 3:
                 raise ValueError(
                     f"{base}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
@@ -972,14 +1013,14 @@ def load_exl3_mul1_experts(
                 )
             if m_src.dtype not in (torch.int32, torch.uint32, torch.int64):
                 raise ValueError(
-                    f"{base}.mul1: expected integer scalar, got {m_src.dtype}"
+                    f"{base}.{codebook}: expected integer scalar, got {m_src.dtype}"
                 )
 
     assert layer_bits is not None
     tile_i16 = 16 * layer_bits
 
     with phase(
-        loader.progress, f"Load EXL3 MUL1 K{layer_bits} experts ({layer_label})"
+        loader.progress, f"Load EXL3 {cb_upper} K{layer_bits} experts ({layer_label})"
     ):
         codes_i16 = torch.empty(
             (slots, num_experts, 3, 2, hidden_tiles, tile_i16),
@@ -1036,17 +1077,17 @@ def load_exl3_mul1_experts(
                 )
                 loader._copy(
                     sent_buf[offset, 0],
-                    loader._sources[f"{prefix}.w1.mul1"],
+                    loader._sources[f"{prefix}.w1.{codebook}"],
                     numeric=False,
                 )
                 loader._copy(
                     sent_buf[offset, 1],
-                    loader._sources[f"{prefix}.w3.mul1"],
+                    loader._sources[f"{prefix}.w3.{codebook}"],
                     numeric=False,
                 )
                 loader._copy(
                     sent_buf[offset, 2],
-                    loader._sources[f"{prefix}.w2.mul1"],
+                    loader._sources[f"{prefix}.w2.{codebook}"],
                     numeric=False,
                 )
                 loader._copy(
@@ -1080,16 +1121,16 @@ def load_exl3_mul1_experts(
             loader._session.flush()
 
             sent_masked = sent_buf.to(torch.int64) & 0xFFFFFFFF
-            if not bool(torch.all(sent_masked == EXL3_MUL1_SENTINEL)):
+            if not bool(torch.all(sent_masked == expected_sentinel)):
                 bad_pos = torch.nonzero(
-                    sent_masked != EXL3_MUL1_SENTINEL, as_tuple=False
+                    sent_masked != expected_sentinel, as_tuple=False
                 )[0]
                 bad_off, bad_proj_idx = int(bad_pos[0].item()), int(bad_pos[1].item())
                 bad_proj = ("w1", "w3", "w2")[bad_proj_idx]
                 bad_val = int(sent_masked[bad_off, bad_proj_idx].item())
                 raise ValueError(
-                    f"{prefixes[start_e + bad_off]}.{bad_proj}.mul1: expected EXL3 MUL1 sentinel "
-                    f"{EXL3_MUL1_SENTINEL:#010x}, got {bad_val:#010x}"
+                    f"{prefixes[start_e + bad_off]}.{bad_proj}.{codebook}: expected EXL3 {cb_upper} sentinel "
+                    f"{expected_sentinel:#010x}, got {bad_val:#010x}"
                 )
 
             slot_chunk = torch.empty(
@@ -1123,7 +1164,7 @@ def load_exl3_mul1_experts(
         trellis_cfg = moe.TrellisConfig.from_dict(
             {
                 "version": 2,
-                "codebook": "mul1",
+                "codebook": codebook,
                 "rate": {"granularity": "uniform"},
                 "scale": {
                     "input_scales": {"vectors": "per_expert", "gains": "none"},
@@ -1181,9 +1222,9 @@ def load_exl3_mul1_experts(
     rep = getattr(prepared, "representation", None)
     rep_val = None if rep is None else getattr(rep, "value", None)
     trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
-    if trellis is None or getattr(trellis, "codebook", None) != "mul1":
+    if trellis is None or getattr(trellis, "codebook", None) != codebook:
         raise ValueError(
-            f"{layer_label}: EXL3 MUL1 preparation did not retain MUL1 TrellisWeightState"
+            f"{layer_label}: EXL3 {cb_upper} preparation did not retain {cb_upper} TrellisWeightState"
         )
     for field in ("gate_suh", "up_suh", "intermediate_rotations", "down_svh"):
         tensor = getattr(trellis, field, None)
@@ -1192,9 +1233,31 @@ def load_exl3_mul1_experts(
     return prepared
 
 
+def _exl3_tile_bits(tile_words: int, *, name: str, allowed) -> int | float:
+    """Return canonical integer or half-integer bitrate for a trellis tile width."""
+    if (type(tile_words) is not int or tile_words <= 0
+            or tile_words % 8 != 0 or (tile_words // 8) % 2 != 1 and tile_words % 16 != 0):
+        raise ValueError(f"{name}: invalid EXL3 trellis width {tile_words}")
+    if tile_words % 16 == 0:
+        bits: int | float = tile_words // 16
+    else:
+        bits = (tile_words // 8) / 2.0
+    canonical = int(bits) if float(bits).is_integer() else float(bits)
+    if canonical not in allowed:
+        raise ValueError(
+            f"{name}: unsupported EXL3 bitrate K{canonical} (bitrate must be one of {allowed})"
+        )
+    return canonical
+
+
+def _exl3_routed_weight_bytes(layers: int, experts: int, hidden: int, inter: int, bits) -> int:
+    half_bits = int(round(float(bits) * 2))
+    return 3 * int(layers) * int(experts) * int(hidden) * int(inter) * half_bits // 16
+
+
 def _inspect_local_exl3_layer_bits(
     metadata: Path, num_layers: int, draft_layers: int
-) -> tuple[list[int] | None, list[int] | None]:
+) -> tuple[list[int | float] | None, list[int | float] | None]:
     """Read exact per-layer EXL3 expert bitrates from local safetensors headers when available."""
     index_path = metadata / "model.safetensors.index.json"
     if not index_path.is_file():
@@ -1238,14 +1301,18 @@ def _inspect_local_exl3_layer_bits(
                     if is_draft and draft_bits is None:
                         continue
                     shape = fh.get_slice(key).get_shape()
-                    if len(shape) != 3 or shape[2] % 16 != 0:
+                    if len(shape) != 3:
                         return None, None
-                    bits = int(shape[2]) // 16
+                    bits = _exl3_tile_bits(
+                        int(shape[2]), name=key, allowed=EXL3_DENSE_BITS
+                    )
                     if is_draft:
                         assert draft_bits is not None
                         draft_bits[layer] = bits
                     else:
                         backbone_bits[layer] = bits
+    except ValueError:
+        raise
     except Exception:
         return None, None
     return backbone_bits, draft_bits
@@ -1367,7 +1434,8 @@ def estimate_exl3_checkpoint_bytes(
     )
     if backbone_bits is not None:
         routed_w_bytes = sum(
-            3 * num_experts * hidden * inter * b // 8 for b in backbone_bits
+            _exl3_routed_weight_bytes(1, num_experts, hidden, inter, b)
+            for b in backbone_bits
         )
     else:
         avg_bits = float(quant.get("avg_bits", 3.0))
@@ -1401,7 +1469,8 @@ def estimate_exl3_checkpoint_bytes(
 
     if draft_bits is not None:
         draft_w_bytes = sum(
-            3 * draft_experts * hidden * inter * b // 8 for b in draft_bits
+            _exl3_routed_weight_bytes(1, draft_experts, hidden, inter, b)
+            for b in draft_bits
         )
     else:
         mtp_bits = float(quant.get("mtp_bits", 4.0))

@@ -1036,8 +1036,8 @@ def annotate_deepseek41_weights(
             if trellis is None and rep_val is not None:
                 trellis = getattr(rep_val, "trellis", None)
             is_mul1 = (
-                getattr(trellis, "codebook", None) == "mul1"
-                or getattr(rep_val, "trellis_codebook", None) == "mul1"
+                getattr(trellis, "codebook", None) in ("mul1", "mcg")
+                or getattr(rep_val, "trellis_codebook", None) in ("mul1", "mcg")
             )
             if not is_mul1:
                 return False
