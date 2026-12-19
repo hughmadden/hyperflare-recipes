@@ -96,7 +96,7 @@ def _row_shard_dma_alignment(world: int) -> int:
 
 
 def _p2p_kv_gather_mode() -> str:
-    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', 'sync', or 'overlap')."""
+    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', '1'->sync, 'sync', or 'overlap')."""
     raw = os.environ.get("FLARE_SM89_P2P_KV_GATHER", "").strip().lower()
     if not raw or raw == "auto":
         return "auto"
@@ -104,7 +104,12 @@ def _p2p_kv_gather_mode() -> str:
         return "0"
     if raw == "sync":
         return "sync"
-    if raw in ("overlap", "1", "true", "on", "yes"):
+    if raw in ("1", "true", "on", "yes"):
+        # Legacy W2C boolean values meant synchronous P2P gather. Keep them as sync so
+        # existing launch scripts do not silently switch to the overlap path; overlap
+        # is strictly opt-in via the explicit word "overlap".
+        return "sync"
+    if raw == "overlap":
         return "overlap"
     raise ValueError(
         f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', 'sync', or 'overlap', got {raw!r}"
