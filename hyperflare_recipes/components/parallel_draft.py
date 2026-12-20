@@ -556,6 +556,14 @@ class PreparedParallelDraftRound:
         ):
             raise ValueError("pre-sliced draft logits cannot be combined with unsliced proposal selectors or shortlists")
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
+        valid_vocab = getattr(o, "valid_vocabulary", None)
+        if valid_vocab is not None and valid_vocab < o.requests.vocab_size:
+            shortlist_mode = bool(getattr(self.draft, "shortlist_output", False)) if self.draft is not None else True
+            if not shortlist_mode or self.sparse_verification or self.vocabulary_parallel:
+                raise ValueError(
+                    "valid_vocabulary < vocab_size in PreparedParallelDraftRound requires "
+                    "shortlist_only=True with dense (non-sparse, non-vocabulary-parallel) verification"
+                )
         self.active = torch.zeros(b, dtype=torch.bool, device=device)
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
         self.drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
@@ -647,12 +655,14 @@ class PreparedParallelDraftRound:
                 sample_indices=self.metadata.sample_indices,
                 batch=b, width=w,
                 workspace=None,
+                valid_vocabulary=getattr(o, "valid_vocabulary", None),
             )
         else:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
+                valid_vocabulary=getattr(o, "valid_vocabulary", None),
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
@@ -858,6 +868,7 @@ class PreparedParallelDraftRound:
             o.sequence,
             logits=commit_logits,
             logprobs=commit_logprobs,
+            valid_vocabulary=getattr(o, "valid_vocabulary", None),
             compact_logits=compact_target and not private and not sparse_verification,
             rng=o.rng,
             draft_context_lag=0,

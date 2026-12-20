@@ -1013,7 +1013,7 @@ class PreparedBatch:
             if self.validate_prefill is not None:
                 valid = conj(valid, self.validate_prefill(tokens, lengths))
         else:
-            valid = conj(valid, (pending >= 0) & (pending < r.vocab_size))
+            valid = conj(valid, (pending >= 0) & (pending < self.input_vocabulary))
         present = resident & (r.status[safe] == RUNNING)
         bad = present & ~valid
         bad_slots = ((slot_ids[:, None] == slots[None, :]) & bad[None, :]).any(1)

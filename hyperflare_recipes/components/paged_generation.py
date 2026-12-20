@@ -4,9 +4,27 @@
 
 """Collective text execution and request completion."""
 
+import inspect
+
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from ignition.components.sampling import PreparedSampling
 from ignition.components.state import save_hidden
+
+
+def sampling_vocabulary_kwargs(valid_vocabulary):
+    """Forward an optional valid vocabulary, failing closed if the core sampler cannot mask."""
+    if valid_vocabulary is None:
+        return {}
+    if type(valid_vocabulary) is not int or valid_vocabulary <= 0:
+        raise ValueError("valid_vocabulary must be a positive integer")
+    parameters = inspect.signature(PreparedSampling.__init__).parameters
+    accepts = ("valid_vocabulary" in parameters
+               or any(value.kind is inspect.Parameter.VAR_KEYWORD for value in parameters.values()))
+    if not accepts:
+        raise RuntimeError(
+            "PreparedSampling does not support valid_vocabulary; upgrade hyperflare-inference"
+        )
+    return {"valid_vocabulary": valid_vocabulary}
 
 
 class PreparedGeneration:
@@ -26,6 +44,7 @@ class PreparedGeneration:
         context_factory=None,
         sample=True,
         absorb_context=None,
+        valid_vocabulary=None,
     ):
         self.decoder, self.batch = decoder, batch
         self.sample = bool(sample)
@@ -48,7 +67,10 @@ class PreparedGeneration:
             frame,
             sequence,
         )
-        self.completion = PreparedSampling(decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows])
+        self.completion = PreparedSampling(
+            decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows],
+            **sampling_vocabulary_kwargs(valid_vocabulary),
+        )
         self.completion.prepare()
         if self.sample:
             prepare_sampling_broadcast(self.completion, runtime=decoder.head.gather.runtime, session=session,

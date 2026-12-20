@@ -175,6 +175,7 @@ def qwen_image_spec(
     model_type: str = "qwen4_exp",
     *,
     processor_class: str = "Qwen3VLProcessor",
+    image_processor_type: str = "Qwen2VLImageProcessorFast",
 ) -> ImageProcessorSpec:
     """Build a recipe-owned Qwen VL ImageProcessorSpec requiring ``model_type``."""
     return ImageProcessorSpec(
@@ -184,7 +185,7 @@ def qwen_image_spec(
             "image_mean": [0.5] * 3,
             "image_std": [0.5] * 3,
             "processor_class": processor_class,
-            "image_processor_type": "Qwen2VLImageProcessorFast",
+            "image_processor_type": image_processor_type,
             "patch_size": 16,
             "temporal_patch_size": 2,
             "merge_size": 2,
@@ -206,6 +207,11 @@ def qwen_image_spec(
 QWEN38_IMAGE_SPEC = qwen_image_spec("qwen4_exp")
 QWEN4_IMAGE_SPEC = qwen_image_spec("qwen4_moe", processor_class="Qwen4VLProcessor")
 QWEN38_DENSE_IMAGE_SPEC = qwen_image_spec("qwen3_5")
+QUOKKA_IMAGE_SPEC = qwen_image_spec(
+    "quokka",
+    processor_class="QuokkaProcessor",
+    image_processor_type="QuokkaImageProcessor",
+)
 
 
 def _extract_mimo(image, _model):

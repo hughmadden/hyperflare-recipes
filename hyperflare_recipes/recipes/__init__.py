@@ -28,7 +28,7 @@ def recipes() -> tuple[Recipe, ...]:
     from .gemma4.recipe import RECIPE as gemma4
     from .glm53.recipe import RECIPE as glm53
     from .qwen38.recipe import QWEN4_35B_RECIPE as qwen4_35b, RECIPE as qwen38
-    from .qwen38_dense.recipe import RECIPE as qwen38_dense
+    from .qwen38_dense.recipe import QUOKKA_RECIPE as quokka, RECIPE as qwen38_dense
     from .mimo_v2.recipe import RECIPE as mimo_v2
     from .kimi3.recipe import RECIPE as kimi3
     from .kimi31.recipe import RECIPE as kimi31
@@ -42,11 +42,11 @@ def recipes() -> tuple[Recipe, ...]:
 
     return (qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5,
             nemotron_h, minimax_m3, gemma4, muse_spark, inkling2_mini,
-            inkling2, inkling2_parallax, ergo, qwen4_35b)
+            inkling2, inkling2_parallax, ergo, qwen4_35b, quokka)
 
 
 def aliases() -> tuple[str, ...]:
-    return _aliases(recipes())
+    return tuple(dict.fromkeys(_aliases(recipes())))
 
 
 def resolve(model: str, hub_cache: Path | None = None) -> ResolvedModel:

@@ -7,6 +7,7 @@
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
+from hyperflare_recipes.components.paged_generation import sampling_vocabulary_kwargs
 from hyperflare_recipes.components.resume import PreparedResumeState
 from ignition.components.sampling import PreparedSampling
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -34,6 +35,7 @@ class PreparedResume:
         activation_mode="a16",
         logits_dtype=torch.bfloat16,
         workspace=None,
+        valid_vocabulary=None,
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
@@ -80,7 +82,9 @@ class PreparedResume:
             frame,
             sequence,
         )
-        self.completion = PreparedSampling(self.logits, *args)
+        self.completion = PreparedSampling(
+            self.logits, *args, **sampling_vocabulary_kwargs(valid_vocabulary),
+        )
         self.completion.prepare()
         prepare_sampling_broadcast(self.completion, runtime=vocabulary_runtime, session=session,
             coordinator=coordinator, name=name + ".sampling")

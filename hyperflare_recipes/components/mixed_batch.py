@@ -16,6 +16,7 @@ from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
+from hyperflare_recipes.components.paged_generation import sampling_vocabulary_kwargs
 from hyperflare_recipes.components.paged_batch import (
     BatchInputs,
     Metadata,
@@ -594,6 +595,7 @@ class PreparedMixedGeneration:
         name: str,
         save_last_hidden: bool = True,
         pass_partitions: bool = False,
+        valid_vocabulary=None,
     ):
         self.decoder = decoder
         self.mixed_batch = mixed_batch
@@ -625,6 +627,7 @@ class PreparedMixedGeneration:
         dummy_live = torch.zeros((1,), dtype=torch.int32, device=logits.device)
         dummy_sample = torch.zeros((b,), dtype=torch.int32, device=logits.device)
 
+        vocabulary_kwargs = sampling_vocabulary_kwargs(valid_vocabulary)
         self.decode_sampler = PreparedSampling(
             logits[:b],
             requests,
@@ -635,6 +638,7 @@ class PreparedMixedGeneration:
             frame,
             sequence,
             sample_enabled=dummy_sample,
+            **vocabulary_kwargs,
         )
         self.prompt_sampler = PreparedSampling(
             logits[b:],
@@ -646,6 +650,7 @@ class PreparedMixedGeneration:
             frame,
             sequence,
             sample_enabled=dummy_sample[:1],
+            **vocabulary_kwargs,
         )
         self.decode_sampler.prepare()
         self.prompt_sampler.prepare()

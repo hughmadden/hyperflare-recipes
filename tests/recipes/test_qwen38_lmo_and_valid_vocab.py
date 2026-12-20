@@ -251,14 +251,14 @@ def test_decoder_state_text_only_prefill_computes_1d_mrope_without_prefill_posit
 
 
 @pytest.mark.skipif(not _cuda_test_enabled(), reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1")
-def test_prompt_reduction_masks_padded_vocabulary_candidates_while_keeping_full_log_softmax():
+def test_prompt_reduction_masks_padded_vocabulary_candidates_and_normalizes_valid_vocab():
     from ignition.preparation.tuning import RecordedPreparationSession
 
     device = torch.device("cuda:0")
     vocab, valid_vocab, rows = 2048, 1805, 4
     torch.manual_seed(1234)
     logits = torch.randn((rows, vocab), dtype=torch.bfloat16, device=device)
-    # Spike padded rows >= valid_vocab so an unbounded top-K would emit untokenizable IDs >= 1805.
+    # Spike padded rows >= valid_vocab so any normalization or top-K leak into [valid_vocab, vocab) fails loudly.
     logits[:, valid_vocab : valid_vocab + 8] = 64.0
 
     outputs = PromptOutputs(rows, device)
@@ -275,7 +275,7 @@ def test_prompt_reduction_masks_padded_vocabulary_candidates_while_keeping_full_
         ).functional(session=session)
         red(logits)
 
-    ref_lse = torch.logsumexp(logits.float(), dim=-1)
+    ref_lse = torch.logsumexp(logits[:, :valid_vocab].float(), dim=-1)
     vals = outputs.values[0]
     for r in range(3):
         tgt = int(outputs.targets[r].item())
@@ -291,6 +291,23 @@ def test_prompt_reduction_masks_padded_vocabulary_candidates_while_keeping_full_
     # Out-of-valid-vocabulary target (1805 == valid_vocab) is marked invalid (-1, NaN).
     assert int(vals[3, 0].item()) == -1
     assert torch.isnan(vals[3, 1].view(torch.float32))
+
+    # Also verify compiled/proxy launch path passes valid_vocab (not padded vocabulary) to _statistics/_local_stats.
+    captured_args = []
+    import hyperflare_recipes.components.prompt_logprobs as plp_mod
+
+    orig_launch = plp_mod.launch_triton
+    try:
+        def spy_launch(kernel, compiled, args, grid, **options):
+            captured_args.append((kernel.__name__, args))
+            return orig_launch(kernel, compiled, args, grid, **options)
+
+        plp_mod.launch_triton = spy_launch
+        red(logits)
+    finally:
+        plp_mod.launch_triton = orig_launch
+    assert captured_args[0][1][2] == valid_vocab
+    assert captured_args[1][1][4] == valid_vocab
 
 
 @pytest.mark.skipif(not _cuda_test_enabled(), reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1")

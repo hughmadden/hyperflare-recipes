@@ -161,8 +161,8 @@ class PreparedPromptReduction:
         self.outputs = targets, output, frame, offset
         self.operations = tuple(prepare_triton(kernel, args, grid, num_warps=warps)
             for kernel, args, grid, warps in (
-                (_statistics, (logits, stats, vocabulary, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
-                (_local_stats, (logits, targets, stats, partial, vocabulary, local, offset, start,
+                (_statistics, (logits, stats, valid_vocab, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
+                (_local_stats, (logits, targets, stats, partial, valid_vocab, local, offset, start,
                     tiles, triton.next_power_of_2(tiles)), (rows, 1, 1), 4),
                 (_global_stats, (gathered, norm, world, triton.next_power_of_2(world)), (rows, 1, 1), 4),
                 (_candidates, (logits, norm, keys, counts, valid_vocab, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
@@ -195,8 +195,8 @@ class _FunctionalPromptReduction:
         def run(index, args):
             kernel, compiled, grid, options = self.operations[index]
             launch_triton(kernel, compiled, args, grid, **options)
-        run(0, (logits, stats, vocabulary, local, offset, tiles, _TILE))
-        run(1, (logits, targets, stats, partial, vocabulary, local, offset, start,
+        run(0, (logits, stats, valid_vocab, local, offset, tiles, _TILE))
+        run(1, (logits, targets, stats, partial, valid_vocab, local, offset, start,
                 tiles, triton.next_power_of_2(tiles)))
         gathered = self.gather(partial.view(torch.bfloat16)).view(torch.int32)
         run(2, (gathered, norm, world, triton.next_power_of_2(world)))

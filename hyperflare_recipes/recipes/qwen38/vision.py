@@ -76,17 +76,26 @@ class VisionWeights:
     projections: dict[str, object]
 
     @classmethod
-    def load(cls, module, loader) -> VisionWeights:
+    def load(cls, module, loader, *, tensor_prefix: str = "model.visual") -> VisionWeights:
+        """Load one canonical vision tree from the checkpoint's ``tensor_prefix`` module.
+
+        Qwen3.8 checkpoints store the encoder under ``model.visual``; Quokka stores
+        the same canonical layout under ``model.image_tower``.
+        """
+        if not isinstance(tensor_prefix, str) or not tensor_prefix.strip():
+            raise ValueError("vision tensor prefix must be a nonempty module path")
+        if tensor_prefix != tensor_prefix.strip() or tensor_prefix.endswith("."):
+            raise ValueError(f"invalid vision tensor prefix: {tensor_prefix!r}")
         paths, projections = [], {}
         for path, _ in module.named_parameters():
             projection = path.removesuffix(".weight")
             quantized = (path.endswith(".weight") and not path.startswith("patch_embed.")
                          and path.split(".")[-2] in ("qkv", "proj", "linear_fc1", "linear_fc2"))
             if quantized:
-                projections[projection] = loader.load_linear(f"model.visual.{projection}")
+                projections[projection] = loader.load_linear(f"{tensor_prefix}.{projection}")
             else:
                 paths.append(path)
-        parameters = dict(zip(paths, loader.load_tensors(tuple(f"model.visual.{path}" for path in paths)), strict=True))
+        parameters = dict(zip(paths, loader.load_tensors(tuple(f"{tensor_prefix}.{path}" for path in paths)), strict=True))
         return cls(parameters, projections)
 
 

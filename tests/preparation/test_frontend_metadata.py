@@ -36,10 +36,14 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
         .99 if recipe.name == "ergo" else .95
     )
     expected = dict(seed=0, temperature=1., top_p=top_p,
-        top_k=20 if qwen else 64 if recipe.name == "gemma4" else -1, min_p=0., repetition_penalty=1., presence_penalty=0., frequency_penalty=0.)
+        top_k=20 if qwen or recipe.name == "quokka" else 64 if recipe.name == "gemma4" else -1,
+        min_p=0., repetition_penalty=1., presence_penalty=0., frequency_penalty=0.)
     if qwen:
         expected["ranges"] = {"temperature": {"min": .7, "max": 1.}, "top_p": {"min": .8, "max": .95},
                               "presence_penalty": {"min": 0., "max": 2.}}
+    elif recipe.name == "quokka":
+        expected["ranges"] = {"temperature": {"min": .6, "max": 1.}, "top_p": {"min": .95, "max": 1.},
+                              "top_k": {"min": -1, "max": 248_077}}
     elif recipe.name == "deepseek41":
         expected["ranges"] = {"repetition_penalty": {"min": 1., "max": 1.1}}
     elif recipe.name == "glm53":

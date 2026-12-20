@@ -16,6 +16,15 @@ from .native_operator import resolve_scratch
 
 
 _BOUND_OPERAND = object()
+NVFP4_KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
+
+
+def _validate_nvfp4_kv_format(kv_format: str) -> str:
+    if kv_format not in NVFP4_KV_FORMATS:
+        raise ValueError(
+            f"unsupported nvfp4_kv_format: {kv_format!r}; expected one of {NVFP4_KV_FORMATS}"
+        )
+    return kv_format
 
 
 @torch.library.custom_op("flare::paged_attention", mutates_args=("output", "scratch", "live_metadata"))
@@ -101,7 +110,9 @@ class PreparedPagedAttention:
                  k_scales=None, v_scales=None,
                  selected_blocks=None, session, workspace, name, schedules=None, tuning_page_count=None, output_gate=None,
                  caller_owned_placeholders=False, relative_bias=None, relative_bias_factors=None,
-                 relative_bias_projection=None, tail_key=None, tail_value=None):
+                 relative_bias_projection=None, tail_key=None, tail_value=None,
+                 nvfp4_kv_format: str = "nvfp4_4o6k"):
+        self.nvfp4_kv_format = _validate_nvfp4_kv_format(nvfp4_kv_format)
         if (k_scales is None) != (v_scales is None):
             raise ValueError("nvfp4_4o6k paged attention requires both k_scales and v_scales")
         self.nvfp4 = k_scales is not None
@@ -181,7 +192,7 @@ class PreparedPagedAttention:
             else:
                 mode = "extend"
         sink_layout = "row" if sink is not None and sink.ndim == 2 else "head"
-        kv_dtype_arg = "nvfp4_4o6k" if self.nvfp4 else key.dtype
+        kv_dtype_arg = self.nvfp4_kv_format if self.nvfp4 else key.dtype
         self.decode = selected_blocks is None and mode in ("decode", "verify") and paged_decode.supports(
             num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],
             head_dim_vo=head_dim_vo, page_size=key.shape[1], kv_dtype=kv_dtype_arg,
@@ -199,7 +210,7 @@ class PreparedPagedAttention:
                 else q.shape[0]
             )
             if not paged_nvfp4.supports(
-                kv_format="nvfp4_4o6k", num_q_heads=q.shape[1], num_kv_heads=key.shape[2],
+                kv_format=self.nvfp4_kv_format, num_q_heads=q.shape[1], num_kv_heads=key.shape[2],
                 head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo, page_size=key.shape[1],
                 max_q_per_req=max_q_per_req, window_left=window, causal=causal,
                 has_sinks=sink is not None, sink_layout=sink_layout,
@@ -251,7 +262,7 @@ class PreparedPagedAttention:
                 tail_pages_per_request=tail_pages))
         elif self.nvfp4_prefill:
             self.plan = paged_nvfp4.plan(paged_nvfp4.Caps(
-                device=q.device, kv_format="nvfp4_4o6k",
+                device=q.device, kv_format=self.nvfp4_kv_format,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2],
                 head_dim_qk=q.shape[2], head_dim_vo=head_dim_vo,
                 page_size=key.shape[1], max_batch=pages.shape[0],
@@ -594,7 +605,9 @@ class _FunctionalPagedAttention:
 
 class PreparedPagedKVWriter:
     def __init__(self, key, value, key_cache, value_cache, slots, *, session, name, k_scale=None, v_scale=None,
-                 k_scales=None, v_scales=None, caller_owned_placeholders=False):
+                 k_scales=None, v_scales=None, caller_owned_placeholders=False,
+                 nvfp4_kv_format: str = "nvfp4_4o6k"):
+        self.nvfp4_kv_format = _validate_nvfp4_kv_format(nvfp4_kv_format)
         if (k_scales is None) != (v_scales is None):
             raise ValueError("nvfp4_4o6k KV writer requires both k_scales and v_scales")
         self.nvfp4 = k_scales is not None
@@ -603,7 +616,7 @@ class PreparedPagedKVWriter:
                 raise ValueError("nvfp4_4o6k KV writer uses k_scales/v_scales, not per-tensor k_scale/v_scale")
             self.arguments = dict(key=key, value=value, k_cache=key_cache, v_cache=value_cache, slot_mapping=slots,
                                   k_scales=k_scales, v_scales=v_scales)
-            kv_dtype = "nvfp4_4o6k"
+            kv_dtype = self.nvfp4_kv_format
         else:
             if key_cache.dtype == torch.float8_e4m3fn:
                 if k_scale is None:

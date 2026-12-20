@@ -39,6 +39,7 @@ class DFlash2Preparation:
         self.vocabulary_top_k = vocabulary_top_k
         self.target_topk_runtime = target_topk_runtime
         self.logprob_runtime = logprob_runtime
+        self.valid_vocabulary = valid_vocabulary
         self.markov_runtime = None
         self.owners = []
         self.forwards = SimpleNamespace(decoder=decoder,

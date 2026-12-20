@@ -10,17 +10,18 @@ from dataclasses import dataclass, fields
 from functools import cached_property
 import itertools
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 import weakref
 
 import torch
-from b12x.gemm.blockscaled import Weight
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import gdn_decode, gdn_prefill, short_conv
 from b12x.sequence.gdn_decode import gdn_decode_out
-from b12x.sequence.gdn_prefill import gdn_prefill_out
 from b12x.sequence.short_conv import short_conv_out
 
-from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+if TYPE_CHECKING:
+    from b12x.gemm.blockscaled import Weight
+
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from hyperflare_recipes.components.recurrent import (
@@ -38,6 +39,8 @@ from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
 
 _FUSED_OWNERS = weakref.WeakValueDictionary()
 _FUSED_HANDLES = itertools.count()
+# Optional dependency loaded on first gated-norm construction; tests may replace it.
+PreparedGatedRMSNorm = None
 
 
 @torch.library.custom_op(
@@ -132,12 +135,18 @@ class GDNScratch:
     prefill_value: torch.Tensor
     prefill_decay: torch.Tensor
     prefill_beta: torch.Tensor
+    # Contiguous [tokens, conv_dim] projection destination when a separate
+    # in_proj_qkv output is consumed by short_conv; empty otherwise.
+    qkv_input: torch.Tensor
 
     @classmethod
     def allocate(cls, tokens: int, device: torch.device, *, world_size=1, hidden_size=2560,
-                 key_heads=16, value_heads=48, buffers=None, output=None, pack_ba=False) -> GDNScratch:
+                 key_heads=16, value_heads=48, buffers=None, output=None, pack_ba=False,
+                 contiguous_qkv_input: bool = False) -> GDNScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GDN token capacity must be positive")
+        if type(contiguous_qkv_input) is not bool:
+            raise TypeError("contiguous_qkv_input must be boolean")
         if key_heads <= 0 or value_heads <= 0 or key_heads % world_size or value_heads % world_size:
             raise ValueError("GDN head counts must be positive multiples of world_size")
         local_k, local_v = key_heads // world_size, value_heads // world_size
@@ -160,12 +169,18 @@ class GDNScratch:
             zeros(width)
             for width in (conv_dim, v_dim, v_dim))
         output = zeros(hidden_size) if output is None else output
+        if contiguous_qkv_input:
+            qkv_input = zeros(conv_dim)
+        elif buffers is not None:
+            qkv_input = buffers.zeros((0, conv_dim), torch.bfloat16)
+        else:
+            qkv_input = torch.zeros((0, conv_dim), device=device, dtype=torch.bfloat16)
         prefill = PrefillBuffers.allocate(tokens if sm103.is_sm103(device) else 0, device,
                                          key_heads=local_k, value_heads=local_v,
                                          buffers=buffers)
         return cls(qkvz[:, :conv_dim], convolved, qkvz[:, conv_dim:], ba[:, local_v:], ba[:, :local_v],
                    recurrence, gated, output, qkvz, ba, prefill.query, prefill.key, prefill.value, prefill.decay,
-                   prefill.beta)
+                   prefill.beta, qkv_input)
 
     @cached_property
     def mxfp8_output(self):
@@ -270,8 +285,12 @@ class PreparedGDN:
         ba_shard_tokens: int | None = None,
         ba_shard_cols: int | None = None,
         allow_partial_input_encoded: bool = False,
+        contiguous_qkv_input: bool = False,
     ) -> None:
         _validate_geometry(module)
+        if type(contiguous_qkv_input) is not bool:
+            raise TypeError("contiguous_qkv_input must be boolean")
+        self.contiguous_qkv_input = contiguous_qkv_input
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
         self.conv_dim = (2 * self.key_heads + self.value_heads) * 128
         self.v_dim = self.value_heads * 128
@@ -307,9 +326,10 @@ class PreparedGDN:
         strides = (qkvz_stride, self.conv_dim, qkvz_stride, ba_stride, ba_stride,
                    self.v_dim, self.v_dim, module.hidden_size, qkvz_stride, ba_stride)
         # Projection operands; the chunked-prefill buffers are validated where they are used.
-        projected = [field for field in fields(scratch) if not field.name.startswith("prefill_")]
-        for field, width, stride in zip(projected, widths, strides, strict=True):
-            tensor = getattr(scratch, field.name)
+        projected = ("projected_qkv", "convolved_qkv", "z", "a", "b", "recurrence",
+                     "gated", "output", "projected_qkvz", "projected_ba")
+        for field_name, width, stride in zip(projected, widths, strides, strict=True):
+            tensor = getattr(scratch, field_name)
             if (
                 tensor.device != self.device
                 or tensor.dtype != torch.bfloat16
@@ -317,8 +337,37 @@ class PreparedGDN:
                 or tensor.stride() != (stride, 1)
             ):
                 raise ValueError(
-                    f"GDN scratch {field.name} has incompatible shape, dtype, or layout"
+                    f"GDN scratch {field_name} has incompatible shape, dtype, or layout"
                 )
+        qkv_input = scratch.qkv_input
+        if not isinstance(qkv_input, torch.Tensor):
+            raise ValueError("GDN scratch qkv_input must be a tensor")
+        if self.contiguous_qkv_input:
+            if (
+                qkv_input.device != self.device
+                or qkv_input.dtype != torch.bfloat16
+                or tuple(qkv_input.shape) != (self.tokens, self.conv_dim)
+                or qkv_input.stride() != (self.conv_dim, 1)
+                or not qkv_input.is_contiguous()
+            ):
+                raise ValueError(
+                    "contiguous GDN QKV input requires a BF16 contiguous "
+                    f"[{self.tokens}, {self.conv_dim}] tensor with stride ({self.conv_dim}, 1)"
+                )
+            if torch._C._overlaps(qkv_input, scratch.convolved_qkv):
+                raise ValueError("GDN QKV input and short convolution output must not alias")
+        elif qkv_input.numel() != 0:
+            if (
+                qkv_input.device != self.device
+                or qkv_input.dtype != torch.bfloat16
+                or tuple(qkv_input.shape) != (self.tokens, self.conv_dim)
+                or qkv_input.stride() != (self.conv_dim, 1)
+                or not qkv_input.is_contiguous()
+            ):
+                raise ValueError(
+                    "GDN scratch qkv_input has incompatible shape, dtype, or layout"
+                )
+        self.conv_input = scratch.qkv_input if self.contiguous_qkv_input else scratch.projected_qkv
         for tensor in (
             module.conv1d.weight,
             module.A_log,
@@ -365,6 +414,10 @@ class PreparedGDN:
             )
         self.fused_qkvzba = "in_proj_qkvzba" in projections
         self.fused_qkvz = "in_proj_qkvz" in projections
+        if self.contiguous_qkv_input and (self.fused_qkvz or self.fused_qkvzba):
+            raise ValueError(
+                "contiguous_qkv_input requires separate in_proj_qkv and in_proj_z projections"
+            )
         expected = ({"in_proj_qkvzba"} if self.fused_qkvzba else
                     {"in_proj_qkvz", "in_proj_ba"} if self.fused_qkvz else
                     {"in_proj_qkv", "in_proj_z", "in_proj_ba"})
@@ -372,18 +425,20 @@ class PreparedGDN:
         if set(projections) - {"in_proj_ba_replicated"} != expected:
             raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
 
-        from b12x.gemm.blockscaled import MXFP8LinearWeight
-
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None
-                and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
-            self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
-                                   else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
+                and not sm103.is_sm103(self.device)):
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+            if isinstance(projections["out_proj"], MXFP8LinearWeight):
+                self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
+                                       else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
 
         self.accepts_input_encoded = False
         self.all_inputs_encoded = False
         self._input_encoded_keys: frozenset[str] = frozenset()
         self.ba_shard_projection = None
+        self.parallel_projections = None
 
         if prepare_projections:
             if ba_shard_tokens is not None and (
@@ -467,8 +522,9 @@ class PreparedGDN:
                 packed = scratch.projected_qkvz.as_strided((self.tokens, width), (width, 1))
                 inputs = (("in_proj_qkvzba", packed),)
             else:
+                qkv_output = scratch.qkv_input if self.contiguous_qkv_input else scratch.projected_qkv
                 inputs = (("in_proj_qkvz", scratch.projected_qkvz),) if self.fused_qkvz else (
-                    ("in_proj_qkv", scratch.projected_qkv), ("in_proj_z", scratch.z))
+                    ("in_proj_qkv", qkv_output), ("in_proj_z", scratch.z))
                 inputs = (*inputs, ("in_proj_ba", scratch.projected_ba))
             self.projections = {key: projection(key, source, output) for key, output in inputs}
             self.projections["out_proj"] = projection("out_proj", scratch.gated, scratch.output)
@@ -485,7 +541,6 @@ class PreparedGDN:
                     session=session,
                     name=f"{name}.in_proj_ba_shard",
                 )
-            self.parallel_projections = None
             if (self.fused_qkvz and mode == "decode" and self.tokens <= 16
                     and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap):
                 from hyperflare_recipes.components.linear import ParallelProjections
@@ -507,7 +562,7 @@ class PreparedGDN:
             return
         self.conv_weight = module.conv1d.weight.squeeze(1)
         conv_args = {
-            "x": scratch.projected_qkv,
+            "x": self.conv_input,
             "conv_weight": self.conv_weight,
             "query_start_loc": metadata.query_start_loc,
             "state_slot_ids": metadata.convolution_slots,
@@ -608,7 +663,7 @@ class PreparedGDN:
                     decay_cache=records.decay,
                 ),
                 SimpleNamespace(
-                    x=scratch.projected_qkv,
+                    x=self.conv_input,
                     conv_weight=self.conv_weight,
                     state_slot_ids=metadata.convolution_slots,
                     state_is_fresh=metadata.fresh,
@@ -745,7 +800,12 @@ class PreparedGDN:
             )
         if mode != "decode" or self.recovered is not None:
             # Qwen's gated norm, fused: it rounds normalized values to BF16 before weighting.
-            self.output_norm = PreparedGatedRMSNorm(
+            norm_type = globals().get("PreparedGatedRMSNorm")
+            if norm_type is None:
+                from hyperflare_recipes.components.gated_norm import (
+                    PreparedGatedRMSNorm as norm_type,
+                )
+            self.output_norm = norm_type(
                 scratch.recurrence.view(self.tokens, self.value_heads, 128),
                 scratch.z.view(self.tokens, self.value_heads, 128), module.norm.weight,
                 None if self.output_encoding is not None else scratch.gated.view(self.tokens, self.value_heads, 128),
@@ -891,6 +951,7 @@ class PreparedGDN:
             self.recurrence_scratch = (tuple(scratch.shape), tuple(scratch.stride()), scratch.dtype)
         self.conv_binding = None
         self.recurrent_binding = None
+        self.conv_input = None
         self.scratch = None
         self.output_encoding = None
         self.workspace = None
@@ -954,6 +1015,8 @@ class PreparedGDN:
         else:
             # gdn_prefill_out writes every live row [0, num_tokens) and output_norm
             # masks inactive rows [num_tokens, self.tokens) without reading them.
+            from b12x.sequence.gdn_prefill import gdn_prefill_out
+
             recurrence = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
                                      device=projected.device)
             q, k, v = convolved.split((self.key_heads * 128, self.key_heads * 128, self.value_heads * 128), dim=-1)
@@ -1086,7 +1149,7 @@ class PreparedGDN:
         scratch = self.scratch
         if getattr(self, "fused_verify", None) is not None:
             self.run_fused_verify(
-                [scratch.projected_qkv, scratch.a, scratch.b,
+                [self.conv_input, scratch.a, scratch.b,
                  scratch.z.view(self.tokens, self.value_heads, 128),
                  self.module.A_log, self.module.dt_bias, self.module.norm.weight,
                  self.conv_weight, self.metadata.query_start_loc, self.metadata.convolution_slots,
