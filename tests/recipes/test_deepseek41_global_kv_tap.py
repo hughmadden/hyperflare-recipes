@@ -1069,21 +1069,21 @@ def test_p1_8_zero_toctou_single_read_and_cross_rank_digest_agreement(stage1_bun
     loader.close()
     assert not loader._global_kv_tap_tensors and not loader._overlay_storage_ptrs
 
-    # Cross-rank digest agreement checks on _prepared_global_kv_tap_digest:
+    # Cross-rank digest agreement checks on _prepared_global_kv_tap_digest (canonical memory_report):
     d_a = "a" * 64
     d_b = "b" * 64
     ok_prep = SimpleNamespace(
         ranks=[
-            SimpleNamespace(server_config={"global_kv_tap_sha256": d_a}),
-            SimpleNamespace(server_config={"global_kv_tap_sha256": d_a}),
+            SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": d_a}),
+            SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": d_a}),
         ]
     )
     assert _prepared_global_kv_tap_digest(ok_prep) == d_a
 
     mismatch_prep = SimpleNamespace(
         ranks=[
-            SimpleNamespace(server_config={"global_kv_tap_sha256": d_a}),
-            SimpleNamespace(server_config={"global_kv_tap_sha256": d_b}),
+            SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": d_a}),
+            SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": d_b}),
         ]
     )
     with pytest.raises(RuntimeError, match="digest mismatch across prepared ranks"):
@@ -1091,8 +1091,8 @@ def test_p1_8_zero_toctou_single_read_and_cross_rank_digest_agreement(stage1_bun
 
     missing_rank_prep = SimpleNamespace(
         ranks=[
-            SimpleNamespace(server_config={"global_kv_tap_sha256": d_a}),
-            SimpleNamespace(server_config={}),
+            SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": d_a}),
+            SimpleNamespace(server_config={}, memory_report={}),
         ]
     )
     with pytest.raises(RuntimeError, match="digest mismatch across prepared ranks"):
@@ -1102,7 +1102,7 @@ def test_p1_8_zero_toctou_single_read_and_cross_rank_digest_agreement(stage1_bun
         server_config={"global_kv_tap_sha256": d_a},
         memory_report={"global_kv_tap_sha256": d_b},
     )
-    with pytest.raises(RuntimeError, match="digest mismatch between server_config and memory_report"):
+    with pytest.raises(RuntimeError, match="digest mismatch between memory_report and server_config"):
         _prepared_global_kv_tap_digest(split_report_prep)
 
     empty_prep = SimpleNamespace(server_config={}, memory_report={})
@@ -1990,13 +1990,16 @@ def test_r2_p1_5_prepare_closes_prepared_group_on_digest_error(stage1_bundle, tm
     for bad_ranks, match in (
         (
             [
-                SimpleNamespace(server_config={"global_kv_tap_sha256": "a" * 64}),
-                SimpleNamespace(server_config={"global_kv_tap_sha256": "b" * 64}),
+                SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": "a" * 64}),
+                SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": "b" * 64}),
             ],
             "digest mismatch across prepared ranks",
         ),
         (
-            [SimpleNamespace(server_config={}), SimpleNamespace(server_config={})],
+            [
+                SimpleNamespace(server_config={}, memory_report={}),
+                SimpleNamespace(server_config={}, memory_report={}),
+            ],
             "without a verified loaded checkpoint digest",
         ),
     ):
@@ -2394,3 +2397,285 @@ def test_r6_fused_map_slots_enforces_memory_capacity_on_both_launch_paths():
     dspark_src = inspect.getsource(ds41_dspark)
     assert "memory_capacity=None if global_kv_index_state is None else global_kv_index_state.memory_capacity" in dspark_src
     assert "memory_capacity=idx_state.memory_capacity" in dspark_src
+
+
+# ---------------------------------------------------------------------------
+# Round 7: ServingContract allowlist — zero global_kv_tap* / Wave-3 keys in server_config
+# ---------------------------------------------------------------------------
+
+
+def test_r7_serving_contract_excludes_global_kv_tap_and_wave3_keys(monkeypatch, tmp_path, stage1_bundle):
+    import contextlib
+
+    from hyperflare_recipes.components import mxfp4_indexer
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds41_recipe
+    from ignition.planning import Gpu
+
+    allowed_server_keys = {
+        "model_id", "identity", "model_contract", "max_sequence_tokens",
+        "prefill_chunk_size", "pages", "state_rows", "snapshots", "page_tokens",
+        "speculative_widths", "speculative_fixed_width", "speculative_proposal_source",
+        "max_new_tokens", "max_active", "served_names", "reserve_bytes",
+        "queue_capacity", "frontend_workers", "max_body_bytes", "context_hint",
+        "capacity_hint", "speculative_token_capacity", "decode_weight_bytes",
+        # Popped by heliopause/src/export/binding.rs::serving_metadata before ServingContract parse:
+        "assets", "sampling_defaults", "frontend", "preparation_manifest", "rebuild_manifest",
+    }
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 2 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(bootstrap, "guard_cuda_backing", lambda *a, **kw: contextlib.nullcontext())
+    monkeypatch.setattr(bootstrap, "release_unused", lambda: None)
+    monkeypatch.setattr(bootstrap, "verified_file_asset", lambda path: {"path": str(path)})
+    monkeypatch.setattr(bootstrap, "prepare_frontend", lambda *a, **kw: {"eos_token_ids": [1]})
+    monkeypatch.setattr(bootstrap, "prepare_contract", lambda *a, **kw: {"graphs": []})
+    monkeypatch.setattr(bootstrap, "declare_weights", lambda *a, **kw: object())
+    monkeypatch.setattr(bootstrap, "storage_ranges", lambda *a, **kw: ())
+    monkeypatch.setattr(mxfp4_indexer, "dsa_merge_state_zero_ranges", lambda device=None: ())
+
+    class _FakeModel:
+        def __init__(self, **kwargs):
+            self.server_config = dict(kwargs["server_config"])
+            self.memory_report = dict(kwargs["memory_report"])
+
+    monkeypatch.setattr(bootstrap, "PreparedModel", _FakeModel)
+
+    expected_tap_sha = inspect_global_kv_tap_checkpoint(stage1_bundle)["checkpoint_sha256"]
+    tap_w = GlobalKVTapWeights.from_tensors(_make_stage1_tap_tensors(seed=11), "cpu")
+
+    def _run_finalize(*, tap_path):
+        cfg = SimpleNamespace(
+            context=1048576,
+            prefill_chunk_size=8192,
+            image_concurrency=0,
+            dspark=True,
+            is_dfly2=False,
+            copy_drafting=True,
+            copy_draft_widths=(16, 32, 64),
+            coupled_gumbel_speculation=True,
+            coupled_gumbel_draft_temperature=0.8,
+            confidence_mlp_path=None,
+            global_kv_tap_checkpoint=tap_path,
+            devices=(0,),
+            expert_scale_compression="none",
+            mla_compute_mode="auto",
+            row_shard_prefill=False,
+            row_shard_attention=False,
+            packed_prefill=False,
+            speculative_method="dspark",
+            draft_body_quantization="mxfp4-shared",
+            draft_head_quantization="mxfp4",
+            markov_head_quantization="fp8",
+            prefill_capacities=(1,),
+            headroom_bytes=0,
+            compile_decoder=False,
+            draft_prefix_selection="gpu",
+            max_active=2,
+            speculative_widths=(1, 2, 4, 8),
+            speculative_token_capacity=16,
+            speculative_fixed_width=None,
+            speculative_shapes=(),
+            packed_speculative_shapes=(),
+            speculative_graph_budget=0,
+        )
+        tables = SimpleNamespace(
+            sources=(),
+            buffers=lambda: (),
+            events=lambda: (),
+            resident_catalog=lambda: {},
+            partition=lambda ordinal, rank: SimpleNamespace(rows=0),
+        )
+        tiered = SimpleNamespace(zero_ranges=lambda: (), resources=lambda: (), close_resources=lambda: ())
+        pool = SimpleNamespace(
+            clear_for_preparation=lambda: None,
+            backing=SimpleNamespace(nbytes=1024),
+            memory_capacity=(SimpleNamespace(item=lambda: 1),),
+        )
+        draft_obj = SimpleNamespace(
+            confidence_mlp_sha256="c" * 64,
+            global_kv_tap_sha256=expected_tap_sha if tap_path is not None else None,
+            global_kv_tap=tap_w if tap_path is not None else None,
+        )
+        weights = SimpleNamespace(
+            allocated_bytes=0,
+            steering=None,
+            replicated_attention=None,
+            embedding_host_region=None,
+            vision_host_region=None,
+            draft=draft_obj,
+        )
+        return bootstrap._finalize_prepared_rank_model(
+            l2_prefetch_guard=SimpleNamespace(build_closer=lambda: None, router_closer=None),
+            config=cfg,
+            rank=0,
+            shard=SimpleNamespace(world_size=1, rank=0),
+            group=None,
+            device=torch.device("cpu"),
+            snapshot=SimpleNamespace(name="snapshot"),
+            metadata_path=tmp_path,
+            session=SimpleNamespace(freeze=lambda: None),
+            backing=(),
+            pool=pool,
+            graphs={},
+            compiled={},
+            tiered_export={},
+            repack_resources=(),
+            repack_scratch=None,
+            buffers={},
+            signatures={},
+            forwards={},
+            requests=SimpleNamespace(pending_token=object()),
+            identity="identity",
+            pages=4,
+            state_rows=2,
+            snapshots=1,
+            vision_state=None,
+            vision_inputs=None,
+            vision_prefill=None,
+            feature_pool=None,
+            extra_host_regions=[],
+            tables=tables,
+            has_steering=False,
+            weights=weights,
+            catalog_bytes={},
+            load_engram_full=False,
+            sharded_embedding=False,
+            use_vp_sampling=False,
+            layout=SimpleNamespace(row_bytes=3_045_888),
+            bytes_per_page=1024,
+            completion=SimpleNamespace(nbytes=512, zero_ranges=lambda: ()),
+            arena=SimpleNamespace(nbytes=2048),
+            tuning={},
+            scoring=None,
+            policy=None,
+            admission=object(),
+            commands=object(),
+            inputs=object(),
+            collective=None,
+            prefill_collective=None,
+            vocabulary_collective=None,
+            draft_vocabulary_collective=None,
+            result_collective=None,
+            sampling_collective=None,
+            logprob_collective=None,
+            kv_collective=None,
+            context_collective=None,
+            embedding_collective=None,
+            small_peer_slab=None,
+            push_v2_inbox=None,
+            coordinator=None,
+            speculation=None,
+            confidence=None,
+            grammar_delivery=None,
+            h24_split_arrive=None,
+            shared_mxfp8_head=False,
+            packed_shapes=(),
+            stream=object(),
+            graph_pool=object(),
+            tiered=tiered,
+            confidence_mlp_sha256="c" * 64,
+            global_kv_tap_sha256=expected_tap_sha if tap_path is not None else None,
+        )
+
+    # Tap-on: server_config strictly within ServingContract allowlist; diagnostics in memory_report.
+    model_on = _run_finalize(tap_path=str(stage1_bundle))
+    assert set(model_on.server_config) <= allowed_server_keys, (
+        f"Non-ServingContract keys leaked into server_config: "
+        f"{sorted(set(model_on.server_config) - allowed_server_keys)}"
+    )
+    for forbidden in (
+        "global_kv_tap_sha256",
+        "global_kv_tap",
+        "global_kv_tap_cfmlp_warning",
+        "copy_drafting",
+        "copy_draft_widths",
+        "coupled_gumbel_speculation",
+        "coupled_gumbel_draft_temperature",
+        "confidence_mlp_sha256",
+    ):
+        assert forbidden not in model_on.server_config
+    assert model_on.memory_report["global_kv_tap_sha256"] == expected_tap_sha
+    assert model_on.memory_report["global_kv_tap"]["k_sel"] == 512
+    assert model_on.memory_report["global_kv_tap"]["kv_source_layer"] == 20
+    assert model_on.memory_report["global_kv_tap"]["index_source_layer"] == 36
+    assert model_on.memory_report["global_kv_tap_cfmlp_warning"] is True
+    assert _prepared_global_kv_tap_digest(SimpleNamespace(ranks=[model_on])) == expected_tap_sha
+
+    # Tap-off: server_config strictly within ServingContract allowlist; zero global_kv_tap* anywhere.
+    model_off = _run_finalize(tap_path=None)
+    assert set(model_off.server_config) <= allowed_server_keys
+    assert not any(k.startswith("global_kv_tap") for k in model_off.server_config)
+    assert not any(k.startswith("global_kv_tap") for k in model_off.memory_report)
+
+    # End-to-end recipe.prepare() records digest from memory_report even with empty server_config.
+    spec = SpeculationParameters(
+        draft_tokens=7, max_draft_tokens=7, packed_verification=True, draft_prefix_selection="gpu"
+    )
+    params = DeepSeek41Parameters(
+        max_concurrency=4,
+        speculation=spec,
+        vision=VisionParameters(),
+        mla_compute_mode="auto",
+        global_kv_tap_checkpoint=str(stage1_bundle),
+    )
+    gpus_sm121 = tuple(
+        Gpu(
+            index=i, name="GB10", uuid=f"GPU-sm121-{i}", capability=(12, 1),
+            total_bytes=128 << 30, free_bytes=120 << 30, integrated=True,
+        )
+        for i in range(4)
+    )
+    plan = SimpleNamespace(
+        parameters=params,
+        speculation=spec,
+        checkpoint=None,
+        gpus=gpus_sm121,
+        world_size=4,
+        minimum_pages=8,
+        declared_context=1048576,
+        snapshots=128,
+        costs=SimpleNamespace(state_row_bytes=3_045_888),
+        headroom_bytes=0,
+        reserve_bytes=0,
+        tuning_replica=0,
+        recipe=RECIPE,
+        parameter_context=ParameterContext(
+            recipe=RECIPE, checkpoint=None, root=params, gpus=gpus_sm121, world_size=4
+        ),
+    )
+    fake_prepared = SimpleNamespace(
+        ranks=[
+            SimpleNamespace(server_config={}, memory_report={"global_kv_tap_sha256": expected_tap_sha})
+            for _ in range(4)
+        ],
+        close=lambda: None,
+    )
+    ds41_recipe.clear_prepared_global_kv_tap_digest(recipe=RECIPE)
+    try:
+        with (
+            patch("ignition.preparation.rank_group.prepare_group", return_value=fake_prepared),
+            patch(
+                "hyperflare_recipes.recipes.deepseek41.recipe.common_preparation_kwargs",
+                return_value={
+                    "parameters": params,
+                    "preparation_capabilities": ((12, 1),),
+                    "tuning_replica": 0,
+                    "context": 1048576,
+                    "snapshot_budget_bytes": 128 * 3_045_888,
+                    "headroom_bytes": 0,
+                    "retain_graphs": False,
+                    "kernel_cache": None,
+                },
+            ),
+        ):
+            ds41_recipe.prepare(
+                tmp_path, plan, compile_forwards=False, kernel_cache=None, progress=None
+            )
+        mp = dict((name, (scope, val)) for name, scope, val in params.manifest_parameters(plan.parameter_context))
+        assert mp["deepseek41.global_kv_tap_sha256"] == (ParameterScope.DRAFT_WEIGHT, expected_tap_sha)
+    finally:
+        ds41_recipe.clear_prepared_global_kv_tap_digest(recipe=RECIPE)

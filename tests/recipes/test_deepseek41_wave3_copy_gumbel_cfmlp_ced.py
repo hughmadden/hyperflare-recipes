@@ -4211,8 +4211,19 @@ def test_wave3_1_w3r05_exported_speculative_widths_and_capacity_union(monkeypatc
     assert model.server_config["speculative_token_capacity"] >= 64
     assert copy_config.draft_tokens == 5
     assert copy_config.speculative_widths == (1, 2, 4, 6)
-    assert model.server_config["copy_drafting"] is True
-    assert model.server_config["copy_draft_widths"] == (16, 32, 64)
+    assert model.memory_report["copy_drafting"] is True
+    assert model.memory_report["copy_draft_widths"] == (16, 32, 64)
+    allowed_server_keys = {
+        "model_id", "identity", "model_contract", "max_sequence_tokens",
+        "prefill_chunk_size", "pages", "state_rows", "snapshots", "page_tokens",
+        "speculative_widths", "speculative_fixed_width", "speculative_proposal_source",
+        "max_new_tokens", "max_active", "served_names", "reserve_bytes",
+        "queue_capacity", "frontend_workers", "max_body_bytes", "context_hint",
+        "capacity_hint", "speculative_token_capacity", "decode_weight_bytes",
+        # Popped by heliopause/src/export/binding.rs::serving_metadata before ServingContract parse:
+        "assets", "sampling_defaults", "frontend", "preparation_manifest", "rebuild_manifest",
+    }
+    assert set(model.server_config) <= allowed_server_keys
     for collective in collectives:
         assert any(resource is collective for resource in model.resources)
         assert any(resource is collective for resource in model.close_resources)
@@ -4221,8 +4232,9 @@ def test_wave3_1_w3r05_exported_speculative_widths_and_capacity_union(monkeypatc
     plain_model = _w3r_finalize_model(monkeypatch, tmp_path, plain_config)
     assert plain_model.server_config["speculative_widths"] == (1, 2, 4, 6)
     assert plain_model.server_config["speculative_token_capacity"] == 8
-    assert plain_model.server_config["copy_drafting"] is False
-    assert plain_model.server_config["copy_draft_widths"] == ()
+    assert plain_model.memory_report["copy_drafting"] is False
+    assert plain_model.memory_report["copy_draft_widths"] == ()
+    assert set(plain_model.server_config) <= allowed_server_keys
 
 
 def test_wave3_1_w3r08_cfmlp_poisoned_scratch_active_depth_rank_determinism(monkeypatch, tmp_path):
@@ -5366,7 +5378,7 @@ def test_wave3_1_w3r11_confidence_mlp_validation_and_single_read_digest(monkeypa
         weights_draft=cached_draft,
     )
     assert reads["sidecar"] == 0
-    assert model.server_config["confidence_mlp_sha256"] == expected_digest
+    assert "confidence_mlp_sha256" not in model.server_config
     assert model.memory_report["confidence_mlp_sha256"] == expected_digest
 
     sidecar.unlink()
@@ -5378,7 +5390,7 @@ def test_wave3_1_w3r11_confidence_mlp_validation_and_single_read_digest(monkeypa
         weights_draft=cached_draft,
     )
     assert reads["sidecar"] == 0
-    assert model_after_delete.server_config["confidence_mlp_sha256"] == expected_digest
+    assert "confidence_mlp_sha256" not in model_after_delete.server_config
     assert model_after_delete.memory_report["confidence_mlp_sha256"] == expected_digest
 
 
@@ -6013,7 +6025,7 @@ def test_wave3_2_w3r11_post_prepare_manifest_parameters_zero_toctou(
         assert draft.confidence_mlp_sha256 == expected_digest
         prepare_calls["digest"] = draft.confidence_mlp_sha256
         return SimpleNamespace(
-            server_config={"confidence_mlp_sha256": draft.confidence_mlp_sha256},
+            server_config={},
             memory_report={"confidence_mlp_sha256": draft.confidence_mlp_sha256},
         )
 
@@ -6024,7 +6036,7 @@ def test_wave3_2_w3r11_post_prepare_manifest_parameters_zero_toctou(
             tmp_path, plan, compile_forwards=False, kernel_cache=None, progress=None
         )
         assert prepare_calls["digest"] == expected_digest
-        assert prepared.server_config["confidence_mlp_sha256"] == expected_digest
+        assert prepared.memory_report["confidence_mlp_sha256"] == expected_digest
         # Overwrite the sidecar with different valid 5,536-byte weights.
         weights = sd.load_confidence_mlp_weights(sidecar)
         mutated = weights.clone()
@@ -6107,7 +6119,7 @@ def test_wave3_2_w3r11_post_prepare_manifest_parameters_zero_toctou(
                 path = config_arg.parameters.confidence_mlp_path
                 draft = DSparkWeights.load(_CpuDraftLoader(path))
                 return SimpleNamespace(
-                    server_config={"confidence_mlp_sha256": draft.confidence_mlp_sha256},
+                    server_config={},
                     memory_report={"confidence_mlp_sha256": draft.confidence_mlp_sha256},
                 )
 
@@ -6115,7 +6127,7 @@ def test_wave3_2_w3r11_post_prepare_manifest_parameters_zero_toctou(
             prepared_r1 = recipe_mod.prepare(
                 tmp_path, plan_r1, compile_forwards=False, kernel_cache=None, progress=None
             )
-            assert prepared_r1.server_config["confidence_mlp_sha256"] == v1_digest
+            assert prepared_r1.memory_report["confidence_mlp_sha256"] == v1_digest
             # Retarget symlink link -> v2.bin after prepare().
             link.unlink()
             link.symlink_to(v2)

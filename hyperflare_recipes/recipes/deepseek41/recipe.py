@@ -252,11 +252,17 @@ def _prepared_global_kv_tap_digest(prepared) -> str | None:
         digest = _mapping_digest(entry)
         if digest is not None:
             return digest
-        for attribute in ("server_config", "memory_report"):
-            digest = _mapping_digest(getattr(entry, attribute, None))
-            if digest is not None:
-                return digest
-        return None
+        found = [
+            d
+            for attribute in ("memory_report", "server_config")
+            if (d := _mapping_digest(getattr(entry, attribute, None))) is not None
+        ]
+        if len(set(found)) > 1:
+            raise RuntimeError(
+                "GlobalKVTap checkpoint digest mismatch between memory_report and server_config: "
+                f"{found!r}"
+            )
+        return found[0] if found else None
 
     observed: list[tuple[str, str | None]] = []
     ranks = getattr(prepared, "ranks", None)
@@ -283,12 +289,19 @@ def _prepared_global_kv_tap_digest(prepared) -> str | None:
 
     top_digests = [
         d
-        for attribute in ("server_config", "memory_report")
+        for attribute in ("memory_report", "server_config")
         if (d := _mapping_digest(getattr(prepared, attribute, None))) is not None
     ]
+    model = getattr(prepared, "model", None)
+    if model is not None:
+        top_digests.extend(
+            d
+            for attribute in ("memory_report", "server_config")
+            if (d := _mapping_digest(getattr(model, attribute, None))) is not None
+        )
     if len(set(top_digests)) > 1:
         raise RuntimeError(
-            "GlobalKVTap checkpoint digest mismatch between server_config and memory_report: "
+            "GlobalKVTap checkpoint digest mismatch between memory_report and server_config: "
             f"{top_digests!r}"
         )
     return top_digests[0] if top_digests else None

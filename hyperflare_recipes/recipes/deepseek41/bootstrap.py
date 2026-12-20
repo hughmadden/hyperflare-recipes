@@ -2591,10 +2591,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
             embedding_tables=range(delivery.num_tables),
             copy_drafting=getattr(config, "copy_drafting", False))}
-    server_config.update(
-        copy_drafting=getattr(config, "copy_drafting", False),
-        copy_draft_widths=getattr(config, "copy_draft_widths", ()),
-    )
     staging_estimate = 0
     if config.sm103 is not None and config.sm103.prefill_staging is not None:
         from types import SimpleNamespace
@@ -2640,14 +2636,9 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     )
     if coupled_confidence_sha is None and getattr(config, "confidence_mlp_path", None) is not None:
         coupled_confidence_sha = load_confidence_mlp_sidecar(config.confidence_mlp_path)[1]
-    server_config.update(
-        coupled_gumbel_speculation=bool(getattr(config, "coupled_gumbel_speculation", False)),
-        coupled_gumbel_draft_temperature=float(
-            getattr(config, "coupled_gumbel_draft_temperature", 0.8)
-        ),
-        confidence_mlp_sha256=coupled_confidence_sha,
-    )
     memory.update(
+        copy_drafting=getattr(config, "copy_drafting", False),
+        copy_draft_widths=getattr(config, "copy_draft_widths", ()),
         coupled_gumbel_speculation=bool(getattr(config, "coupled_gumbel_speculation", False)),
         coupled_gumbel_draft_temperature=float(
             getattr(config, "coupled_gumbel_draft_temperature", 0.8)
@@ -4756,16 +4747,6 @@ def _finalize_prepared_rank_model(
             },
             "global_kv_tap_cfmlp_warning": bool(coupled_confidence_sha is not None),
         }
-    server_config.update(
-        copy_drafting=getattr(config, "copy_drafting", False),
-        copy_draft_widths=getattr(config, "copy_draft_widths", ()),
-        coupled_gumbel_speculation=bool(getattr(config, "coupled_gumbel_speculation", False)),
-        coupled_gumbel_draft_temperature=float(
-            getattr(config, "coupled_gumbel_draft_temperature", 0.8)
-        ),
-        confidence_mlp_sha256=coupled_confidence_sha,
-        **tap_report_fields,
-    )
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)
