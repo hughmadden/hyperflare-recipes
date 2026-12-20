@@ -639,6 +639,7 @@ class DeepSeek41TP3Policy:
         mtp_only: bool = False,
         is_dfly2: bool = False,
         is_sm103: bool = False,
+        is_sm89: bool = False,
         is_roce: bool = False,
         tiered_offload: bool = False,
         shared_extents: bool = False,
@@ -653,6 +654,7 @@ class DeepSeek41TP3Policy:
         chunk = int(prefill_chunk_size)
         is_pcie_resident = (
             not is_sm103
+            and not is_sm89
             and not is_roce
             and not tiered_offload
             and not trellismx
@@ -1185,7 +1187,7 @@ class DeepSeek41TP3Policy:
                 tiered_offload=True,
             )
 
-        # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
+        # Conservative baseline for SM89, SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
         memory = MemoryPlacementPolicy(
             share_engram_token_map=not is_sm103,
             share_engram_residual=not is_sm103,
@@ -1195,6 +1197,7 @@ class DeepSeek41TP3Policy:
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
+            defer_aux_mhc=bool(is_sm89),
         )
         return cls(
             world_size=world,

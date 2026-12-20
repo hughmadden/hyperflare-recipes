@@ -21,6 +21,7 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from safetensors.torch import load as load_safetensors
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
@@ -285,6 +286,43 @@ class SteeringSidecarV2:
         return cls(layers, digest)
 
 
+def _tensors_overlap_safe(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when two tensors share overlapping storage; False under symbolic tracing."""
+    if a is b:
+        return True
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return False
+    try:
+        sa, sb = a.untyped_storage(), b.untyped_storage()
+        if sa.data_ptr() != sb.data_ptr():
+            return False
+        a_start = a.data_ptr()
+        b_start = b.data_ptr()
+        a_span = (
+            a.numel()
+            if a.is_contiguous()
+            else sum((dim - 1) * stride for dim, stride in zip(a.shape, a.stride()) if stride > 0) + 1
+        )
+        b_span = (
+            b.numel()
+            if b.is_contiguous()
+            else sum((dim - 1) * stride for dim, stride in zip(b.shape, b.stride()) if stride > 0) + 1
+        )
+        return a_start < b_start + b_span * b.element_size() and b_start < a_start + a_span * a.element_size()
+    except Exception:
+        return False
+
+
+_STEERING_MAX_PERSISTENT_CTAS = 256
+
+
+def _steering_grid_ctas(tokens: int) -> int:
+    """Bound Triton grid CTAs for persistent row-strided subspace steering."""
+    return min(int(tokens), _STEERING_MAX_PERSISTENT_CTAS)
+
+
 @triton.jit
 def _project_subspace_steering_kernel(
     InPtr,
@@ -294,79 +332,102 @@ def _project_subspace_steering_kernel(
     GainPtr,
     ScalePtr,
     StrengthPtr,
+    ResPtr,
     strength,
+    num_rows,
     in_row_stride,
     out_row_stride,
     basis_row_stride,
     read_basis_row_stride,
     scale_row_stride,
     strength_stride,
+    res_row_stride,
     HIDDEN: tl.constexpr,
     RANK: tl.constexpr,
     HAS_STRENGTH: tl.constexpr,
     STRENGTH_IS_TENSOR: tl.constexpr,
     HAS_GAIN: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
-    out_base = OutPtr + row * out_row_stride
-    if InPtr is None:
-        in_base = out_base
-    else:
-        in_base = InPtr + row * in_row_stride
-    if s == 0.0:
-        if InPtr is not None:
-            # Preserve disabled-row bits without converting NaN payloads or signed zeros.
-            bits: tl.constexpr = tl.uint32 if OutPtr.dtype.element_ty == tl.float32 else tl.uint16
-            src = in_base.to(tl.pointer_type(bits))
-            dst = out_base.to(tl.pointer_type(bits))
+    num_ctas = tl.num_programs(0).to(tl.int64)
+    total_rows = tl.cast(num_rows, tl.int64)
+    out_ty: tl.constexpr = OutPtr.dtype.element_ty
+    while row < total_rows:
+        s = tl.load(ScalePtr + row * scale_row_stride).to(tl.float32)
+        out_base = OutPtr + row * out_row_stride
+        if InPtr is None:
+            in_base = out_base
+        else:
+            in_base = InPtr + row * in_row_stride
+        if s == 0.0:
+            if HAS_RESIDUAL:
+                res_base = ResPtr + row * res_row_stride
+                for start in range(0, HIDDEN, BLOCK_D):
+                    cols = start + tl.arange(0, BLOCK_D)
+                    mask = cols < HIDDEN
+                    x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
+                    r = tl.load(res_base + cols, mask, other=0.0).to(tl.float32)
+                    tl.store(out_base + cols, (r + x).to(out_ty), mask)
+            elif InPtr is not None:
+                # Preserve disabled-row bits without converting NaN payloads or signed zeros.
+                bits: tl.constexpr = tl.uint32 if out_ty == tl.float32 else tl.uint16
+                src = in_base.to(tl.pointer_type(bits))
+                dst = out_base.to(tl.pointer_type(bits))
+                for start in range(0, HIDDEN, BLOCK_D):
+                    cols = start + tl.arange(0, BLOCK_D)
+                    mask = cols < HIDDEN
+                    tl.store(dst + cols, tl.load(src + cols, mask, other=0), mask)
+        else:
+            if HAS_STRENGTH:
+                c0 = tl.full((), 0.0, tl.float32)
+                c1 = tl.full((), 0.0, tl.float32)
+                c2 = tl.full((), 0.0, tl.float32)
+                for start in range(0, HIDDEN, BLOCK_D):
+                    cols = start + tl.arange(0, BLOCK_D)
+                    mask = cols < HIDDEN
+                    x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
+                    c0 += tl.sum(x * tl.load(ReadBasisPtr + cols, mask, other=0.0).to(tl.float32), 0)
+                    if RANK >= 2:
+                        b1 = tl.load(ReadBasisPtr + read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
+                        c1 += tl.sum(x * b1, 0)
+                    if RANK == 3:
+                        b2 = tl.load(ReadBasisPtr + 2 * read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
+                        c2 += tl.sum(x * b2, 0)
+                if STRENGTH_IS_TENSOR:
+                    c0 *= s * tl.load(StrengthPtr).to(tl.float32)
+                    if RANK >= 2:
+                        c1 *= s * tl.load(StrengthPtr + strength_stride).to(tl.float32)
+                    if RANK == 3:
+                        c2 *= s * tl.load(StrengthPtr + 2 * strength_stride).to(tl.float32)
+                else:
+                    alpha = s * tl.cast(strength, tl.float32)
+                    c0 *= alpha
+                    c1 *= alpha
+                    c2 *= alpha
+
+            if HAS_RESIDUAL:
+                res_base = ResPtr + row * res_row_stride
             for start in range(0, HIDDEN, BLOCK_D):
                 cols = start + tl.arange(0, BLOCK_D)
                 mask = cols < HIDDEN
-                tl.store(dst + cols, tl.load(src + cols, mask, other=0), mask)
-        return
-
-    if HAS_STRENGTH:
-        c0 = tl.full((), 0.0, tl.float32)
-        c1 = tl.full((), 0.0, tl.float32)
-        c2 = tl.full((), 0.0, tl.float32)
-        for start in range(0, HIDDEN, BLOCK_D):
-            cols = start + tl.arange(0, BLOCK_D)
-            mask = cols < HIDDEN
-            x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
-            c0 += tl.sum(x * tl.load(ReadBasisPtr + cols, mask, other=0.0).to(tl.float32), 0)
-            if RANK >= 2:
-                b1 = tl.load(ReadBasisPtr + read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
-                c1 += tl.sum(x * b1, 0)
-            if RANK == 3:
-                b2 = tl.load(ReadBasisPtr + 2 * read_basis_row_stride + cols, mask, other=0.0).to(tl.float32)
-                c2 += tl.sum(x * b2, 0)
-        if STRENGTH_IS_TENSOR:
-            c0 *= s * tl.load(StrengthPtr).to(tl.float32)
-            if RANK >= 2:
-                c1 *= s * tl.load(StrengthPtr + strength_stride).to(tl.float32)
-            if RANK == 3:
-                c2 *= s * tl.load(StrengthPtr + 2 * strength_stride).to(tl.float32)
-        else:
-            alpha = s * tl.cast(strength, tl.float32)
-            c0 *= alpha
-            c1 *= alpha
-            c2 *= alpha
-
-    for start in range(0, HIDDEN, BLOCK_D):
-        cols = start + tl.arange(0, BLOCK_D)
-        mask = cols < HIDDEN
-        x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
-        if HAS_STRENGTH:
-            x -= c0 * tl.load(BasisPtr + cols, mask, other=0.0).to(tl.float32)
-            if RANK >= 2:
-                x -= c1 * tl.load(BasisPtr + basis_row_stride + cols, mask, other=0.0).to(tl.float32)
-            if RANK == 3:
-                x -= c2 * tl.load(BasisPtr + 2 * basis_row_stride + cols, mask, other=0.0).to(tl.float32)
-        if HAS_GAIN:
-            x *= 1.0 + s * tl.load(GainPtr + cols, mask, other=0.0).to(tl.float32)
-        tl.store(out_base + cols, x, mask)
+                x = tl.load(in_base + cols, mask, other=0.0).to(tl.float32)
+                if HAS_STRENGTH:
+                    x -= c0 * tl.load(BasisPtr + cols, mask, other=0.0).to(tl.float32)
+                    if RANK >= 2:
+                        x -= c1 * tl.load(BasisPtr + basis_row_stride + cols, mask, other=0.0).to(tl.float32)
+                    if RANK == 3:
+                        x -= c2 * tl.load(BasisPtr + 2 * basis_row_stride + cols, mask, other=0.0).to(tl.float32)
+                if HAS_GAIN:
+                    x *= 1.0 + s * tl.load(GainPtr + cols, mask, other=0.0).to(tl.float32)
+                if HAS_RESIDUAL:
+                    steered = x.to(out_ty)
+                    r = tl.load(res_base + cols, mask, other=0.0).to(tl.float32)
+                    tl.store(out_base + cols, (r + steered.to(tl.float32)).to(out_ty), mask)
+                else:
+                    tl.store(out_base + cols, x, mask)
+        row += num_ctas
 
 
 def _fixed_rows(output: torch.Tensor) -> bool:
@@ -406,7 +467,8 @@ def _project_subspace_steering_torch(
     gain_delta: torch.Tensor | None = None,
     read_input: torch.Tensor | None = None,
     read_basis: torch.Tensor | None = None,
-    inplace: bool = True,
+    residual: torch.Tensor | None = None,
+    inplace: bool = False,
 ) -> torch.Tensor:
     fixed = _fixed_rows(output)
     if fixed:
@@ -414,10 +476,20 @@ def _project_subspace_steering_torch(
         scale = token_scale
         projected = output.float()
     else:
-        out = output if inplace else output.clone(memory_format=torch.contiguous_format)
         rows = torch.nonzero(token_scale[:, 0], as_tuple=True)[0]
         if not rows.numel():
-            return out
+            if residual is not None:
+                result = residual + output
+                if inplace:
+                    output.copy_(result)
+                    return output
+                return result
+            return output if inplace else output.clone(memory_format=torch.contiguous_format)
+        out = (
+            output
+            if (inplace and residual is None)
+            else output.clone(memory_format=torch.contiguous_format)
+        )
         scale = token_scale.index_select(0, rows)
         projected = output.index_select(0, rows).float()
     if isinstance(strength, torch.Tensor) or strength != 0.0:
@@ -432,8 +504,20 @@ def _project_subspace_steering_torch(
         projected = projected * (1.0 + scale * gain_delta.float())
     steered = projected.to(output.dtype)
     if fixed:
+        if residual is not None:
+            result = residual + torch.where(scale != 0.0, steered, output)
+            if inplace:
+                output.copy_(result)
+                return output
+            return result
         return torch.where(scale != 0.0, steered, output, out=output if inplace else None)
-    return out.index_copy_(0, rows, steered)
+    result = out.index_copy_(0, rows, steered)
+    if residual is not None:
+        result = residual + result
+        if inplace:
+            output.copy_(result)
+            return output
+    return result
 
 
 def project_subspace_steering(
@@ -445,15 +529,19 @@ def project_subspace_steering(
     gain_delta: torch.Tensor | None = None,
     read_input: torch.Tensor | None = None,
     read_basis: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Remove scaled projections from disposable activation rows, then apply optional gain.
+    """Remove scaled projections from disposable activation rows, then apply optional gain and residual add.
 
     A layer strength can be bound as FP32[1] or FP32[R] to share a compiled forward
     across layers without specializing on its value. Use ``inplace=False`` if another
-    consumer needs the original activations. Zero-scale rows retain their original bits,
-    including signed zeros and NaN payloads.
+    consumer needs the original activations. Zero-scale rows retain their original bits
+    when ``residual is None`` (including signed zeros and NaN payloads) and compute exact
+    ``residual + output`` otherwise.
     """
+    if type(inplace) is not bool:
+        raise TypeError("subspace steering inplace flag must be a bool")
     if (read_input is None) != (read_basis is None):
         raise ValueError("read_input and read_basis must be supplied together")
     basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
@@ -467,6 +555,11 @@ def project_subspace_steering(
         gain_delta is not None and gain_delta.device != output.device
     ):
         raise ValueError("subspace steering operands must reside on the same device as output")
+    if residual is not None:
+        if residual.device != output.device:
+            raise ValueError("subspace steering operands must reside on the same device as output")
+        if residual.shape != output.shape or residual.dtype != output.dtype:
+            raise ValueError("subspace steering residual must match output shape and dtype")
     rank = basis_2d.shape[0]
     if read_basis is not None:
         if basis.ndim == 1 and read_basis.ndim == 1:
@@ -481,7 +574,12 @@ def project_subspace_steering(
     else:
         strength = float(strength)
         if strength == 0.0 and gain_delta is None:
-            return output
+            if residual is None:
+                return output
+            if inplace:
+                output.copy_(residual + output)
+                return output
+            return residual + output
     if inplace:
         protected = [basis_2d, token_scale]
         if read_basis is not None:
@@ -490,8 +588,11 @@ def project_subspace_steering(
             protected.append(strength)
         if gain_delta is not None:
             protected.append(gain_delta)
+        if residual is not None and residual is not output:
+            protected.append(residual)
         check_projection_storage(output, tuple(protected),
                                  "in-place steering output must not overlap steering operands")
+
 
     fused_read = read_input is None or (
         read_input is output and read_basis.dtype == torch.float32 and read_basis.stride(1) == 1
@@ -499,27 +600,44 @@ def project_subspace_steering(
     if (output.device.type == "cuda" and output.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and output.stride(1) == 1 and basis_2d.dtype == torch.float32 and basis_2d.stride(1) == 1
             and rank in (1, 2, 3) and fused_read
-            and (gain_delta is None or (gain_delta.dtype == torch.float32 and gain_delta.is_contiguous()))):
+            and (gain_delta is None or (gain_delta.dtype == torch.float32 and gain_delta.is_contiguous()))
+            and (residual is None or (residual.ndim == 2 and residual.shape == output.shape
+                                      and residual.dtype == output.dtype and residual.stride(1) == 1))):
         tokens, hidden = output.shape
-        out = output if inplace else torch.empty_like(output, memory_format=torch.contiguous_format)
         if tokens == 0 or hidden == 0:
-            return out
+            if residual is None:
+                return output if inplace else torch.empty_like(output, memory_format=torch.contiguous_format)
+            if inplace:
+                output.copy_(residual + output)
+                return output
+            return residual + output
+        overlap_res = residual is not None and _tensors_overlap_safe(output, residual)
+        use_inplace_kernel = inplace and not overlap_res
+        out = output if use_inplace_kernel else torch.empty_like(output, memory_format=torch.contiguous_format)
         block_d = min(1024, triton.next_power_of_2(hidden))
         num_warps = 8 if block_d >= 1024 else 4
         gain_ptr = basis_2d if gain_delta is None else gain_delta
         strength_ptr = strength if tensor_strength else basis_2d
         fused_read_basis = basis_2d if read_basis is None else read_basis
-        torch.library.wrap_triton(_project_subspace_steering_kernel)[(tokens,)](
-            None if inplace else output, out, basis_2d, fused_read_basis, gain_ptr, token_scale,
-            strength_ptr, 0.0 if tensor_strength else strength,
+        res_ptr = basis_2d if residual is None else residual
+        res_row_stride = 0 if residual is None else residual.stride(0)
+        num_ctas = _steering_grid_ctas(tokens)
+        torch.library.wrap_triton(_project_subspace_steering_kernel)[(num_ctas,)](
+            None if use_inplace_kernel else output, out, basis_2d, fused_read_basis, gain_ptr, token_scale,
+            strength_ptr, res_ptr, 0.0 if tensor_strength else strength, tokens,
             output.stride(0), out.stride(0), basis_2d.stride(0), fused_read_basis.stride(0),
             token_scale.stride(0), strength.stride(0) if tensor_strength and strength.numel() > 1 else 0,
+            res_row_stride,
             HIDDEN=hidden, RANK=rank, HAS_STRENGTH=tensor_strength or strength != 0.0,
             STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=gain_delta is not None,
+            HAS_RESIDUAL=residual is not None,
             BLOCK_D=block_d, num_warps=num_warps,
         )
+        if inplace and not use_inplace_kernel:
+            output.copy_(out)
+            return output
         return out
     return _project_subspace_steering_torch(
         output, basis_2d, strength, token_scale, gain_delta=gain_delta,
-        read_input=read_input, read_basis=read_basis, inplace=inplace,
+        read_input=read_input, read_basis=read_basis, residual=residual, inplace=inplace,
     )

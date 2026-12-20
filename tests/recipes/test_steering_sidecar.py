@@ -260,7 +260,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             if residual is not None:
                 self.saw_residual = True
                 return self.out + residual
-            return self.out
+            return self.out.clone()
 
     shared_mock = _ResidualShared(shared_fixed)
     ffn_stub = SimpleNamespace(
@@ -302,7 +302,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
                 self._out = out
 
             def start(self, x, *, dependencies=(), copy_input=False, anchors=()):
-                return SimpleNamespace(output=self._out)
+                return SimpleNamespace(output=self._out.clone())
 
             def finish(self, pending, dep):
                 return pending.output
@@ -319,8 +319,8 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             mode="decode",
             init_window_cache=lambda meta, dev: None,
             run_shard_qkv_q=lambda norm, **kw: (norm, norm, None),
-            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: raw_att_a if half_idx == 0 else raw_att_b,
-            run_half=lambda src, *a, half_idx=0, **kw: raw_att_a if half_idx == 0 else raw_att_b,
+            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: (raw_att_a if half_idx == 0 else raw_att_b).clone(),
+            run_half=lambda src, *a, half_idx=0, **kw: (raw_att_a if half_idx == 0 else raw_att_b).clone(),
         )
         dma_stub = SimpleNamespace(
             shard_tokens=s_tok,
@@ -338,6 +338,9 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             pipelined_attn="full",
             pipelined_attn_hc=False,
             p2p_kv_gather=False,
+            p2p_kv_gather_overlap=False,
+            _start_kv_gather=lambda cr, x, *, dependencies=(), anchors=(): cr.start(x, dependencies=dependencies, anchors=anchors),
+            _finish_kv_gather=lambda cr, pending, anchor, *, kv_cols: cr.finish(pending, anchor),
             defer_mlp_b=False,
             post=None,
             attention_hc=lambda src, *, pre_mix=None, pre_out=None: (src, src, src, src),
@@ -416,7 +419,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             shared=roce_shared_mock,
             attention_hc=lambda src, *, pre_mix=None, pre_out=None: (src, src, src, src),
             attn_gather=lambda x: x,
-            attention=lambda norm, *a, **kw: (raw_roce_att, (), None),
+            attention=lambda norm, *a, **kw: (raw_roce_att.clone(), (), None),
             attention_reduce=lambda x: x,
             ffn_hc=lambda att, r, p, c, *, pre_mix=None, pre_out=None: (seen_roce_att.append(att) or (r, p, c, att)),
             _prepare_ffn_shard=lambda norm, mask, valid: (norm, norm),
@@ -837,7 +840,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
             start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
-        attention=lambda norm, meta, sel, **kw: (raw_attended_0, (), sel),
+        attention=lambda norm, meta, sel, **kw: (raw_attended_0.clone(), (), sel),
         ffn_hc=SimpleNamespace(
             start_sinkhorn=lambda r, dep, *, anchors=(): "ffn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
@@ -845,7 +848,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         router_projection=lambda x: x,
         router=lambda logits, **kw: SimpleNamespace(ids=None, weights=None, selected_logits=None),
         experts=lambda norm, ids, w, **kw: raw_routed_0,
-        shared=lambda norm: raw_shared_0,
+        shared=lambda norm: raw_shared_0.clone(),
     )
     layer1 = SimpleNamespace(
         row_shard_dma=False,
@@ -869,7 +872,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
             start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_1",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
-        attention=lambda norm, meta, sel, **kw: (raw_attended_1, (), sel),
+        attention=lambda norm, meta, sel, **kw: (raw_attended_1.clone(), (), sel),
         ffn_hc=SimpleNamespace(
             start_sinkhorn=lambda r, dep, *extra, anchors=(): SimpleNamespace(pre_out=None),
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
@@ -901,13 +904,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
 
 
 def test_triton_subspace_steering_sm120_offline_compile() -> None:
-    """Compile all production sm_120 Triton steering specializations (including gain-only) on CPU."""
+    """Compile all production sm_89/sm_120/sm_121 Triton steering specializations (with/without residual) on CPU."""
     triton = pytest.importorskip("triton")
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
     from hyperflare_recipes.components.steering import _project_subspace_steering_kernel
 
-    target = GPUTarget("cuda", 120, 32)
     signature = {
         "InPtr": "*bf16",
         "OutPtr": "*bf16",
@@ -916,45 +918,62 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "GainPtr": "*fp32",
         "ScalePtr": "*fp32",
         "StrengthPtr": "*fp32",
+        "ResPtr": "*bf16",
         "strength": "fp64",  # Whole-forward compilation may widen Python floats.
+        "num_rows": "i32",
         "in_row_stride": "i32",
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
         "read_basis_row_stride": "i32",
         "scale_row_stride": "i32",
         "strength_stride": "i32",
+        "res_row_stride": "i32",
     }
-    for hidden, rank, has_strength, has_gain, tensor_strength in (
-        (5120, 1, True, True, True),
-        (5120, 1, True, False, True),
-        (5120, 1, True, True, False),
-        (5120, 1, True, False, False),
-        (5120, 1, False, True, False),
-        (2560, 2, True, False, False),
-        (4096, 1, True, False, False),
-        (4096, 2, True, False, False),
-        (4096, 3, True, False, False),
-        (4096, 3, True, False, True),
-    ):
-        for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
-            variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
-            constexprs = {
-                "HIDDEN": hidden,
-                "RANK": rank,
-                "HAS_STRENGTH": has_strength,
-                "STRENGTH_IS_TENSOR": tensor_strength,
-                "HAS_GAIN": has_gain,
-                "BLOCK_D": 1024,
-            }
-            if in_ptr == "constexpr":
-                constexprs["InPtr"] = None
-            src = ASTSource(
-                fn=_project_subspace_steering_kernel,
-                signature=variant_signature,
-                constexprs=constexprs,
-            )
-            compiled = triton.compile(src, target=target, options={"num_warps": 8})
-            assert compiled.asm.get("ptx")
+    for arch in (89, 120, 121):
+        target = GPUTarget("cuda", arch, 32)
+        for hidden, rank, has_strength, has_gain, tensor_strength in (
+            (5120, 1, True, True, True),
+            (5120, 1, True, False, True),
+            (5120, 1, True, True, False),
+            (5120, 1, True, False, False),
+            (5120, 1, False, True, False),
+            (2560, 2, True, False, False),
+            (4096, 1, True, False, False),
+            (4096, 2, True, False, False),
+            (4096, 3, True, False, False),
+            (4096, 3, True, False, True),
+        ):
+            for in_ptr, out_ptr, has_residual in (
+                ("*bf16", "*bf16", False),
+                ("constexpr", "*bf16", False),
+                ("*bf16", "*bf16", True),
+                ("constexpr", "*bf16", True),
+                ("*bf16", "*fp16", False),
+                ("*bf16", "*fp32", False),
+            ):
+                variant_signature = signature | {
+                    "InPtr": in_ptr,
+                    "OutPtr": out_ptr,
+                    "ResPtr": out_ptr if has_residual else "*fp32",
+                }
+                constexprs = {
+                    "HIDDEN": hidden,
+                    "RANK": rank,
+                    "HAS_STRENGTH": has_strength,
+                    "STRENGTH_IS_TENSOR": tensor_strength,
+                    "HAS_GAIN": has_gain,
+                    "HAS_RESIDUAL": has_residual,
+                    "BLOCK_D": 1024,
+                }
+                if in_ptr == "constexpr":
+                    constexprs["InPtr"] = None
+                src = ASTSource(
+                    fn=_project_subspace_steering_kernel,
+                    signature=variant_signature,
+                    constexprs=constexprs,
+                )
+                compiled = triton.compile(src, target=target, options={"num_warps": 8})
+                assert compiled.asm.get("ptx")
 
 
 @pytest.mark.parametrize("inplace", [False, True])
@@ -1869,3 +1888,367 @@ def test_qwen38_staged_compilation_disabled_when_steering_active() -> None:
     malformed.state = SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object())
     with pytest.raises(AttributeError):
         _decoder_can_stage(malformed)
+
+
+def test_project_subspace_steering_fused_residual_cpu_and_fx_graph(tmp_path: Path) -> None:
+    """Verify fused residual addend matches residual + steered(output) bit-for-bit on CPU and in FX graphs."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    g = torch.Generator().manual_seed(20261215)
+    hidden = 128
+    x = torch.randn((5, hidden), generator=g, dtype=torch.bfloat16)
+    res = torch.randn((5, hidden), generator=g, dtype=torch.bfloat16)
+    x[0, :4] = torch.tensor([-0.0, 0.0, 1.0, -2.5], dtype=torch.bfloat16)
+    res[0, :4] = torch.tensor([0.0, -0.0, 3.5, 2.5], dtype=torch.bfloat16)
+    scales = torch.tensor([[0.0], [-0.0], [0.25], [0.5], [1.0]], dtype=torch.float32)
+
+    raw_b1 = torch.randn((hidden,), generator=g, dtype=torch.float32)
+    b1 = raw_b1 / raw_b1.norm()
+    raw_b2 = torch.randn((2, hidden), generator=g, dtype=torch.float32)
+    b2, _ = torch.linalg.qr(raw_b2.t(), mode="reduced")
+    b2 = b2.t().contiguous()
+    raw_b3 = torch.randn((3, hidden), generator=g, dtype=torch.float32)
+    b3, _ = torch.linalg.qr(raw_b3.t(), mode="reduced")
+    b3 = b3.t().contiguous()
+    gain = torch.randn((hidden,), generator=g, dtype=torch.float32) * 0.05
+
+    for basis in (b1, b2, b3):
+        for strength in (0.0, 1.75, torch.tensor([1.75], dtype=torch.float32)):
+            for gd in (None, gain):
+                unfused = project_subspace_steering(x, basis, strength, scales, gain_delta=gd)
+                fused = project_subspace_steering(
+                    x, basis, strength, scales, gain_delta=gd, residual=res
+                )
+                expected = res + unfused
+                assert torch.equal(fused.view(torch.uint16), expected.view(torch.uint16))
+                # scale == 0.0 and -0.0 rows equal exact residual + x
+                assert torch.equal(fused[:2].view(torch.uint16), (res + x)[:2].view(torch.uint16))
+                if isinstance(strength, torch.Tensor) or strength != 0.0 or gd is not None:
+                    assert not torch.equal(
+                        fused[4].view(torch.uint16), (res + x)[4].view(torch.uint16)
+                    )
+                if not isinstance(strength, torch.Tensor) and strength == 0.0 and gd is None:
+                    assert unfused is x
+
+    # Zero-row tensors preserve shape/dtype without failing.
+    x0 = torch.empty((0, hidden), dtype=torch.bfloat16)
+    r0 = torch.empty((0, hidden), dtype=torch.bfloat16)
+    s0 = torch.empty((0, 1), dtype=torch.float32)
+    assert project_subspace_steering(x0, b1, 1.5, s0, residual=r0).shape == (0, hidden)
+
+    # Validation errors fire even when strength == 0.0 and gain_delta is None.
+    for st in (0.0, 1.5):
+        with pytest.raises(ValueError, match="same device"):
+            project_subspace_steering(x, b1, st, scales, residual=res.to("meta"))
+        with pytest.raises(ValueError, match="shape and dtype"):
+            project_subspace_steering(x, b1, st, scales, residual=res[:3])
+        with pytest.raises(ValueError, match="shape and dtype"):
+            project_subspace_steering(x, b1, st, scales, residual=res.float())
+
+    # FakeTensor + make_fx tracing on CUDA FakeTensors verifies single fused Triton op with zero aten.add.
+    syn = _write_deepseek_sidecar(tmp_path / "ds_fake.safetensors", layers=(4,))
+    sc = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"), hidden_size=DS_HIDDEN)
+    layer_cpu = sc.layers[4]
+
+    with FakeTensorMode():
+        fx_x = torch.empty((8, DS_HIDDEN), dtype=torch.bfloat16, device="cuda")
+        fx_r = torch.empty((8, DS_HIDDEN), dtype=torch.bfloat16, device="cuda")
+        fx_b = torch.empty((1, DS_HIDDEN), dtype=torch.float32, device="cuda")
+        fx_a = torch.empty((1,), dtype=torch.float32, device="cuda")
+        fx_s = torch.empty((8, 1), dtype=torch.float32, device="cuda")
+        fx_layer = SimpleNamespace(
+            direction=fx_b.squeeze(0),
+            alpha_tensor=fx_a,
+            attention_gain_delta=torch.empty((DS_HIDDEN,), dtype=torch.float32, device="cuda"),
+        )
+
+        gm_no_res = make_fx(lambda x_, b_, a_, s_: project_subspace_steering(x_, b_, a_, s_))(
+            fx_x, fx_b, fx_a, fx_s
+        )
+        nodes_no_res = [n for n in gm_no_res.graph.nodes if n.op == "call_function"]
+        triton_no_res = [n for n in nodes_no_res if "triton_kernel_wrapper" in str(n.target)]
+        assert len(triton_no_res) == 1
+        assert triton_no_res[0].kwargs["kwargs"]["HAS_RESIDUAL"] is False
+        assert not any("aten.add" in str(n.target) for n in nodes_no_res)
+
+        gm_fused = make_fx(
+            lambda x_, r_, s_: ds_steer_shared(x_, fx_layer, s_, residual=r_)
+        )(fx_x, fx_r, fx_s)
+        nodes_fused = [n for n in gm_fused.graph.nodes if n.op == "call_function"]
+        triton_fused = [n for n in nodes_fused if "triton_kernel_wrapper" in str(n.target)]
+        assert len(triton_fused) == 1
+        assert triton_fused[0].kwargs["kwargs"]["HAS_RESIDUAL"] is True
+        assert triton_fused[0].kwargs["kwargs"]["ResPtr"].name == "r__1"
+        assert not any("aten.add" in str(n.target) for n in nodes_fused)
+
+        # Non-unit inner stride residual cleanly falls back to PyTorch path without raising.
+        fx_r_transposed = torch.empty((DS_HIDDEN, 8), dtype=torch.bfloat16, device="cuda").t()
+        gm_fallback = make_fx(
+            lambda x_, r_, s_: ds_steer_shared(x_, fx_layer, s_, residual=r_)
+        )(fx_x, fx_r_transposed, fx_s)
+        fallback_ops = [str(n.target) for n in gm_fallback.graph.nodes if n.op == "call_function"]
+        assert not any("triton_kernel_wrapper" in op for op in fallback_ops)
+        assert any("aten.add" in op for op in fallback_ops)
+
+    # Sanity check CPU ds_steer_shared with residual matches unfused bit-for-bit.
+    x_ds = torch.randn((4, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    r_ds = torch.randn((4, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    s_ds = torch.tensor([[0.0], [-0.0], [0.5], [1.0]], dtype=torch.float32)
+    assert torch.equal(
+        ds_steer_shared(x_ds, layer_cpu, s_ds, residual=r_ds).view(torch.uint16),
+        (r_ds + ds_steer_shared(x_ds, layer_cpu, s_ds)).view(torch.uint16),
+    )
+
+
+def test_deepseek41_decoder_fuses_routed_residual_into_steer_shared_expert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify DeepSeekPreparedLayer fuses +routed into steer_shared_expert across all non-fused-addend FFN paths."""
+    import hyperflare_recipes.recipes.deepseek41.decoder as ds_decoder
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    syn = _write_deepseek_sidecar(tmp_path / "ds_dec_fuse.safetensors", layers=(4,))
+    layer = DeepSeekSteeringSidecar.load(syn, torch.device("cpu"), hidden_size=DS_HIDDEN).layers[4]
+    g = torch.Generator().manual_seed(9001)
+    tokens = 4
+    half = 2
+    routed = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    shared = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    ts = torch.tensor([[0.0], [0.5], [1.0], [-0.0]], dtype=torch.float32)
+
+    recorded_residuals: list[torch.Tensor | None] = []
+    orig_steer_shared = ds_decoder.steer_shared_expert
+
+    def spy_steer_shared(out, st, scale, *, residual=None, inplace=False):
+        recorded_residuals.append(residual)
+        return orig_steer_shared(out, st, scale, residual=residual, inplace=inplace)
+
+    monkeypatch.setattr(ds_decoder, "steer_shared_expert", spy_steer_shared)
+
+    class _SharedWithResidualSupport:
+        supports_residual = True
+
+        def __init__(self, out: torch.Tensor) -> None:
+            self._out = out
+            self.saw_residual = False
+
+        def __call__(self, x, *, encoded_bases=None, residual=None):
+            if residual is not None:
+                self.saw_residual = True
+                return self._out[: x.shape[0]] + residual
+            return self._out[: x.shape[0]].clone()
+
+    # 1. _run_ffn_gathered (all 3 branches: ffn_packed_gather, ffn_quantizer_plan, and BF16)
+    shared_mod = _SharedWithResidualSupport(shared)
+    vals_bf16 = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    meta_bf16 = torch.zeros((tokens, 8), dtype=torch.bfloat16)
+    stub_bf16 = SimpleNamespace(
+        steering=layer,
+        ffn_packed_gather=False,
+        ffn_quantizer_plan=None,
+        experts=lambda *a, **kw: routed,
+        shared=shared_mod,
+    )
+    out_bf16, _ = DeepSeekPreparedLayer._run_ffn_gathered(stub_bf16, vals_bf16, meta_bf16, token_scale=ts)
+    assert not shared_mod.saw_residual
+    assert recorded_residuals[-1] is routed
+    expected = routed + orig_steer_shared(shared, layer, ts)
+    assert torch.equal(out_bf16.view(torch.uint16), expected.view(torch.uint16))
+
+    # Branch 2: ffn_quantizer_plan is not None
+    monkeypatch.setattr(ds_decoder, "pack_mxfp8_scale_mma", lambda srows, h: srows)
+    vals_fp8_bf16 = torch.zeros((tokens, DS_HIDDEN // 2), dtype=torch.bfloat16)
+    scale_bf16_cols = DS_HIDDEN // 64
+    meta_fp8 = torch.zeros((tokens, scale_bf16_cols + 8), dtype=torch.bfloat16)
+    stub_fp8 = SimpleNamespace(
+        steering=layer,
+        ffn_packed_gather=False,
+        ffn_quantizer_plan=object(),
+        ffn_meta_scale_cols=scale_bf16_cols,
+        experts=lambda *a, **kw: routed,
+        shared=shared_mod,
+    )
+    out_fp8, _ = DeepSeekPreparedLayer._run_ffn_gathered(stub_fp8, vals_fp8_bf16, meta_fp8, token_scale=ts)
+    assert not shared_mod.saw_residual
+    assert recorded_residuals[-1] is routed
+    assert torch.equal(out_fp8.view(torch.uint16), expected.view(torch.uint16))
+
+    # Branch 3: ffn_packed_gather=True
+    monkeypatch.setattr(
+        ds_decoder,
+        "_unpack_ffn_gathered",
+        lambda packed, *, hidden, top_k: (
+            packed,
+            torch.zeros((1, tokens, hidden // 32), dtype=torch.uint8),
+            torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8),
+            torch.zeros((tokens, top_k), dtype=torch.int32),
+            torch.ones((tokens, top_k), dtype=torch.float32),
+        ),
+    )
+    stub_packed = SimpleNamespace(
+        steering=layer,
+        ffn_packed_gather=True,
+        ffn_vals_bf16_cols=DS_HIDDEN // 2,
+        ffn_top_k=8,
+        experts=lambda *a, **kw: routed,
+        shared=shared_mod,
+    )
+    out_packed, _ = DeepSeekPreparedLayer._run_ffn_gathered(stub_packed, vals_fp8_bf16, None, token_scale=ts)
+    assert not shared_mod.saw_residual
+    assert recorded_residuals[-1] is routed
+    assert torch.equal(out_packed.view(torch.uint16), expected.view(torch.uint16))
+
+    # FakeTensor FX check on _run_ffn_gathered(ffn_packed_gather=True): zero standalone aten.add.Tensor!
+    monkeypatch.setattr(ds_decoder, "steer_shared_expert", orig_steer_shared)
+    with FakeTensorMode():
+        fx_vals = torch.empty((tokens, DS_HIDDEN // 2), dtype=torch.bfloat16, device="cuda")
+        fx_routed = torch.empty((tokens, DS_HIDDEN), dtype=torch.bfloat16, device="cuda")
+        fx_shared = torch.empty((tokens, DS_HIDDEN), dtype=torch.bfloat16, device="cuda")
+        fx_ts = torch.empty((tokens, 1), dtype=torch.float32, device="cuda")
+        fx_layer = SimpleNamespace(
+            direction=torch.empty((DS_HIDDEN,), dtype=torch.float32, device="cuda"),
+            alpha_tensor=torch.empty((1,), dtype=torch.float32, device="cuda"),
+            attention_gain_delta=torch.empty((DS_HIDDEN,), dtype=torch.float32, device="cuda"),
+        )
+        fx_stub = SimpleNamespace(
+            steering=fx_layer,
+            ffn_packed_gather=True,
+            ffn_vals_bf16_cols=DS_HIDDEN // 2,
+            ffn_top_k=8,
+            experts=lambda *a, **kw: fx_routed,
+            shared=lambda *a, **kw: fx_shared,
+        )
+        gm = make_fx(lambda v, s: DeepSeekPreparedLayer._run_ffn_gathered(fx_stub, v, None, token_scale=s)[0])(
+            fx_vals, fx_ts
+        )
+        ops = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        assert any("triton_kernel_wrapper" in op for op in ops)
+        assert not any("aten.add" in op for op in ops)
+
+    # 2. split_mhc and standard paths: fuse residual when mlp_reduce.fused_addend=False, keep addend when True.
+    monkeypatch.setattr(ds_decoder, "steer_shared_expert", spy_steer_shared)
+    res_in = torch.zeros((tokens, 4, DS_HIDDEN), dtype=torch.bfloat16)
+    norm_in = torch.zeros((tokens, DS_HIDDEN), dtype=torch.bfloat16)
+    att_raw = torch.randn((tokens, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
+    post_t = torch.zeros((tokens, 4), dtype=torch.float32)
+    comb_t = torch.zeros((tokens, 4), dtype=torch.float32)
+    mix_t = torch.zeros((tokens, 4), dtype=torch.float32)
+    meta = SimpleNamespace(steering_scale=ts, token_ids=torch.zeros(tokens, dtype=torch.int64))
+
+    for split_mhc in (True, False):
+        for fused_addend in (False, True):
+            recorded_residuals.clear()
+            seen_reduce: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+
+            class _MockReduce:
+                def __init__(self, fa: bool) -> None:
+                    self.fused_addend = fa
+
+                def __call__(self, x, *, addend=None, dependencies=()):
+                    seen_reduce.append((x, addend))
+                    return x if addend is None else x + addend
+
+            layer_stub = SimpleNamespace(
+                row_shard_dma=False,
+                row_shard_roce=False,
+                engram=None,
+                carry=False,
+                pipelined_ffn=False,
+                pipelined_attn=None,
+                pipelined_attn_hc=False,
+                split_mhc=split_mhc,
+                attn_fused_mhc=None,
+                ffn_fused_mhc=None,
+                defer_mlp_reduce=False,
+                has_image_mask=False,
+                has_valid_tokens=False,
+                steering=layer,
+                concurrent_shared=None,
+                post=None,
+                attention_hc=SimpleNamespace(
+                    __call__=lambda *a, **kw: (res_in, post_t, comb_t, norm_in),
+                    post_y_norm=lambda *a, **kw: (res_in, norm_in, None, None),
+                    start_sinkhorn=lambda r, dep, *, anchors=(): SimpleNamespace(pre_out=None),
+                    finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
+                ),
+                attention=lambda norm, m, sel, **kw: (att_raw.clone(), (), sel),
+                attention_reduce=lambda x, dependencies=(): x,
+                ffn_hc=SimpleNamespace(
+                    __call__=lambda *a, **kw: (res_in, post_t, comb_t, norm_in),
+                    post_y_norm=lambda *a, **kw: (res_in, norm_in, None, None),
+                    start_sinkhorn=lambda r, dep, *extra, anchors=(): SimpleNamespace(pre_out=None),
+                    finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
+                ),
+                router_projection=lambda x: x,
+                router=lambda logits, **kw: SimpleNamespace(ids=None, weights=None, selected_logits=None),
+                experts=lambda norm, ids, w, **kw: routed,
+                shared=lambda norm: shared.clone(),
+                mlp_reduce=_MockReduce(fused_addend),
+            )
+            if not split_mhc:
+                layer_stub.attention_hc = lambda *a, **kw: (res_in, post_t, comb_t, norm_in)
+                layer_stub.ffn_hc = lambda *a, **kw: (res_in, post_t, comb_t, norm_in)
+            inc, _, _, _ = DeepSeekPreparedLayer.__call__(layer_stub, (res_in,), mix_t, meta, None, None)
+            if fused_addend:
+                assert recorded_residuals == [None]
+                assert seen_reduce[0][0] is routed
+                assert seen_reduce[0][1] is not None
+            else:
+                assert recorded_residuals == [routed]
+                assert seen_reduce[0][1] is None
+            assert torch.equal(inc[0].view(torch.uint16), expected.view(torch.uint16))
+
+    # 3. pipelined_ffn (both halves A and B fuse residual=routed_a / routed_b)
+    recorded_residuals.clear()
+    routed_a, routed_b = routed[:half], routed[half:]
+    shared_a, shared_b = shared[:half], shared[half:]
+    calls_exp = iter([routed_a, routed_b])
+    calls_sh = iter([shared_a.clone(), shared_b.clone()])
+    seen_partials: list[torch.Tensor] = []
+
+    class _MockCR:
+        def start(self, x, *, dependencies=(), anchors=()):
+            seen_partials.append(x)
+            return SimpleNamespace(output=x)
+
+        def finish(self, pending, dep):
+            return pending.output
+
+    pipe_stub = SimpleNamespace(
+        row_shard_dma=False,
+        row_shard_roce=False,
+        engram=None,
+        carry=False,
+        half_tokens=half,
+        pipelined_ffn=True,
+        pipelined_attn=None,
+        pipelined_attn_hc=False,
+        defer_mlp_b=False,
+        split_mhc=False,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        steering=layer,
+        post=None,
+        attention_hc=lambda *a, **kw: (res_in, post_t, comb_t, norm_in),
+        attention=lambda norm, m, sel, **kw: (att_raw, (), sel),
+        att_reduce_0=lambda x, dependencies=(): x,
+        cr_att_1=_MockCR(),
+        cr_mlp_0=_MockCR(),
+        cr_mlp_1=_MockCR(),
+        ffn_hc=lambda att, r, p, c, **kw: (r, p, c, norm_in[: att.shape[0]]),
+        router_projection=lambda x: x,
+        router=lambda logits, **kw: SimpleNamespace(
+            ids=torch.zeros((logits.shape[0], 1), dtype=torch.int32),
+            weights=None,
+            selected_logits=None,
+        ),
+        experts=lambda *a, **kw: next(calls_exp),
+        shared=lambda *a, **kw: next(calls_sh),
+    )
+    inc_pipe, _, _, _ = DeepSeekPreparedLayer.__call__(pipe_stub, (res_in,), mix_t, meta, None, None)
+    assert len(recorded_residuals) == 2
+    assert recorded_residuals[0] is routed_a
+    assert recorded_residuals[1] is routed_b
+    assert torch.equal(inc_pipe[0].view(torch.uint16), expected.view(torch.uint16))

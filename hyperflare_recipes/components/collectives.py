@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import inspect
 import itertools
 from math import prod
+import os
 import sys
 import weakref
 
@@ -25,6 +26,7 @@ import triton
 import triton.language as tl
 from b12x.preparation import CollectiveRequirement, PreparedCall
 
+from hyperflare_recipes.components.sm89 import is_sm89
 from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
@@ -273,6 +275,25 @@ def create_result_broadcast_runtime(group, device, *, layouts, ipc=None):
         columns=256 * dist.get_world_size(group), ipc=ipc)
 
 
+def _sm89_tp8_dma_fp8_mode(group, device) -> str | None:
+    """Resolve the explicit SM89 TP8 DMA wire mode ('i6_ring' default, env-overrideable)."""
+    if not is_sm89(device):
+        return None
+    import torch.distributed as dist
+
+    world_size = 0
+    try:
+        world_size = int(dist.get_world_size(group))
+    except Exception:
+        size_fn = getattr(group, "size", None)
+        if callable(size_fn):
+            world_size = int(size_fn())
+    if world_size != 8:
+        return None
+    raw = os.environ.get("B12X_PCIE_DMA_FP8", "").strip()
+    return raw if raw else "i6_ring"
+
+
 def create_dma_all_reduce_runtime(
     group,
     device,
@@ -289,11 +310,14 @@ def create_dma_all_reduce_runtime(
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
+    fp8 = _sm89_tp8_dma_fp8_mode(group, device)
+    kwargs = {"fp8": fp8} if fp8 is not None else {}
     return DmaAllReduce(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
+        **kwargs,
     )
 
 
@@ -339,9 +363,15 @@ def packed_broadcast_layout(fields):
 
 def _roce(runtime):
     """True for a RoCEnante runtime joining ranks on separate hosts."""
-    from ignition.components import roce
+    if runtime is None:
+        return False
+    try:
+        from ignition.components import roce
 
-    return isinstance(runtime, roce.AllReduce)
+        all_reduce_cls = roce.AllReduce
+    except ImportError:
+        return False
+    return isinstance(runtime, all_reduce_cls)
 
 
 def _roce_reserve_sms(runtime) -> int:
@@ -356,6 +386,42 @@ def _roce_reserve_sms(runtime) -> int:
     return pipe_blocks
 
 
+def _dcp_all_to_all(runtime) -> bool:
+    """True for a PCIe DcpAllToAll (BAR1 RingGather / DCP) runtime."""
+    if runtime is None:
+        return False
+    dcp_types = []
+    try:
+        from b12x.comm import pcie
+
+        for attr in ("DcpAllToAll", "PCIeDCPA2A", "PCIeDCPA2APool"):
+            cls = getattr(pcie, attr, None)
+            if isinstance(cls, type):
+                dcp_types.append(cls)
+    except ImportError:
+        pass
+    try:
+        from b12x.comm.pcie import pcie_dcp_a2a
+
+        for attr in ("DcpAllToAll", "PCIeDCPA2A", "PCIeDCPA2APool"):
+            cls = getattr(pcie_dcp_a2a, attr, None)
+            if isinstance(cls, type):
+                dcp_types.append(cls)
+    except ImportError:
+        pass
+    return bool(dcp_types) and isinstance(runtime, tuple(dcp_types))
+
+
+def _dcp_reserve_sms(runtime) -> int:
+    """Minimum SMs to reserve for concurrent BAR1 DcpAllToAll / RingGather kernels."""
+    required = getattr(runtime, "required_sms", None)
+    if required is None:
+        return 8
+    if isinstance(required, bool) or not isinstance(required, int) or required <= 0:
+        raise ValueError(f"DcpAllToAll runtime required_sms must be a positive integer, got {required!r}")
+    return max(8, required)
+
+
 def _collective_reserve_sms(runtime) -> int:
     """Minimum SMs cooperative kernels must leave free alongside a concurrent collective."""
     if _roce(runtime):
@@ -367,6 +433,8 @@ def _collective_reserve_sms(runtime) -> int:
                 f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
             )
         return blocks
+    if _dcp_all_to_all(runtime):
+        return _dcp_reserve_sms(runtime)
     return 2
 
 

@@ -22,6 +22,8 @@ from b12x.preparation import PreparedCall
 from b12x.quantization import mla_norm_mxfp8, mxfp8
 
 from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components.sm89 import is_sm89
+from hyperflare_recipes.components.stream_fork import forward_execution
 from hyperflare_recipes.components.attention_output import (
     PreparedGroupedOutputProjection,
     supports_wo_prequantized_out,
@@ -2792,10 +2794,74 @@ def resolve_split_swa_h24(
     return True
 
 
-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
-    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
+_EXTEND_HEAD_TOKEN_THRESHOLD = 1536
+_SM89_VERIFY_EXTEND_DEFAULT_MIN_TOKENS = 96
+
+
+def _sm89_verify_extend_min_tokens() -> int | None:
+    """Resolve FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS (auto=96, off/0 disables single-pass verify)."""
+    raw = os.environ.get("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", "auto").strip().lower()
+    if raw in ("", "auto"):
+        return _SM89_VERIFY_EXTEND_DEFAULT_MIN_TOKENS
+    if raw in ("0", "off", "false", "no"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS must be 'auto', 'off'/'0', or a positive integer, got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS must be >= 1 when enabled, got {raw!r}"
+        )
+    return value
+
+
+def _use_sm89_verify_extend(*, mode: str, mla_tokens: int, heads: int, device) -> bool:
+    """Return True when SM89 wide-verify should run single-pass Sm89PrefillMGKernel (unfused).
+
+    On SM89 TP8 (8 local heads, 114 SMs), Sm89PrefillMGKernel launches ``grid=(mla_tokens,)``
+    without KV splitting; for wide packed verification (``mla_tokens >= 96`` by default,
+    tunable via ``FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS``), it fills ~1 wave and eliminates
+    split-KV partial buffer traffic and 40 merge launches/step while keeping WO unfused
+    (fused MLA->MXFP8 WO in b12x is SM120/SM121-only).
+    """
+    if mode != "verify" or not is_sm89(device):
+        return False
+    local_heads = int(heads)
+    if local_heads < 8 or local_heads % 8 != 0:
+        return False
+    min_tokens = _sm89_verify_extend_min_tokens()
+    return min_tokens is not None and int(mla_tokens) >= min_tokens
+
+
+def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:
+    """Return True when decode or verify has enough head-token occupancy for single-pass extend.
+
+    Prefill always runs ``extend`` and draft stays on ``decode``.
+    Wide-head configurations (``heads >= 32``, e.g., DP-Attention 64H or TP2 32H)
+    qualify for ``decode`` and ``verify`` once ``mla_tokens > 32`` and
+    ``mla_tokens * heads >= 1536`` (``mla_tokens >= 33`` at 64H, ``>= 48`` at 32H).
+    Narrower head partitions (``heads < 32``, e.g., TP3 24H, TP4 16H, or TP8 8H)
+    keep ``decode`` on split-KV and qualify ``verify`` once ``mla_tokens >= 128``
+    and ``mla_tokens * heads >= 1536`` (``>= 128`` at 24H/16H, ``>= 192`` at 8H).
+    """
+    tokens = int(mla_tokens)
+    local_heads = int(heads)
+    if tokens <= 32 or tokens * local_heads < _EXTEND_HEAD_TOKEN_THRESHOLD:
+        return False
+    if mode == "verify":
+        return local_heads >= 32 or tokens >= 128
+    if mode == "decode":
+        return local_heads >= 32
+    return False
+
+
+def _supports_fused_mxfp8_wo(*, mode: str, mla_tokens: int, heads: int, output_weight, angles, device) -> bool:
+    """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
     return (
-        mode == "prefill"
+        (mode == "prefill" or _is_wide_extend_stage(mode=mode, mla_tokens=mla_tokens, heads=heads))
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -2822,6 +2888,7 @@ class PreparedAttention:
     mla_fused_q_rope = False
     mla_fuses_mxfp8_wo = False
     fused_mxfp8_wo = False
+    sm89_verify_extend = False
     split_swa_h24 = False
     use_request_page_table = False
     external_tail = False
@@ -3067,7 +3134,6 @@ class PreparedAttention:
             sink_weight = weights["sink"]
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
-        mla_mode = "decode" if mode in ("decode", "verify", "draft") else "extend"
         has_valid_output_weight = not (
             self.external_tail
             or (hasattr(output_weight, "wo_a") and getattr(output_weight.wo_a, "scale_mma", None) is None)
@@ -3078,12 +3144,13 @@ class PreparedAttention:
         wo_groups = int(getattr(output_weight, "groups", 0) or 0)
         wo_group_width = int(getattr(output_weight, "group_width", 0) or 0)
         wo_hpg = local_heads // wo_groups if (query_buf.ndim == 3 and wo_groups > 0) else 0
+        sm89_device = is_sm89(device)
         self._want_mxfp8_wo = bool(
             has_valid_output_weight
+            and not sm89_device
             and not isinstance(output_weight, dict)
             and supports_prefill_mg_mxfp8_inv_rope_out()
             and supports_wo_prequantized_out()
-            and mla_mode == "extend"
             and mode == "prefill"
             and mla_compute_mode == "bf16"
             and mla_tokens > 32
@@ -3104,6 +3171,19 @@ class PreparedAttention:
                 mode=mode, mla_tokens=mla_tokens, heads=local_heads,
                 output_weight=output_weight, angles=self.angles, device=device,
             )
+        )
+        self.sm89_verify_extend = bool(
+            not self.fused_mxfp8_wo
+            and _use_sm89_verify_extend(
+                mode=mode, mla_tokens=mla_tokens, heads=local_heads, device=device,
+            )
+        )
+        # Switch decode/verify to single-pass extend when fused MXFP8 WO activates (SM120/SM121)
+        # or on SM89 wide-verify where Sm89PrefillMGKernel avoids split-KV partial writes + merge.
+        mla_mode = (
+            "extend"
+            if (mode == "prefill" or self.fused_mxfp8_wo or self.sm89_verify_extend)
+            else "decode"
         )
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
@@ -3401,6 +3481,7 @@ class PreparedAttention:
         self.mla_uses_request_page_table = bool(
             self.ratio
             and not self.dfly_indexed
+            and not self.fused_mxfp8_wo
             and mla_mode == "extend"
             and isinstance(PreparedCompressedMLA, type)
             and _compressed_mla_supports_request_ids()
@@ -3423,6 +3504,7 @@ class PreparedAttention:
         )
         mg_q_angles = bool(
             mla_mode == "extend"
+            and not sm89_device
             and query_buf.shape[1] == 64
             and self.angles is not None
             and supports_prefill_mg_q_angles()
@@ -3442,11 +3524,10 @@ class PreparedAttention:
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
             None if (self.fused_mxfp8_wo or self._want_mxfp8_wo) else attended_buf,
             window_page_size=self.staging_page_size,
-            # Speculative rows use explicit indices into staged caches. Their
-            # prepared row bound belongs to the decode contract, including
-            # multi-request verification and noncausal draft blocks.
+            # Speculative rows supply explicit indices into staged caches, which single-pass
+            # extend accepts directly; keep decode_row_capacity set only for split-KV decode.
             mode=mla_mode,
-            decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
+            decode_row_capacity=mla_tokens if mla_mode == "decode" else None,
             session=session, name=f"{name}.attention",
             workspace=workspace, compute_mode=mla_compute_mode,
             swa_history_present=self.split_swa_h24,
@@ -4608,9 +4689,16 @@ class PreparedAttention:
         )
         return output, records, selection
 
-    def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-             prequant_qkv_bases=None, shard_inputs=None):
+    def _run(self, *args, **kwargs):
+        # The compiled artifact owns its execution scope, not the trace.
+        if torch.compiler.is_compiling() or getattr(self, "concurrent_query", None) is None:
+            return self._run_attention(*args, **kwargs)
+        with forward_execution(self, args, kwargs):
+            return self._run_attention(*args, **kwargs)
+
+    def _run_attention(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+                       mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
+                       prequant_qkv_bases=None, shard_inputs=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata

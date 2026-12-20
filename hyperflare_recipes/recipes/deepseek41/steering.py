@@ -94,7 +94,11 @@ class SteeringSidecar:
 
 
 def steer_attention(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor,
+    steering: LayerSteering,
+    token_scale: torch.Tensor,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Apply scaled directional removal and row-gain rescaling to attention outputs or zero-bias TP partials."""
     return project_subspace_steering(
@@ -103,16 +107,24 @@ def steer_attention(
         steering.alpha_tensor,
         token_scale,
         gain_delta=steering.attention_gain_delta,
+        inplace=inplace,
     )
 
 
 def steer_shared_expert(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor,
+    steering: LayerSteering,
+    token_scale: torch.Tensor,
+    *,
+    residual: torch.Tensor | None = None,
+    inplace: bool = False,
 ) -> torch.Tensor:
-    """Apply scaled directional removal to one rank's shared-expert partial before all-reduce."""
+    """Apply scaled directional removal to one rank's shared-expert partial (with optional fused residual)."""
     return project_subspace_steering(
         output,
         steering.direction,
         steering.alpha_tensor,
         token_scale,
+        residual=residual,
+        inplace=inplace,
     )

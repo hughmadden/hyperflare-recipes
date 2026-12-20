@@ -451,3 +451,22 @@ def test_tensor_strength_requires_one_fp32_value(strength):
 def test_tensor_strength_must_share_output_device():
     with pytest.raises(ValueError, match="same device"):
         project_subspace_steering(torch.ones(1, 2), torch.ones(2), torch.ones(1, device="meta"), torch.ones(1, 1))
+
+
+@pytest.mark.parametrize("gain", [None, torch.tensor([0.5, -0.25])])
+def test_fused_residual_matches_unfused_and_validates(gain):
+    x = torch.tensor([[1.5, -0.5], [2.0, 1.0], [-1.0, 0.25]], dtype=torch.bfloat16)
+    res = torch.tensor([[0.25, 0.5], [-0.5, 1.25], [3.0, -0.75]], dtype=torch.bfloat16)
+    scales = torch.tensor([[0.0], [-0.0], [1.0]])
+    basis = torch.tensor([1.0, 0.0])
+    for strength in (0.0, 3.26, torch.tensor([3.26])):
+        unfused = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
+        fused = project_subspace_steering(x, basis, strength, scales, gain_delta=gain, residual=res)
+        assert torch.equal(fused.view(torch.uint16), (res + unfused).view(torch.uint16))
+        assert torch.equal(fused[:2].view(torch.uint16), (res + x)[:2].view(torch.uint16))
+    with pytest.raises(ValueError, match="same device"):
+        project_subspace_steering(x, basis, 1.0, scales, residual=res.to("meta"))
+    with pytest.raises(ValueError, match="shape and dtype"):
+        project_subspace_steering(x, basis, 1.0, scales, residual=res[:1])
+    with pytest.raises(ValueError, match="shape and dtype"):
+        project_subspace_steering(x, basis, 1.0, scales, residual=res.float())

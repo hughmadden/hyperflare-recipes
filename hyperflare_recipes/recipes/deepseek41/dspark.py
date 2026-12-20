@@ -9,9 +9,11 @@ from weakref import WeakKeyDictionary
 
 import torch
 
-from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
@@ -62,13 +64,26 @@ class PreparedDraft:
     draft_columns = None
     logit_slice = None
     logit_pre_sliced = False
+    draft_block = None
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
+                 draft_block: int | None = None, embedding_runtime=None,
                  policy: DeepSeek41TP3Policy | None = None, push_v2_peer_ptrs=None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
+        rows = metadata.starts.numel()
+        if draft_block is not None:
+            if type(draft_block) is not int or draft_block < 1:
+                raise ValueError(f"draft_block must be a positive integer, got {draft_block!r}")
+            if (rows <= 0 or metadata.positions.numel() != rows * draft_block
+                    or metadata.max_query_tokens != draft_block):
+                raise ValueError(
+                    f"draft_block {draft_block} must match metadata ({rows} rows, "
+                    f"{metadata.positions.numel()} positions, max_query_tokens={metadata.max_query_tokens})"
+                )
+        self.draft_block = metadata.positions.numel() // rows if rows > 0 and metadata.positions.numel() % rows == 0 else None
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         self.policy = policy
         self.head_hidden_shape = tuple(scratch.hidden.shape)
@@ -95,10 +110,28 @@ class PreparedDraft:
                 if policy is not None and policy.memory.embed_rows
                 else None
             )
-            self.embedding = None if self.host_rows is not None else PreparedEmbedding(
-                weights.embedding, metadata.token_ids, scratch.embedding,
-                num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding"
-            ).functional(session=session, dynamic_inputs=True)
+            if self.host_rows is not None:
+                self.embedding = None
+            elif weights.embedding.shape[1] != scratch.embedding.shape[1]:
+                if embedding_runtime is None:
+                    raise ValueError("sharded token embedding requires an embedding collective runtime")
+                local_shape = (scratch.embedding.shape[0], weights.embedding.shape[1])
+                local_embedding = (
+                    torch.zeros(local_shape, dtype=scratch.embedding.dtype, device=scratch.embedding.device)
+                    if examples is None
+                    else declaration_tensor(examples, "draft.local_embedding", local_shape,
+                                            scratch.embedding.dtype, scratch.embedding.device)
+                )
+                self.embedding = PreparedShardedEmbedding(
+                    weights.embedding, metadata.token_ids, local_embedding,
+                    scratch.embedding, runtime=embedding_runtime, coordinator=coordinator, session=session,
+                    name=name + ".embedding", num_rows=metadata.live_counts[:1],
+                ).functional(session=session, dynamic_inputs=True)
+            else:
+                self.embedding = PreparedEmbedding(
+                    weights.embedding, metadata.token_ids, scratch.embedding,
+                    num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding"
+                ).functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
             self.split_swa_h24 = resolve_split_swa_h24(
                 scratch=scratch,
@@ -203,6 +236,8 @@ class PreparedDraft:
                         head_scratch_in.device, policy.decode.draft_head_act_scale
                     ),
                 )
+        elif not isinstance(head, torch.Tensor) and is_sm89(head_scratch_in.device):
+            head_kwargs["activation_mode"] = "auto"
         self.head = PreparedVocabularyProjection(head_scratch_in, head, local_logits, head_out,
             runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
             workspace=workspace, gather=not vocabulary_parallel, **head_kwargs).functional(session=session)
@@ -254,7 +289,8 @@ class PreparedDraft:
                     f"sample_indices length {metadata.sample_indices.numel()} is not divisible by rows {rows}"
                 )
             block = metadata.sample_indices.numel() // rows
-            slice_range = (start, stop, block)
+            if (start, stop) != (0, block):
+                slice_range = (start, stop, block)
         head_hidden, hidden = collapse_rmsnorm(
             residual,
             pre_mix,

@@ -9,6 +9,7 @@ import inspect
 
 import torch
 
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
 from ignition.preparation.persistent import persistent_cat, persistent_copy, persistent_empty
 
@@ -209,11 +210,11 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         return packed
 
     def _pack_blocks(self, parts, *, dim, temporary=False, k_alignment=128):
-        from b12x.gemm.blockscaled import pack_weight
-
         self._session.flush()
         columns = sum(part[0].shape[1] for part in parts) if dim == 1 else parts[0][0].shape[1]
-        concatenate = torch.cat if temporary or columns % k_alignment else persistent_cat
+        sm89 = is_sm89(getattr(self, "device", parts[0][0].device))
+        alignment = 32 if sm89 and k_alignment == 128 else k_alignment
+        concatenate = torch.cat if temporary or columns % alignment else persistent_cat
         values = concatenate([p[0] for p in parts], dim=dim) if len(parts) > 1 else parts[0][0]
         retain_rows = bool(getattr(self, "retain_linear_scale_rows", True))
         # Keep expanded row scales transient when dropped (retain_scale_rows=False) so they never
@@ -227,6 +228,36 @@ class BlockFP8WeightLoader(DirectWeightLoader):
             ],
             dim=dim,
         )
+        if sm89:
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+            from b12x.quantization.mxfp8 import MXFP8Rows
+
+            # Ada reads linear UE8M0 rows directly; only the fused shared down projection needs K64.
+            scale_rows = scales.view(torch.float8_e8m0fnu).unsqueeze(0)
+            rows, cols = values.shape
+            padded_cols = cols
+            if k_alignment == 64 and cols % 64 != 0:
+                padded_cols = ((cols + 63) // 64) * 64
+                padded_values = (torch.empty if temporary else persistent_empty)(
+                    (rows, padded_cols), dtype=values.dtype, device=self.device
+                )
+                padded_values[:, :cols].copy_(values)
+                padded_values[:, cols:].zero_()
+                padded_scales = (torch.empty if temporary else persistent_empty)(
+                    (1, rows, padded_cols // 32), dtype=torch.uint8, device=self.device
+                )
+                padded_scales[:, :, : cols // 32].copy_(scale_rows.view(torch.uint8))
+                padded_scales[:, :, cols // 32 :].fill_(127)
+                values = padded_values
+                scale_rows = padded_scales.view(torch.float8_e8m0fnu)
+            return MXFP8LinearWeight(
+                MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_rows),
+                cols,
+                padded_cols,
+                rows,
+            )
+        from b12x.gemm.blockscaled import pack_weight
+
         options = {} if temporary else {"allocate": persistent_empty}
         if not retain_rows:
             options["retain_scale_rows"] = False
@@ -253,7 +284,8 @@ class BlockFP8WeightLoader(DirectWeightLoader):
             )
         r0, r1 = _aligned_range(rows, max(n, rows[1]) if pad and rows else n, rblk)
         c0, c1 = _aligned_range(columns, max(k, columns[1]) if pad and columns else k, cblk)
-        allocate = torch.empty if temporary or (c1 - c0) % k_alignment else persistent_empty
+        alignment = 32 if is_sm89(self.device) and k_alignment == 128 else k_alignment
+        allocate = torch.empty if temporary or (c1 - c0) % alignment else persistent_empty
         values = allocate((r1 - r0, c1 - c0), dtype=weight.dtype, device=self.device)
         scales = torch.empty(((r1 - r0) // rblk, (c1 - c0) // cblk), dtype=torch.uint8, device=self.device)
         nr, nc = max(0, min(r1, n) - r0), max(0, min(c1, k) - c0)
@@ -293,7 +325,7 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         """Pack WO-A/WO-B MXFP8 projections with optional zero-copy contiguous ``(values, scale_mma)`` pairing."""
         from b12x.gemm import wo_projection
 
-        pack_transient = bool(contiguous_pair)
+        pack_transient = bool(contiguous_pair) and not is_sm89(self.device)
         a, sa, ra, ca = self._dense_blocks(prefix + ".wo_a", rows=groups, pad=pad, temporary=pack_transient)
         b, sb, rb, cb = self._dense_blocks(prefix + ".wo_b", columns=groups, pad=pad, temporary=pack_transient)
         self._session.flush()
@@ -306,6 +338,27 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         group_width = c["num_attention_heads"] * c["head_dim"] // c["o_groups"]
         rank = c["o_lora_rank"]
         hidden = c["hidden_size"]
+        if is_sm89(self.device):
+            from b12x.gemm.wo_projection import MXFP8Rows, WOProjectionMXFP8Weights
+
+            def _expand_scales(raw_scales, target_shape):
+                expanded = raw_scales.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
+                storage = persistent_empty(expanded.shape, dtype=torch.uint8, device=self.device)
+                storage.copy_(expanded)
+                return storage.view(torch.float8_e8m0fnu).view(target_shape)
+
+            a_values = a if num_groups == 1 else a.view(num_groups, rank, group_width).permute(1, 2, 0)
+            a_scales = _expand_scales(sa, (num_groups, rank, group_width // 32))
+            b_scales = _expand_scales(sb, (1, hidden, num_groups * rank // 32))
+            return WOProjectionMXFP8Weights(
+                wo_a=MXFP8Rows(values=a_values, scale_rows=a_scales, scale_mma=a_scales),
+                wo_b=MXFP8Rows(values=b, scale_rows=b_scales, scale_mma=b_scales),
+                groups=num_groups,
+                group_width=group_width,
+                rank=rank,
+                hidden=hidden,
+                sfb_k_replicated=ca == 128,
+            )
         pack_kwargs = {
             "groups": num_groups,
             "group_width": group_width,
