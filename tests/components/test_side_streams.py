@@ -432,3 +432,57 @@ def test_side_streams_aot_unbacked_handle_traces_without_specializing_or_requiri
         with pytest.raises(RuntimeError, match="closed"):
             torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)(anchor, inp, out)
 
+
+def test_side_streams_aot_tracing_does_not_guard_on_task_run_type():
+    """Regression: compile_pool pickles local Task.run closures as _Unavailable; tracing must not guard on task.run."""
+    from hyperflare_recipes.components import side_streams
+
+    class _UnavailableStub:
+        pass
+
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.handle = 999_998
+    task.stream_handle = 4322
+    task.run = _UnavailableStub()
+    task.purpose = "aot-unavailable-run-test"
+    task.low_priority = False
+    task.high_priority = False
+    task._closed = False
+
+    compile_count = [0]
+
+    def _capture_backend(gm, examples):
+        compile_count[0] += 1
+        return lambda *args: (next(a for a in reversed(args) if isinstance(a, torch.Tensor)) + 1,)
+
+    anchor = torch.zeros((1,), dtype=torch.bfloat16)
+    inp = torch.zeros((4, 4), dtype=torch.bfloat16)
+    out = torch.zeros((4, 4), dtype=torch.bfloat16)
+
+    def _fn(t, a, x, y):
+        t.launch(a, (x,), (y,))
+        t.join(a, (x,), (y,))
+        return y + 1
+
+    with torch.compiler.config.patch(unbacked_sources=r".*\.(?:[A-Za-z0-9_]*handle)"):
+        compiled = torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)
+        res1 = compiled(task, anchor, inp, out)
+        assert res1.shape == out.shape
+        assert compile_count[0] == 1
+
+        # Swap task.run from _UnavailableStub to a live callable (matching worker -> live rank binding):
+        # zero recompilation / guard mismatch must occur.
+        live_task = side_streams.Task.__new__(side_streams.Task)
+        live_task.handle = 999_999
+        live_task.stream_handle = 4323
+        live_task.run = lambda inputs, outputs: None
+        live_task.purpose = "aot-unavailable-run-test"
+        live_task.low_priority = False
+        live_task.high_priority = False
+        live_task._closed = False
+
+        res2 = compiled(live_task, anchor, inp, out)
+        assert res2.shape == out.shape
+        assert compile_count[0] == 1
+
+
