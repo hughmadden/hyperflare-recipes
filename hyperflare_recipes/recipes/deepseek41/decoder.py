@@ -11601,6 +11601,8 @@ class PreparedDecoder:
             and (self.encoder_only or self.packing is not None)
             and scoring is None
             and can_overlap
+            and self._offload_runtime is None
+            and metadata.starts.numel() == 1
             and (_is_dma_runtime(runtime) or roce_overlap)
             and row_shard_surfaces(runtime)
             and world > 1
@@ -11609,6 +11611,19 @@ class PreparedDecoder:
             and (not roce_overlap or encoder_tokens >= _min_roce_overlap_tokens(scratch.residual.device))
             and (not roce_overlap or engram_all_full)
             and encoder_tokens % _row_shard_dma_alignment(world) == 0
+            and (
+                not _is_dma_runtime(runtime)
+                or (
+                    (
+                        (encoder_tokens // 2 + _dma_row_align(runtime, 5120) - 1)
+                        // _dma_row_align(runtime, 5120)
+                    )
+                    * _dma_row_align(runtime, 5120)
+                    * 5120
+                    * 2
+                    <= runtime.max_bytes
+                )
+            )
             and PreparedReduceScatter.fits(
                 runtime, scratch.attention.output[: encoder_tokens // 2], scratch.attention_output[: encoder_tokens // (2 * world)]
             )
