@@ -494,3 +494,225 @@ def test_qmma_owner_provenance_separates_weight_packs_cpu() -> None:
                 assert params["weight_pack"] == "canonical_presplit"
             else:
                 assert "weight_pack" not in params
+
+
+def test_sm89_w4a8_weight_pack_defaults_standard_and_rejects_canonical_presplit(monkeypatch) -> None:
+    """SM89 W4A8 MoE defaults to 'standard' and rejects explicit 'canonical_presplit'; SM120/SM121 stays canonical_presplit."""
+    from b12x.moe import fused_moe as moe
+    from hyperflare_recipes.components import sm89 as sm89_mod
+
+    plan = _make_plan(
+        moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        moe.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16),
+    )
+    calls: list[dict] = []
+    monkeypatch.setattr(moe, "prepare_weights", lambda **kw: calls.append(kw) or SimpleNamespace(_impl=None))
+    monkeypatch.setattr(weights_comp, "supports_w4a8_canonical_presplit", lambda: True)
+
+    # Simulate SM89 CUDA weights via .device attribute and monkeypatched torch.cuda.get_device_capability.
+    fake_cuda_weights = SimpleNamespace(w13=SimpleNamespace(device=torch.device("cuda", 0)))
+    fake_csf_weights = SimpleNamespace(
+        packed=SimpleNamespace(w13=SimpleNamespace(device=torch.device("cuda", 0)))
+    )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx: (8, 9))
+    weights_comp.prepare_experts_weights(plan=plan, weights=fake_cuda_weights)
+    assert "w4a8_weight_pack" not in calls[-1]
+    weights_comp.prepare_experts_weights(plan=plan, weights=fake_csf_weights)
+    assert "w4a8_weight_pack" not in calls[-1]
+    weights_comp.prepare_experts_weights(plan=plan, weights="w", device=torch.device("cuda", 0))
+    assert "w4a8_weight_pack" not in calls[-1]
+    weights_comp.prepare_experts_weights(plan=plan, weights=fake_cuda_weights, w4a8_weight_pack="standard")
+    assert "w4a8_weight_pack" not in calls[-1]
+
+    with pytest.raises(ValueError, match="SM89 W4A8 experts do not support"):
+        weights_comp.prepare_experts_weights(
+            plan=plan, weights=fake_cuda_weights, w4a8_weight_pack="canonical_presplit"
+        )
+
+    # SM120 and SM121 keep default canonical_presplit completely unchanged.
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx, c=cap: c)
+        weights_comp.prepare_experts_weights(plan=plan, weights=fake_cuda_weights)
+        assert calls[-1]["w4a8_weight_pack"] == "canonical_presplit"
+
+    # DirectWeightLoader rejects explicit canonical_presplit on SM89 (mirroring SM103).
+    sm89_loader = weights_comp.DirectWeightLoader(SimpleNamespace(), "cpu")
+    sm89_loader._session = SimpleNamespace(flush=lambda: None)
+    monkeypatch.setattr(sm89_mod, "is_sm89", lambda _dev: True)
+    with pytest.raises(ValueError, match="SM89 FP4 experts do not support W4A8 canonical_presplit"):
+        sm89_loader.load_fp4_experts(
+            ("e0",),
+            hidden_size=256,
+            intermediate_size=128,
+            format="mxfp4",
+            activation_mode="a8",
+            weight_pack="canonical_presplit",
+        )
+    with pytest.raises(ValueError, match="SM89 MXFP4-CSF experts do not support W4A8 canonical_presplit"):
+        sm89_loader.load_mxfp4_csf_experts(
+            ("e0",),
+            hidden_size=256,
+            intermediate_size=128,
+            weight_pack="canonical_presplit",
+        )
+
+    # PreparedRoutedExperts fails closed on SM89 if experts or explicit weight_pack declare canonical_presplit.
+    src = torch.zeros((2, 256), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+    out = torch.zeros((2, 256), dtype=torch.bfloat16)
+    pre_experts = SimpleNamespace(w4a8_weight_pack="canonical_presplit")
+    std_experts = SimpleNamespace(w4a8_weight_pack="standard")
+    with pytest.raises(ValueError, match="SM89 routed experts do not support W4A8 canonical_presplit"):
+        moe_comp.PreparedRoutedExperts(src, pre_experts, ids, wts, out, session=None, name="x")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="SM89 routed experts do not support W4A8 canonical_presplit"):
+        moe_comp.PreparedRoutedExperts(
+            src, std_experts, ids, wts, out, session=None, name="x", weight_pack="canonical_presplit"  # type: ignore[arg-type]
+        )
+
+
+def test_sm89_weight_device_priority_real_containers_and_fake_tensor(monkeypatch) -> None:
+    """Authoritative weight tensors beat scale/container metadata (including real Mxfp4CsfWeights/PackedWeights), and CUDA FakeTensors never crash on GPU-less hosts."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from b12x.moe import fused_moe as moe
+    from hyperflare_recipes.components import sm89 as sm89_mod
+
+    plan = _make_plan(
+        moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        moe.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16),
+    )
+    calls: list[dict] = []
+    monkeypatch.setattr(moe, "prepare_weights", lambda **kw: calls.append(kw) or SimpleNamespace(_impl=None))
+    monkeypatch.setattr(weights_comp, "supports_w4a8_canonical_presplit", lambda: True)
+
+    with FakeTensorMode():
+        fake_w13_c0 = torch.empty((2, 256, 128), dtype=torch.uint8, device="cuda:0")
+        fake_w2_c0 = torch.empty((2, 256, 64), dtype=torch.uint8, device="cuda:0")
+        fake_scale_c1 = torch.empty((2, 256, 8), dtype=torch.uint8, device="cuda:1")
+        fake_src_c0 = torch.empty((2, 256), dtype=torch.bfloat16, device="cuda:0")
+        fake_ids_c0 = torch.empty((2, 2), dtype=torch.int32, device="cuda:0")
+        fake_wts_c0 = torch.empty((2, 2), dtype=torch.float32, device="cuda:0")
+        fake_out_c0 = torch.empty((2, 256), dtype=torch.bfloat16, device="cuda:0")
+
+    cpu_scale = torch.zeros((2, 256, 8), dtype=torch.uint8)
+    cpu_scratch = torch.zeros((2, 256, 8), dtype=torch.uint8)
+
+    # 1. Real b12x Mxfp4CsfWeights (direct w13 on cuda:0 + CPU scales/scratch) and PackedWeights.
+    real_csf = moe.Mxfp4CsfWeights(
+        w13=fake_w13_c0,
+        w2=fake_w2_c0,
+        w13_scales=SimpleNamespace(planes=()),  # type: ignore[arg-type]
+        w2_scales=SimpleNamespace(planes=()),  # type: ignore[arg-type]
+        w13_scale_scratch=cpu_scratch,
+        w2_scale_scratch=cpu_scratch,
+    )
+    real_packed = moe.PackedWeights(
+        w13=fake_w13_c0,
+        w2=fake_w2_c0,
+        w13_block_scales=cpu_scale,
+        w2_block_scales=cpu_scale,
+    )
+    assert weights_comp._expert_weights_device(real_csf) == torch.device("cuda", 0)
+    assert weights_comp._expert_weights_device(real_packed) == torch.device("cuda", 0)
+
+    # 2. Strict FIFO priority: authoritative w13 device beats mismatched scale tensor and container .device.
+    mixed_sm89_w13 = SimpleNamespace(
+        device=torch.device("cpu"),
+        w13=fake_w13_c0,
+        w13_scales=fake_scale_c1,
+        w13_scale_scratch=cpu_scratch,
+    )
+    assert weights_comp._expert_weights_device(mixed_sm89_w13) == torch.device("cuda", 0)
+
+    # Fallback container without primary weight attrs still resolves scale tensor over container .device.
+    scales_only = SimpleNamespace(device=torch.device("cpu"), w13_scales=fake_scale_c1)
+    assert weights_comp._expert_weights_device(scales_only) == torch.device("cuda", 1)
+
+    # Dictionary priority matches object priority (_impl, w13_seeds, w2_seeds, codes beat CPU scales).
+    for key in ("_impl", "w13_seeds", "w2_seeds", "codes"):
+        val = SimpleNamespace(w1_fp4=fake_w13_c0) if key == "_impl" else fake_w13_c0
+        d = {"w13_scales": cpu_scale, "w13_scale_scratch": cpu_scratch, key: val}
+        assert weights_comp._expert_weights_device(d) == torch.device("cuda", 0)
+
+    # 3. GPU-less FakeTensor, make_fx & torch.compile safety + authoritative override preservation!
+    if not torch.cuda.is_available():
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        assert sm89_mod.is_sm89_safe(fake_w13_c0.device, tensor=fake_w13_c0) is False
+        weights_comp.prepare_experts_weights(plan=plan, weights=real_csf)
+        assert calls[-1]["w4a8_weight_pack"] == "canonical_presplit"
+        weights_comp.prepare_experts_weights(plan=plan, weights=real_csf, device=fake_w13_c0.device)
+        assert calls[-1]["w4a8_weight_pack"] == "canonical_presplit"
+
+        # PreparedRoutedExperts reaches pack-mismatch check without crashing on No CUDA GPUs.
+        std_experts = SimpleNamespace(w4a8_weight_pack="standard")
+        with pytest.raises(ValueError, match="does not match prepared experts"):
+            moe_comp.PreparedRoutedExperts(
+                fake_src_c0,
+                std_experts,
+                fake_ids_c0,
+                fake_wts_c0,
+                fake_out_c0,
+                session=None,  # type: ignore[arg-type]
+                name="x",
+                weight_pack="canonical_presplit",
+            )
+
+        # Distinct output shapes prove the exact branch selected by make_fx & torch.compile(fullgraph=True).
+        def _branch_shape(x):
+            if sm89_mod.is_sm89_safe(x.device, tensor=x):
+                return torch.empty((3,), device=x.device)
+            return torch.empty((5,), device=x.device)
+
+        torch._dynamo.reset()
+        with FakeTensorMode():
+            probe_x = torch.zeros((4,), device="cuda:0")
+            assert tuple(make_fx(_branch_shape)(probe_x)(probe_x).shape) == (5,)
+            compiled_unpatched = torch.compile(_branch_shape, fullgraph=True, backend="eager")
+            assert tuple(compiled_unpatched(probe_x).shape) == (5,)
+
+        # Simulated SM89 via torch.cuda.get_device_capability MUST select the SM89 branch (3,) even under compile!
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "get_device_capability", lambda idx=None: (8, 9))
+            torch._dynamo.reset()
+            with FakeTensorMode():
+                probe_x = torch.zeros((4,), device="cuda:0")
+                assert sm89_mod.is_sm89_safe(probe_x.device, tensor=probe_x) is True
+                assert tuple(make_fx(_branch_shape)(probe_x)(probe_x).shape) == (3,)
+                compiled_cap = torch.compile(_branch_shape, fullgraph=True, backend="eager")
+                assert tuple(compiled_cap(probe_x).shape) == (3,)
+
+        # Simulated SM89 via monkeypatched sm89.is_sm89 MUST also select the SM89 branch (3,) under compile!
+        with monkeypatch.context() as mp:
+            mp.setattr(sm89_mod, "is_sm89", lambda _dev: True)
+            torch._dynamo.reset()
+            with FakeTensorMode():
+                probe_x = torch.zeros((4,), device="cuda:0")
+                assert tuple(make_fx(_branch_shape)(probe_x)(probe_x).shape) == (3,)
+                compiled_fn = torch.compile(_branch_shape, fullgraph=True, backend="eager")
+                assert tuple(compiled_fn(probe_x).shape) == (3,)
+        torch._dynamo.reset()
+
+        # Non-fake CUDA device outside tracing still raises RuntimeError (never swallows real errors).
+        with pytest.raises(RuntimeError):
+            sm89_mod.is_sm89_safe(torch.device("cuda", 0))
+
+    # 4. With capability table: cuda:0=SM89, cuda:1=SM121 -> real Mxfp4CsfWeights & mixed containers honor w13!
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx: (8, 9) if idx == 0 else (12, 1))
+    weights_comp.prepare_experts_weights(plan=plan, weights=real_csf)
+    assert "w4a8_weight_pack" not in calls[-1]
+    weights_comp.prepare_experts_weights(plan=plan, weights=real_packed)
+    assert "w4a8_weight_pack" not in calls[-1]
+    weights_comp.prepare_experts_weights(plan=plan, weights=mixed_sm89_w13)
+    assert "w4a8_weight_pack" not in calls[-1]
+    with pytest.raises(ValueError, match="SM89 W4A8 experts do not support"):
+        weights_comp.prepare_experts_weights(plan=plan, weights=real_csf, w4a8_weight_pack="canonical_presplit")
+
+    # Flip capabilities: cuda:0=SM121, cuda:1=SM89 -> w13 on cuda:0 (SM121) overrides w13_scales on cuda:1 (SM89)!
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx: (12, 1) if idx == 0 else (8, 9))
+    weights_comp.prepare_experts_weights(plan=plan, weights=mixed_sm89_w13)
+    assert calls[-1]["w4a8_weight_pack"] == "canonical_presplit"
+    weights_comp.prepare_experts_weights(plan=plan, weights=real_csf)
+    assert calls[-1]["w4a8_weight_pack"] == "canonical_presplit"

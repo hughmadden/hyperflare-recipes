@@ -1372,15 +1372,22 @@ class PreparedRoutedExperts:
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
 
+        from hyperflare_recipes.components.sm89 import is_sm89_safe
         from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
             W4A8_WEIGHT_PACK_STANDARD,
             expert_w4a8_weight_pack,
             normalize_w4a8_weight_pack,
         )
 
         actual_weight_pack = expert_w4a8_weight_pack(experts)
+        sm89_device = is_sm89_safe(source.device, tensor=source)
+        if sm89_device and actual_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM89 routed experts do not support W4A8 canonical_presplit weight packing")
         if weight_pack is not None:
             expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
+            if sm89_device and expected_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+                raise ValueError("SM89 routed experts do not support W4A8 canonical_presplit weight packing")
             if actual_weight_pack is None:
                 if expected_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
                     raise ValueError(
