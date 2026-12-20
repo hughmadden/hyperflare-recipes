@@ -145,7 +145,8 @@ from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
-from .dspark import PreparedDraft
+from .dspark import GlobalKVIndexState, PreparedDraft
+from .solospec_weights import inspect_global_kv_tap_checkpoint
 from .engram import LookaheadInputs, Tables, engram_allgather_min_tokens
 from hyperflare_recipes.components.grammar_delivery import (
     attach_recipe_grammar_delivery,
@@ -527,12 +528,19 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
 
 
 def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
-                   logit_slice=None, backbone=None, draft_block=None, **kwargs):
+                   logit_slice=None, backbone=None, draft_block=None,
+                   use_global_kv_tap=None, global_kv_index_state=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
+    if use_global_kv_tap is None:
+        metadata = args[2] if len(args) >= 3 else kwargs.get("metadata")
+        batch = int(metadata.starts.numel()) if metadata is not None else 0
+        use_global_kv_tap = global_kv_index_state is not None and 0 < batch < 16
     return PreparedDraft(*args, vocabulary_runtime=runtime,
                          logit_slice=logit_slice, backbone=backbone,
-                         draft_block=draft_block, **kwargs)
+                         draft_block=draft_block,
+                         use_global_kv_tap=bool(use_global_kv_tap),
+                         global_kv_index_state=global_kv_index_state, **kwargs)
 
 
 def _forward_factories(mla_compute_mode, *, vision,
@@ -543,7 +551,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                        push_v2_peer_ptrs=None,
                        cert_runtime=None,
                        coupled_gumbel_speculation=False,
-                       coupled_gumbel_draft_temperature=0.8):
+                       coupled_gumbel_draft_temperature=0.8,
+                       global_kv_index_state=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     resolved_engram_gather = engram_gather_runtime if engram_gather_runtime is not None else engram_runtime
     draft_factory = (
@@ -552,7 +561,8 @@ def _forward_factories(mla_compute_mode, *, vision,
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
                 embedding_runtime=embedding_runtime,
                 mla_compute_mode=mla_compute_mode, examples=examples, policy=policy,
-                push_v2_peer_ptrs=push_v2_peer_ptrs)
+                push_v2_peer_ptrs=push_v2_peer_ptrs,
+                global_kv_index_state=global_kv_index_state)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, embedding_runtime=embedding_runtime,
@@ -562,8 +572,34 @@ def _forward_factories(mla_compute_mode, *, vision,
                     push_v2_peer_ptrs=push_v2_peer_ptrs,
                     cert_runtime=cert_runtime,
                     coupled_gumbel_speculation=coupled_gumbel_speculation,
-                    coupled_gumbel_draft_temperature=coupled_gumbel_draft_temperature),
+                    coupled_gumbel_draft_temperature=coupled_gumbel_draft_temperature,
+                    global_kv_index_state=global_kv_index_state),
             draft_factory)
+
+
+class _MaintenanceWithGlobalKVReset:
+    """Wrap init/restore PreparedMaintenance to clear admitted/restored slots in GlobalKVIndexState."""
+
+    def __init__(self, forward, global_kv_index_state, *, admission_buffers, commands, inputs, capacity: int):
+        self.forward = forward
+        self.global_kv_index_state = global_kv_index_state
+        self.admission_buffers = admission_buffers
+        self.commands = commands
+        self.inputs = inputs
+        self.capacity = int(capacity)
+
+    def __call__(self):
+        validation, admission_errors = self.forward.state.validate()
+        totals = self.forward.validation(validation)
+        self.forward.state.apply(totals, admission_errors=admission_errors)
+        self.global_kv_index_state.clear_admitted_rows(
+            self.admission_buffers.admission_slots,
+            self.admission_buffers.admission_count,
+            self.inputs.request_state_rows,
+            self.commands.errors,
+            admission_errors,
+            capacity=self.capacity,
+        )
 
 
 def _devices_are_sm121(devices: tuple[int, ...]) -> bool:
@@ -687,6 +723,10 @@ class PreparationConfig(BasePreparationConfig):
     def copy_draft_widths(self) -> tuple[int, ...]:
         return DEFAULT_COPY_DRAFT_WIDTHS if self.copy_drafting else ()
 
+    @property
+    def global_kv_tap_checkpoint(self) -> str | None:
+        return self.parameters.global_kv_tap_checkpoint
+
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
         ar_capable = (
@@ -801,6 +841,36 @@ class PreparationConfig(BasePreparationConfig):
             if not self.vocabulary_parallel_sampling:
                 raise ValueError(
                     "--copy-drafting requires --vocabulary-parallel-sampling"
+                )
+        if self.global_kv_tap_checkpoint is not None:
+            if self.sm103 is not None or (
+                bool(self.preparation_capabilities)
+                and all(cap == (10, 3) for cap in self.preparation_capabilities)
+            ):
+                raise ValueError(
+                    "reference SM103 preparation does not support --global-kv-tap-checkpoint"
+                )
+            if not self.dspark or self.is_dfly2 or self.draft_tokens < 1:
+                raise ValueError(
+                    "--global-kv-tap-checkpoint requires positive DSpark draft depth "
+                    "and does not support DFly2"
+                )
+            try:
+                inspect_global_kv_tap_checkpoint(
+                    Path(self.global_kv_tap_checkpoint).expanduser(), verify_sha256=True
+                )
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                raise ValueError(f"--global-kv-tap-checkpoint: {exc}") from exc
+            if self.confidence_mlp_path is not None:
+                import warnings
+
+                warnings.warn(
+                    "--confidence-mlp-path is combined with --global-kv-tap-checkpoint: stock "
+                    "cfmlp_wave12.bin was calibrated on stock DSpark confidence_head logits, "
+                    "whereas Stage-1 GlobalKVTap retrains mtp.2.confidence_head; omit "
+                    "--confidence-mlp-path or supply a sidecar re-fitted on GlobalKVTap rollouts.",
+                    UserWarning,
+                    stacklevel=2,
                 )
         if len(self.devices) <= 1 and (
             self.copy_drafting
@@ -2732,6 +2802,7 @@ def _preparation_identity_payload(
     coupled_gumbel_speculation: bool | None = None,
     coupled_gumbel_draft_temperature: float | None = None,
     copy_drafting: bool | None = None,
+    global_kv_tap_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2762,6 +2833,8 @@ def _preparation_identity_payload(
         )
     if copy_drafting:
         payload["copy_drafting"] = True
+    if global_kv_tap_sha256 is not None:
+        payload["global_kv_tap_sha256"] = global_kv_tap_sha256
     return payload
 
 
@@ -3179,6 +3252,7 @@ def _validate_live_device_sm103_flags(config: PreparationConfig, device: torch.d
         or config.coupled_gumbel_speculation
         or config.copy_drafting
         or config.certified_lm_head
+        or config.global_kv_tap_checkpoint is not None
     ):
         return
     from hyperflare_recipes.components.sm103 import is_sm103
@@ -3200,6 +3274,10 @@ def _validate_live_device_sm103_flags(config: PreparationConfig, device: torch.d
     if config.certified_lm_head:
         raise ValueError(
             "reference SM103 preparation does not support --certified-lm-head"
+        )
+    if config.global_kv_tap_checkpoint is not None:
+        raise ValueError(
+            "reference SM103 preparation does not support --global-kv-tap-checkpoint"
         )
 
 
@@ -3367,7 +3445,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                                     policy=policy,
                                     peers=peers,
                                     certified_lm_head=getattr(config, "certified_lm_head", False),
-                                    confidence_mlp_path=getattr(config, "confidence_mlp_path", None))
+                                    confidence_mlp_path=getattr(config, "confidence_mlp_path", None),
+                                    global_kv_tap_checkpoint=getattr(config, "global_kv_tap_checkpoint", None))
         if sm89 and (not weights.vision or not config.image_concurrency):
             raise ValueError("DeepSeek V4.1 TP8 requires MoonViT vision weights and slots")
         if config.is_dfly2:
@@ -3629,6 +3708,9 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         confidence_mlp_sha256 = getattr(
             getattr(weights, "draft", None), "confidence_mlp_sha256", None
         )
+        global_kv_tap_sha256 = getattr(
+            getattr(weights, "draft", None), "global_kv_tap_sha256", None
+        )
         tuning_payload = _preparation_identity_payload(
             json.loads((metadata_path / "config.json").read_text()),
             [s.header_sha256 for s in manifest.shards],
@@ -3642,6 +3724,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             coupled_gumbel_speculation=getattr(config, "coupled_gumbel_speculation", False),
             coupled_gumbel_draft_temperature=getattr(config, "coupled_gumbel_draft_temperature", 0.8),
             copy_drafting=getattr(config, "copy_drafting", False),
+            global_kv_tap_sha256=global_kv_tap_sha256,
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
@@ -3784,6 +3867,16 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
+        global_kv_index_state = (
+            GlobalKVIndexState.allocate(state_rows + 1, device, topk=tap_weights.k_sel)
+            if tap_weights is not None
+            else None
+        )
+        if global_kv_index_state is not None:
+            session.register_benchmark_resource(
+                "global_kv_indices", global_kv_index_state, restore=global_kv_index_state.reset
+            )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -3798,7 +3891,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs,
             cert_runtime=sampling_collective,
             coupled_gumbel_speculation=getattr(config, "coupled_gumbel_speculation", False),
-            coupled_gumbel_draft_temperature=getattr(config, "coupled_gumbel_draft_temperature", 0.8))
+            coupled_gumbel_draft_temperature=getattr(config, "coupled_gumbel_draft_temperature", 0.8),
+            global_kv_index_state=global_kv_index_state)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -4158,6 +4252,15 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name,
                         capacity=capacity, admission_buffers=admission, draft_state=enabled)
+                    if global_kv_index_state is not None and mode in ("init", "restore"):
+                        forward = _MaintenanceWithGlobalKVReset(
+                            forward,
+                            global_kv_index_state,
+                            admission_buffers=admission,
+                            commands=commands,
+                            inputs=inputs,
+                            capacity=capacity,
+                        )
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     h24_split_arrive = None
@@ -4183,7 +4286,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         _release_dynamic_regions(core_storage, unbacked_dynamic)
 
     # Capture and tuning borrow rank storage before PreparedModel owns it.
-    backing = (core_storage, tiered, feature_pool, pool, session, arena, forwards, buffers)
+    backing = (core_storage, tiered, feature_pool, pool, session, arena, forwards, buffers, global_kv_index_state)
 
     def materialize():
         with guard_cuda_backing(*backing):
@@ -4197,6 +4300,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 if _sp is not None and _sp.pool is not None:
                     _sp.materialize()
             pool.clear_for_preparation()
+            if global_kv_index_state is not None:
+                global_kv_index_state.reset()
 
     def _create_capture_stream():
         # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
@@ -4445,6 +4550,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         graph_pool=graph_pool,
         tiered=tiered,
         confidence_mlp_sha256=confidence_mlp_sha256,
+        global_kv_tap_sha256=global_kv_tap_sha256,
+        global_kv_index_state=global_kv_index_state,
         verification_sampling_collectives=tuple(verification_sampling_collectives.values()),
     )
 
@@ -4520,11 +4627,15 @@ def _finalize_prepared_rank_model(
     graph_pool,
     tiered,
     confidence_mlp_sha256: str | None = None,
+    global_kv_tap_sha256: str | None = None,
+    global_kv_index_state=None,
     verification_sampling_collectives=(),
 ):
     session.freeze()
     with guard_cuda_backing(*backing, graphs, compiled, tiered_export, repack_resources):
         pool.clear_for_preparation()
+        if global_kv_index_state is not None:
+            global_kv_index_state.reset()
         torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
@@ -4551,6 +4662,29 @@ def _finalize_prepared_rank_model(
     )
     if coupled_confidence_sha is None and getattr(config, "confidence_mlp_path", None) is not None:
         coupled_confidence_sha = load_confidence_mlp_sidecar(config.confidence_mlp_path)[1]
+    resolved_tap_sha = (
+        global_kv_tap_sha256
+        if global_kv_tap_sha256 is not None
+        else getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
+    )
+    tap_weights = getattr(getattr(weights, "draft", None), "global_kv_tap", None)
+    tap_meta = (
+        None
+        if tap_weights is None
+        else {
+            "kv_source_layer": int(tap_weights.kv_source_layer),
+            "index_source_layer": int(tap_weights.index_source_layer),
+            "k_sel": int(tap_weights.k_sel),
+            "num_heads": int(tap_weights.num_heads),
+            "head_dim": int(tap_weights.head_dim),
+            "q_rank": int(tap_weights.q_rank),
+            "o_rank": int(tap_weights.o_rank),
+            "parameter_count": int(tap_weights.parameter_count),
+        }
+    )
+    tap_cfmlp_warning = bool(
+        resolved_tap_sha is not None and coupled_confidence_sha is not None
+    )
     server_config.update(
         copy_drafting=getattr(config, "copy_drafting", False),
         copy_draft_widths=getattr(config, "copy_draft_widths", ()),
@@ -4559,6 +4693,9 @@ def _finalize_prepared_rank_model(
             getattr(config, "coupled_gumbel_draft_temperature", 0.8)
         ),
         confidence_mlp_sha256=coupled_confidence_sha,
+        global_kv_tap_sha256=resolved_tap_sha,
+        global_kv_tap=tap_meta,
+        global_kv_tap_cfmlp_warning=tap_cfmlp_warning,
     )
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
@@ -4584,6 +4721,9 @@ def _finalize_prepared_rank_model(
             getattr(config, "coupled_gumbel_draft_temperature", 0.8)
         ),
         "confidence_mlp_sha256": coupled_confidence_sha,
+        "global_kv_tap_sha256": resolved_tap_sha,
+        "global_kv_tap": tap_meta,
+        "global_kv_tap_cfmlp_warning": tap_cfmlp_warning,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "shared_mxfp8_head": shared_mxfp8_head,
@@ -4674,7 +4814,7 @@ def _finalize_prepared_rank_model(
             compiled, stream, graph_pool, session, h24_split_arrive,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
             *verification_sampling_collectives,
-            vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
+            vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), global_kv_index_state, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
             (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, *verification_sampling_collectives, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:

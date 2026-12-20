@@ -4798,7 +4798,8 @@ class PreparedAttention:
     def run_shard_mla_wo_source(self, query_shard, kv_pack_full, iq_sh, iw_sh, metadata, selection, *,
                                 indices, window_cache, half_idx, shard_rows, layer_angles,
                                 pending_compress=None, shard_inputs=None, iq_quant=None,
-                                output_weight=None, output_weight_fn=None, split_output_weight_fns=None):
+                                output_weight=None, output_weight_fn=None, split_output_weight_fns=None,
+                                committed_selected_capture=None):
         """Compress half-chunk global KV, run rank-local MXFP4 selection, then run MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo_source requires row-sharded attention")
@@ -4891,6 +4892,8 @@ class PreparedAttention:
                     quantized=None if quantized_list is None else quantized_list[ordinal],
                     output=sel_sh[first:last], **selector_req_kw,
                 )
+            if committed_selected_capture is not None:
+                committed_selected_capture.append((sel_sh, shard_rows))
             if getattr(self, "dedup_map_indexed", False) and sel_sh.is_cuda:
                 idx_len_map = (
                     shard_inputs.index_lengths[half_idx]
@@ -5016,7 +5019,8 @@ class PreparedAttention:
             **({} if pad_rows is None else {"pad_rows": pad_rows}),
         )
 
-    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
+    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None,
+                   committed_selected_capture=None):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
         m = metadata
         if window_cache is None:
@@ -5130,6 +5134,8 @@ class PreparedAttention:
                 if is_producer:
                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
                     candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
+                if committed_selected_capture is not None:
+                    committed_selected_capture.append((selected, None))
                 if getattr(self, "dedup_map_indexed", False) and selected.is_cuda:
                     use_req_pt = getattr(self, "mla_uses_request_page_table", False)
                     map_pt = m.page_table if use_req_pt else m.token_page_table
@@ -5191,13 +5197,15 @@ class PreparedAttention:
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                 prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None):
+                 prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None,
+                 committed_selected_capture=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
             wo_l2_prefetch=wo_l2_prefetch,
+            committed_selected_capture=committed_selected_capture,
         )
         return output, records, selection
 
@@ -5214,7 +5222,8 @@ class PreparedAttention:
 
     def _run_attention(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                        mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                       prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None):
+                       prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None,
+                       committed_selected_capture=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata
@@ -5567,6 +5576,14 @@ class PreparedAttention:
                         candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
                     dependency = selected
                 obs_selected = selected
+                if committed_selected_capture is not None and obs_selected is not None:
+                    is_functional = (
+                        all(sel.arguments is None for sel in self.selectors)
+                        if self.selectors
+                        else True
+                    )
+                    captured_sel = obs_selected if is_functional else obs_selected.clone()
+                    committed_selected_capture.append((captured_sel, getattr(self, "shard_rows", None)))
                 if getattr(self, "dedup_map_indexed", False) and selected is not None and selected.is_cuda:
                     use_req_pt_r = getattr(self, "mla_uses_request_page_table", False)
                     map_pt_r = m.page_table if use_req_pt_r else page_table

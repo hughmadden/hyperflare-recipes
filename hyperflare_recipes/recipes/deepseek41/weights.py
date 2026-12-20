@@ -7,6 +7,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
+from pathlib import Path
 import sys
 
 import torch
@@ -34,6 +35,10 @@ from hyperflare_recipes.components.split_draft import load_confidence_mlp_sideca
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
+from .solospec_weights import (
+    GlobalKVTapWeights,
+    inspect_global_kv_tap_checkpoint,
+)
 from .steering import SteeringSidecar
 from ignition.preparation.rebuild_manifest import (
     CONTAINER_FIELDS,
@@ -151,7 +156,7 @@ def _retain_wo_scale_rows() -> bool:
     return not hasattr(wo_projection, "run_inv_rope_out")
 
 
-@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'confidence_mlp', 'draft_head'))
+@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'confidence_mlp', 'draft_head', 'global_kv_tap'))
 @dataclass(frozen=True)
 class DSparkWeights:
     layers: tuple[LayerWeights, ...]
@@ -165,11 +170,14 @@ class DSparkWeights:
     confidence_mlp: torch.Tensor | None = None
     draft_head: object | None = None
     confidence_mlp_sha256: str | None = None
+    global_kv_tap: GlobalKVTapWeights | None = None
+    global_kv_tap_sha256: str | None = None
 
     @classmethod
     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
              park_markov_embedding=None, draft_body_quantization=None, confidence_mlp_path=None):
         config = loader.config.draft
+        text = loader.config.text
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
@@ -179,7 +187,23 @@ class DSparkWeights:
             else draft_body_quantization
         )
         main_rows = main_projection_partition(
-            loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+            text["hidden_size"], loader.shard, block_size=loader.block_size
+        )
+        tap_info = getattr(loader, "_global_kv_tap_info", None)
+        tap_cfg = tap_info.get("global_kv_tap", {}) if isinstance(tap_info, Mapping) else {}
+        kv_source_ids = text.get("kv_source_layer_ids") or ()
+        idx_source_ids = text.get("index_source_layer_ids") or ()
+        global_kv_tap = GlobalKVTapWeights.load_from_loader(
+            loader,
+            prefix=str(tap_cfg.get("prefix", f"{last}.global_kv_tap")),
+            head_dim=int(tap_cfg.get("head_dim", text.get("head_dim", 512))),
+            kv_source_layer=int(tap_cfg.get("kv_source_layer", kv_source_ids[-1] if kv_source_ids else 20)),
+            index_source_layer=int(tap_cfg.get("index_source_layer", idx_source_ids[-1] if idx_source_ids else 36)),
+            k_sel=int(tap_cfg.get("k_sel", 512)),
+        )
+        global_kv_tap_sha256 = (
+            None if (global_kv_tap is None or not isinstance(tap_info, Mapping))
+            else tap_info.get("checkpoint_sha256")
         )
         embed_name = last + ".markov_head.embed.weight"
         if park_markov_embedding is None:
@@ -212,7 +236,9 @@ class DSparkWeights:
             else loader.load_tensor(markov_name, temporary=temporary),
             confidence_head=loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None,
             confidence_mlp=confidence_mlp,
-            confidence_mlp_sha256=confidence_mlp_sha256)
+            confidence_mlp_sha256=confidence_mlp_sha256,
+            global_kv_tap=global_kv_tap,
+            global_kv_tap_sha256=global_kv_tap_sha256)
 
 
 @dataclass(frozen=True)
@@ -240,7 +266,7 @@ class ModelWeights:
              sharded_embedding=False, shared_mxfp8_head=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None, certified_lm_head=False,
-             confidence_mlp_path=None):
+             confidence_mlp_path=None, global_kv_tap_checkpoint=None):
         if type(certified_lm_head) is not bool:
             raise TypeError("certified_lm_head must be a boolean")
         if certified_lm_head and shared_mxfp8_head:
@@ -266,7 +292,8 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers,
-                                 confidence_mlp_path=confidence_mlp_path) as loader:
+                                 confidence_mlp_path=confidence_mlp_path,
+                                 global_kv_tap_checkpoint=global_kv_tap_checkpoint) as loader:
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -376,7 +403,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                  engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
                  host_allocator=None, policy=None, row_shard_attention=False, peers=None,
-                 confidence_mlp_path=None):
+                 confidence_mlp_path=None, global_kv_tap_checkpoint=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         if draft_body_quantization not in (None, "mxfp8", "mxfp4-shared", "mxfp4", "mxfp4-full"):
@@ -389,6 +416,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
         self.confidence_mlp_path = confidence_mlp_path
+        self.global_kv_tap_checkpoint = (
+            None if global_kv_tap_checkpoint is None else Path(global_kv_tap_checkpoint).expanduser()
+        )
+        self._global_kv_tap_info = None
+        self._global_kv_tap_bf16_overrides = {}
         self.expert_scale_compression = expert_scale_compression
         self.draft_body_quantization = draft_body_quantization
         if self.config.is_exl3:
@@ -449,10 +481,59 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             else frozenset()
         )
 
+    def __enter__(self):
+        super().__enter__()
+        if self.dspark and self.global_kv_tap_checkpoint is not None:
+            info = inspect_global_kv_tap_checkpoint(
+                self.global_kv_tap_checkpoint, verify_sha256=True
+            )
+            self._global_kv_tap_info = info
+            overlay_files = [Path(info["mtp_merged_path"])]
+            if info["global_kv_tap_path"] is not None:
+                overlay_files.append(Path(info["global_kv_tap_path"]))
+            output_dtype = info["output_dtype"]
+            merged_mods = set(info["merged_modules"])
+            overridden_mods: set[str] = set()
+            unexpected_keys: list[str] = []
+            with torch.inference_mode(False):
+                overlay = dict(self._session.weights(tuple(overlay_files)))
+            for name, src in overlay.items():
+                if not name.startswith("mtp."):
+                    continue
+                if ".experts." in name and src.dtype == torch.int8:
+                    continue
+                if output_dtype == "bf16" and any(name == f"{m}.weight" for m in merged_mods):
+                    mod_name = name[: -len(".weight")]
+                    self._global_kv_tap_bf16_overrides[mod_name] = src
+                    overridden_mods.add(mod_name)
+                    continue
+                if name in self._sources or ".global_kv_tap." in name:
+                    self._sources[name] = src
+                    if name.endswith(".weight"):
+                        mod_name = name[: -len(".weight")]
+                        if mod_name in merged_mods:
+                            overridden_mods.add(mod_name)
+                else:
+                    unexpected_keys.append(name)
+            if getattr(self, "prefixes", None) is None:
+                if unexpected_keys:
+                    raise ValueError(
+                        "mtp_merged.safetensors contains unrecognized MTP keys not in base checkpoint: "
+                        f"{unexpected_keys[:10]}"
+                    )
+                missing_mods = sorted(merged_mods - overridden_mods)
+                if missing_mods:
+                    raise ValueError(
+                        "GlobalKVTap checkpoint config lists merged_modules absent from mtp_merged.safetensors: "
+                        f"{missing_mods[:10]}"
+                    )
+        return self
+
     def close(self) -> None:
         """Release loader-scoped transient GPU helper caches."""
         self._exl3_cache.clear()
         self._expert_scale_scratch.clear()
+        self._global_kv_tap_bf16_overrides.clear()
 
     def __exit__(self, *exc):
         shared, self.shared_columns = self.shared_columns, None
@@ -574,6 +655,37 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
 
     def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
+        if prefix in self._global_kv_tap_bf16_overrides:
+            from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+            from hyperflare_recipes.components.weights import _aligned_range
+            from ignition.preparation.persistent import persistent_empty
+
+            self._require_open()
+            src = self._global_kv_tap_bf16_overrides[prefix]
+            n_dim, k_dim = int(src.shape[0]), int(src.shape[1])
+            r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
+            c0, c1 = _aligned_range(columns, max(k_dim, columns[1]) if pad and columns else k_dim, 32)
+            out_rows, out_cols = r1 - r0, c1 - c0
+            allocate = torch.empty if temporary or out_cols % k_alignment else persistent_empty
+            values = allocate((out_rows, out_cols), dtype=torch.float8_e4m3fn, device=self.device)
+            scales = torch.empty((out_rows, out_cols // 32), dtype=torch.uint8, device=self.device)
+            nr = max(0, min(r1, n_dim) - r0)
+            nc = max(0, min(c1, k_dim) - c0)
+            if nr != out_rows or nc != out_cols:
+                values.zero_()
+                scales.fill_(127)
+            if nr > 0 and nc > 0:
+                buf = torch.empty((nr, nc), dtype=torch.bfloat16, device=self.device)
+                self._copy(buf, src[r0 : r0 + nr, c0 : c0 + nc])
+                self._session.flush()
+                block = quantize_mxfp8_rows_torch(buf)
+                del buf
+                values[:nr, :nc].copy_(block.values)
+                scales[:nr, : nc // 32].copy_(
+                    block.scale_rows.view(torch.uint8).reshape(nr, nc // 32)
+                )
+                del block
+            return values, scales, 1, 32
         if getattr(self.config, "is_exl3", False):
             self._reject_conflicting_exl3_weight(prefix)
             weight_key = f"{prefix}.weight"
@@ -1713,6 +1825,8 @@ def annotate_deepseek41_weights(
                 _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
             else:
                 _annotate_tree(draft.draft_head, opaque)
+        if draft.global_kv_tap is not None:
+            _annotate_tree(draft.global_kv_tap, replicated)
     elif weights.draft is not None:
         _annotate_tree(weights.draft, opaque)
 

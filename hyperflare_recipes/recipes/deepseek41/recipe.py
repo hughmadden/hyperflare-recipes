@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+import warnings
 import weakref
 
 from ignition import planning
@@ -43,6 +44,11 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.split_draft import load_confidence_mlp_sidecar
 
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .solospec_weights import (
+    GLOBAL_KV_INDEX_STATE_OVERHEAD_BYTES,
+    GLOBAL_KV_TAP_DEVICE_BYTES,
+    inspect_global_kv_tap_checkpoint,
+)
 from .tp3_policy import DeepSeek41TP3Policy
 
 
@@ -155,6 +161,103 @@ def _prepared_confidence_mlp_digest(prepared) -> str | None:
     if model is not None:
         for attribute in ("server_config", "memory_report"):
             digest = _mapping_digest(getattr(model, attribute, None))
+            if digest is not None:
+                return digest
+    memory_report = getattr(prepared, "memory_report", None)
+    getter = getattr(memory_report, "get", None)
+    ranks_report = None if getter is None else getter("ranks")
+    if ranks_report:
+        digest = _mapping_digest(ranks_report[0])
+        if digest is not None:
+            return digest
+    return None
+
+
+_PREPARED_GLOBAL_KV_TAP_DIGESTS: dict[int, dict[str, str]] = {}
+_PREPARED_GLOBAL_KV_TAP_FINALIZERS: dict[int, weakref.finalize] = {}
+
+
+def record_prepared_global_kv_tap_digest(
+    path: str | Path, digest: str, *, recipe=None
+) -> None:
+    """Record the composite SHA-256 digest of GlobalKVTap checkpoint loaded by preparation."""
+    logical = _logical_confidence_mlp_path(path)
+    key, target = _confidence_mlp_recipe_key(recipe)
+    bucket = _PREPARED_GLOBAL_KV_TAP_DIGESTS.get(key)
+    if bucket is None:
+        bucket = {}
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS[key] = bucket
+        if target is not RECIPE:
+            try:
+                _PREPARED_GLOBAL_KV_TAP_FINALIZERS[key] = weakref.finalize(
+                    target,
+                    lambda k=key: (
+                        _PREPARED_GLOBAL_KV_TAP_DIGESTS.pop(k, None),
+                        _PREPARED_GLOBAL_KV_TAP_FINALIZERS.pop(k, None),
+                    ),
+                )
+            except TypeError:
+                pass
+    bucket[logical] = digest
+
+
+def clear_prepared_global_kv_tap_digest(
+    path: str | Path | None = None, *, recipe=None
+) -> None:
+    """Clear cached loaded GlobalKVTap digests for a recipe instance."""
+    if recipe is None and path is None:
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS.clear()
+        for finalizer in _PREPARED_GLOBAL_KV_TAP_FINALIZERS.values():
+            finalizer.detach()
+        _PREPARED_GLOBAL_KV_TAP_FINALIZERS.clear()
+        return
+    key, _ = _confidence_mlp_recipe_key(recipe)
+    bucket = _PREPARED_GLOBAL_KV_TAP_DIGESTS.get(key)
+    if bucket is None:
+        return
+    if path is None:
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS.pop(key, None)
+        finalizer = _PREPARED_GLOBAL_KV_TAP_FINALIZERS.pop(key, None)
+        if finalizer is not None:
+            finalizer.detach()
+        return
+    bucket.pop(_logical_confidence_mlp_path(path), None)
+    if not bucket:
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS.pop(key, None)
+        finalizer = _PREPARED_GLOBAL_KV_TAP_FINALIZERS.pop(key, None)
+        if finalizer is not None:
+            finalizer.detach()
+
+
+def _lookup_prepared_global_kv_tap_digest(
+    path: str | Path, *, recipe=None
+) -> str | None:
+    logical = _logical_confidence_mlp_path(path)
+    key, _ = _confidence_mlp_recipe_key(recipe)
+    bucket = _PREPARED_GLOBAL_KV_TAP_DIGESTS.get(key)
+    return None if bucket is None else bucket.get(logical)
+
+
+def _prepared_global_kv_tap_digest(prepared) -> str | None:
+    def _mapping_digest(value):
+        getter = getattr(value, "get", None)
+        if getter is None:
+            return None
+        digest = getter("global_kv_tap_sha256")
+        return digest if isinstance(digest, str) and digest else None
+
+    for attribute in ("server_config", "memory_report"):
+        digest = _mapping_digest(getattr(prepared, attribute, None))
+        if digest is not None:
+            return digest
+    ranks = getattr(prepared, "ranks", None)
+    if ranks:
+        rank0 = ranks[0]
+        digest = _mapping_digest(rank0)
+        if digest is not None:
+            return digest
+        for attribute in ("server_config", "memory_report"):
+            digest = _mapping_digest(getattr(rank0, attribute, None))
             if digest is not None:
                 return digest
     memory_report = getattr(prepared, "memory_report", None)
@@ -556,6 +659,17 @@ class DeepSeek41Parameters(RecipeParameters):
              "prompt-copied tokens and prepare solo wide copy-only verification graphs",
         status_label=lambda v: "copy drafting" if v else None,
     )
+    global_kv_tap_checkpoint: str | None = param(
+        None,
+        flag="--global-kv-tap-checkpoint",
+        metavar="DIR",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a Stage-1 GlobalKVTap + distilled MTP checkpoint directory "
+             "(mtp_merged.safetensors + global_kv_tap.safetensors + global_kv_tap_config.json)",
+        status_label=lambda v: f"global KV tap ({Path(v).name})" if v else None,
+    )
     resident_max_concurrency: int | None = param(
         None,
         flag="--resident-max-concurrency",
@@ -859,6 +973,35 @@ class DeepSeek41Parameters(RecipeParameters):
             if not self.vocabulary_parallel_sampling:
                 raise UsageError(
                     "--copy-drafting requires --vocabulary-parallel-sampling"
+                )
+        if self.global_kv_tap_checkpoint is not None:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "--global-kv-tap-checkpoint is not supported on SM103; "
+                    "select SM120, SM121, or SM89 GPUs"
+                )
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError(
+                    "--global-kv-tap-checkpoint requires positive DSpark draft depth"
+                )
+            if self.speculation.method == "dfly2":
+                raise UsageError(
+                    "--global-kv-tap-checkpoint does not support --speculative-method dfly2"
+                )
+            try:
+                inspect_global_kv_tap_checkpoint(
+                    Path(self.global_kv_tap_checkpoint).expanduser(), verify_sha256=True
+                )
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                raise UsageError(f"--global-kv-tap-checkpoint: {exc}") from exc
+            if self.confidence_mlp_path is not None:
+                warnings.warn(
+                    "--confidence-mlp-path is combined with --global-kv-tap-checkpoint: stock "
+                    "cfmlp_wave12.bin was calibrated on stock DSpark confidence_head logits, "
+                    "whereas Stage-1 GlobalKVTap retrains mtp.2.confidence_head; omit "
+                    "--confidence-mlp-path or supply a sidecar re-fitted on GlobalKVTap rollouts.",
+                    UserWarning,
+                    stacklevel=2,
                 )
         vp_flags = self._requires_multi_rank_vp_flags()
         if vp_flags and (
@@ -1229,6 +1372,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 include_draft_head_extra=exl3_estimate is None,
                 retain_body_scale_rows=exl3_estimate is not None,
             )
+            if include_dspark and self.global_kv_tap_checkpoint is not None:
+                weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES + GLOBAL_KV_INDEX_STATE_OVERHEAD_BYTES
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
@@ -1264,6 +1409,22 @@ class DeepSeek41Parameters(RecipeParameters):
                     ) from exc
             entries.append(
                 ("deepseek41.confidence_mlp_sha256", ParameterScope.TARGET_WEIGHT, digest)
+            )
+        if self.global_kv_tap_checkpoint is not None:
+            tap_digest = _lookup_prepared_global_kv_tap_digest(
+                self.global_kv_tap_checkpoint, recipe=getattr(context, "recipe", None)
+            )
+            if tap_digest is None:
+                try:
+                    tap_digest = inspect_global_kv_tap_checkpoint(
+                        Path(self.global_kv_tap_checkpoint).expanduser(), verify_sha256=True
+                    )["checkpoint_sha256"]
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise UsageError(
+                        f"failed to read --global-kv-tap-checkpoint {self.global_kv_tap_checkpoint}: {exc}"
+                    ) from exc
+            entries.append(
+                ("deepseek41.global_kv_tap_sha256", ParameterScope.DRAFT_WEIGHT, tap_digest)
             )
         if self.steering_sidecar is not None:
             from hashlib import file_digest
@@ -1315,6 +1476,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if confidence_mlp_path is not None:
         clear_prepared_confidence_mlp_digest(
             confidence_mlp_path, recipe=getattr(plan, "recipe", None)
+        )
+    global_kv_tap_checkpoint = plan.parameters.global_kv_tap_checkpoint
+    if global_kv_tap_checkpoint is not None:
+        clear_prepared_global_kv_tap_digest(
+            global_kv_tap_checkpoint, recipe=getattr(plan, "recipe", None)
         )
     if plan.speculation is not None and plan.speculation.method == "dfly2":
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
@@ -1415,6 +1581,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if loaded_digest is not None:
             record_prepared_confidence_mlp_digest(
                 confidence_mlp_path, loaded_digest, recipe=getattr(plan, "recipe", None)
+            )
+    if global_kv_tap_checkpoint is not None:
+        loaded_tap_digest = _prepared_global_kv_tap_digest(prepared)
+        if loaded_tap_digest is not None:
+            record_prepared_global_kv_tap_digest(
+                global_kv_tap_checkpoint, loaded_tap_digest, recipe=getattr(plan, "recipe", None)
             )
     return prepared
 
