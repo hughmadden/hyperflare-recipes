@@ -521,8 +521,12 @@ class DecodeFusionPolicy:
     # Native b12x CuTe DSL persistent megakernel (W4A8PersistentFFN / W4A8PersistentLayer).
     use_cute_megakernel: bool = False
     cute_megakernel_max_rows: int = 96
+    cute_megakernel_target: bool = True
     cute_megakernel_draft: bool = False
     cute_megakernel_full_layer: bool = False
+
+    # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
+    roce_l2_prefetch: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
@@ -640,6 +644,7 @@ class DeepSeek41TP3Policy:
         is_dfly2: bool = False,
         is_sm103: bool = False,
         is_sm89: bool = False,
+        is_sm121: bool = False,
         is_roce: bool = False,
         tiered_offload: bool = False,
         shared_extents: bool = False,
@@ -655,6 +660,7 @@ class DeepSeek41TP3Policy:
         is_pcie_resident = (
             not is_sm103
             and not is_sm89
+            and not is_sm121
             and not is_roce
             and not tiered_offload
             and not trellismx
@@ -663,7 +669,16 @@ class DeepSeek41TP3Policy:
         # so unified shared-extent multi-TP exports never diverge in target weight layout.
         is_tp3_resident = is_pcie_resident and not shared_extents and world == 3
         is_tp4_resident = is_pcie_resident and world == 4
-        is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
+        is_roce_sm121_resident = bool(
+            is_roce
+            and is_sm121
+            and not is_sm103
+            and not is_sm89
+            and not tiered_offload
+            and not trellismx
+            and world in (3, 4)
+        )
+        is_trellismx_pcie = not is_sm103 and not is_sm89 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
         # Tight VRAM on 96 GiB SM120 cards at TP=3 all-resident (HOT=384, 0 parked experts).
@@ -964,6 +979,80 @@ class DeepSeek41TP3Policy:
                 resident_budget_bytes=resident_budget_bytes,
             )
 
+        if is_roce_sm121_resident:
+            use_dspark_markov = bool(dspark and not is_dfly2)
+            use_vp = bool(vocabulary_parallel_sampling)
+            use_target_mega = bool(world == 3)
+            memory = MemoryPlacementPolicy(
+                embed_host=False,
+                vision_host=False,
+                markov_embed_host=False,
+                peer_slab=False,
+                zero_rep_attention=False,
+                share_engram_token_map=True,
+                trim_vocab_gather=use_vp,
+                skip_draft_vocab_gather=use_vp and use_dspark_markov,
+                share_vocab_columns=use_vp,
+                share_engram_residual=True,
+                engram_single_chunk_decode=True,
+                scratch_pool_split=8,
+                examples_pool_flush_bytes=16 << 20,
+            )
+            prefill = PrefillSchedulePolicy(
+                staged_compile=False,
+                engram_no_readiness_barrier=True,
+                engram_lookup_mode="vec4",
+                index_side_prefill=True,
+                prefill_shared_overlap=True,
+                prefill_shared_preinit_scatter=True,
+                prefill_strided_ffn_a=True,
+                async_csf_decode=True,
+                wo_micro_chunk=True,
+            )
+            decode = DecodeFusionPolicy(
+                spec_graph_budget=int(speculative_graph_budget),
+                fuse_decode_prologue=True,
+                rotary_once=True,
+                glue_pass2=True,
+                mma_pad_once=True,
+                fuse_window_writer=True,
+                a16_qkv=True,
+                pin_small_qproj=False,
+                pin_mid_qkv_norm=False,
+                hoist_decode_l1_engram=False,
+                engram_side_layers=frozenset({1, 14}),
+                engram_side_split=False,
+                engram2_dsa_overlap=False,
+                engram_low_prio_mode="after_q_b",
+                index_side_stream=True,
+                dsa_r2_hoist_kva=True,
+                context_side_stream=use_dspark_markov,
+                defer_aux_mhc=True,
+                vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
+                markov_batched_opt=3,
+                draft_head_auto_act=True,
+                verify_score_block=2048,
+                verify_correction_block=256,
+                logprob_single_exchange=use_vp,
+                single_row_commit=True,
+                use_cute_megakernel=bool(use_target_mega or use_dspark_markov),
+                cute_megakernel_target=use_target_mega,
+                cute_megakernel_draft=use_dspark_markov,
+                cute_megakernel_full_layer=False,
+                roce_l2_prefetch=True,
+            )
+            return cls(
+                world_size=world,
+                prefill_chunk_size=chunk,
+                row_shard_prefill=bool(row_shard_prefill),
+                row_shard_attention=bool(row_shard_attention),
+                memory=memory,
+                prefill=prefill,
+                decode=decode,
+                resident_budget_bytes=resident_budget_bytes,
+            )
+
         if is_trellismx_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
@@ -1198,6 +1287,8 @@ class DeepSeek41TP3Policy:
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
             defer_aux_mhc=bool(is_sm89),
+            cute_megakernel_target=not is_sm89,
+            roce_l2_prefetch=False,
         )
         return cls(
             world_size=world,

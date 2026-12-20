@@ -47,6 +47,11 @@ from hyperflare_recipes.components.stream_fork import (
     guard_cuda_backing,
     quarantine_cuda_work,
 )
+from hyperflare_recipes.components._l2_prefetch_cute import (
+    L2PrefetchCloser,
+    close_session_l2_prefetches,
+    collect_l2_prefetch_resources,
+)
 from ignition.preparation.tuning_replicas import TuningComplete
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
@@ -160,11 +165,14 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if policy is not None and policy.decode.use_cute_megakernel:
-        ns["cute_megakernel"] = (
+        key: tuple[object, ...] = (
             int(policy.decode.cute_megakernel_max_rows),
             bool(policy.decode.cute_megakernel_draft),
             bool(policy.decode.cute_megakernel_full_layer),
         )
+        if not getattr(policy.decode, "cute_megakernel_target", True):
+            key = (*key, False)
+        ns["cute_megakernel"] = key
     return ns
 
 
@@ -539,6 +547,22 @@ def _forward_factories(mla_compute_mode, *, vision,
             draft_factory)
 
 
+def _devices_are_sm121(devices: tuple[int, ...]) -> bool:
+    """Return True when every local device ordinal in ``devices`` reports SM121 capability."""
+    if not devices or not torch.cuda.is_available():
+        return False
+    count = torch.cuda.device_count()
+    if count <= 0:
+        return False
+    try:
+        return all(
+            0 <= int(dev) < count and torch.cuda.get_device_capability(int(dev)) == (12, 1)
+            for dev in devices
+        )
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: DeepSeek41Parameters = field(default_factory=_default_parameters)
@@ -553,6 +577,7 @@ class PreparationConfig(BasePreparationConfig):
     draft_is_embedded: bool = False
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
+    is_sm121: bool | None = None
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
@@ -801,6 +826,11 @@ class PreparationConfig(BasePreparationConfig):
         from ignition.planning import host_shape_error
 
         if self.policy is None:
+            resolved_sm121 = (
+                _devices_are_sm121(self.devices)
+                if self.is_sm121 is None
+                else bool(self.is_sm121)
+            )
             resolved = DeepSeek41TP3Policy.resolve(
                 world_size=len(self.devices),
                 prefill_chunk_size=self.prefill_chunk_size,
@@ -814,6 +844,7 @@ class PreparationConfig(BasePreparationConfig):
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
                 is_sm89=len(self.devices) == 8,
+                is_sm121=resolved_sm121,
                 is_roce=spans_hosts,
                 tiered_offload=self.tiered_moe_offload.enabled,
                 trellismx=self.trellismx_sidecar_sha256 is not None,
@@ -1492,9 +1523,10 @@ def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) ->
 # Side-stream purposes in DeepSeek-V4.1 that may invoke cuBLAS during warmup/capture:
 # - `ds41-index`: IndexSideChain runs `UnquantizedProjection` (`project_gates`, `index_weight`).
 # - `dspark-context`: PreparedContext side stream runs MXFP8 projections with `activation_mode="auto"`.
-# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `mhc`, `ds41-logprobs`,
-# `ds41-host-embed`, `ds41-csf-decode`, `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS;
-# excluding them avoids allocating dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
+# All other DS41 side streams (`ds41-engram`, `ds41-prefill-shared`, `ds41-decode-shared`,
+# `ds41-l2-prefetch`, `mhc`, `ds41-logprobs`, `ds41-host-embed`, `ds41-csf-decode`,
+# `ds41-wgather-unpack`, `ds41-kv-p2p`) never invoke cuBLAS; excluding them avoids allocating
+# dead 8 MiB workspace blocks per stream in `_cublas_workspace_pool`.
 _CUBLAS_AUX_SIDE_STREAM_PURPOSES: tuple[str, ...] = ("ds41-index", "dspark-context")
 
 
@@ -2734,12 +2766,93 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
         )
 
 
+class _PreparedL2PrefetchGuard:
+    """Release registered L2 prefetch tasks if rank preparation exits before PreparedModel owns them."""
+
+    def __init__(self) -> None:
+        self.session = None
+        self.forwards = None
+        self.extras: list[object] = []
+        self.closer: L2PrefetchCloser | None = None
+        self._disarmed = False
+
+    def arm_session(self, session) -> None:
+        self.session = session
+
+    def arm_forwards(self, forwards) -> None:
+        self.forwards = forwards
+
+    def arm_extra(self, extra) -> None:
+        if extra is not None:
+            self.extras.append(extra)
+
+    def build_closer(self) -> L2PrefetchCloser:
+        sources = []
+        if isinstance(self.forwards, Mapping):
+            sources.extend(self.forwards.values())
+        sources.extend(self.extras)
+        self.closer = L2PrefetchCloser(
+            session=self.session,
+            resources=collect_l2_prefetch_resources(*sources),
+        )
+        return self.closer
+
+    def disarm(self) -> None:
+        self._disarmed = True
+
+    def close_on_error(self, exc: BaseException) -> None:
+        if self._disarmed or cuda_work_quarantined():
+            return
+        if self.closer is not None:
+            try:
+                self.closer.close()
+            except BaseException as cleanup:
+                exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
+            return
+        try:
+            sources = []
+            if isinstance(self.forwards, Mapping):
+                sources.extend(self.forwards.values())
+            sources.extend(self.extras)
+            resources = collect_l2_prefetch_resources(*sources) if sources else ()
+            if resources:
+                L2PrefetchCloser(session=None, resources=resources).close()
+        except BaseException as cleanup:
+            exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
+        if self.session is not None:
+            try:
+                close_session_l2_prefetches(self.session)
+            except BaseException as cleanup:
+                exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
+
+    def __enter__(self) -> "_PreparedL2PrefetchGuard":
+        return self
+
+    def __exit__(self, exc_type, exc, _tb) -> bool:
+        if exc is not None:
+            self.close_on_error(exc)
+        return False
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
+    with _PreparedL2PrefetchGuard() as l2_prefetch_guard:
+        model = _prepare_rank_impl(
+            snapshot, config, rank=rank, group=group,
+            progress=progress, core_storage=core_storage,
+            l2_prefetch_guard=l2_prefetch_guard,
+        )
+        l2_prefetch_guard.disarm()
+        return model
+
+
+def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, l2_prefetch_guard=None):
+    if l2_prefetch_guard is None:
+        l2_prefetch_guard = _PreparedL2PrefetchGuard()
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
     snapshot = Path(snapshot).resolve()
@@ -3121,6 +3234,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
             race_budget=(1 if tight_tp3_resident else None),
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
+        l2_prefetch_guard.arm_session(session)
         session.__enter__()
         # Local TP4 split layers must agree on the fused channel before any rank tunes.
         session.fused_mhc = (
@@ -3288,6 +3402,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if context_collective is not None else partial(PreparedContext, examples=examples)
         )
         forwards, signatures, metadata, scratch = {}, {}, {}, {}
+        l2_prefetch_guard.arm_forwards(forwards)
         speculation = None
         if config.dspark:
             from hyperflare_recipes.components.dspark import DSparkForwards, SpeculativePreparation
@@ -3316,6 +3431,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
                 logit_offset=1 if config.is_dfly2 else 0)
+            l2_prefetch_guard.arm_extra(speculation)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
@@ -3807,6 +3923,149 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 if primary_exc is None or isinstance(primary_exc, TuningComplete):
                     raise
                 primary_exc.add_note(f"scratch restoration failed: {cleanup!r}")
+    return _finalize_prepared_rank_model(
+        l2_prefetch_guard=l2_prefetch_guard,
+        config=config,
+        rank=rank,
+        shard=shard,
+        group=group,
+        device=device,
+        snapshot=snapshot,
+        metadata_path=metadata_path,
+        session=session,
+        backing=backing,
+        pool=pool,
+        graphs=graphs,
+        compiled=compiled,
+        tiered_export=tiered_export,
+        repack_resources=repack_resources,
+        repack_scratch=repack_scratch,
+        buffers=buffers,
+        signatures=signatures,
+        forwards=forwards,
+        requests=requests,
+        identity=identity,
+        pages=pages,
+        state_rows=state_rows,
+        snapshots=snapshots,
+        vision_state=vision_state,
+        vision_inputs=vision_inputs,
+        vision_prefill=vision_prefill,
+        feature_pool=feature_pool,
+        extra_host_regions=extra_host_regions,
+        tables=tables,
+        has_steering=has_steering,
+        weights=weights,
+        catalog_bytes=catalog_bytes,
+        load_engram_full=load_engram_full,
+        sharded_embedding=sharded_embedding,
+        use_vp_sampling=use_vp_sampling,
+        layout=layout,
+        bytes_per_page=bytes_per_page,
+        completion=completion,
+        arena=arena,
+        tuning=tuning,
+        scoring=scoring,
+        policy=policy,
+        admission=admission,
+        commands=commands,
+        inputs=inputs,
+        collective=collective,
+        prefill_collective=prefill_collective,
+        vocabulary_collective=vocabulary_collective,
+        draft_vocabulary_collective=draft_vocabulary_collective,
+        result_collective=result_collective,
+        sampling_collective=sampling_collective,
+        logprob_collective=logprob_collective,
+        kv_collective=kv_collective,
+        context_collective=context_collective,
+        embedding_collective=embedding_collective,
+        small_peer_slab=small_peer_slab,
+        push_v2_inbox=push_v2_inbox,
+        coordinator=coordinator,
+        speculation=speculation,
+        confidence=confidence,
+        grammar_delivery=grammar_delivery,
+        h24_split_arrive=h24_split_arrive,
+        shared_mxfp8_head=shared_mxfp8_head,
+        packed_shapes=packed_shapes,
+        stream=stream,
+        graph_pool=graph_pool,
+        tiered=tiered,
+    )
+
+
+def _finalize_prepared_rank_model(
+    *,
+    l2_prefetch_guard,
+    config,
+    rank,
+    shard,
+    group,
+    device,
+    snapshot,
+    metadata_path,
+    session,
+    backing,
+    pool,
+    graphs,
+    compiled,
+    tiered_export,
+    repack_resources,
+    repack_scratch,
+    buffers,
+    signatures,
+    forwards,
+    requests,
+    identity,
+    pages,
+    state_rows,
+    snapshots,
+    vision_state,
+    vision_inputs,
+    vision_prefill,
+    feature_pool,
+    extra_host_regions,
+    tables,
+    has_steering,
+    weights,
+    catalog_bytes,
+    load_engram_full,
+    sharded_embedding,
+    use_vp_sampling,
+    layout,
+    bytes_per_page,
+    completion,
+    arena,
+    tuning,
+    scoring,
+    policy,
+    admission,
+    commands,
+    inputs,
+    collective,
+    prefill_collective,
+    vocabulary_collective,
+    draft_vocabulary_collective,
+    result_collective,
+    sampling_collective,
+    logprob_collective,
+    kv_collective,
+    context_collective,
+    embedding_collective,
+    small_peer_slab,
+    push_v2_inbox,
+    coordinator,
+    speculation,
+    confidence,
+    grammar_delivery,
+    h24_split_arrive,
+    shared_mxfp8_head,
+    packed_shapes,
+    stream,
+    graph_pool,
+    tiered,
+):
     session.freeze()
     with guard_cuda_backing(*backing, graphs, compiled, tiered_export, repack_resources):
         pool.clear_for_preparation()
@@ -3897,6 +4156,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    l2_prefetch_closer = l2_prefetch_guard.build_closer()
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -3914,7 +4174,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (l2_prefetch_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:

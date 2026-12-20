@@ -905,6 +905,8 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
         getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
+        0 if comp is None else (getattr(comp, "_dual_proj", None) is not None),
+        len(getattr(getattr(attn, "wo_l2_prefetch", None), "tensors", ())),
     )
 
 
@@ -1000,6 +1002,7 @@ def _layer_structural_signature(
         getattr(layer, "concurrent_shared", None) is not None,
         bool(getattr(layer, "shared_joins_before_experts", False)),
         bool(getattr(layer, "prefill_shared_preinit_scatter", False)),
+        bool(getattr(layer, "_split_shared_after_route", False)),
         bool(getattr(layer, "prefill_reuse_w1_scales", False)),
         bool(getattr(layer, "prefill_async_csf_decode", False)),
         bool(getattr(layer, "ffn_packed_gather", False)),
@@ -1042,9 +1045,11 @@ def _layer_structural_signature(
         bool(getattr(layer, "split_mhc", False)),
         getattr(layer, "attn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "attn_fused_mhc", None), "wait_sinkhorn_flag", False)),
+        len(getattr(getattr(layer, "attn_fused_mhc", None), "prefetch_tensors", ())),
         bool(getattr(layer, "attn_fused_mhc_deferred_mega", False)),
         getattr(layer, "ffn_fused_mhc", None) is not None,
         bool(getattr(getattr(layer, "ffn_fused_mhc", None), "wait_sinkhorn_flag", False)),
+        len(getattr(getattr(layer, "ffn_fused_mhc", None), "prefetch_tensors", ())),
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,

@@ -3634,6 +3634,32 @@ class PreparedAttention:
             self.index_weight.functional(session=session)
             for selector in self.selectors:
                 selector.functional(session=session)
+        self.wo_l2_prefetch = None
+        if (
+            dec is not None
+            and getattr(dec, "roce_l2_prefetch", False)
+            and not is_sm89(device)
+            and mode in ("decode", "verify", "draft")
+            and 1 <= tokens <= 16
+            and not sharded
+            and not self.row_shard_attention
+            and device.type == "cuda"
+        ):
+            from hyperflare_recipes.components._l2_prefetch_cute import (
+                PreparedL2Prefetch,
+                extract_wo_prefetch_tensors,
+            )
+
+            if self.output_projection is not None and not self.external_tail:
+                wo_pf = PreparedL2Prefetch(
+                    extract_wo_prefetch_tensors(output_weight),
+                    device=device,
+                    max_ns=8_000 if mode == "draft" else 10_000,
+                    purpose="ds41-l2-prefetch",
+                    session=session,
+                )
+                if wo_pf.active:
+                    self.wo_l2_prefetch = wo_pf
         if self.owns_window_metadata:
             self.window_metadata.functional()
         if (self.pinned_qproj or self.pinned_mid_qkv) and mode in ("decode", "verify", "draft"):
@@ -4680,25 +4706,30 @@ class PreparedAttention:
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                 prequant_qkv_bases=None, shard_inputs=None):
+                 prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
+            wo_l2_prefetch=wo_l2_prefetch,
         )
         return output, records, selection
 
     def _run(self, *args, **kwargs):
         # The compiled artifact owns its execution scope, not the trace.
-        if torch.compiler.is_compiling() or getattr(self, "concurrent_query", None) is None:
+        if torch.compiler.is_compiling() or (
+            getattr(self, "concurrent_query", None) is None
+            and getattr(self, "wo_l2_prefetch", None) is None
+            and kwargs.get("wo_l2_prefetch") is None
+        ):
             return self._run_attention(*args, **kwargs)
         with forward_execution(self, args, kwargs):
             return self._run_attention(*args, **kwargs)
 
     def _run_attention(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                        mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                       prequant_qkv_bases=None, shard_inputs=None):
+                       prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata
@@ -5086,7 +5117,9 @@ class PreparedAttention:
             if self.split_swa_h24
             else {}
         )
+        wo_pf = wo_l2_prefetch if wo_l2_prefetch is not None else getattr(self, "wo_l2_prefetch", None)
         if self.dfly_indexed:
+            wo_pf_token = None if wo_pf is None else wo_pf.start(query)
             attended = self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected, indexed_lengths=candidates,
@@ -5094,6 +5127,8 @@ class PreparedAttention:
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 **split_swa_kw,
             )
+            if wo_pf_token is not None:
+                wo_pf.finish(wo_pf_token, query, (attended,))
             output = self.output_projection(
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
@@ -5110,6 +5145,7 @@ class PreparedAttention:
             )
         elif getattr(self, "mla_fuses_mxfp8_wo", False) and not self.external_tail:
             wo_scratch = self.output_projection.allocate_scratch(query.device)
+            wo_pf_token = None if wo_pf is None else wo_pf.start(query)
             self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected if self.ratio else None,
@@ -5122,9 +5158,12 @@ class PreparedAttention:
                 wo_handle=self.output_projection.plan.handle,
                 inv_rope_angles=layer_angles,
             )
+            if wo_pf_token is not None:
+                wo_pf.finish(wo_pf_token, query, (wo_scratch,))
             attended = None
             output = self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
         else:
+            wo_pf_token = None if (wo_pf is None or self.external_tail) else wo_pf.start(query)
             attended = self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=selected if self.ratio else None,
@@ -5145,6 +5184,8 @@ class PreparedAttention:
                     query_encoded_bases=encoded_bases, selected=obs_selected, attended=attended,
                 )
                 return attended, record, (selected, candidates, candidate_counts), observations
+            if wo_pf_token is not None:
+                wo_pf.finish(wo_pf_token, query, (attended,))
             output = self.output_projection(
                 attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
                 **({} if pad_rows is None else {"pad_rows": pad_rows}),
@@ -5170,3 +5211,13 @@ class PreparedAttention:
     def commit_pending(self, counts, records, metadata):
         if self.mode == "verify" and self.global_kv is not None:
             self.global_kv.compressor.commit(counts, records[1], metadata)
+
+    def l2_prefetch_resources(self) -> tuple:
+        pf = getattr(self, "wo_l2_prefetch", None)
+        return (pf,) if pf is not None else ()
+
+    def close(self) -> None:
+        pf = getattr(self, "wo_l2_prefetch", None)
+        if pf is not None:
+            pf.close()
+            self.wo_l2_prefetch = None
