@@ -1290,9 +1290,15 @@ class DeepSeek41TP3Policy:
             )
 
         # Conservative baseline for SM89, SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
+        # SM89 48 GB cards keep 38.4 GiB of resident TP8 weights alongside 128+ exported graphs
+        # (including packed prefill, CERT head, and copy-drafting), so enable the same 8-pool
+        # prefill scratch split, 16 MiB examples flush, and shared vision slab used by SM120/SM121.
         memory = MemoryPlacementPolicy(
             share_engram_token_map=not is_sm103,
             share_engram_residual=not is_sm103,
+            shared_vision_slab=bool(is_sm89),
+            scratch_pool_split=8 if is_sm89 else 0,
+            examples_pool_flush_bytes=(16 << 20) if is_sm89 else 0,
         )
         prefill = PrefillSchedulePolicy(
             staged_compile=bool(staged_compile) and not is_sm103,
