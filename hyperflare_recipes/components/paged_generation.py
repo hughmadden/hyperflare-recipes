@@ -73,10 +73,11 @@ class PreparedGeneration:
         if self.absorb_context and decoder.weights.draft is not None:
             if context_factory is None:
                 raise ValueError("speculative generation requires a draft context factory")
+            context_metadata = getattr(decoder, "context_metadata", None) or batch.metadata
             self.context = context_factory(
                 decoder.weights,
                 decoder.auxiliary,
-                batch.metadata,
+                context_metadata,
                 decoder.pool,
                 session=session,
                 name=name + ".context",
@@ -151,7 +152,9 @@ class PreparedGeneration:
             self.batch.finish(metadata)
             self.completion.record_completion()
         if self.context is not None:
-            self.context(auxiliary, metadata.lengths, metadata)
+            resolve_ctx = getattr(self.decoder, "resolve_context_metadata", None)
+            ctx_meta = resolve_ctx(metadata) if callable(resolve_ctx) else metadata
+            self.context(auxiliary, ctx_meta.lengths, ctx_meta)
         if observe:
             observed = {"target." + name: getattr(metadata, name) for name in
                         ("live_counts", "starts", "lengths", "query_start_loc", "token_ids", "positions")}

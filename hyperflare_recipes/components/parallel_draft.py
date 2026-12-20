@@ -5,8 +5,9 @@
 """Parallel draft proposals, stochastic target verification and accepted-state commits."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
+import math
 
 import torch
 import triton
@@ -33,6 +34,7 @@ from .speculation import (
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
 )
+from .copy_draft import apply_copy_override_to_proposal, compute_copy_override
 from .vocabulary import build_cert_context_from_requests
 from .vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from ignition.components.state import save_hidden
@@ -406,8 +408,36 @@ class PreparedParallelDraftRound:
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  draft_block=None, reported_verification_width=None, point_mass_proposal=False,
-                 fuse_decode_prologue=None, deferred_vocab_norm=None):
+                 fuse_decode_prologue=None, deferred_vocab_norm=None, coupled_gumbel: bool = False,
+                 couple_td: float = 0.8, track_second_max: bool = False,
+                 coupled_gumbel_speculation: bool | None = None,
+                 coupled_gumbel_draft_temperature: float | None = None,
+                 copy_drafting: bool = False, copy_only: bool = False):
+        if coupled_gumbel_speculation is not None:
+            coupled_gumbel = coupled_gumbel_speculation
+        if coupled_gumbel_draft_temperature is not None:
+            couple_td = coupled_gumbel_draft_temperature
+        if type(coupled_gumbel) is not bool:
+            raise TypeError("coupled_gumbel must be a boolean")
+        if type(track_second_max) is not bool:
+            raise TypeError("track_second_max must be a boolean")
+        if type(copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
+        if type(copy_only) is not bool:
+            raise TypeError("copy_only must be a boolean")
+        if copy_only and (generate_proposals or width <= 1):
+            raise ValueError("copy_only drafting requires generate_proposals=False and width > 1")
+        if (
+            isinstance(couple_td, bool)
+            or not isinstance(couple_td, (int, float))
+            or not math.isfinite(float(couple_td))
+            or float(couple_td) <= 0.0
+        ):
+            raise ValueError("couple_td must be a finite positive float")
         self.owner, self.batch, self.width = owner, batch, width
+        self.coupled_gumbel = coupled_gumbel
+        self.couple_td = float(couple_td)
+        self.track_second_max = track_second_max
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         policy = getattr(owner, "policy", None)
         decode_policy = None if policy is None else getattr(policy, "decode", None)
@@ -420,7 +450,15 @@ class PreparedParallelDraftRound:
             getattr(decode_policy, "logprob_single_exchange", False)
             or getattr(decode_policy, "fuse_decode_prologue", False)
         )
-        self.point_mass_proposal = bool(point_mass_proposal and self.vocabulary_parallel and not generate_proposals)
+        if copy_only:
+            copy_drafting = True
+        self.copy_drafting = copy_drafting
+        self.copy_only = copy_only
+        self.point_mass_proposal = (
+            bool(self.vocabulary_parallel)
+            if copy_only
+            else bool(point_mass_proposal and self.vocabulary_parallel and not generate_proposals)
+        )
         vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
         if vocabulary_top_k is not None:
             if self.vocabulary_parallel:
@@ -480,8 +518,9 @@ class PreparedParallelDraftRound:
             and tokens < b * w
             and _supports_compact_logits(forwards.decoder)
         )
+        decoder_weights = o.weights
         self.decoder = None if proposal_only else forwards.decoder(
-            o.weights,
+            decoder_weights,
             o.tables,
             o.scratch.rows(tokens, b * w),
             self.metadata,
@@ -890,7 +929,7 @@ class PreparedParallelDraftRound:
             logprobs=commit_logprobs,
             compact_logits=compact_target and not private and not sparse_verification,
             rng=o.rng,
-            draft_context_lag=0,
+            draft_context_lag=(0 if self.context is not None else None),
             token_limits=o.inputs.query_lengths[:b],
             verification_width=None if private else self.reported_verification_width,
             **grammar_kw,
@@ -960,6 +999,10 @@ class PreparedParallelDraftRound:
                 if not self.proposal_only and self.target_token_capacity < b * w
                 else None
             )
+            completion = getattr(o, "completion", None)
+            proposal_logprob_requested = None
+            if getattr(self, "coupled_gumbel", False) and completion is not None:
+                proposal_logprob_requested = getattr(completion, "requested", None)
             self.full_proposal = PreparedVocabularySoftmax(base, self.probabilities, self.valid, *args,
                 self.drafts, **options, name=self.name + ".proposal", workspace=None,
                 **transition,
@@ -967,18 +1010,29 @@ class PreparedParallelDraftRound:
                 tile_masses=self.draft_tile_masses, norm_stats=self.draft_norm_stats,
                 token_limits=o.inputs.query_lengths[:b],
                 confidence=self.draft_confidence, active_steps=active_steps,
-                fused_summary=self.vocab_fused_summary)
+                fused_summary=self.vocab_fused_summary,
+                track_second_max=getattr(self, "track_second_max", False),
+                coupled_gumbel=getattr(self, "coupled_gumbel", False),
+                couple_td=getattr(self, "couple_td", 0.8),
+                logprob_requested=proposal_logprob_requested)
             self.full_proposal.prepare()
         if self.proposal_only:
             self.operations = None, (), None, None
             self._release_examples()
             return
         compact_target = self.use_compact_target_logits
+        verify_runtime = (
+            o.verification_sampling_runtime(verification_summary_words(w))
+            if hasattr(o, "verification_sampling_runtime")
+            else o.sampling_runtime
+        )
         self.overlap_context = bool(
             self.context is not None
             and getattr(self.context, "side_task", None) is None
             and getattr(self.context, "can_overlap_with", None) is not None
-            and self.context.can_overlap_with(o.sampling_runtime, o.logprob_runtime, o.result_runtime)
+            and self.context.can_overlap_with(
+                o.sampling_runtime, verify_runtime, o.logprob_runtime, o.result_runtime
+            )
         )
         self.overlap_context_main = bool(
             not self.overlap_context
@@ -1021,18 +1075,39 @@ class PreparedParallelDraftRound:
             **grammar_kw,
             **index_kwargs)
         target.prepare()
-        verify_runtime = (
-            o.verification_sampling_runtime(verification_summary_words(w))
-            if hasattr(o, "verification_sampling_runtime")
-            else o.sampling_runtime
-        )
         verify_options = {**options, "runtime": verify_runtime}
+        verify_coupled_kw = {}
+        if getattr(self, "coupled_gumbel", False):
+            completion = getattr(o, "completion", None)
+            verify_logprobs = (
+                getattr(completion, "requested", None) if completion is not None else None
+            )
+            target_gd = getattr(target, "grammar_delivery", None)
+            verify_coupled_kw = dict(
+                coupled_gumbel=True,
+                logprob_requested=verify_logprobs,
+                raw_target_logits=logits,
+                grammar_row_mask_index=(
+                    getattr(target_gd, "row_mask_index", None) if target_gd is not None else None
+                ),
+                row_offsets=(
+                    getattr(self.metadata, "query_start_loc", None)
+                    if target_gd is not None and getattr(self, "metadata", None) is not None
+                    else None
+                ),
+            )
+        copy_offered_mask_supported = bool(
+            getattr(self, "copy_drafting", False) and not self.point_mass_proposal
+        )
         verify = PreparedVocabularyBlockVerification(self.probabilities, self.drafts, target.probabilities, *args,
-            **verify_options, name=self.name + ".verification", rng=o.rng, draft_valid=self.valid,
+            **verify_options, coupled_runtime=o.sampling_runtime,
+            name=self.name + ".verification", rng=o.rng, draft_valid=self.valid,
             target_valid=target.valid, token_limits=o.inputs.query_lengths[:b], workspace=None,
             draft_tile_masses=self.draft_tile_masses, target_tile_masses=retained.get("tile_masses"),
             draft_norm_stats=self.draft_norm_stats, target_norm_stats=retained.get("norm_stats"),
-            point_mass_proposal=self.point_mass_proposal, **index_kwargs)
+            point_mass_proposal=self.point_mass_proposal,
+            copy_offered_mask_supported=copy_offered_mask_supported, **index_kwargs,
+            **verify_coupled_kw)
         verify.prepare()
         from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
 
@@ -1047,7 +1122,8 @@ class PreparedParallelDraftRound:
             overlap_logprobs=getattr(self, "overlap_logprobs", False), **logprobs_kwargs)
         commit = PreparedSpeculativeCommit(o.requests, verify.output, self.candidates,
             o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
-            o.completion, o.frame, o.sequence, rng=o.rng, draft_context_lag=0,
+            o.completion, o.frame, o.sequence, rng=o.rng,
+            draft_context_lag=(0 if self.context is not None else None),
             token_limits=o.inputs.query_lengths[:b], logprobs=logprobs,
             verification_width=self.reported_verification_width,
             **grammar_kw)
@@ -1154,7 +1230,86 @@ class PreparedParallelDraftRound:
             query_lengths=query_lengths,
         )
 
+    def propose_copy(self):
+        if not getattr(self, "copy_only", False):
+            raise RuntimeError("copy proposal generation requires copy_only=True")
+        o, b, w = self.owner, self.batch, self.width
+        if getattr(self, "draft", None) is not None:
+            raise RuntimeError("copy-only proposal rounds cannot run a DSpark drafter")
+        copy_inputs = getattr(o, "copy_inputs", None)
+        if copy_inputs is None:
+            raise RuntimeError("copy drafting requires prepared copy inputs")
+        device = o.requests.histogram.device
+        validation_input, present = self.validator.validate()
+        validated = self.validator.begin(self.validation(validation_input), present=present)
+        offsets = row_rotary_offsets(validated)
+        row_slots = o.inputs.row_slot_ids[:b]
+        q_lengths = o.inputs.query_lengths[:b]
+        slots = row_slots.long()
+        safe = slots.clamp(0, o.requests.capacity - 1)
+        active = validated.lengths > 0
+        before = o.requests.consumed_tokens[safe]
+        limits = torch.where(active, q_lengths, torch.zeros_like(q_lengths))
+        pending_token = o.requests.pending_token[safe]
+        base_offset = torch.where(
+            o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0
+        )
+        offered_limits = torch.where(
+            active, (limits - 1).clamp(min=0), torch.zeros_like(limits)
+        )
+        completion = getattr(o, "completion", None)
+        logprobs_requested = (
+            getattr(completion, "requested", None) if completion is not None else None
+        )
+        operations = getattr(self, "operations", None)
+        target = None if operations is None else operations[0]
+        gd = getattr(target, "grammar_delivery", None)
+        grammar_row_mask_index = getattr(gd, "row_mask_index", None) if gd is not None else None
+        applied_count, copy_offered_mask, override_tokens = compute_copy_override(
+            o.requests,
+            row_slots,
+            o.inputs.row_generations[:b],
+            o.inputs.live_rows,
+            copy_inputs,
+            max_drafts=w - 1,
+            offered_limits=offered_limits,
+            logprobs_requested=logprobs_requested,
+            grammar_row_mask_index=grammar_row_mask_index,
+            row_offsets=None,
+            stochastic_exact=bool(
+                getattr(self, "coupled_gumbel", False)
+                and getattr(self, "vocabulary_parallel", False)
+            ),
+        )
+        candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
+        candidates[:, 0].copy_(torch.where(active, pending_token, 0))
+        candidates[:, 1:].copy_(override_tokens)
+        effective_limits = torch.where(
+            active, torch.minimum(limits, applied_count + 1), torch.zeros_like(limits)
+        )
+        proposal = DraftProposalState(
+            before=before,
+            active=active,
+            candidates=candidates,
+            drafts=override_tokens,
+            valid=active[:, None].expand(b, w - 1).contiguous(),
+            base_offset=base_offset,
+            metadata=None,
+            features=None,
+            rotary_offsets=offsets,
+            confidence=None,
+        )
+        result = self.verify(
+            probabilities=None,
+            proposal=proposal,
+            token_limits=effective_limits,
+            copy_offered_mask=copy_offered_mask,
+        )
+        return proposal, result
+
     def _round(self):
+        if getattr(self, "copy_only", False):
+            return self.propose_copy()
         probabilities = (
             None
             if self.sparse_verification
@@ -1165,7 +1320,55 @@ class PreparedParallelDraftRound:
             )
         )
         proposal = self.propose(probabilities=probabilities)
-        result = self.verify(probabilities=probabilities, proposal=proposal)
+        copy_offered_mask = None
+        if (
+            getattr(self, "copy_drafting", False)
+            and self.width > 1
+            and getattr(self.owner, "copy_inputs", None) is not None
+        ):
+            o, b, w = self.owner, self.batch, self.width
+            row_slots = o.inputs.row_slot_ids[:b]
+            q_lengths = o.inputs.query_lengths[:b]
+            active = proposal.active
+            limits = torch.where(active, q_lengths, torch.zeros_like(q_lengths))
+            offered_limits = torch.where(
+                active, (limits - 1).clamp(min=0), torch.zeros_like(limits)
+            )
+            completion = getattr(o, "completion", None)
+            logprobs_requested = (
+                getattr(completion, "requested", None) if completion is not None else None
+            )
+            operations = getattr(self, "operations", None)
+            target = None if operations is None else operations[0]
+            gd = getattr(target, "grammar_delivery", None)
+            grammar_row_mask_index = (
+                getattr(gd, "row_mask_index", None) if gd is not None else None
+            )
+            applied_count, copy_offered_mask, override_tokens = compute_copy_override(
+                o.requests,
+                row_slots,
+                o.inputs.row_generations[:b],
+                o.inputs.live_rows,
+                o.copy_inputs,
+                max_drafts=w - 1,
+                offered_limits=offered_limits,
+                logprobs_requested=logprobs_requested,
+                grammar_row_mask_index=grammar_row_mask_index,
+                row_offsets=None,
+                stochastic_exact=bool(
+                    getattr(self, "coupled_gumbel", False)
+                    and getattr(self, "vocabulary_parallel", False)
+                ),
+            )
+            proposal, new_confidence = apply_copy_override_to_proposal(
+                proposal, applied_count, override_tokens, confidence=proposal.confidence
+            )
+            if new_confidence is not None or proposal.confidence is not None:
+                proposal = replace(proposal, confidence=new_confidence)
+        verify_kwargs = (
+            {} if copy_offered_mask is None else {"copy_offered_mask": copy_offered_mask}
+        )
+        result = self.verify(probabilities=probabilities, proposal=proposal, **verify_kwargs)
         return proposal, result
 
     def __call__(self):
@@ -1366,6 +1569,7 @@ class PreparedParallelDraftRound:
                 seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
             sampled = None if (has_draft and self.full_proposal is not None) else torch.zeros(b, dtype=torch.int64, device=device)
         draft_metadata = features = None
+        cf_summary = None
         draft_support_ids = draft_support_probs = None
         deferred_norm = bool(getattr(self, "deferred_vocab_norm", False))
         draft_tile_masses = (torch.empty(self.draft_mass_shape, dtype=torch.float32, device=device)
@@ -1402,6 +1606,8 @@ class PreparedParallelDraftRound:
                     unary, shortlist_ids = self.shortlisted_selector.prepare_shortlists(draft_logits, features=selector_features)
             markov_token = fused_markov_token if fused_markov_token is not None else torch.where(active, candidates[:, 0], 0)
             block_state = None
+            track_second_max = bool(getattr(self, "track_second_max", False))
+            cf_summary = None
             if self.full_proposal is not None:
                 conf_kw = {"confidence": draft_confidence} if self.distribution_confidence else {}
                 norm_kw = {"norm_stats": draft_norm_stats} if draft_norm_stats is not None else {}
@@ -1410,6 +1616,15 @@ class PreparedParallelDraftRound:
                     hidden = features["hidden"].view(b, block, -1)
                     context = features["recurrent_context"]
                     state = self.recurrent.begin(context)
+                    proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
+                    summary_world = getattr(self.full_proposal, "world", 1)
+                    if track_second_max:
+                        from .vocabulary_sampling import SUMMARY_WORDS as _SUMMARY_WORDS
+                        cf_summary = torch.empty(
+                            (proposal_steps, b, summary_world * _SUMMARY_WORDS),
+                            dtype=torch.float32,
+                            device=device,
+                        )
                     if recurrent_only:
                         base = None
                         scores = torch.empty((b, w - 1, self.probability_shape[-1]),
@@ -1463,23 +1678,36 @@ class PreparedParallelDraftRound:
                             )
                         if logits is not target_scores:
                             target_scores.copy_(logits)
+                        cf_step_kw = (
+                            {"cf_summary": cf_summary[index]}
+                            if cf_summary is not None
+                            else {}
+                        )
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
                             tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,
-                            **norm_kw, **conf_kw, **step_gate_kwargs)
+                            **norm_kw, **conf_kw, **step_gate_kwargs, **cf_step_kw)
                         markov_token = drafts[:, index].clone()
                 elif self.vocabulary_parallel:
                     base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
                             else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
+                    summary_world = getattr(self.full_proposal, "world", 1)
+                    if track_second_max:
+                        from .vocabulary_sampling import SUMMARY_WORDS as _SUMMARY_WORDS
+                        cf_summary = torch.empty(
+                            (proposal_steps, b, summary_world * _SUMMARY_WORDS),
+                            dtype=torch.float32, device=device,
+                        )
                     if getattr(self.full_proposal, "stage_rows", False) and getattr(self.full_proposal, "batched_finish", False):
                         embed = o.weights.draft.markov_embedding
                         staged = torch.zeros((proposal_steps, b, embed.shape[1]), dtype=embed.dtype, device=device)
                     staged_kwargs = {} if staged is None else {"staged": staged}
+                    cf_kwargs = {"cf_summary": cf_summary} if cf_summary is not None else {}
                     self.full_proposal.run(base, drafts, pending=markov_token, seeds=seed, offsets=base_offset,
                         probabilities=probabilities, valid=valid, tokens=drafts,
                         tile_masses=draft_tile_masses, token_limits=limits,
-                        **norm_kw, **conf_kw, **staged_kwargs)
+                        **norm_kw, **conf_kw, **staged_kwargs, **cf_kwargs)
                 else:
                     base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
                             else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
@@ -1633,6 +1861,17 @@ class PreparedParallelDraftRound:
             )
         elif not candidates_filled:
             candidates[:, 1:].copy_(drafts)
+        if cf_summary is not None:
+            if features is None:
+                features = {}
+            else:
+                features = dict(features)
+            features["cf_summary"] = cf_summary
+            features["cf_active_depth"] = torch.where(
+                active,
+                (limits - 1).clamp(min=0, max=int(cf_summary.shape[0])),
+                torch.zeros_like(limits),
+            ).to(torch.int32)
         early_embed_prefetched = (
             False
             if defer_early_embed_prefetch
@@ -1695,7 +1934,8 @@ class PreparedParallelDraftRound:
         o.offset.copy_(torch.where(matches.any(1), base + 4 * drafts, o.offset))
         o.generation.copy_(torch.where(matches.any(1), o.requests.generation, o.generation))
 
-    def verify(self, proposal_valid=None, *, probabilities, proposal, token_limits=None, prepublished_raw_history=None):
+    def verify(self, proposal_valid=None, *, probabilities, proposal, token_limits=None,
+               prepublished_raw_history=None, copy_offered_mask=None):
         o, b, w = self.owner, self.batch, self.width
         target, _, verify, commit = self.operations
         row_slots = o.inputs.row_slot_ids[:b]
@@ -1858,7 +2098,9 @@ class PreparedParallelDraftRound:
                     getattr(gd, "row_mask_index", None) if gd is not None else None
                 ),
                 row_offsets=row_offsets,
-                allow_gumbel=False,
+                allow_gumbel=bool(getattr(self, "coupled_gumbel", False) and self.vocabulary_parallel),
+                allow_multiwidth_gumbel=bool(getattr(self, "coupled_gumbel", False) and self.vocabulary_parallel),
+                use_consumed_tokens_pos=bool(getattr(self, "coupled_gumbel", False) and self.vocabulary_parallel),
             )
         if decoder_kw:
             hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
@@ -1924,14 +2166,60 @@ class PreparedParallelDraftRound:
                 dict(draft_norm_stats=draft_stats, target_norm_stats=target_norm_stats)
                 if deferred_norm else {}
             )
+            coupled_verify = bool(getattr(self, "coupled_gumbel", False) and self.vocabulary_parallel)
+            coupled_run_kw = {"raw_target_logits": logits} if coupled_verify else {}
+            copy_verify_kw = (
+                {"copy_offered_mask": copy_offered_mask}
+                if getattr(verify, "copy_offered_mask_supported", False)
+                and not self.point_mass_proposal
+                else {}
+            )
             if use_compact:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
                     token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses,
-                    sample_indices=metadata.sample_indices, sample_limits=metadata.lengths, **verify_norm_kw)
+                    sample_indices=metadata.sample_indices, sample_limits=metadata.lengths, **verify_norm_kw,
+                    **coupled_run_kw, **copy_verify_kw)
             else:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
                     token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses,
-                    **verify_norm_kw)
+                    **verify_norm_kw, **coupled_run_kw, **copy_verify_kw)
+            if coupled_verify and not getattr(verify, "coupled_gumbel", False):
+                from .vocabulary_sampling import coupled_gumbel_merge_acceptance_torch
+
+                if use_compact and getattr(metadata, "sample_indices", None) is not None:
+                    raw_merge = logits[metadata.sample_indices.long()].reshape(b, w, -1)
+                elif logits.ndim == 3:
+                    raw_merge = logits
+                else:
+                    raw_merge = logits.reshape(b, w, -1)
+                completion = getattr(o, "completion", None)
+                shard = getattr(getattr(o, "weights", None), "shard", None)
+                start_offset = (
+                    int(getattr(shard, "rank", 0))
+                    * int(self.probability_shape[-1])
+                    if shard is not None
+                    else 0
+                )
+                coupled_gumbel_merge_acceptance_torch(
+                    acceptance,
+                    raw_merge,
+                    proposal.drafts,
+                    o.requests,
+                    row_slots,
+                    o.inputs.row_generations[:b],
+                    o.inputs.live_rows,
+                    start=start_offset,
+                    token_limits=query_limits,
+                    logprobs_requested=(
+                        getattr(completion, "requested", None)
+                        if completion is not None
+                        else None
+                    ),
+                    grammar_row_mask_index=(
+                        getattr(gd, "row_mask_index", None) if gd is not None else None
+                    ),
+                    row_offsets=row_offsets,
+                )
         elif self.sparse_verification:
             offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target_ids, target_probs, target_valid = target.run(
@@ -2002,6 +2290,8 @@ class PreparedParallelDraftRound:
         commit_kwargs = dict(limit_kwargs)
         if raw_lse is not None:
             commit_kwargs["raw_lse"] = raw_lse
+        if copy_offered_mask is not None:
+            commit_kwargs["copy_offered_mask"] = copy_offered_mask
         try:
             if use_compact:
                 committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,

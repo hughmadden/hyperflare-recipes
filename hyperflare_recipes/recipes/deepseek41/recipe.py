@@ -9,9 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+import weakref
 
 from ignition import planning
 from ignition.declaration import (
@@ -37,6 +40,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.split_draft import load_confidence_mlp_sidecar
 
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 from .tp3_policy import DeepSeek41TP3Policy
@@ -50,6 +54,117 @@ def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
     if resolved.is_file():
         return hashlib.sha256(resolved.read_bytes()).hexdigest()
     return f"missing:{resolved}"
+
+_PREPARED_CONFIDENCE_MLP_DIGESTS: dict[int, dict[str, str]] = {}
+_PREPARED_CONFIDENCE_MLP_FINALIZERS: dict[int, weakref.finalize] = {}
+
+
+def _logical_confidence_mlp_path(path: str | Path) -> str:
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _confidence_mlp_recipe_key(recipe) -> tuple[int, object]:
+    target = RECIPE if recipe is None else recipe
+    return id(target), target
+
+
+def record_prepared_confidence_mlp_digest(
+    path: str | Path, digest: str, *, recipe=None
+) -> None:
+    """Record the digest of confidence-MLP weights actually loaded by preparation."""
+    logical = _logical_confidence_mlp_path(path)
+    key, target = _confidence_mlp_recipe_key(recipe)
+    bucket = _PREPARED_CONFIDENCE_MLP_DIGESTS.get(key)
+    if bucket is None:
+        bucket = {}
+        _PREPARED_CONFIDENCE_MLP_DIGESTS[key] = bucket
+        if target is not RECIPE:
+            try:
+                _PREPARED_CONFIDENCE_MLP_FINALIZERS[key] = weakref.finalize(
+                    target,
+                    lambda k=key: (
+                        _PREPARED_CONFIDENCE_MLP_DIGESTS.pop(k, None),
+                        _PREPARED_CONFIDENCE_MLP_FINALIZERS.pop(k, None),
+                    ),
+                )
+            except TypeError:
+                pass
+    bucket[logical] = digest
+
+
+def clear_prepared_confidence_mlp_digest(
+    path: str | Path | None = None, *, recipe=None
+) -> None:
+    """Clear cached loaded confidence-MLP digests for a recipe instance (or all when both are None)."""
+    if recipe is None and path is None:
+        _PREPARED_CONFIDENCE_MLP_DIGESTS.clear()
+        for finalizer in _PREPARED_CONFIDENCE_MLP_FINALIZERS.values():
+            finalizer.detach()
+        _PREPARED_CONFIDENCE_MLP_FINALIZERS.clear()
+        return
+    key, _ = _confidence_mlp_recipe_key(recipe)
+    bucket = _PREPARED_CONFIDENCE_MLP_DIGESTS.get(key)
+    if bucket is None:
+        return
+    if path is None:
+        _PREPARED_CONFIDENCE_MLP_DIGESTS.pop(key, None)
+        finalizer = _PREPARED_CONFIDENCE_MLP_FINALIZERS.pop(key, None)
+        if finalizer is not None:
+            finalizer.detach()
+        return
+    bucket.pop(_logical_confidence_mlp_path(path), None)
+    if not bucket:
+        _PREPARED_CONFIDENCE_MLP_DIGESTS.pop(key, None)
+        finalizer = _PREPARED_CONFIDENCE_MLP_FINALIZERS.pop(key, None)
+        if finalizer is not None:
+            finalizer.detach()
+
+
+def _lookup_prepared_confidence_mlp_digest(
+    path: str | Path, *, recipe=None
+) -> str | None:
+    logical = _logical_confidence_mlp_path(path)
+    key, _ = _confidence_mlp_recipe_key(recipe)
+    bucket = _PREPARED_CONFIDENCE_MLP_DIGESTS.get(key)
+    return None if bucket is None else bucket.get(logical)
+
+
+def _prepared_confidence_mlp_digest(prepared) -> str | None:
+    def _mapping_digest(value):
+        getter = getattr(value, "get", None)
+        if getter is None:
+            return None
+        digest = getter("confidence_mlp_sha256")
+        return digest if isinstance(digest, str) and digest else None
+
+    for attribute in ("server_config", "memory_report"):
+        digest = _mapping_digest(getattr(prepared, attribute, None))
+        if digest is not None:
+            return digest
+    ranks = getattr(prepared, "ranks", None)
+    if ranks:
+        rank0 = ranks[0]
+        digest = _mapping_digest(rank0)
+        if digest is not None:
+            return digest
+        for attribute in ("server_config", "memory_report"):
+            digest = _mapping_digest(getattr(rank0, attribute, None))
+            if digest is not None:
+                return digest
+    model = getattr(prepared, "model", None)
+    if model is not None:
+        for attribute in ("server_config", "memory_report"):
+            digest = _mapping_digest(getattr(model, attribute, None))
+            if digest is not None:
+                return digest
+    memory_report = getattr(prepared, "memory_report", None)
+    getter = getattr(memory_report, "get", None)
+    ranks_report = None if getter is None else getter("ranks")
+    if ranks_report:
+        digest = _mapping_digest(ranks_report[0])
+        if digest is not None:
+            return digest
+    return None
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
@@ -398,6 +513,49 @@ class DeepSeek41Parameters(RecipeParameters):
              "and CTA-masked BF16 GEMV on decode/verify (M <= 16)",
         status_label=lambda v: "certified LM head" if v else None,
     )
+    confidence_mlp_path: str | None = param(
+        None,
+        flag="--confidence-mlp-path",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a 5,536-byte little-endian FP32 residual confidence MLP sidecar "
+             "(mu[15], sd[15], w1[64x15], b1[64], w2[5x64], b2[5], a[5])",
+        status_label=lambda v: f"confidence MLP ({Path(v).name})" if v else None,
+    )
+    coupled_gumbel_speculation: bool = param(
+        False,
+        flag="--coupled-gumbel-speculation",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="share the direct target Gumbel-max noise stream between DSpark draft proposals, "
+             "speculative verification, and the certified LM head (CERT=2 at T > 0)",
+        status_label=lambda v: "coupled Gumbel speculation" if v else None,
+    )
+    coupled_gumbel_draft_temperature: float = param(
+        0.8,
+        flag="--coupled-gumbel-draft-temperature",
+        metavar="TD",
+        value_type=float,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="positive finite draft temperature scale Td for coupled Gumbel proposal sampling",
+        status_label=lambda v: f"coupled Gumbel draft Td {v:g}" if v != 0.8 else None,
+    )
+    copy_drafting: bool = param(
+        False,
+        flag="--copy-drafting",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="override eligible greedy or coupled-Gumbel speculative drafts with device-guarded "
+             "prompt-copied tokens and prepare solo wide copy-only verification graphs",
+        status_label=lambda v: "copy drafting" if v else None,
+    )
     resident_max_concurrency: int | None = param(
         None,
         flag="--resident-max-concurrency",
@@ -425,6 +583,17 @@ class DeepSeek41Parameters(RecipeParameters):
         except Exception:
             return False
 
+    def _requires_multi_rank_vp_flags(self) -> tuple[str, ...]:
+        """Return active vocabulary-parallel flags that require TP >= 2."""
+        flags: list[str] = []
+        if self.copy_drafting:
+            flags.append("--copy-drafting")
+        if self.coupled_gumbel_speculation:
+            flags.append("--coupled-gumbel-speculation")
+        if self.confidence_mlp_path is not None:
+            flags.append("--confidence-mlp-path")
+        return tuple(flags)
+
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
         if _sm89_group(context):
             return (8,)
@@ -435,8 +604,10 @@ class DeepSeek41Parameters(RecipeParameters):
             or self._pcie_dcp_supports_tp3()
         ):
             sizes.append(3)
-        if self.tiered_moe_offload.enabled and not (
-            self.speculation is not None and self.speculation.method == "dfly2"
+        if (
+            self.tiered_moe_offload.enabled
+            and not self._requires_multi_rank_vp_flags()
+            and not (self.speculation is not None and self.speculation.method == "dfly2")
         ):
             sizes.append(1)
         return tuple(sorted(set(sizes)))
@@ -468,6 +639,12 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.certified_lm_head) is not bool:
             raise TypeError("certified_lm_head must be a boolean")
+        if type(self.coupled_gumbel_speculation) is not bool:
+            raise TypeError("coupled_gumbel_speculation must be a boolean")
+        if type(self.copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
+        if self.confidence_mlp_path is not None and not isinstance(self.confidence_mlp_path, (str, Path)):
+            raise TypeError("confidence_mlp_path must be a string, pathlib.Path, or None")
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -612,6 +789,8 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
+        if self._requires_multi_rank_vp_flags():
+            sizes = tuple(size for size in sizes if size > 1)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -620,6 +799,78 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError(
                 "--certified-lm-head is not supported on SM103; select SM120, SM121, or SM89 GPUs"
             )
+        if self.coupled_gumbel_speculation and any(
+            gpu.capability == (10, 3) for gpu in context.gpus
+        ):
+            raise UsageError(
+                "--coupled-gumbel-speculation is not supported on SM103 reference preparation; "
+                "select SM120, SM121, or SM89 GPUs"
+            )
+        if (
+            isinstance(self.coupled_gumbel_draft_temperature, bool)
+            or not isinstance(self.coupled_gumbel_draft_temperature, (int, float))
+            or not math.isfinite(float(self.coupled_gumbel_draft_temperature))
+            or float(self.coupled_gumbel_draft_temperature) <= 0.0
+        ):
+            raise UsageError(
+                "--coupled-gumbel-draft-temperature must be a finite positive number"
+            )
+        if self.coupled_gumbel_speculation:
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError(
+                    "--coupled-gumbel-speculation requires positive speculative draft depth"
+                )
+            if not self.vocabulary_parallel_sampling:
+                raise UsageError(
+                    "--coupled-gumbel-speculation requires --vocabulary-parallel-sampling"
+                )
+        if self.confidence_mlp_path is not None:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "--confidence-mlp-path is not supported on SM103; "
+                    "select SM120, SM121, or SM89 GPUs"
+                )
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError(
+                    "--confidence-mlp-path requires positive speculative draft depth"
+                )
+            if self.speculation.method == "dfly2":
+                raise UsageError(
+                    "--confidence-mlp-path does not support --speculative-method dfly2"
+                )
+            if not self.vocabulary_parallel_sampling:
+                raise UsageError(
+                    "--confidence-mlp-path requires --vocabulary-parallel-sampling"
+                )
+            try:
+                load_confidence_mlp_sidecar(Path(self.confidence_mlp_path).expanduser())
+            except (ValueError, OSError, TypeError) as exc:
+                raise UsageError(f"--confidence-mlp-path: {exc}") from exc
+        if self.copy_drafting:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "--copy-drafting is not supported on SM103 reference preparation; "
+                    "select SM120, SM121, or SM89 GPUs"
+                )
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError(
+                    "--copy-drafting requires positive speculative draft depth"
+                )
+            if not self.vocabulary_parallel_sampling:
+                raise UsageError(
+                    "--copy-drafting requires --vocabulary-parallel-sampling"
+                )
+        vp_flags = self._requires_multi_rank_vp_flags()
+        if vp_flags and (
+            (context.world_size is not None and context.world_size <= 1)
+            or (self.tensor_parallel is not None and self.tensor_parallel <= 1)
+            or (
+                context.gpus
+                and len(context.gpus) <= 1
+                and not self._is_single_gpu_probe(context.gpus)
+            )
+        ):
+            raise UsageError(f"{', '.join(vp_flags)} requires tensor parallelism (TP >= 2)")
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
@@ -997,6 +1248,23 @@ class DeepSeek41Parameters(RecipeParameters):
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
         steering_sha: str | None = None
+        if self.confidence_mlp_path is not None:
+            confidence_path = Path(self.confidence_mlp_path).expanduser()
+            digest = _lookup_prepared_confidence_mlp_digest(
+                self.confidence_mlp_path, recipe=getattr(context, "recipe", None)
+            )
+            if digest is None:
+                if not confidence_path.is_file():
+                    raise UsageError(f"--confidence-mlp-path file does not exist: {confidence_path}")
+                try:
+                    _, digest = load_confidence_mlp_sidecar(confidence_path)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise UsageError(
+                        f"failed to read --confidence-mlp-path file {confidence_path}: {exc}"
+                    ) from exc
+            entries.append(
+                ("deepseek41.confidence_mlp_sha256", ParameterScope.TARGET_WEIGHT, digest)
+            )
         if self.steering_sidecar is not None:
             from hashlib import file_digest
 
@@ -1043,6 +1311,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
+    confidence_mlp_path = plan.parameters.confidence_mlp_path
+    if confidence_mlp_path is not None:
+        clear_prepared_confidence_mlp_digest(
+            confidence_mlp_path, recipe=getattr(plan, "recipe", None)
+        )
     if plan.speculation is not None and plan.speculation.method == "dfly2":
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
     else:
@@ -1129,9 +1402,21 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         **extra_config,
     )
     if plan.world_size == 1:
-        return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
-    return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
-                         ranks=ranks, checkpoint=plan.checkpoint)
+        prepared = prepare_rank(
+            snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage
+        )
+    else:
+        prepared = prepare_group(
+            snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
+            ranks=ranks, checkpoint=plan.checkpoint,
+        )
+    if confidence_mlp_path is not None:
+        loaded_digest = _prepared_confidence_mlp_digest(prepared)
+        if loaded_digest is not None:
+            record_prepared_confidence_mlp_digest(
+                confidence_mlp_path, loaded_digest, recipe=getattr(plan, "recipe", None)
+            )
+    return prepared
 
 
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:

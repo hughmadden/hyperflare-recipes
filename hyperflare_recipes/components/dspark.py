@@ -76,9 +76,11 @@ class SpeculativePreparation:
         logprob_single_exchange=False,
         markov_tile_rows=None,
         policy=None,
+        copy_inputs=None,
     ):
         self.forwards = forwards
         self.policy = policy
+        self.copy_inputs = copy_inputs
         self.stage_markov_rows = stage_markov_rows
         self.logprob_single_exchange = logprob_single_exchange
         self.markov_tile_rows = markov_tile_rows

@@ -3055,7 +3055,8 @@ def test_item2_certified_lm_head_opt_in_default_off_and_sm89_preserved(monkeypat
     cert_arg = next(
         kw for kw in head_calls[0].keywords if kw.arg == "cert_sampled"
     )
-    assert isinstance(cert_arg.value, ast.Constant) and cert_arg.value.value is False
+    assert DeepSeek41Parameters().coupled_gumbel_speculation is False
+    assert ast.unparse(cert_arg.value) == "bool(self.coupled_gumbel_speculation)"
     with pytest.raises(TypeError):
         DeepSeek41Parameters(certified_lm_head=1)
     sm89_policy = DeepSeek41TP3Policy.resolve(world_size=8, is_sm89=True)

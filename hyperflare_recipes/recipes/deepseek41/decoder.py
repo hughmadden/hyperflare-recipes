@@ -2714,6 +2714,9 @@ class PreparedDecoderBoundary:
         policy: DeepSeek41TP3Policy | None = None,
     ):
         self.packing = packing
+        self.suffix_tokens = (
+            0 if packing is None else int(packing.metadata.positions.numel())
+        )
         prefill_pol = policy.prefill if policy is not None else None
         self.boundary_unblock_val_gather = bool(prefill_pol.boundary_unblock_val_gather) if prefill_pol is not None else False
         self.boundary_overlap_cr_mlp1b = bool(prefill_pol.boundary_overlap_cr_mlp1b) if prefill_pol is not None else False
@@ -2839,9 +2842,16 @@ class PreparedDecoderBoundary:
                         name=name + ".boundary_norm_gather.1",
                     ).functional(session=session)
             if packing is not None:
-                suffix_in = declaration_tensor(examples, "row_shard.boundary_suffix_in", (128, 25648), torch.bfloat16, dev)
+                n = self.suffix_tokens
+                if n == 128:
+                    suffix_in_name = "row_shard.boundary_suffix_in"
+                    suffix_out_name = "row_shard.boundary_suffix_out"
+                else:
+                    suffix_in_name = f"row_shard.boundary_suffix_in_{n}"
+                    suffix_out_name = f"row_shard.boundary_suffix_out_{n}"
+                suffix_in = declaration_tensor(examples, suffix_in_name, (n, 25648), torch.bfloat16, dev)
                 suffix_out = declaration_tensor(
-                    examples, "row_shard.boundary_suffix_out", (shard.world_size * 128, 25648), torch.bfloat16, dev
+                    examples, suffix_out_name, (shard.world_size * n, 25648), torch.bfloat16, dev
                 )
                 self.suffix_gather = PreparedChunkedGatherShards(
                     suffix_in,
@@ -3255,12 +3265,13 @@ class PreparedDecoderBoundary:
 
             st_a = torch.cat((p_a, c_a.view(s, 16), attn_mix_a), dim=1)
             st_b = torch.cat((p_b, c_b.view(s, 16), attn_mix_b), dim=1)
-            local_128 = torch.cat(
+            local_suffix = torch.cat(
                 (_select_local_i16(r_a, r_b), _select_local_i16(norm_a_sh, norm_b_sh), _select_local_i16(st_a, st_b)),
                 dim=1,
             ).view(torch.bfloat16)
-            gathered_i16 = self.suffix_gather(local_128, dependencies=(kv_dep,)).view(
-                self.world_size, 128, 25648
+            n = self.suffix_tokens
+            gathered_i16 = self.suffix_gather(local_suffix, dependencies=(kv_dep,)).view(
+                self.world_size, n, 25648
             ).view(torch.int16)
             if getattr(self, "is_asym_row_shard", False):
                 in_half = torch.where(idx < h, idx, idx - h)
@@ -3270,16 +3281,16 @@ class PreparedDecoderBoundary:
                 owner = owner.clamp(0, self.world_size - 1)
             else:
                 owner = torch.where(idx < h, idx // s, (idx - h) // s).clamp(0, self.world_size - 1)
-            selected_i16 = gathered_i16[owner, torch.arange(128, device=idx.device)]
+            selected_i16 = gathered_i16[owner, torch.arange(n, device=idx.device)]
             selected_i16 = torch.where(suffix.live[:, None], selected_i16, 0)
-            selected_128 = selected_i16.view(torch.bfloat16)
-            residual_128 = selected_128[:, :20480].contiguous().view(128, 4, 5120)
-            norm_128 = selected_128[:, 20480:25600].contiguous()
+            selected_suffix = selected_i16.view(torch.bfloat16)
+            residual_suffix = selected_suffix[:, :20480].contiguous().view(n, 4, 5120)
+            norm_suffix = selected_suffix[:, 20480:25600].contiguous()
             state_f32 = selected_i16[:, 25600:].contiguous().view(torch.float32)
-            post_128 = state_f32[:, :4].contiguous()
-            comb_128 = state_f32[:, 4:20].contiguous().view(128, 4, 4)
-            attn_mix_128 = state_f32[:, 20:24].contiguous()
-            return suffix, (residual_128, post_128, comb_128, norm_128), attn_mix_128
+            post_suffix = state_f32[:, :4].contiguous()
+            comb_suffix = state_f32[:, 4:20].contiguous().view(n, 4, 4)
+            attn_mix_suffix = state_f32[:, 20:24].contiguous()
+            return suffix, (residual_suffix, post_suffix, comb_suffix, norm_suffix), attn_mix_suffix
         if getattr(self, "row_shard_roce", False):
             attn_mix_sh = torch.empty_like(pre_mix)
             r_sh, p_sh, c_sh, norm_sh = self.mhc(*incoming, pre_mix=pre_mix, pre_out=attn_mix_sh)
@@ -11247,7 +11258,20 @@ class PreparedDecoder:
         push_v2_peer_ptrs=None,
         policy: DeepSeek41TP3Policy | None = None,
         cert_runtime=None,
+        coupled_gumbel_speculation: bool = False,
+        coupled_gumbel_draft_temperature: float = 0.8,
     ):
+        if type(coupled_gumbel_speculation) is not bool:
+            raise TypeError("coupled_gumbel_speculation must be a boolean")
+        if (
+            isinstance(coupled_gumbel_draft_temperature, bool)
+            or not isinstance(coupled_gumbel_draft_temperature, (int, float))
+            or not math.isfinite(float(coupled_gumbel_draft_temperature))
+            or float(coupled_gumbel_draft_temperature) <= 0.0
+        ):
+            raise ValueError("coupled_gumbel_draft_temperature must be a finite positive number")
+        self.coupled_gumbel_speculation = bool(coupled_gumbel_speculation)
+        self.coupled_gumbel_draft_temperature = float(coupled_gumbel_draft_temperature)
         if engram_gather_runtime is None and engram_runtime is not None:
             engram_gather_runtime = engram_runtime
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
@@ -11323,34 +11347,62 @@ class PreparedDecoder:
         if (
             not self.encoder_only
             and mode == "prefill"
-            and metadata.starts.numel() > 1
-            and metadata.max_query_tokens > 128
             and decoder_start is not None
             and scoring is None
         ):
-            raise ValueError(
-                "packed multi-request prefill requires max_query_tokens <= 128 until per-request suffix replay is implemented"
-            )
-        if (
-            not self.encoder_only
-            and mode == "prefill"
-            and metadata.starts.numel() == 1
-            and metadata.positions.numel() > 128
-            and decoder_start is not None
-            and scoring is None
-        ):
-            if any(layer.engram is not None for layer in weights.layers[decoder_start:]) or any(
-                source.layer > decoder_start for source in weights.config.sources
-            ):
-                raise ValueError("decoder suffix replay requires Engram and compressed KV sources before its boundary")
-            self.packing = PreparedDecoderSuffix(metadata)
+            batch = int(metadata.starts.numel())
+            if batch > 1 and metadata.max_query_tokens > 128:
+                if vision is not None or self.vision is not None:
+                    raise ValueError("packed multi-request prefill with vision is not supported")
+                if metadata.positions.numel() <= batch * 128:
+                    raise ValueError(
+                        "packed multi-request prefill with max_query_tokens > 128 requires "
+                        "packed tokens > batch * 128"
+                    )
+                if any(layer.engram is not None for layer in weights.layers[decoder_start:]) or any(
+                    source.layer > decoder_start for source in weights.config.sources
+                ):
+                    raise ValueError(
+                        "decoder suffix replay requires Engram and compressed KV sources before its boundary"
+                    )
+                self.packing = PreparedDecoderSuffix(metadata)
+            elif batch == 1 and metadata.positions.numel() > 128:
+                if any(layer.engram is not None for layer in weights.layers[decoder_start:]) or any(
+                    source.layer > decoder_start for source in weights.config.sources
+                ):
+                    raise ValueError(
+                        "decoder suffix replay requires Engram and compressed KV sources before its boundary"
+                    )
+                self.packing = PreparedDecoderSuffix(metadata)
         self.output_metadata = metadata if self.packing is None else self.packing.metadata
+        packing_batch = int(getattr(self.packing, "batch", 1)) if self.packing is not None else 1
+        self.suffix_batch_rows = packing_batch
+        self.context_metadata = (
+            self.output_metadata
+            if (self.packing is not None and packing_batch > 1)
+            else None
+        )
         self.output_scratch = scratch
         if self.packing is not None:
-            key = ("decoder.suffix_scratch", scratch.hidden.shape[0], weights.shard.world_size, scratch.embedding.device)
+            suffix_tokens = int(self.packing.metadata.positions.numel())
+            key = (
+                "decoder.suffix_scratch",
+                suffix_tokens,
+                scratch.hidden.shape[0],
+                weights.shard.world_size,
+                scratch.embedding.device,
+            )
             self.output_scratch = None if examples is None else examples.get(key)
+            if self.output_scratch is None and examples is not None and suffix_tokens == 128:
+                legacy_key = (
+                    "decoder.suffix_scratch",
+                    scratch.hidden.shape[0],
+                    weights.shard.world_size,
+                    scratch.embedding.device,
+                )
+                self.output_scratch = examples.get(legacy_key)
             if self.output_scratch is None:
-                self.output_scratch = Scratch.allocate(128, *key[1:])
+                self.output_scratch = Scratch.allocate(suffix_tokens, *key[2:])
                 if examples is not None:
                     examples[key] = self.output_scratch
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
@@ -12716,10 +12768,9 @@ class PreparedDecoder:
                 vocab_offset=weights.shard.rank * weights.head.shape[0],
                 workspace=workspace,
                 gather=not vocabulary_parallel,
-                # Wave 2 production consumers compute softmax/log-softmax requiring full-vocab Z
-                # for T > 0, so production runs CERT=1 (greedy T = 0, fail-closed on T > 0)
-                # until Wave 3 adds the direct argmax(logit/T + Gumbel) consumer.
-                cert_sampled=False,
+                # Greedy T = 0 stays CERT=1 unless coupled-Gumbel speculation unlocks the
+                # direct argmax(logit/T + Gumbel) CERT=2 consumer at T > 0.
+                cert_sampled=bool(self.coupled_gumbel_speculation),
                 row_indices=row_indices,
                 logical_vocab_size=int(weights.config.text["vocab_size"]),
             )
@@ -12770,7 +12821,13 @@ class PreparedDecoder:
 
     def release_outputs(self):
         self.scratch = self.metadata = self.output_scratch = self.output_metadata = None
+        self.context_metadata = None
         self.auxiliary = self.safe_tokens = self.head_hidden = self.local_logits = None
+
+    def resolve_context_metadata(self, metadata):
+        if self.packing is not None and int(getattr(self.packing, "batch", 1)) > 1:
+            return self.packing.begin(metadata).metadata
+        return metadata
 
     def l2_prefetch_resources(self) -> tuple:
         out = []

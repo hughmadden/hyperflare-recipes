@@ -30,6 +30,7 @@ from hyperflare_recipes.components.vocabulary import (
     nvfp4_draft_head,
 )
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.split_draft import load_confidence_mlp_sidecar
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
@@ -150,7 +151,7 @@ def _retain_wo_scale_rows() -> bool:
     return not hasattr(wo_projection, "run_inv_rope_out")
 
 
-@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
+@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'confidence_mlp', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
     layers: tuple[LayerWeights, ...]
@@ -161,11 +162,13 @@ class DSparkWeights:
     markov_embedding: torch.Tensor
     markov_head: object
     confidence_head: torch.Tensor | None = None
+    confidence_mlp: torch.Tensor | None = None
     draft_head: object | None = None
+    confidence_mlp_sha256: str | None = None
 
     @classmethod
     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
-             park_markov_embedding=None, draft_body_quantization=None):
+             park_markov_embedding=None, draft_body_quantization=None, confidence_mlp_path=None):
         config = loader.config.draft
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
@@ -189,6 +192,14 @@ class DSparkWeights:
         main_projection = loader.load_linear("mtp.0.main_proj", rows=main_rows)
         if body_quantization in ("mxfp4", "mxfp4-full"):
             main_projection = mxfp4_draft_projection(main_projection)
+        if confidence_mlp_path is None:
+            confidence_mlp_path = getattr(loader, "confidence_mlp_path", None)
+        if confidence_mlp_path is not None:
+            confidence_mlp, confidence_mlp_sha256 = load_confidence_mlp_sidecar(
+                confidence_mlp_path, device=loader.device
+            )
+        else:
+            confidence_mlp = confidence_mlp_sha256 = None
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             main_projection,
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
@@ -199,7 +210,9 @@ class DSparkWeights:
             loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
                                       temporary=temporary) if vocabulary_parallel_sampling
             else loader.load_tensor(markov_name, temporary=temporary),
-            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None)
+            confidence_head=loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None,
+            confidence_mlp=confidence_mlp,
+            confidence_mlp_sha256=confidence_mlp_sha256)
 
 
 @dataclass(frozen=True)
@@ -226,7 +239,8 @@ class ModelWeights:
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              sharded_embedding=False, shared_mxfp8_head=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None, certified_lm_head=False):
+             host_allocator=None, policy=None, peers=None, certified_lm_head=False,
+             confidence_mlp_path=None):
         if type(certified_lm_head) is not bool:
             raise TypeError("certified_lm_head must be a boolean")
         if certified_lm_head and shared_mxfp8_head:
@@ -251,7 +265,8 @@ class ModelWeights:
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
-                                 peers=peers) as loader:
+                                 peers=peers,
+                                 confidence_mlp_path=confidence_mlp_path) as loader:
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -292,7 +307,8 @@ class ModelWeights:
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 markov_head_quantization=markov_head_quantization,
                 park_markov_embedding=park_markov,
-                draft_body_quantization=draft_body_quantization) if dspark else None
+                draft_body_quantization=draft_body_quantization,
+                confidence_mlp_path=confidence_mlp_path) if dspark else None
             if draft is not None:
                 if not shared_mxfp8_head:
                     if draft_head_quantization == "nvfp4":
@@ -359,7 +375,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                  expert_scale_compression=None, draft_body_quantization=None,
                  engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
+                 confidence_mlp_path=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         if draft_body_quantization not in (None, "mxfp8", "mxfp4-shared", "mxfp4", "mxfp4-full"):
@@ -371,6 +388,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
+        self.confidence_mlp_path = confidence_mlp_path
         self.expert_scale_compression = expert_scale_compression
         self.draft_body_quantization = draft_body_quantization
         if self.config.is_exl3:
@@ -1662,6 +1680,8 @@ def annotate_deepseek41_weights(
         annotate_partition(draft.markov_embedding, replicated)
         if draft.confidence_head is not None:
             annotate_partition(draft.confidence_head, replicated)
+        if draft.confidence_mlp is not None:
+            annotate_partition(draft.confidence_mlp, replicated)
         markov = draft.markov_head
         if vocabulary_parallel_sampling:
             if isinstance(markov, torch.Tensor):

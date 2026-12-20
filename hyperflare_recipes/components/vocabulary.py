@@ -1314,6 +1314,7 @@ def _k_build_cert_context(
     StateGeneration,
     StateStatus,
     StateSeed,
+    StateConsumedTokens,
     StateParameters,
     StateTopK,
     StateGrammarEnabled,
@@ -1346,6 +1347,7 @@ def _k_build_cert_context(
     HAS_GRAMMAR_ROW_MASK: tl.constexpr,
     HAS_ROW_OFFSETS: tl.constexpr,
     MAX_PACKED_ROWS: tl.constexpr,
+    USE_CONSUMED_POS: tl.constexpr = False,
 ):
     """Build device-resident per-physical-row certification context from live request state."""
     live_rows = tl.load(LiveRows).to(tl.int64)
@@ -1437,7 +1439,14 @@ def _k_build_cert_context(
         zero_i64 = tl.full((), 0, tl.int64)
         seed_val = zero_i64
         pos_val = zero_i64
-        if HAS_RNG:
+        if USE_CONSUMED_POS:
+            raw_seed = tl.load(StateSeed + safe_slot)
+            cert_seed = raw_seed.to(tl.int64) ^ _CERT_TARGET_RNG_DOMAIN
+            consumed = tl.load(StateConsumedTokens + safe_slot).to(tl.int64)
+            cert_pos = consumed + step
+            seed_val = tl.where(active, cert_seed, zero_i64)
+            pos_val = tl.where(active, cert_pos, zero_i64)
+        elif HAS_RNG:
             raw_seed = tl.load(StateSeed + safe_slot)
             cert_seed = raw_seed.to(tl.int64) ^ _CERT_TARGET_RNG_DOMAIN
             rng_gen = tl.load(RngGeneration + safe_slot).to(tl.int64)
@@ -1500,6 +1509,7 @@ def _build_cert_context_requests_cpu(
     grammar_row_mask_index,
     row_offsets,
     can_gumbel,
+    use_consumed_tokens_pos=False,
 ):
     device = slots.device
     state = requests
@@ -1593,7 +1603,17 @@ def _build_cert_context_requests_cpu(
         eligible = active & base_ok & greedy_ok
         use_gumbel = torch.zeros((head_rows,), dtype=torch.bool, device=device)
     zero_i64 = torch.zeros((head_rows,), dtype=torch.int64, device=device)
-    if rng_generation is not None and rng_offset is not None:
+    if use_consumed_tokens_pos:
+        raw_seeds = state.seed[safe_slot]
+        if raw_seeds.dtype == torch.uint64:
+            cert_seed = raw_seeds.to(device=device).contiguous().view(torch.int64) ^ TARGET_RNG_DOMAIN
+        else:
+            cert_seed = raw_seeds.to(device=device, dtype=torch.int64) ^ TARGET_RNG_DOMAIN
+        consumed = state.consumed_tokens.to(device=device, dtype=torch.int64)[safe_slot]
+        cert_pos = consumed + step
+        seeds_out = torch.where(active, cert_seed, zero_i64)
+        pos_out = torch.where(active, cert_pos, zero_i64)
+    elif rng_generation is not None and rng_offset is not None:
         rng_gen = rng_generation.reshape(-1).to(device=device, dtype=torch.int64)
         rng_off = rng_offset.reshape(-1).to(device=device, dtype=torch.int64)
         rg_vals = rng_gen.expand(capacity) if rng_gen.numel() == 1 else rng_gen[:capacity]
@@ -1648,6 +1668,8 @@ def build_cert_context_from_requests(
     grammar_row_mask_index=None,
     row_offsets=None,
     allow_gumbel=False,
+    allow_multiwidth_gumbel: bool = False,
+    use_consumed_tokens_pos: bool = False,
 ):
     """Build a device-resident ``CertifiedSamplingContext`` with zero host synchronization.
 
@@ -1710,12 +1732,16 @@ def build_cert_context_from_requests(
         row_offsets = _cert_optional_tensor(
             row_offsets, "row_offsets", None, device, min_numel=batch
         )
+    has_pos_source = bool(
+        use_consumed_tokens_pos
+        or (rng_generation is not None and rng_offset is not None)
+    )
+    width_ok = bool(width == 1 or allow_multiwidth_gumbel)
     can_gumbel = bool(
         allow_gumbel
         and consumer == "vocabulary_parallel"
-        and width == 1
-        and rng_generation is not None
-        and rng_offset is not None
+        and width_ok
+        and has_pos_source
     )
     if device.type != "cuda":
         return _build_cert_context_requests_cpu(
@@ -1737,6 +1763,7 @@ def build_cert_context_from_requests(
             grammar_row_mask_index=grammar_row_mask_index,
             row_offsets=row_offsets,
             can_gumbel=can_gumbel,
+            use_consumed_tokens_pos=use_consumed_tokens_pos,
         )
     temperature_out = torch.empty((head_rows,), dtype=torch.float32, device=device)
     seeds_out = torch.empty((head_rows,), dtype=torch.int64, device=device)
@@ -1755,6 +1782,7 @@ def build_cert_context_from_requests(
         state.generation,
         state.status,
         state.seed,
+        state.consumed_tokens if hasattr(state, "consumed_tokens") else state.seed,
         state.parameters,
         state.top_k,
         state.grammar_enabled,
@@ -1789,6 +1817,7 @@ def build_cert_context_from_requests(
         MAX_PACKED_ROWS=(
             int(grammar_row_mask_index.numel()) if grammar_row_mask_index is not None else 1
         ),
+        USE_CONSUMED_POS=bool(use_consumed_tokens_pos),
     )
     return CertifiedSamplingContext(
         temperature=temperature_out,

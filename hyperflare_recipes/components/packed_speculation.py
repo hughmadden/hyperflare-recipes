@@ -25,10 +25,105 @@ from hyperflare_recipes.components.collectives import (
     packed_broadcast_layout,
 )
 from .causal_prefix import PreparedCausalPrefixAllocation
+from .copy_draft import (
+    apply_copy_override_to_proposal,
+    compute_copy_override,
+    copy_offered_mask_from_count,
+)
 from .paged_batch import pack_engram_metadata
 from .split_draft import PreparedDraftConfidence
 
 _MISSING = object()
+
+
+def _coupled_gumbel_mask_tensor(owner, slots):
+    """Device-side per-row coupled-Gumbel eligibility for CF_MLP affine calibration."""
+    requests = owner.requests
+    device = slots.device
+    capacity = int(requests.capacity)
+    if not all(
+        hasattr(requests, name)
+        for name in ("parameters", "top_k", "grammar_enabled")
+    ):
+        return torch.ones((int(slots.numel()),), dtype=torch.int32, device=device)
+    safe = slots.to(device=device).long().clamp(0, capacity - 1)
+    slots_l = slots.to(device=device, dtype=torch.int64)
+    params = requests.parameters[safe].to(device=device, dtype=torch.float32)
+    temperature = params[:, 0]
+    top_p = params[:, 1]
+    min_p = params[:, 2]
+    repeat = params[:, 3]
+    presence_bits = params[:, 4].contiguous().view(torch.int32)
+    frequency_bits = params[:, 5].contiguous().view(torch.int32)
+    top_k = requests.top_k[safe].to(device=device, dtype=torch.int32)
+    grammar = requests.grammar_enabled[safe].to(device=device) != 0
+    completion = getattr(owner, "completion", None)
+    requested = getattr(completion, "requested", None) if completion is not None else None
+    if isinstance(requested, torch.Tensor):
+        req = requested.to(device=device).reshape(-1)
+        if int(req.numel()) == capacity:
+            logprobs = req[safe] != 0
+        elif int(req.numel()) == 1:
+            logprobs = (req[0] != 0).expand(int(slots_l.numel()))
+        else:
+            logprobs = torch.zeros((int(slots_l.numel()),), dtype=torch.bool, device=device)
+    else:
+        logprobs = torch.zeros((int(slots_l.numel()),), dtype=torch.bool, device=device)
+    valid_slot = (slots_l >= 0) & (slots_l < capacity)
+    eligible = (
+        valid_slot
+        & torch.isfinite(temperature)
+        & (temperature > 0.0)
+        & (top_p == 1.0)
+        & ((top_k == 0) | (top_k == -1))
+        & (min_p == 0.0)
+        & (repeat == 1.0)
+        & (presence_bits == 0)
+        & (frequency_bits == 0)
+        & (~grammar)
+        & (~logprobs)
+    )
+    return eligible.to(torch.int32)
+
+
+def _stochastic_causal_mask_tensor(owner, slots):
+    """Device-side per-row stochastic eligibility for strictly causal CF_MLP confidence.
+
+    Matches Helios ``SamplingParameters::is_stochastic()``: greedy rows (``T == 0``
+    or ``top_k == 1``) stay ``False`` and retain the joint ``CF_MLP`` calibration;
+    stochastic rows (``T > 0`` and ``top_k != 1``) are ``True`` so confidence is
+    evaluated from each position's own shipped logit without cross-position terms.
+    """
+    requests = owner.requests
+    device = slots.device
+    count = int(slots.numel())
+    parameters = getattr(requests, "parameters", None)
+    temperature = getattr(requests, "temperature", None)
+    if parameters is None and temperature is None:
+        return torch.ones((count,), dtype=torch.bool, device=device)
+    capacity = getattr(requests, "capacity", None)
+    if capacity is None:
+        reference = parameters if parameters is not None else temperature
+        capacity = int(reference.shape[0]) if getattr(reference, "ndim", 0) >= 1 else count
+    capacity = int(capacity)
+    slots_l = slots.to(device=device, dtype=torch.int64)
+    valid_slot = (slots_l >= 0) & (slots_l < capacity)
+    safe = slots_l.clamp(0, max(capacity - 1, 0))
+    if parameters is not None:
+        temperature_t = parameters[safe, 0].to(device=device, dtype=torch.float32)
+    else:
+        temperature_t = temperature[safe].to(device=device, dtype=torch.float32)
+    top_k = getattr(requests, "top_k", None)
+    if top_k is not None:
+        not_greedy_topk = top_k[safe].to(device=device, dtype=torch.int64) != 1
+    else:
+        not_greedy_topk = torch.ones((count,), dtype=torch.bool, device=device)
+    mask = (
+        valid_slot
+        & ((~torch.isfinite(temperature_t)) | (temperature_t > 0.0))
+        & not_greedy_topk
+    )
+    return mask.to(torch.bool).contiguous()
 
 
 @triton.jit
@@ -267,7 +362,20 @@ class PreparedPackedSpeculativeRound:
         on_tokens_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         fuse_decode_prologue: bool | None = None,
         early_engram_publish: bool | None = None,
+        coupled_gumbel: bool = False,
+        couple_td: float = 0.8,
+        coupled_gumbel_speculation: bool | None = None,
+        coupled_gumbel_draft_temperature: float | None = None,
+        copy_drafting: bool = False,
     ):
+        if coupled_gumbel_speculation is not None:
+            coupled_gumbel = bool(coupled_gumbel_speculation)
+        if coupled_gumbel_draft_temperature is not None:
+            couple_td = float(coupled_gumbel_draft_temperature)
+        if type(coupled_gumbel) is not bool:
+            raise TypeError("coupled_gumbel must be a boolean")
+        if type(copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
         s, t = source, target
         if (
             s.batch != t.batch
@@ -302,6 +410,9 @@ class PreparedPackedSpeculativeRound:
         ):
             raise ValueError("host prefix limits must not overlap device-owned query lengths")
         self.source, self.target, self.prefix_limits = s, t, prefix_limits
+        self.coupled_gumbel = coupled_gumbel
+        self.couple_td = couple_td
+        self.copy_drafting = copy_drafting
         self.compilation_variant = getattr(t, "compilation_variant", "shared")
         self.confidence_output = confidence_output
         device = o.pool.backing.device
@@ -314,6 +425,8 @@ class PreparedPackedSpeculativeRound:
                 confidence,
                 name=name + ".confidence_head",
                 bias=getattr(o.weights.draft, "confidence_bias", None),
+                confidence_mlp=getattr(o.weights.draft, "confidence_mlp", None),
+                world=int(getattr(o.weights.shard, "world_size", 1)),
             )
         else:
             if not getattr(s, "distribution_confidence", False):
@@ -532,10 +645,57 @@ class PreparedPackedSpeculativeRound:
         else:
             proposal = s.propose(advance_rng=False, probabilities=probabilities)
         s.commit_draft_rng(proposal=proposal)
+        copy_active = bool(
+            getattr(self, "copy_drafting", False)
+            and getattr(o, "copy_inputs", None) is not None
+        )
         tokens_hook = getattr(self, "on_tokens_ready", None) if on_tokens_ready is None else on_tokens_ready
-        if tokens_hook is not None:
+        if not copy_active and tokens_hook is not None:
             tokens_hook(proposal.candidates, slots)
-        confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
+        if self.confidence_head is None:
+            confidence = proposal.confidence
+        else:
+            coupled_kw = {}
+            if getattr(self.confidence_head, "confidence_mlp", None) is not None:
+                coupled_kw["causal_mask"] = _stochastic_causal_mask_tensor(o, slots)
+                if getattr(s, "coupled_gumbel", False):
+                    coupled_kw["coupled"] = _coupled_gumbel_mask_tensor(o, slots)
+            confidence = self.confidence_head(proposal, **coupled_kw)
+        applied_count = None
+        if copy_active:
+            completion = getattr(o, "completion", None)
+            logprobs_requested = (
+                getattr(completion, "requested", None) if completion is not None else None
+            )
+            t_ops = getattr(t, "operations", None)
+            softmax = None if t_ops is None else t_ops[0]
+            gd = getattr(softmax, "grammar_delivery", None)
+            grammar_rmi = getattr(gd, "row_mask_index", None) if gd is not None else None
+            active_prefix_lim = torch.where(
+                proposal.active, prefix_lim, torch.zeros_like(prefix_lim)
+            )
+            offered_limits = (active_prefix_lim - 1).clamp(min=0)
+            applied_count, _, override_tokens = compute_copy_override(
+                o.requests,
+                row_slots,
+                row_gens,
+                o.inputs.live_rows,
+                o.copy_inputs,
+                max_drafts=s.width - 1,
+                offered_limits=offered_limits,
+                logprobs_requested=logprobs_requested,
+                grammar_row_mask_index=grammar_rmi,
+                row_offsets=None,
+                stochastic_exact=bool(
+                    getattr(self, "coupled_gumbel", False)
+                    and getattr(s, "vocabulary_parallel", False)
+                ),
+            )
+            proposal, confidence = apply_copy_override_to_proposal(
+                proposal, applied_count, override_tokens, confidence=confidence
+            )
+            if tokens_hook is not None:
+                tokens_hook(proposal.candidates, slots)
         depth = confidence.shape[1]
         cap, out_d = self.confidence_output.shape[1], self.confidence_output.shape[2]
         block_cap = triton.next_power_of_2(cap)
@@ -710,6 +870,11 @@ class PreparedPackedSpeculativeRound:
             admitted = _run_validation(admitted)
             prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
 
+        final_copy_mask = None
+        if copy_active:
+            final_copy_mask = copy_offered_mask_from_count(
+                applied_count, offered_limit=(q_lengths - 1).clamp(min=0)
+            )
         pad = t.width - s.width
         extra_fields: dict = {}
         if hasattr(proposal, "confidence"):
@@ -739,11 +904,15 @@ class PreparedPackedSpeculativeRound:
             probabilities = torch.nn.functional.pad(probabilities, (0, 0, 0, pad))
         else:
             proposal = replace(proposal, active=proposal.active & admitted, **extra_fields)
+        verify_kwargs = (
+            {} if final_copy_mask is None else {"copy_offered_mask": final_copy_mask}
+        )
         if prepublished_raw_history is not None:
             return t.verify(
                 admitted,
                 probabilities=probabilities,
                 proposal=proposal,
                 prepublished_raw_history=prepublished_raw_history,
+                **verify_kwargs,
             )
-        return t.verify(admitted, probabilities=probabilities, proposal=proposal)
+        return t.verify(admitted, probabilities=probabilities, proposal=proposal, **verify_kwargs)

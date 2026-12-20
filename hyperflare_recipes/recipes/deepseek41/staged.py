@@ -6942,6 +6942,18 @@ def wrap_staged_forward(
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
             or getattr(forward, "_can_defer_early_prefetch", False)
+            or getattr(
+                getattr(forward, "confidence_head", None), "confidence_mlp", None
+            ) is not None
+            or any(
+                getattr(subject, attribute, False)
+                for subject in (
+                    forward,
+                    getattr(forward, "target", None),
+                    getattr(forward, "source", None),
+                )
+                for attribute in ("coupled_gumbel", "copy_drafting", "copy_only")
+            )
         ):
             return forward
         return StagedPackedSpeculativeForward(forward, name=name, policy=resolved)
@@ -6953,17 +6965,30 @@ def wrap_staged_forward(
             or getattr(forward, "sparse_verification", False)
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(forward, "coupled_gumbel", False)
+            or getattr(forward, "copy_drafting", False)
+            or getattr(forward, "copy_only", False)
+            or not getattr(forward, "generate_proposals", True)
         ):
             return forward
         return StagedParallelDraftForward(forward, name=name, policy=resolved)
     if kind in ("decode", "prefill", "terminal_prefill") and isinstance(forward, PreparedGeneration):
         decoder = getattr(forward, "decoder", None)
+        packing = getattr(decoder, "packing", None)
         if (
             decoder is None
             or getattr(decoder, "scoring", None) is not None
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "row_shard_roce", False)
+            or (
+                packing is not None
+                and (
+                    getattr(decoder, "suffix_batch_rows", 1) > 1
+                    or getattr(packing, "batch", 1) > 1
+                    or getattr(getattr(forward, "batch", None), "rows", 1) > 1
+                )
+            )
         ):
             return forward
         if getattr(decoder, "row_shard_dma", False):
