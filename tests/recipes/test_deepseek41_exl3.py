@@ -1413,13 +1413,39 @@ def test_exl3_rejects_truncated_head_and_wo_b_before_tp_padding() -> None:
         )
 
 
+def _write_complete_exl3_indexed_checkpoint(
+    root: Path, config: dict, *, codebook: str = "mul1", bits: int = 3
+) -> Path:
+    """Write a complete EXL3 indexed header fixture for every expected expert/projection."""
+    text = config["text_config"]
+    sentinel_value = EXL3_MUL1_SENTINEL if codebook == "mul1" else 0xCBAC1FED
+    sentinel_value -= 2**32 if sentinel_value >= 2**31 else 0
+    tile_words = 16 * bits
+    tensors: dict[str, torch.Tensor] = {}
+    for layers_prefix, num_layers, num_experts in (
+        ("layers", int(text["num_hidden_layers"]), int(text["n_routed_experts"])),
+        (
+            "mtp",
+            int(text.get("num_nextn_predict_layers", 3)),
+            int(text.get("dspark_n_routed_experts", 128)),
+        ),
+    ):
+        for layer in range(num_layers):
+            for expert in range(num_experts):
+                for proj in ("w1", "w3", "w2"):
+                    base = f"{layers_prefix}.{layer}.ffn.experts.{expert}.{proj}"
+                    tensors[f"{base}.trellis"] = torch.zeros(
+                        (1, 1, tile_words), dtype=torch.int16
+                    )
+                    tensors[f"{base}.{codebook}"] = torch.tensor(
+                        sentinel_value, dtype=torch.int32
+                    )
+    return _write_indexed_checkpoint(root, config, tensors)
+
+
 def test_exl3_suppresses_trellismx_sidecar_rediscovery(tmp_path: Path) -> None:
     """Finding 7: Existing trellismx_tp2/ sidecars must never hijack EXL3 checkpoints."""
     cfg = _base_exl3_config()
-    gen = torch.Generator().manual_seed(77)
-    tensors = _make_exl3_tensors(
-        "layers.0.ffn.experts.0.w1", in_features=256, out_features=256, bits=3, gen=gen
-    )
     ckpt_dir = tmp_path / "exl3_with_tmx"
     ckpt_dir.mkdir()
     (ckpt_dir / "config.json").write_text(json.dumps(cfg))
@@ -1438,13 +1464,23 @@ def test_exl3_suppresses_trellismx_sidecar_rediscovery(tmp_path: Path) -> None:
         )
     )
 
-    # Metadata-only inspection must suppress the sidecar; a local index must carry complete headers.
+    # Retain the metadata-only case: inspection must suppress the sidecar.
     inspected = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
     assert inspected is not None
     assert inspected.exl3_codebook == "mul1"
     assert inspected.trellismx_sidecar_bytes is None
 
-    _write_indexed_checkpoint(ckpt_dir, cfg, tensors)
+    # Complete indexed checkpoint: all expected headers present, so replacement inspection
+    # must exercise the indexed estimator path and still suppress the sidecar.
+    _write_complete_exl3_indexed_checkpoint(ckpt_dir, cfg)
+    indexed_inspected = recipe.RECIPE.inspect_replacement(
+        ckpt_dir, recipe.RECIPE.checkpoints[0]
+    )
+    assert indexed_inspected is not None
+    assert indexed_inspected.exl3_codebook == "mul1"
+    assert indexed_inspected.trellismx_sidecar_bytes is None
+    assert indexed_inspected.exl3_estimate is not None
+
     manifest = inspect_indexed_checkpoint(ckpt_dir)
     loader = DeepSeekWeightLoader(
         manifest,

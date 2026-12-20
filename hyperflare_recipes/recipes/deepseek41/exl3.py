@@ -1459,6 +1459,11 @@ def _inspect_local_exl3_layer_bits(
     for layer in range(draft_layers):
         layer_entries[("mtp", layer)] = _layer_entries("mtp", layer, draft_experts)
 
+    # Marker-based inference can change the supported bitrate set (MCG requires
+    # K3+). Recompute after all markers are validated so inferred MCG cannot
+    # admit K2 headers that the routed loader would reject.
+    allowed_bits = _allowed_expert_bits(selected_codebook)
+
     shard_keys: dict[str, list[tuple[str, str]]] = {}
     for (kind, layer), entries in layer_entries.items():
         layer_label = f"{kind}.{layer}"

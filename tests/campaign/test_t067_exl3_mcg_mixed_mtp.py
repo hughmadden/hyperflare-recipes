@@ -137,7 +137,8 @@ def _fake_expert_loader(
     bits_by_expert_proj = bits_by_expert_proj or {}
     omit_keys = omit_keys or set()
     hidden_tiles, inter_tiles = hidden // 16, inter // 16
-    sentinel = torch.tensor([0x83DCD12D - 2**32], dtype=torch.int32)
+    sentinel_value = 0x83DCD12D if codebook == "mul1" else 0xCBAC1FED
+    sentinel = torch.tensor([sentinel_value - 2**32], dtype=torch.int32)
     sources: dict[str, torch.Tensor] = {}
     for idx, prefix in enumerate(prefixes):
         for proj in ("w1", "w3", "w2"):
@@ -329,6 +330,58 @@ def test_t067_routed_expert_inspection_matches_loader_bitrates(tmp_path):
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(mixed, 40, 3)
     assert backbone_bits == [3] * 40
     assert draft_bits == [4, 4, 4]
+
+
+def test_t067_local_inferred_mcg_codebook_rejects_k2_bitrate(tmp_path):
+    cfg = _exl3_config(codebook="mcg", mtp_bits=4.0)
+    cfg["quantization_config"].pop("codebook")
+
+    # No explicit or config codebook: infer MCG from the .mcg markers. Supported
+    # K3+ headers still inspect cleanly.
+    valid = tmp_path / "inferred_mcg_valid"
+    _write_exl3_header(
+        valid,
+        backbone_bits=3,
+        mtp_bits=[4, 3, 3],
+        shared_mtp_bits=8,
+        codebook="mcg",
+    )
+    (valid / "config.json").write_text(json.dumps(cfg))
+    backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(valid, 40, 3)
+    assert backbone_bits == [3] * 40
+    assert draft_bits == [4, 3, 3]
+
+    # An inferred MCG codebook must not permit K2: recompute allowed bitrates after
+    # marker-based codebook inference so estimator/loader admission stays aligned.
+    reject = tmp_path / "inferred_mcg_k2"
+    _write_exl3_header(
+        reject,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 2],
+        shared_mtp_bits=8,
+        codebook="mcg",
+    )
+    (reject / "config.json").unlink()
+    with pytest.raises(ValueError, match=r"(?i)(K2|bitrate)"):
+        _inspect_local_exl3_layer_bits(reject, 40, 3)
+
+    # Loader parity: MCG K2 is rejected by the routed loader as well.
+    loader = _fake_expert_loader(
+        ["layers.0.ffn.experts.0"],
+        bits_by_expert_proj={(0, "w1"): 2},
+        default_bits=3,
+        codebook="mcg",
+    )
+    with pytest.raises(ValueError, match=r"(?i)(K2|bitrate)"):
+        load_exl3_mul1_experts(
+            loader,
+            ["layers.0.ffn.experts.0"],
+            hidden_size=128,
+            intermediate_size=128,
+            intermediate_range=None,
+            swiglu_limit=None,
+            layer=0,
+        )
 
 
 def test_t067_estimator_and_loader_reject_mismatched_expert_and_projection(tmp_path):
