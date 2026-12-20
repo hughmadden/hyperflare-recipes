@@ -270,8 +270,12 @@ class Task:
 
     def _require_open(self) -> None:
         if torch.compiler.is_compiling():
-            if getattr(self, "_closed", False) or self.handle not in _TASKS or self.run is None:
-                raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
+            # Under TorchDynamo/AOT unbacked_sources tracing, ``self.handle`` is an unbacked
+            # SymInt and compile_pool workers unpickle tasks without populating process-local
+            # ``_TASKS``. Never touch ``self.handle`` for dict lookup or string formatting while
+            # tracing; runtime ``_launch``/``_join``/``_wait_on`` verify ``_TASKS`` on execution.
+            if getattr(self, "_closed", False) or self.run is None:
+                raise RuntimeError(f"side-stream task ({self.purpose}) is closed")
             return
         with _LOCK:
             closed = getattr(self, "_closed", False)

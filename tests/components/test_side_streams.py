@@ -386,3 +386,49 @@ def test_side_streams_close_fails_closed_while_in_flight_and_rejects_post_close_
     finally:
         side_streams._EVENTS.pop(h1, None)
         side_streams._TASKS.pop(h1, None)
+
+
+def test_side_streams_aot_unbacked_handle_traces_without_specializing_or_requiring_tasks():
+    """Regression: AOT unbacked_sources makes Task.handle an unbacked SymInt and workers have empty _TASKS."""
+    from hyperflare_recipes.components import side_streams
+
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.handle = 999_997
+    task.stream_handle = 4321
+    task.run = lambda inputs, outputs: None
+    task.purpose = "aot-unbacked-test"
+    task.low_priority = False
+    task.high_priority = False
+    task._closed = False
+    # Deliberately NOT registered in side_streams._TASKS (matches compile_pool worker subprocess).
+    assert task.handle not in side_streams._TASKS
+
+    graphs = []
+    seen_examples = []
+
+    def _capture_backend(gm, examples):
+        graphs.append(gm)
+        seen_examples.append(examples)
+        return lambda *args: (next(a for a in reversed(args) if isinstance(a, torch.Tensor)) + 1,)
+
+    anchor = torch.zeros((1,), dtype=torch.bfloat16)
+    inp = torch.zeros((4, 4), dtype=torch.bfloat16)
+    out = torch.zeros((4, 4), dtype=torch.bfloat16)
+
+    def _fn(a, x, y):
+        task.launch(a, (x,), (y,))
+        task.join(a, (x,), (y,))
+        return y + 1
+
+    with torch.compiler.config.patch(unbacked_sources=r".*\.(?:[A-Za-z0-9_]*handle)"):
+        compiled = torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)
+        res = compiled(anchor, inp, out)
+        assert res.shape == out.shape
+        assert len(graphs) == 1
+        assert any(isinstance(v, torch.SymInt) for v in seen_examples[0])
+
+        # Closed task still fails closed under torch.compile without formatting unbacked self.handle.
+        task._closed = True
+        with pytest.raises(RuntimeError, match="closed"):
+            torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)(anchor, inp, out)
+
