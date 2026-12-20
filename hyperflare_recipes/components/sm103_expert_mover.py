@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from hyperflare_recipes.components.sm103_mover_kernel import prepare as prepare_mover
+from ignition.preparation.kv_codec import effective_device_sm_count
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.runtime_core import capture_graph, record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -283,7 +284,13 @@ def attach_worker_metrics_to_export_manifest(
 
 
 def query_green_context_compute_sms(device_ordinal: int, worker_sm_count: int) -> tuple[int, int]:
-    """Query CUDA driver SM green-context split so preparation compiles compute kernels for exact compute SMs."""
+    """Query CUDA driver SM green-context split for the persistent worker and compute partitions.
+
+    The compute count is clamped to any active export SM budget (including the
+    GPU KV-codec partition and persistent worker reservation) so preparation
+    targets the same compute partition Helios serves. Without an active budget
+    the raw worker-only driver geometry is returned unchanged.
+    """
     if type(worker_sm_count) is not int or worker_sm_count <= 0:
         raise ValueError("worker_sm_count must be a positive integer")
     torch.cuda.init()
@@ -322,7 +329,7 @@ def query_green_context_compute_sms(device_ordinal: int, worker_sm_count: int) -
     w_sms, c_sms = int(w_res.sm_count), int(c_res.sm_count)
     if w_sms == 0 or c_sms == 0:
         raise ValueError(f"invalid green context SM split for worker_sm_count={worker_sm_count}: ({w_sms}, {c_sms})")
-    return w_sms, c_sms
+    return w_sms, effective_device_sm_count(device_ordinal, c_sms)
 
 
 class SM103ExpertMoverRuntime:
