@@ -11302,6 +11302,7 @@ class PreparedDecoder:
         coupled_gumbel_speculation: bool = False,
         coupled_gumbel_draft_temperature: float = 0.8,
         global_kv_index_state=None,
+        global_kv_sync_runtime=None,
     ):
         if type(coupled_gumbel_speculation) is not bool:
             raise TypeError("coupled_gumbel_speculation must be a boolean")
@@ -12779,7 +12780,16 @@ class PreparedDecoder:
             from .global_kv_tap import PreparedGlobalKVIndexSync, build_global_to_local_row_map
 
             idx_layer = self.layers[self.global_kv_index_layer]
-            total_tokens = int(metadata.positions.numel())
+            idx_meta = (
+                self.output_metadata
+                if (
+                    self.packing is not None
+                    and self.weights.config.decoder_start is not None
+                    and self.global_kv_index_layer >= self.weights.config.decoder_start
+                )
+                else metadata
+            )
+            total_tokens = int(idx_meta.positions.numel())
             dev = scratch.embedding.device
             if getattr(idx_layer, "row_shard_dma", False) and getattr(idx_layer, "row_shard_attention", False):
                 self._global_kv_to_local_row = build_global_to_local_row_map(
@@ -12790,11 +12800,15 @@ class PreparedDecoder:
                     (idx_layer.shard_rows,), total_tokens, dev
                 )
             sync_rt = (
-                vocabulary_runtime
-                if vocabulary_runtime is not None
-                else (kv_runtime if kv_runtime is not None else runtime)
+                global_kv_sync_runtime
+                if global_kv_sync_runtime is not None
+                else (
+                    vocabulary_runtime
+                    if vocabulary_runtime is not None
+                    else (kv_runtime if kv_runtime is not None else runtime)
+                )
             )
-            batch_cap = int(metadata.starts.numel())
+            batch_cap = int(idx_meta.starts.numel())
             topk_cap = int(self.global_kv_index_state.indices.shape[1])
             if sync_rt is not None and getattr(sync_rt, "world_size", 1) > 1 and batch_cap > 0:
                 self.global_kv_index_sync = PreparedGlobalKVIndexSync(
@@ -13326,6 +13340,7 @@ class PreparedDecoder:
         global_kv_index_layer = getattr(self, "global_kv_index_layer", None)
         global_kv_index_state = getattr(self, "global_kv_index_state", None)
         committed_selected_buf = None
+        committed_selected_metadata = None
         image_mask = (
             indices.image_mask
             if (isinstance(indices, AttentionGeometry) and indices.image_mask is not None)
@@ -13530,21 +13545,15 @@ class PreparedDecoder:
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
             if committed_selected_slot is not None:
+                committed_selected_metadata = metadata
                 if len(committed_selected_slot) == 1:
                     committed_selected_buf = committed_selected_slot[0][0]
                 elif len(committed_selected_slot) > 1:
                     committed_selected_buf = torch.cat([item[0] for item in committed_selected_slot], dim=0)
                 elif global_kv_index_state is not None:
-                    fallback_rows = (
-                        int(getattr(layer, "shard_tokens", metadata.positions.numel()))
-                        if getattr(self, "_global_kv_to_local_row", None) is not None
-                        else int(metadata.positions.numel())
-                    )
-                    committed_selected_buf = torch.full(
-                        (fallback_rows, int(global_kv_index_state.indices.shape[1])),
-                        -1,
-                        dtype=torch.int32,
-                        device=dev,
+                    raise RuntimeError(
+                        f"GlobalKVTap layer {index} did not capture sparse selector indices; "
+                        "refusing to commit synthetic fallback indices"
                     )
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
@@ -13640,13 +13649,17 @@ class PreparedDecoder:
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
             if committed_selected_buf is not None and global_kv_index_state is not None:
                 shard_obj = getattr(self.weights, "shard", None)
+                commit_meta = (
+                    committed_selected_metadata
+                    if committed_selected_metadata is not None
+                    else source_metadata
+                )
                 global_kv_index_state.commit(
                     committed_selected_buf,
-                    source_metadata.lengths,
-                    source_metadata,
+                    commit_meta.lengths,
+                    commit_meta,
                     sync_indices_fn=getattr(self, "global_kv_index_sync", None),
                     global_to_local_row=getattr(self, "_global_kv_to_local_row", None),
-                    rank=int(getattr(shard_obj, "rank", 0)),
                     world_size=int(getattr(shard_obj, "world_size", 1)),
                 )
         context_angles = (
@@ -13736,6 +13749,5 @@ class PreparedDecoder:
                 metadata,
                 sync_indices_fn=getattr(self, "global_kv_index_sync", None),
                 global_to_local_row=getattr(self, "_global_kv_to_local_row", None),
-                rank=int(getattr(shard_obj, "rank", 0)),
                 world_size=int(getattr(shard_obj, "world_size", 1)),
             )

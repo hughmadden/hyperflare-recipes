@@ -146,7 +146,10 @@ from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import GlobalKVIndexState, PreparedDraft
-from .solospec_weights import inspect_global_kv_tap_checkpoint
+from .solospec_weights import (
+    GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK,
+    inspect_global_kv_tap_checkpoint,
+)
 from .engram import LookaheadInputs, Tables, engram_allgather_min_tokens
 from hyperflare_recipes.components.grammar_delivery import (
     attach_recipe_grammar_delivery,
@@ -552,7 +555,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                        cert_runtime=None,
                        coupled_gumbel_speculation=False,
                        coupled_gumbel_draft_temperature=0.8,
-                       global_kv_index_state=None):
+                       global_kv_index_state=None,
+                       global_kv_sync_runtime=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     resolved_engram_gather = engram_gather_runtime if engram_gather_runtime is not None else engram_runtime
     draft_factory = (
@@ -573,7 +577,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                     cert_runtime=cert_runtime,
                     coupled_gumbel_speculation=coupled_gumbel_speculation,
                     coupled_gumbel_draft_temperature=coupled_gumbel_draft_temperature,
-                    global_kv_index_state=global_kv_index_state),
+                    global_kv_index_state=global_kv_index_state,
+                    global_kv_sync_runtime=global_kv_sync_runtime),
             draft_factory)
 
 
@@ -1578,6 +1583,11 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         if max_kv_shard_rows > 0:
             shard_bytes = _align256(max_kv_shard_rows * 512 * 2)
             total += _align256((world - 1) * shard_bytes + 272 * 128 + 4096)
+    if config.dspark and getattr(config, "global_kv_tap_checkpoint", None) is not None:
+        total += _dcp_bytes(
+            max(16, config.request_capacity),
+            GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * world,
+        )
     push_v2_bytes = _push_v2_inbox_aligned_bytes(policy, world)
     if push_v2_bytes > 0:
         total += _align256(push_v2_bytes)
@@ -1725,6 +1735,30 @@ def _embedding_gather_runtime(config, group, device, *, coordinator, core_storag
     embed_rows = max(min(max_tokens, 512), config.decode_tokens)
     return create_all_gather_runtime(
         group, device, max_rows=embed_rows, columns=5120, ipc=core_storage.peer_storage)
+
+
+def _global_kv_index_sync_runtime(
+    config, group, device, *, coordinator, core_storage, collective, small_ipc=None
+):
+    """Allocate a compact 2048 B/req (1024 BF16 cols/rank) PCIe sync channel for GlobalKVTap."""
+    if (
+        getattr(config, "global_kv_tap_checkpoint", None) is None
+        or not config.dspark
+        or len(config.devices) < 2
+    ):
+        return None
+    if coordinator is not None and coordinator.spans_hosts:
+        return collective
+    world = len(config.devices)
+    sync_rows = max(16, config.request_capacity)
+    ipc = core_storage.peer_storage if small_ipc is None else small_ipc
+    return create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sync_rows,
+        columns=GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * world,
+        ipc=ipc,
+    )
 
 
 def _prefill_graph_collectives(mode, capacity, *, collective, prefill_collective,
@@ -3638,6 +3672,9 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         embedding_collective = _embedding_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             collective=collective, sharded_embedding=sharded_embedding)
+        global_kv_sync_collective = _global_kv_index_sync_runtime(
+            config, group, device, coordinator=coordinator, core_storage=core_storage,
+            collective=collective, small_ipc=small_ipc)
         prefill_ar_capable = bool(getattr(prefill_collective, "all_reduce_capable", True))
         prefill_half_slot_ar = bool(
             (policy is None or policy.prefill.half_slot_prefill_ar)
@@ -3708,9 +3745,16 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         confidence_mlp_sha256 = getattr(
             getattr(weights, "draft", None), "confidence_mlp_sha256", None
         )
-        global_kv_tap_sha256 = getattr(
-            getattr(weights, "draft", None), "global_kv_tap_sha256", None
+        tap_enabled = getattr(config, "global_kv_tap_checkpoint", None) is not None and config.dspark
+        global_kv_tap_sha256 = (
+            getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
+            if tap_enabled
+            else None
         )
+        if tap_enabled and (not isinstance(global_kv_tap_sha256, str) or not global_kv_tap_sha256):
+            raise RuntimeError(
+                "global_kv_tap_checkpoint is configured but weights.draft.global_kv_tap_sha256 is missing"
+            )
         tuning_payload = _preparation_identity_payload(
             json.loads((metadata_path / "config.json").read_text()),
             [s.header_sha256 for s in manifest.shards],
@@ -3867,7 +3911,15 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
-        tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
+        tap_weights = (
+            None
+            if (weights.draft is None or not tap_enabled)
+            else getattr(weights.draft, "global_kv_tap", None)
+        )
+        if tap_enabled and tap_weights is None:
+            raise RuntimeError(
+                "global_kv_tap_checkpoint is configured but weights.draft.global_kv_tap was not loaded"
+            )
         global_kv_index_state = (
             GlobalKVIndexState.allocate(state_rows + 1, device, topk=tap_weights.k_sel)
             if tap_weights is not None
@@ -3892,7 +3944,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             cert_runtime=sampling_collective,
             coupled_gumbel_speculation=getattr(config, "coupled_gumbel_speculation", False),
             coupled_gumbel_draft_temperature=getattr(config, "coupled_gumbel_draft_temperature", 0.8),
-            global_kv_index_state=global_kv_index_state)
+            global_kv_index_state=global_kv_index_state,
+            global_kv_sync_runtime=global_kv_sync_collective)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -3989,7 +4042,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
-    if policy is not None and policy.prefill.staged_compile:
+    if policy is not None and policy.prefill.staged_compile and global_kv_index_state is None:
         from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
@@ -4552,6 +4605,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         confidence_mlp_sha256=confidence_mlp_sha256,
         global_kv_tap_sha256=global_kv_tap_sha256,
         global_kv_index_state=global_kv_index_state,
+        global_kv_sync_collective=global_kv_sync_collective,
         verification_sampling_collectives=tuple(verification_sampling_collectives.values()),
     )
 
@@ -4629,6 +4683,7 @@ def _finalize_prepared_rank_model(
     confidence_mlp_sha256: str | None = None,
     global_kv_tap_sha256: str | None = None,
     global_kv_index_state=None,
+    global_kv_sync_collective=None,
     verification_sampling_collectives=(),
 ):
     session.freeze()
@@ -4662,29 +4717,33 @@ def _finalize_prepared_rank_model(
     )
     if coupled_confidence_sha is None and getattr(config, "confidence_mlp_path", None) is not None:
         coupled_confidence_sha = load_confidence_mlp_sidecar(config.confidence_mlp_path)[1]
-    resolved_tap_sha = (
-        global_kv_tap_sha256
-        if global_kv_tap_sha256 is not None
-        else getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
-    )
-    tap_weights = getattr(getattr(weights, "draft", None), "global_kv_tap", None)
-    tap_meta = (
-        None
-        if tap_weights is None
-        else {
-            "kv_source_layer": int(tap_weights.kv_source_layer),
-            "index_source_layer": int(tap_weights.index_source_layer),
-            "k_sel": int(tap_weights.k_sel),
-            "num_heads": int(tap_weights.num_heads),
-            "head_dim": int(tap_weights.head_dim),
-            "q_rank": int(tap_weights.q_rank),
-            "o_rank": int(tap_weights.o_rank),
-            "parameter_count": int(tap_weights.parameter_count),
+    tap_enabled = getattr(config, "global_kv_tap_checkpoint", None) is not None and config.dspark
+    tap_report_fields: dict[str, object] = {}
+    if tap_enabled:
+        resolved_tap_sha = (
+            global_kv_tap_sha256
+            if global_kv_tap_sha256 is not None
+            else getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
+        )
+        tap_weights = getattr(getattr(weights, "draft", None), "global_kv_tap", None)
+        if not isinstance(resolved_tap_sha, str) or not resolved_tap_sha or tap_weights is None:
+            raise RuntimeError(
+                "GlobalKVTap preparation finalized without verified checkpoint digest and tap weights"
+            )
+        tap_report_fields = {
+            "global_kv_tap_sha256": resolved_tap_sha,
+            "global_kv_tap": {
+                "kv_source_layer": int(tap_weights.kv_source_layer),
+                "index_source_layer": int(tap_weights.index_source_layer),
+                "k_sel": int(tap_weights.k_sel),
+                "num_heads": int(tap_weights.num_heads),
+                "head_dim": int(tap_weights.head_dim),
+                "q_rank": int(tap_weights.q_rank),
+                "o_rank": int(tap_weights.o_rank),
+                "parameter_count": int(tap_weights.parameter_count),
+            },
+            "global_kv_tap_cfmlp_warning": bool(coupled_confidence_sha is not None),
         }
-    )
-    tap_cfmlp_warning = bool(
-        resolved_tap_sha is not None and coupled_confidence_sha is not None
-    )
     server_config.update(
         copy_drafting=getattr(config, "copy_drafting", False),
         copy_draft_widths=getattr(config, "copy_draft_widths", ()),
@@ -4693,9 +4752,7 @@ def _finalize_prepared_rank_model(
             getattr(config, "coupled_gumbel_draft_temperature", 0.8)
         ),
         confidence_mlp_sha256=coupled_confidence_sha,
-        global_kv_tap_sha256=resolved_tap_sha,
-        global_kv_tap=tap_meta,
-        global_kv_tap_cfmlp_warning=tap_cfmlp_warning,
+        **tap_report_fields,
     )
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
@@ -4721,9 +4778,7 @@ def _finalize_prepared_rank_model(
             getattr(config, "coupled_gumbel_draft_temperature", 0.8)
         ),
         "confidence_mlp_sha256": coupled_confidence_sha,
-        "global_kv_tap_sha256": resolved_tap_sha,
-        "global_kv_tap": tap_meta,
-        "global_kv_tap_cfmlp_warning": tap_cfmlp_warning,
+        **tap_report_fields,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "shared_mxfp8_head": shared_mxfp8_head,
@@ -4812,11 +4867,11 @@ def _finalize_prepared_rank_model(
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, global_kv_sync_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
             *verification_sampling_collectives,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), global_kv_index_state, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, *verification_sampling_collectives, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, *verification_sampling_collectives, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, global_kv_sync_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:

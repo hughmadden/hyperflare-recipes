@@ -6941,6 +6941,8 @@ def wrap_staged_forward(
             decoder is None
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(decoder, "global_kv_index_layer", None) is not None
+            or getattr(decoder, "global_kv_index_state", None) is not None
             or getattr(forward, "_can_defer_early_prefetch", False)
             or getattr(
                 getattr(forward, "confidence_head", None), "confidence_mlp", None
@@ -6965,6 +6967,8 @@ def wrap_staged_forward(
             or getattr(forward, "sparse_verification", False)
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(decoder, "global_kv_index_layer", None) is not None
+            or getattr(decoder, "global_kv_index_state", None) is not None
             or getattr(forward, "coupled_gumbel", False)
             or getattr(forward, "copy_drafting", False)
             or getattr(forward, "copy_only", False)
@@ -6980,6 +6984,8 @@ def wrap_staged_forward(
             or getattr(decoder, "scoring", None) is not None
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(decoder, "global_kv_index_layer", None) is not None
+            or getattr(decoder, "global_kv_index_state", None) is not None
             or getattr(decoder, "row_shard_roce", False)
             or (
                 packing is not None

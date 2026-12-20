@@ -30,14 +30,18 @@ from hyperflare_recipes.components.vocabulary import (
     mxfp8_draft_head,
     nvfp4_draft_head,
 )
-from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight, fp8_markov_head
 from hyperflare_recipes.components.split_draft import load_confidence_mlp_sidecar
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
 from .solospec_weights import (
     GlobalKVTapWeights,
-    inspect_global_kv_tap_checkpoint,
+    STAGE1_GLOBAL_KV_TAP_SPECS,
+    STAGE1_MERGED_MTP_MODULES,
+    STAGE1_OPTIONAL_LOSSLESS_MARKOV_SPECS,
+    load_verified_stage1_snapshot,
 )
 from .steering import SteeringSidecar
 from ignition.preparation.rebuild_manifest import (
@@ -189,22 +193,28 @@ class DSparkWeights:
         main_rows = main_projection_partition(
             text["hidden_size"], loader.shard, block_size=loader.block_size
         )
-        tap_info = getattr(loader, "_global_kv_tap_info", None)
-        tap_cfg = tap_info.get("global_kv_tap", {}) if isinstance(tap_info, Mapping) else {}
-        kv_source_ids = text.get("kv_source_layer_ids") or ()
-        idx_source_ids = text.get("index_source_layer_ids") or ()
-        global_kv_tap = GlobalKVTapWeights.load_from_loader(
-            loader,
-            prefix=str(tap_cfg.get("prefix", f"{last}.global_kv_tap")),
-            head_dim=int(tap_cfg.get("head_dim", text.get("head_dim", 512))),
-            kv_source_layer=int(tap_cfg.get("kv_source_layer", kv_source_ids[-1] if kv_source_ids else 20)),
-            index_source_layer=int(tap_cfg.get("index_source_layer", idx_source_ids[-1] if idx_source_ids else 36)),
-            k_sel=int(tap_cfg.get("k_sel", 512)),
-        )
-        global_kv_tap_sha256 = (
-            None if (global_kv_tap is None or not isinstance(tap_info, Mapping))
-            else tap_info.get("checkpoint_sha256")
-        )
+        global_kv_tap_checkpoint = getattr(loader, "global_kv_tap_checkpoint", None)
+        if global_kv_tap_checkpoint is not None:
+            tap_info = getattr(loader, "_global_kv_tap_info", None)
+            if not isinstance(tap_info, Mapping):
+                raise RuntimeError(
+                    "global_kv_tap_checkpoint is configured on loader without verified snapshot metadata"
+                )
+            tap_cfg = tap_info.get("global_kv_tap", {})
+            global_kv_tap = GlobalKVTapWeights.load_from_loader(
+                loader,
+                prefix=str(tap_cfg["prefix"]),
+                head_dim=int(tap_cfg["head_dim"]),
+                kv_source_layer=int(tap_cfg["kv_source_layer"]),
+                index_source_layer=int(tap_cfg["index_source_layer"]),
+                k_sel=int(tap_cfg["k_sel"]),
+            )
+            global_kv_tap_sha256 = tap_info.get("checkpoint_sha256")
+            if not isinstance(global_kv_tap_sha256, str) or not global_kv_tap_sha256:
+                raise RuntimeError("GlobalKVTap checkpoint loaded without a verified SHA-256 digest")
+        else:
+            global_kv_tap = None
+            global_kv_tap_sha256 = None
         embed_name = last + ".markov_head.embed.weight"
         if park_markov_embedding is None:
             markov_embedding = loader.load_tensor(embed_name)
@@ -224,6 +234,34 @@ class DSparkWeights:
             )
         else:
             confidence_mlp = confidence_mlp_sha256 = None
+        loader_sources = getattr(loader, "_sources", ())
+        fp8_vals_name = last + ".markov_head.head.fp8_values"
+        fp8_scale_name = last + ".markov_head.head.fp8_scale"
+        if (
+            markov_head_quantization == "fp8"
+            and global_kv_tap_checkpoint is not None
+            and fp8_vals_name in loader_sources
+            and fp8_scale_name in loader_sources
+        ):
+            if vocabulary_parallel_sampling:
+                mk_rows = loader.shard.padded_partition(129280, alignment=64)
+                fp8_vals = loader.load_padded_tensor(fp8_vals_name, rows=mk_rows, temporary=False)
+                fp8_scale = loader.load_padded_tensor(fp8_scale_name, rows=mk_rows, temporary=False)
+                valid_rows = max(0, min(mk_rows[1], 129280) - mk_rows[0])
+                if valid_rows < fp8_scale.shape[0]:
+                    fp8_scale[valid_rows:].fill_(1.0)
+            else:
+                fp8_vals = loader.load_tensor(fp8_vals_name, dtype=torch.float8_e4m3fn)
+                fp8_scale = loader.load_tensor(fp8_scale_name, dtype=torch.float32)
+            markov_head = RowScaledFP8MarkovWeight(fp8_vals.contiguous(), fp8_scale.contiguous())
+        elif vocabulary_parallel_sampling:
+            markov_head = loader.load_padded_tensor(
+                markov_name,
+                rows=loader.shard.padded_partition(129280, alignment=64),
+                temporary=temporary,
+            )
+        else:
+            markov_head = loader.load_tensor(markov_name, temporary=temporary)
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             main_projection,
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
@@ -231,9 +269,7 @@ class DSparkWeights:
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
             loader.load_tensor(last + ".norm.weight"), markov_embedding,
-            loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
-                                      temporary=temporary) if vocabulary_parallel_sampling
-            else loader.load_tensor(markov_name, temporary=temporary),
+            markov_head,
             confidence_head=loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None,
             confidence_mlp=confidence_mlp,
             confidence_mlp_sha256=confidence_mlp_sha256,
@@ -346,7 +382,9 @@ class ModelWeights:
                         draft = replace(draft, draft_head=mxfp4_draft_head(head))
                 if markov_head_quantization == "nvfp4":
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
-                elif markov_head_quantization == "fp8":
+                elif markov_head_quantization == "fp8" and not isinstance(
+                    draft.markov_head, RowScaledFP8MarkovWeight
+                ):
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
             certified_coarse = None
             certified_bounds = None
@@ -421,6 +459,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
         self._global_kv_tap_info = None
         self._global_kv_tap_bf16_overrides = {}
+        self._global_kv_tap_tensors = {}
+        self._overlay_storage_ptrs = set()
         self.expert_scale_compression = expert_scale_compression
         self.draft_body_quantization = draft_body_quantization
         if self.config.is_exl3:
@@ -482,58 +522,76 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
 
     def __enter__(self):
-        super().__enter__()
+        snapshot = None
         if self.dspark and self.global_kv_tap_checkpoint is not None:
-            info = inspect_global_kv_tap_checkpoint(
-                self.global_kv_tap_checkpoint, verify_sha256=True
-            )
-            self._global_kv_tap_info = info
-            overlay_files = [Path(info["mtp_merged_path"])]
-            if info["global_kv_tap_path"] is not None:
-                overlay_files.append(Path(info["global_kv_tap_path"]))
-            output_dtype = info["output_dtype"]
-            merged_mods = set(info["merged_modules"])
-            overridden_mods: set[str] = set()
-            unexpected_keys: list[str] = []
+            # Single-read zero-TOCTOU verification BEFORE opening the base loader context so
+            # any checkpoint/whitelist/digest failure leaves base resources & threads untouched.
             with torch.inference_mode(False):
-                overlay = dict(self._session.weights(tuple(overlay_files)))
-            for name, src in overlay.items():
-                if not name.startswith("mtp."):
-                    continue
-                if ".experts." in name and src.dtype == torch.int8:
-                    continue
-                if output_dtype == "bf16" and any(name == f"{m}.weight" for m in merged_mods):
-                    mod_name = name[: -len(".weight")]
-                    self._global_kv_tap_bf16_overrides[mod_name] = src
-                    overridden_mods.add(mod_name)
-                    continue
-                if name in self._sources or ".global_kv_tap." in name:
-                    self._sources[name] = src
-                    if name.endswith(".weight"):
-                        mod_name = name[: -len(".weight")]
-                        if mod_name in merged_mods:
-                            overridden_mods.add(mod_name)
-                else:
-                    unexpected_keys.append(name)
-            if getattr(self, "prefixes", None) is None:
-                if unexpected_keys:
-                    raise ValueError(
-                        "mtp_merged.safetensors contains unrecognized MTP keys not in base checkpoint: "
-                        f"{unexpected_keys[:10]}"
-                    )
-                missing_mods = sorted(merged_mods - overridden_mods)
-                if missing_mods:
-                    raise ValueError(
-                        "GlobalKVTap checkpoint config lists merged_modules absent from mtp_merged.safetensors: "
-                        f"{missing_mods[:10]}"
-                    )
+                snapshot = load_verified_stage1_snapshot(
+                    self.global_kv_tap_checkpoint, verify_sha256=True
+                )
+        super().__enter__()
+        if snapshot is not None:
+            try:
+                info = snapshot.info
+                output_dtype = info["output_dtype"]
+                merged_mods = frozenset(STAGE1_MERGED_MTP_MODULES)
+                self._global_kv_tap_info = info
+                self._global_kv_tap_tensors = dict(snapshot.tensors)
+                self._overlay_storage_ptrs = {
+                    t.untyped_storage().data_ptr() for t in self._global_kv_tap_tensors.values()
+                }
+                for name, tensor in self._global_kv_tap_tensors.items():
+                    if (
+                        output_dtype == "bf16"
+                        and name.endswith(".weight")
+                        and name[: -len(".weight")] in merged_mods
+                    ):
+                        self._global_kv_tap_bf16_overrides[name[: -len(".weight")]] = tensor
+                        continue
+                    if (
+                        name in STAGE1_GLOBAL_KV_TAP_SPECS
+                        or name in STAGE1_OPTIONAL_LOSSLESS_MARKOV_SPECS
+                    ):
+                        self._sources[name] = tensor
+                        continue
+                    if name in self._sources:
+                        self._sources[name] = tensor
+                    elif getattr(self, "prefixes", None) is None:
+                        raise ValueError(
+                            "Base checkpoint is missing expected Stage-1 MTP override target: "
+                            f"{name!r}"
+                        )
+            except BaseException:
+                self.close()
+                super().__exit__(*sys.exc_info())
+                raise
         return self
+
+    def _copy(self, destination, source, *, numeric=True):
+        overlay_ptrs = getattr(self, "_overlay_storage_ptrs", None)
+        if (
+            overlay_ptrs
+            and isinstance(source, torch.Tensor)
+            and source.device.type == "cpu"
+            and source.untyped_storage().data_ptr() in overlay_ptrs
+        ):
+            src = source if source.dtype == destination.dtype else source.to(dtype=destination.dtype)
+            if not src.is_contiguous():
+                src = src.contiguous()
+            destination.copy_(src)
+            if numeric:
+                record_numeric_tensor(destination)
+            return
+        super()._copy(destination, source, numeric=numeric)
 
     def close(self) -> None:
         """Release loader-scoped transient GPU helper caches."""
         self._exl3_cache.clear()
         self._expert_scale_scratch.clear()
         self._global_kv_tap_bf16_overrides.clear()
+        self._global_kv_tap_tensors.clear()
+        self._overlay_storage_ptrs.clear()
 
     def __exit__(self, *exc):
         shared, self.shared_columns = self.shared_columns, None
@@ -797,11 +855,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 raise ValueError(
                     f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
                 )
-        elif name.endswith(".markov_head.head.weight"):
+        elif name.endswith((".markov_head.head.weight", ".markov_head.head.fp8_values")):
             expected = (
                 int(self.config.text["vocab_size"]),
                 int(self.config.text.get("dspark_markov_rank", 256)),
             )
+            if tuple(source.shape) != expected:
+                raise ValueError(
+                    f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
+                )
+        elif name.endswith(".markov_head.head.fp8_scale"):
+            expected = (int(self.config.text["vocab_size"]),)
             if tuple(source.shape) != expected:
                 raise ValueError(
                     f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"

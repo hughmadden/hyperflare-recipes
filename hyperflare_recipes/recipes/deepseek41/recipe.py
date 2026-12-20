@@ -18,6 +18,7 @@ import warnings
 import weakref
 
 from ignition import planning
+from ignition.components.capacity import request_capacity
 from ignition.declaration import (
     Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod,
 )
@@ -45,8 +46,9 @@ from hyperflare_recipes.components.split_draft import load_confidence_mlp_sideca
 
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 from .solospec_weights import (
-    GLOBAL_KV_INDEX_STATE_OVERHEAD_BYTES,
     GLOBAL_KV_TAP_DEVICE_BYTES,
+    global_kv_index_state_bytes,
+    global_kv_tap_graph_overhead_bytes,
     inspect_global_kv_tap_checkpoint,
 )
 from .tp3_policy import DeepSeek41TP3Policy
@@ -246,28 +248,50 @@ def _prepared_global_kv_tap_digest(prepared) -> str | None:
         digest = getter("global_kv_tap_sha256")
         return digest if isinstance(digest, str) and digest else None
 
-    for attribute in ("server_config", "memory_report"):
-        digest = _mapping_digest(getattr(prepared, attribute, None))
-        if digest is not None:
-            return digest
-    ranks = getattr(prepared, "ranks", None)
-    if ranks:
-        rank0 = ranks[0]
-        digest = _mapping_digest(rank0)
+    def _rank_digest(entry):
+        digest = _mapping_digest(entry)
         if digest is not None:
             return digest
         for attribute in ("server_config", "memory_report"):
-            digest = _mapping_digest(getattr(rank0, attribute, None))
+            digest = _mapping_digest(getattr(entry, attribute, None))
             if digest is not None:
                 return digest
+        return None
+
+    observed: list[tuple[str, str | None]] = []
+    ranks = getattr(prepared, "ranks", None)
+    if ranks:
+        for idx, rank_obj in enumerate(ranks):
+            observed.append((f"ranks[{idx}]", _rank_digest(rank_obj)))
     memory_report = getattr(prepared, "memory_report", None)
     getter = getattr(memory_report, "get", None)
     ranks_report = None if getter is None else getter("ranks")
     if ranks_report:
-        digest = _mapping_digest(ranks_report[0])
-        if digest is not None:
-            return digest
-    return None
+        for idx, rank_rep in enumerate(ranks_report):
+            observed.append((f"memory_report.ranks[{idx}]", _rank_digest(rank_rep)))
+
+    if observed:
+        non_empty = {d for _, d in observed if d is not None}
+        if not non_empty:
+            return None
+        missing = [label for label, d in observed if d is None]
+        if len(non_empty) > 1 or missing:
+            raise RuntimeError(
+                f"GlobalKVTap checkpoint digest mismatch across prepared ranks: {observed!r}"
+            )
+        return next(iter(non_empty))
+
+    top_digests = [
+        d
+        for attribute in ("server_config", "memory_report")
+        if (d := _mapping_digest(getattr(prepared, attribute, None))) is not None
+    ]
+    if len(set(top_digests)) > 1:
+        raise RuntimeError(
+            "GlobalKVTap checkpoint digest mismatch between server_config and memory_report: "
+            f"{top_digests!r}"
+        )
+    return top_digests[0] if top_digests else None
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
@@ -1296,11 +1320,24 @@ class DeepSeek41Parameters(RecipeParameters):
             # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
             costs = context.checkpoint.ranks[context.world_size]
         costs = super().adjust_rank_costs(costs, context)
-        if context.world_size is None or _is_exl3_checkpoint(context.checkpoint):
+        if context.world_size is None:
             return costs
-        policy = self.resolve_policy(context)
-        if policy.memory.graph_overhead_bytes is not None:
-            return replace(costs, graph_bytes=min(costs.graph_bytes, policy.memory.graph_overhead_bytes))
+        if not _is_exl3_checkpoint(context.checkpoint):
+            policy = self.resolve_policy(context)
+            if policy.memory.graph_overhead_bytes is not None:
+                costs = replace(costs, graph_bytes=min(costs.graph_bytes, policy.memory.graph_overhead_bytes))
+        method = self.draft_quantization.effective_method(self.speculation)
+        include_dspark = self.speculation is not None and method in (None, "dspark")
+        if include_dspark and self.global_kv_tap_checkpoint is not None:
+            costs = replace(
+                costs,
+                graph_bytes=costs.graph_bytes
+                + global_kv_tap_graph_overhead_bytes(
+                    request_capacity=request_capacity(self.max_concurrency),
+                    world_size=context.world_size,
+                    multi_host=bool(self.multi_host),
+                ),
+            )
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -1373,7 +1410,18 @@ class DeepSeek41Parameters(RecipeParameters):
                 retain_body_scale_rows=exl3_estimate is not None,
             )
             if include_dspark and self.global_kv_tap_checkpoint is not None:
-                weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES + GLOBAL_KV_INDEX_STATE_OVERHEAD_BYTES
+                slots = request_capacity(self.max_concurrency)
+                max_spec_width = (
+                    1 + self.speculation.draft_tokens
+                    if (self.speculation is not None and self.speculation.draft_tokens > 0)
+                    else 1
+                )
+                snapshots = planning.CACHE_STATES_PER_REQUEST * self.max_concurrency
+                weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES + global_kv_index_state_bytes(
+                    snapshots=snapshots,
+                    request_capacity=slots,
+                    max_speculative_width=max_spec_width,
+                )
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
@@ -1584,10 +1632,14 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             )
     if global_kv_tap_checkpoint is not None:
         loaded_tap_digest = _prepared_global_kv_tap_digest(prepared)
-        if loaded_tap_digest is not None:
-            record_prepared_global_kv_tap_digest(
-                global_kv_tap_checkpoint, loaded_tap_digest, recipe=getattr(plan, "recipe", None)
+        if loaded_tap_digest is None:
+            raise RuntimeError(
+                f"GlobalKVTap preparation completed for {global_kv_tap_checkpoint} "
+                "without a verified loaded checkpoint digest"
             )
+        record_prepared_global_kv_tap_digest(
+            global_kv_tap_checkpoint, loaded_tap_digest, recipe=getattr(plan, "recipe", None)
+        )
     return prepared
 
 

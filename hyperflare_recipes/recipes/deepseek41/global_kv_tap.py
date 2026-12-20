@@ -143,13 +143,18 @@ def _global_kv_index_extract_term_kernel(
     SEL_STRIDE,
     LOCAL_ROWS,
     TOTAL_ROWS,
-    IS_RANK0: tl.constexpr,
     USE_ROW_MAP: tl.constexpr,
     TOPK: tl.constexpr,
     BK: tl.constexpr,
     SENTINEL: tl.constexpr,
 ):
-    """Extract each request's terminal row if owned by this rank, else fill ``SENTINEL`` (-2)."""
+    """Extract each request's terminal row using rank-invariant AOT-safe logic.
+
+    - Sharded (``USE_ROW_MAP=True``): rank extracts ``Selected[loc]`` when ``GlobalToLocal[term_flat]``
+      maps to a local row, else fills ``SENTINEL`` (-2).
+    - Unsharded (``USE_ROW_MAP=False``): every rank extracts its local ``Selected[term_flat]``
+      identically (zero rank-specific constexprs); the scatter kernel then consumes rank 0's slice.
+    """
     b = tl.program_id(0).to(tl.int64)
     count = tl.load(Counts + b).to(tl.int64)
     k = tl.arange(0, BK)
@@ -165,7 +170,7 @@ def _global_kv_index_extract_term_kernel(
         owned = (loc >= 0) & (loc < LOCAL_ROWS)
         safe_loc = tl.where(owned, loc, 0)
     else:
-        owned = IS_RANK0 and (term_flat < LOCAL_ROWS)
+        owned = term_flat < LOCAL_ROWS
         safe_loc = tl.where(owned, term_flat, 0)
     if owned:
         vals = tl.load(Selected + safe_loc * SEL_STRIDE + k, mask=km, other=-1)
@@ -187,8 +192,9 @@ def _global_kv_index_scatter_from_allgather_kernel(
     TOPK: tl.constexpr,
     BK: tl.constexpr,
     SENTINEL: tl.constexpr,
+    USE_OWNERSHIP_SCAN: tl.constexpr,
 ):
-    """Select the unique owning rank's ``[TOPK]`` entry from raw AllGather output and scatter."""
+    """Consume gathered ``[TOPK]`` terminal indices (rank-0 slice or unique owner) and scatter."""
     b = tl.program_id(0).to(tl.int64)
     count = tl.load(Counts + b).to(tl.int64)
     srow = tl.load(StateRows + b).to(tl.int64)
@@ -196,15 +202,21 @@ def _global_kv_index_scatter_from_allgather_kernel(
         return
     k = tl.arange(0, BK)
     km = k < TOPK
-    out_vals = tl.full([BK], -1, tl.int32)
-    found = tl.full((), 0, tl.int32)
     lin0 = b * TOPK
-    r0_row = lin0 // ROW_WORDS
-    r0_col = lin0 - r0_row * ROW_WORDS
     lin = lin0 + k
     row_idx = lin // ROW_WORDS
     col_idx = lin - row_idx * ROW_WORDS
     stride_words = WORLD * ROW_WORDS
+    if not USE_OWNERSHIP_SCAN:
+        # Unsharded mode: consume rank 0's authoritative slice directly on every rank.
+        vals = tl.load(GatheredI32 + row_idx * stride_words + col_idx, mask=km, other=-1)
+        out_vals = tl.where(vals == SENTINEL, -1, vals)
+        tl.store(IndexTable + srow * TAB_STRIDE + k, out_vals, mask=km)
+        return
+    out_vals = tl.full([BK], -1, tl.int32)
+    found = tl.full((), 0, tl.int32)
+    r0_row = lin0 // ROW_WORDS
+    r0_col = lin0 - r0_row * ROW_WORDS
     for rank in tl.static_range(WORLD):
         probe = tl.load(GatheredI32 + r0_row * stride_words + rank * ROW_WORDS + r0_col)
         is_owner = (probe != SENTINEL) & (found == 0)
@@ -226,6 +238,7 @@ def _global_kv_index_clear_admitted_kernel(
     CommandErrors,
     AdmissionErrors,
     IndexTable,
+    RSR_STRIDE,
     TAB_STRIDE,
     CAP,
     SLOTS_CAP,
@@ -242,7 +255,7 @@ def _global_kv_index_clear_admitted_kernel(
     slot = tl.load(AdmissionSlots + cmd).to(tl.int64)
     if slot < 0 or slot >= SLOTS_CAP:
         return
-    srow = tl.load(RequestStateRows + slot).to(tl.int64)
+    srow = tl.load(RequestStateRows + slot * RSR_STRIDE).to(tl.int64)
     if srow < 0 or srow >= CAP:
         return
     k = tl.arange(0, BK)
@@ -300,7 +313,10 @@ class PreparedGlobalKVIndexSync:
         rows = (payload_bytes + row_bytes - 1) // row_bytes
         send_ex = torch.zeros((rows, cols_bf16), dtype=torch.bfloat16, device=self.device)
         recv_ex = torch.zeros((rows, cols_bf16 * self.world_size), dtype=torch.bfloat16, device=self.device)
-        max_rows = getattr(runtime, "max_rows", rows)
+        max_rows = getattr(runtime, "max_batch_size", None)
+        if max_rows is None:
+            max_rows = getattr(runtime, "max_rows", rows)
+        max_rows = int(max_rows)
         if rows <= max_rows:
             self._gather = collectives.PreparedAllGather(
                 send_ex,
@@ -379,21 +395,33 @@ class GlobalKVIndexState:
         *,
         capacity: int,
     ) -> None:
-        """Clear ``indices[state_row] = -1`` for every successfully admitted/restored slot."""
+        """Clear ``indices[state_row] = -1`` for every successfully admitted/restored slot.
+
+        Supports both production 2D ``request_state_rows`` of shape ``[capacity, 8]`` (active state
+        row in column 0, strided by ``request_state_rows.stride(0)``) and 1D ``[capacity]`` tables.
+        """
+        if request_state_rows.ndim not in (1, 2) or (
+            request_state_rows.ndim == 2 and int(request_state_rows.shape[1]) < 1
+        ):
+            raise ValueError(
+                "clear_admitted_rows requires 1D [slots] or 2D [slots, >=1] request_state_rows, "
+                f"got {tuple(request_state_rows.shape)}"
+            )
         cap = int(self.indices.shape[0])
         topk = int(self.indices.shape[1])
         slots_cap = int(request_state_rows.shape[0])
-        if capacity <= 0 or cap <= 0 or topk <= 0:
+        if capacity <= 0 or cap <= 0 or topk <= 0 or slots_cap <= 0:
             return
         if self.indices.is_cuda:
             bk = max(16, triton.next_power_of_2(topk))
             torch.library.wrap_triton(_global_kv_index_clear_admitted_kernel)[(int(capacity),)](
                 admission_slots.contiguous(),
                 admission_count.contiguous(),
-                request_state_rows.contiguous(),
+                request_state_rows,
                 command_errors.contiguous(),
                 admission_errors.contiguous(),
                 self.indices,
+                int(request_state_rows.stride(0)),
                 self.indices.stride(0),
                 cap,
                 slots_cap,
@@ -402,13 +430,14 @@ class GlobalKVIndexState:
                 num_warps=4 if bk >= 256 else 1,
             )
             return
+        rsr_col0 = request_state_rows[:, 0] if request_state_rows.ndim == 2 else request_state_rows
         count = min(int(capacity), max(0, int(admission_count.reshape(-1)[0].item())))
         for cmd in range(count):
             if int(command_errors[cmd].item()) != 0 or int(admission_errors[cmd].item()) != 0:
                 continue
             slot = int(admission_slots[cmd].item())
             if 0 <= slot < slots_cap:
-                srow = int(request_state_rows[slot].item())
+                srow = int(rsr_col0[slot].item())
                 if 0 <= srow < cap:
                     self.indices[srow].fill_(-1)
 
@@ -429,17 +458,22 @@ class GlobalKVIndexState:
         *,
         sync_indices_fn=None,
         global_to_local_row: torch.Tensor | None = None,
-        rank: int = 0,
         world_size: int = 1,
     ) -> None:
         """Commit terminal logical top-K indices from ``selected`` into ``self.indices``.
 
-        Handles both unsharded ``selected [total_rows, topk]`` (rank-0 authoritative in TP) and
-        row-sharded ``selected [local_rows, topk]`` paired with ``global_to_local_row [total_rows]``
-        (owning-rank selection across TP ranks via ``sync_indices_fn``).
+        Handles both unsharded ``selected [total_rows, topk]`` (identical extraction on every rank,
+        authoritative rank-0 slice selected after AllGather — zero rank-specific AOT constexprs)
+        and row-sharded ``selected [local_rows, topk]`` paired with rank-local device tensor
+        ``global_to_local_row [total_rows]`` (unique owning-rank selection via ``sync_indices_fn``).
         """
-        batch = int(counts.numel())
         topk = int(self.indices.shape[1])
+        if selected.ndim != 2 or int(selected.shape[1]) != topk:
+            raise ValueError(
+                f"GlobalKVIndexState.commit requires 2D selected tensor with width {topk}, "
+                f"got shape {tuple(selected.shape)}"
+            )
+        batch = int(counts.numel())
         cap = int(self.indices.shape[0])
         local_rows = int(selected.shape[0])
         total_rows = int(global_to_local_row.shape[0]) if global_to_local_row is not None else local_rows
@@ -451,13 +485,14 @@ class GlobalKVIndexState:
         if not use_sync and global_to_local_row is not None and world_size > 1:
             raise ValueError("Row-sharded GlobalKVIndexState.commit requires a multi-rank sync_indices_fn")
 
+        use_row_map = global_to_local_row is not None
         if selected.is_cuda:
             bk = max(16, triton.next_power_of_2(topk))
             sel_c = selected if selected.stride(1) == 1 else selected.contiguous()
             qsl_c = metadata.query_start_loc.contiguous()
             cnt_c = counts.contiguous()
             srows_c = metadata.state_rows.contiguous()
-            if not use_sync and global_to_local_row is None:
+            if not use_sync and not use_row_map:
                 torch.library.wrap_triton(_global_kv_index_commit_direct_kernel)[(batch,)](
                     sel_c,
                     qsl_c,
@@ -475,7 +510,7 @@ class GlobalKVIndexState:
                 return
 
             term_sel = torch.empty((batch, topk), dtype=torch.int32, device=selected.device)
-            map_arg = global_to_local_row.contiguous() if global_to_local_row is not None else qsl_c
+            map_arg = global_to_local_row.contiguous() if use_row_map else qsl_c
             torch.library.wrap_triton(_global_kv_index_extract_term_kernel)[(batch,)](
                 sel_c,
                 qsl_c,
@@ -485,8 +520,7 @@ class GlobalKVIndexState:
                 sel_c.stride(0),
                 local_rows,
                 total_rows,
-                IS_RANK0=(int(rank) == 0),
-                USE_ROW_MAP=(global_to_local_row is not None),
+                USE_ROW_MAP=use_row_map,
                 TOPK=topk,
                 BK=bk,
                 SENTINEL=UNOWNED_INDEX_SENTINEL,
@@ -506,6 +540,7 @@ class GlobalKVIndexState:
                     TOPK=topk,
                     BK=bk,
                     SENTINEL=UNOWNED_INDEX_SENTINEL,
+                    USE_OWNERSHIP_SCAN=use_row_map,
                     num_warps=4 if bk >= 256 else 1,
                 )
                 return
@@ -525,11 +560,11 @@ class GlobalKVIndexState:
             if int(counts64[b].item()) <= 0:
                 continue
             tf = int(term_flat[b].item())
-            if global_to_local_row is not None:
+            if use_row_map:
                 loc = int(global_to_local_row[tf].item())
                 if 0 <= loc < local_rows:
                     term_sel[b] = selected[loc]
-            elif int(rank) == 0 or not use_sync:
+            else:
                 if 0 <= tf < local_rows:
                     term_sel[b] = selected[tf]
 
@@ -537,13 +572,22 @@ class GlobalKVIndexState:
             gathered = sync_indices_fn(term_sel)
             # Callable test harness may return [world, batch, topk] or already-resolved [batch, topk].
             if gathered.ndim == 3:
-                resolved = torch.full((batch, topk), -1, dtype=torch.int32, device=selected.device)
-                for b in range(batch):
-                    for r in range(int(gathered.shape[0])):
-                        if int(gathered[r, b, 0].item()) != UNOWNED_INDEX_SENTINEL:
-                            resolved[b] = gathered[r, b]
-                            break
-                synced = resolved
+                if not use_row_map:
+                    # Unsharded mode: consume rank 0's authoritative slice directly on every rank.
+                    r0 = gathered[0]
+                    synced = torch.where(
+                        r0 == UNOWNED_INDEX_SENTINEL,
+                        torch.full_like(r0, -1),
+                        r0,
+                    )
+                else:
+                    resolved = torch.full((batch, topk), -1, dtype=torch.int32, device=selected.device)
+                    for b in range(batch):
+                        for r in range(int(gathered.shape[0])):
+                            if int(gathered[r, b, 0].item()) != UNOWNED_INDEX_SENTINEL:
+                                resolved[b] = gathered[r, b]
+                                break
+                    synced = resolved
             else:
                 synced = torch.where(
                     gathered == UNOWNED_INDEX_SENTINEL,
@@ -1641,7 +1685,7 @@ class PreparedGlobalKVTap:
                 compute_mode=resolved_mode,
             )
             if use_extend:
-                mla_kwargs["q_angles"] = torch.zeros((mla_rows, 64), dtype=torch.float32, device=dev)
+                mla_kwargs["q_angles_present"] = True
             else:
                 mla_kwargs["decode_row_capacity"] = mla_rows
             self._mla = PreparedCompressedMLA(
