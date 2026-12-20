@@ -18,7 +18,24 @@ from ignition.preparation.tuning import declare, register_finalizer
 from .native_operator import native_contract, native_plan
 
 HX8_LINEAR_COMPONENT = "flare.sm89.hexint8_linear"
+HX6_LINEAR_COMPONENT = "flare.sm89.hexint6_linear"
 HX6_MOE_COMPONENT = "flare.sm89.hexint6_moe"
+
+
+@weight_container(("w_packed", "s_packed", "sign_bits"))
+@dataclass(frozen=True)
+class HexInt6Weight:
+    """Prepared SM89 HexInt6 (INT6 g128 + RHT-128) dense linear projection weight."""
+
+    w_packed: torch.Tensor
+    s_packed: torch.Tensor
+    sign_bits: torch.Tensor
+    in_features: int
+    out_features: int
+
+    @property
+    def device(self) -> torch.device:
+        return self.w_packed.device
 
 
 @weight_container(("w_packed", "s_packed", "sign_bits"))
@@ -577,7 +594,7 @@ class HexInt8Projection:
         self.workspace_nbytes = self.plan.memory_requirements().scratch_nbytes
         self.workspace = None
         self.preparation_arena = None
-        if getattr(self, "_release_weight", False):
+        if self._release_weight:
             self.weight = None
 
     def __call__(
@@ -778,7 +795,7 @@ class PreparedFusedHx8SwiGLUDown:
         self.workspace_nbytes = self.plan.memory_requirements().scratch_nbytes
         self.workspace = None
         self.preparation_arena = None
-        if getattr(self, "_release_weight", False):
+        if self._release_weight:
             self.weight = None
 
     def __call__(
@@ -1050,12 +1067,259 @@ class HexInt6RoutedExperts:
         return self.output
 
 
+
+@torch.library.custom_op("flare::hx6_linear_out", mutates_args=("output", "workspace"))
+def _hx6_linear_out(
+    source: torch.Tensor,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    from b12x.quantization.hexint import hx6_linear_out
+
+    hx6_linear_out(source, w_packed, s_packed, sign_bits, output, workspace)
+
+
+@_hx6_linear_out.register_fake
+def _fake_hx6_linear_out(
+    source: torch.Tensor,
+    w_packed: torch.Tensor,
+    s_packed: torch.Tensor,
+    sign_bits: torch.Tensor,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    pass
+
+
+@dataclass(frozen=True)
+class HexInt6LinearQuery:
+    max_tokens: int
+    in_features: int
+    out_features: int
+
+
+HX6_LINEAR_CONTRACT = native_contract(
+    component_id=HX6_LINEAR_COMPONENT,
+    query_type=HexInt6LinearQuery,
+    tactics=lambda query: ("sm89_cubin",),
+    semantic_version=1,
+)
+
+
+class _HexInt6LinearState:
+    implementation = "sm89_hexint6_linear"
+
+    def __init__(self, device: torch.device, query: HexInt6LinearQuery):
+        from b12x.quantization.hexint import (
+            hx6_linear_workspace_bytes,
+            load_sm89_hexint_functions,
+            prepare_sm89_hexint_program,
+        )
+
+        self.device = device
+        self.query = query
+        self.program = prepare_sm89_hexint_program(device)
+        load_sm89_hexint_functions(device)
+        self.workspace_nbytes = int(
+            hx6_linear_workspace_bytes(query.max_tokens, query.in_features, query.out_features)
+        )
+
+
+def plan_hx6_linear(max_tokens: int, in_features: int, out_features: int, device):
+    """Declare one exact-shape SM89 HexInt6 dense linear operator."""
+    from b12x.quantization.hexint import hx6_linear_workspace_bytes
+
+    query = HexInt6LinearQuery(int(max_tokens), int(in_features), int(out_features))
+    nbytes = int(hx6_linear_workspace_bytes(query.max_tokens, query.in_features, query.out_features))
+    dev = torch.device(device)
+    return native_plan(
+        contract=HX6_LINEAR_CONTRACT,
+        query=query,
+        device=dev,
+        scratch_bytes=lambda _tactic: nbytes,
+        materialize=lambda _tactic: _HexInt6LinearState(dev, query),
+    )
+
+
+def _validate_hx6_weight(weight: HexInt6Weight, device: torch.device) -> tuple[int, int]:
+    if not isinstance(weight, HexInt6Weight):
+        raise TypeError("HexInt6Projection requires a HexInt6Weight")
+    k, n = int(weight.in_features), int(weight.out_features)
+    if k <= 0 or n <= 0 or k % 128 or n % 16:
+        raise ValueError(f"HexInt6Weight requires 128-aligned in_features and 16-aligned out_features; got ({k}, {n})")
+    if (
+        weight.w_packed.dtype != torch.uint32
+        or tuple(weight.w_packed.shape) != (n // 16, k // 128, 4, 3, 32)
+        or not weight.w_packed.is_contiguous()
+    ):
+        raise ValueError("HexInt6Weight.w_packed must be contiguous uint32 [N//16, K//128, 4, 3, 32]")
+    if (
+        weight.s_packed.dtype != torch.float16
+        or tuple(weight.s_packed.shape) != (n // 16, k // 128, 16)
+        or not weight.s_packed.is_contiguous()
+    ):
+        raise ValueError("HexInt6Weight.s_packed must be contiguous float16 [N//16, K//128, 16]")
+    if (
+        weight.sign_bits.dtype != torch.uint32
+        or tuple(weight.sign_bits.shape) != (k // 32,)
+        or not weight.sign_bits.is_contiguous()
+    ):
+        raise ValueError("HexInt6Weight.sign_bits must be contiguous uint32 [K//32]")
+    if any(t.device != device for t in (weight.w_packed, weight.s_packed, weight.sign_bits)):
+        raise ValueError("HexInt6Weight tensors must match the projection device")
+    return k, n
+
+
+class HexInt6Projection:
+    """Prepared SM89 HexInt6 dense linear projection with bound or forward-local storage."""
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        weight: HexInt6Weight,
+        output: Optional[torch.Tensor] = None,
+        *,
+        session,
+        name: str,
+        workspace: Optional[ScratchArena | torch.Tensor] = None,
+    ) -> None:
+        k, n = _validate_hx6_weight(weight, source.device)
+        if source.ndim != 2 or source.shape[1] != k or source.dtype != torch.bfloat16:
+            raise ValueError("HexInt6 projection requires BF16 [M, K] activations")
+        if output is not None and (
+            output.shape != (source.shape[0], n)
+            or output.dtype != torch.bfloat16
+            or output.device != source.device
+        ):
+            raise ValueError("HexInt6 output must be BF16 [M, N] on the source device")
+        self.weight = weight
+        self.in_features = k
+        self.out_features = n
+        self.bias = None
+        self.output = output
+        self.output_layout = None
+        self.workspace = workspace
+        self.preparation_arena = workspace if isinstance(workspace, ScratchArena) else None
+        self.workspace_nbytes: Optional[int] = None
+        self._functional_requested = False
+        self._release_weight = False
+        for tensor in (weight.w_packed, weight.s_packed, weight.sign_bits):
+            record_numeric_tensor(tensor)
+
+        self.plan = plan_hx6_linear(source.shape[0], k, n, source.device)
+        plan = self.plan
+
+        def prepare_call(_state):
+            from b12x.quantization.hexint import hx6_linear_out
+
+            storage = planned_scratch(plan.memory_requirements().scratch, workspace)
+            src = source if source.is_contiguous() else source.contiguous()
+            target = (
+                output
+                if output is not None and output.is_contiguous()
+                else torch.empty((source.shape[0], n), dtype=torch.bfloat16, device=source.device)
+            )
+            return PreparedCall(
+                run=lambda: hx6_linear_out(
+                    src, weight.w_packed, weight.s_packed, weight.sign_bits, target, storage
+                ),
+                owners=prime_owners(workspace, storage, weight, src, target),
+            )
+
+        declare(session, (plan.request(name=name, prepare_call=prepare_call),))
+        register_finalizer(session, self._finalize_bound, workspace=workspace)
+
+    def _finalize_bound(self) -> None:
+        self.workspace_nbytes = self.plan.memory_requirements().scratch_nbytes
+        if self.output is not None:
+            self.workspace = planned_scratch(self.plan.scratch_specs(), self.workspace)
+
+    def functional(self, *, session, release_weight: bool = False):
+        self._release_weight = self._release_weight or bool(release_weight)
+        if self._functional_requested:
+            return self
+        self._functional_requested = True
+        if self.output is not None:
+            self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
+            self.output = None
+        self.workspace = None
+        self.workspace_nbytes = None
+        register_finalizer(session, self._finalize_functional, workspace=self.preparation_arena)
+        return self
+
+    def _finalize_functional(self) -> None:
+        self.workspace_nbytes = self.plan.memory_requirements().scratch_nbytes
+        self.workspace = None
+        self.preparation_arena = None
+        if self._release_weight:
+            self.weight = None
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        output: Optional[torch.Tensor] = None,
+        *,
+        weight: Optional[HexInt6Weight] = None,
+    ) -> torch.Tensor:
+        rhs = self.weight if weight is None else weight
+        if rhs is None:
+            raise RuntimeError("HexInt6 projection requires weights")
+        if source.ndim != 2 or source.shape[1] != rhs.in_features or source.dtype != torch.bfloat16:
+            raise ValueError("HexInt6 projection input must be BF16 [M, in_features]")
+        if not source.is_contiguous():
+            source = source.contiguous()
+        if self.output is None:
+            if self.workspace_nbytes is None:
+                raise RuntimeError("functional HexInt6 projection requires preparation before execution")
+            if output is not None:
+                if self.output_layout is not None:
+                    shape, stride, dtype = self.output_layout
+                    if (
+                        tuple(output.shape) != shape
+                        or output.stride() != stride
+                        or output.dtype != dtype
+                        or output.device != source.device
+                    ):
+                        raise ValueError("projection output must preserve the prepared shape, strides, dtype, and device")
+                target = output
+            elif self.output_layout is not None:
+                shape, stride, dtype = self.output_layout
+                target = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            else:
+                target = torch.empty((source.shape[0], rhs.out_features), dtype=torch.bfloat16, device=source.device)
+            workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
+        else:
+            if output is not None and output is not self.output:
+                raise ValueError("bound HexInt6 projection output cannot be overridden")
+            target = self.output
+            workspace = self.workspace
+            if workspace is None:
+                if self.workspace_nbytes is None:
+                    raise RuntimeError("HexInt6 projection requires preparation before execution")
+                workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
+        if target.is_contiguous():
+            _hx6_linear_out(source, rhs.w_packed, rhs.s_packed, rhs.sign_bits, target, workspace)
+            return target
+        staged = torch.empty(target.shape, dtype=target.dtype, device=source.device)
+        _hx6_linear_out(source, rhs.w_packed, rhs.s_packed, rhs.sign_bits, staged, workspace)
+        target.copy_(staged)
+        return target
+
+
 __all__ = [
+    "HX6_LINEAR_COMPONENT",
+    "HX6_LINEAR_CONTRACT",
     "HX6_MOE_COMPONENT",
     "HX6_MOE_CONTRACT",
     "HX8_LINEAR_COMPONENT",
     "HX8_LINEAR_CONTRACT",
     "HexInt6Experts",
+    "HexInt6LinearQuery",
+    "HexInt6Projection",
+    "HexInt6Weight",
     "HexInt6MoeQuery",
     "HexInt6RoutedExperts",
     "HexInt8LinearQuery",
@@ -1065,6 +1329,7 @@ __all__ = [
     "PreparedFusedHx8SwiGLUDown",
     "compile_sm89_hexint",
     "hx8_prefill_bm128_enabled",
+    "plan_hx6_linear",
     "plan_hx6_moe",
     "plan_hx8_linear",
     "prequantize_hx8_int8",
