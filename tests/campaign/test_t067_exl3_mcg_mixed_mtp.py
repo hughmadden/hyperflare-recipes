@@ -60,18 +60,42 @@ def _tile_words(bits: int | float) -> int:
     return int(round(float(bits) * 16))
 
 
-def _write_exl3_header(metadata: Path, *, backbone_bits: int, mtp_bits: list[int | float],
-                       shared_mtp_bits: int | None = None) -> None:
+def _write_exl3_header(
+    metadata: Path,
+    *,
+    backbone_bits: int,
+    mtp_bits: list[int | float],
+    shared_mtp_bits: int | None = None,
+    backbone_experts: int = 384,
+    draft_experts: int = 128,
+    backbone_overrides: dict[tuple[int, int, str], int | float] | None = None,
+    mtp_overrides: dict[tuple[int, int, str], int | float] | None = None,
+    omit_trellis: set[tuple[str, int, int, str]] | None = None,
+) -> None:
+    """Write a full per-expert/per-projection EXL3 trellis header fixture."""
     metadata.mkdir(parents=True, exist_ok=True)
+    backbone_overrides = backbone_overrides or {}
+    mtp_overrides = mtp_overrides or {}
+    omit_trellis = omit_trellis or set()
     tensors: dict[str, torch.Tensor] = {}
     for layer in range(40):
-        tensors[f"layers.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
-            (1, 1, _tile_words(backbone_bits)), dtype=torch.int16
-        )
+        for expert in range(backbone_experts):
+            for proj in ("w1", "w3", "w2"):
+                if ("layers", layer, expert, proj) in omit_trellis:
+                    continue
+                bits = backbone_overrides.get((layer, expert, proj), backbone_bits)
+                tensors[f"layers.{layer}.ffn.experts.{expert}.{proj}.trellis"] = torch.zeros(
+                    (1, 1, _tile_words(bits)), dtype=torch.int16
+                )
     for layer, bits in enumerate(mtp_bits):
-        tensors[f"mtp.{layer}.ffn.experts.0.w1.trellis"] = torch.zeros(
-            (1, 1, _tile_words(bits)), dtype=torch.int16
-        )
+        for expert in range(draft_experts):
+            for proj in ("w1", "w3", "w2"):
+                if ("mtp", layer, expert, proj) in omit_trellis:
+                    continue
+                expert_bits = mtp_overrides.get((layer, expert, proj), bits)
+                tensors[f"mtp.{layer}.ffn.experts.{expert}.{proj}.trellis"] = torch.zeros(
+                    (1, 1, _tile_words(expert_bits)), dtype=torch.int16
+                )
     if shared_mtp_bits is not None:
         tensors["mtp.0.ffn.shared_experts.w1.trellis"] = torch.zeros(
             (1, 1, _tile_words(shared_mtp_bits)), dtype=torch.int16
@@ -83,6 +107,52 @@ def _write_exl3_header(metadata: Path, *, backbone_bits: int, mtp_bits: list[int
         "metadata": {},
         "weight_map": {name: shard for name in sorted(tensors)},
     }))
+
+
+def _fake_expert_loader(
+    prefixes: list[str],
+    *,
+    bits_by_expert_proj: dict[tuple[int, str], int | float] | None = None,
+    default_bits: int = 4,
+    codebook: str = "mul1",
+    hidden: int = 128,
+    inter: int = 128,
+    omit_keys: set[str] | None = None,
+):
+    bits_by_expert_proj = bits_by_expert_proj or {}
+    omit_keys = omit_keys or set()
+    hidden_tiles, inter_tiles = hidden // 16, inter // 16
+    sentinel = torch.tensor([0x83DCD12D - 2**32], dtype=torch.int32)
+    sources: dict[str, torch.Tensor] = {}
+    for idx, prefix in enumerate(prefixes):
+        for proj in ("w1", "w3", "w2"):
+            bits = bits_by_expert_proj.get((idx, proj), default_bits)
+            tile_words = _tile_words(bits)
+            if proj in ("w1", "w3"):
+                t_shape = (hidden_tiles, inter_tiles, tile_words)
+                suh_shape, svh_shape = (hidden,), (inter,)
+            else:
+                t_shape = (inter_tiles, hidden_tiles, tile_words)
+                suh_shape, svh_shape = (inter,), (hidden,)
+            base = f"{prefix}.{proj}"
+            entries = {
+                f"{base}.trellis": torch.zeros(t_shape, dtype=torch.int16),
+                f"{base}.suh": torch.zeros(suh_shape, dtype=torch.float16),
+                f"{base}.svh": torch.zeros(svh_shape, dtype=torch.float16),
+                f"{base}.{codebook}": sentinel,
+            }
+            for key, tensor in entries.items():
+                if key not in omit_keys:
+                    sources[key] = tensor
+    return type(
+        "Loader",
+        (),
+        {
+            "_sources": sources,
+            "_require_open": lambda self: None,
+            "device": torch.device("cpu"),
+        },
+    )()
 
 
 def test_t067_half_bit_mcg_exl3_quantization_admitted():
@@ -240,3 +310,95 @@ def test_t067_routed_expert_inspection_matches_loader_bitrates(tmp_path):
     backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(mixed, 40, 3)
     assert backbone_bits == [3] * 40
     assert draft_bits == [4, 4, 4]
+
+
+def test_t067_estimator_and_loader_reject_mismatched_expert_and_projection(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    cases = [
+        ("expert_mismatch_k6", {(0, 1, "w2"): 6}, {}, r"mixed-bitrate.*expert 1 w2"),
+        ("projection_mismatch_k6", {(0, 0, "w2"): 6}, {}, r"mixed-bitrate.*expert 0 w2"),
+        ("expert_mismatch_k25", {}, {(0, 1, "w1"): 2.5}, r"(?i)(K2\.5|half-step).*unsupported"),
+    ]
+    for name, backbone_overrides, mtp_overrides, pattern in cases:
+        metadata = tmp_path / name
+        _write_exl3_header(
+            metadata,
+            backbone_bits=3,
+            mtp_bits=[4, 4, 4],
+            backbone_overrides=backbone_overrides,
+            mtp_overrides=mtp_overrides,
+        )
+        with pytest.raises(ValueError, match=pattern):
+            _inspect_local_exl3_layer_bits(metadata, 40, 3)
+        with pytest.raises(ValueError, match=pattern):
+            estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+    # Loader rejects the same per-expert/projection mismatches.
+    prefixes = ["layers.0.ffn.experts.0", "layers.0.ffn.experts.1"]
+    loader_mismatch = _fake_expert_loader(
+        prefixes, bits_by_expert_proj={(0, "w2"): 6}, default_bits=4
+    )
+    with pytest.raises(ValueError, match=r"mixed-bitrate.*expert 0 w2"):
+        load_exl3_mul1_experts(
+            loader_mismatch,
+            prefixes,
+            hidden_size=128,
+            intermediate_size=128,
+            intermediate_range=None,
+            swiglu_limit=None,
+            layer=0,
+        )
+    loader_k25 = _fake_expert_loader(
+        prefixes, bits_by_expert_proj={(1, "w1"): 2.5}, default_bits=4
+    )
+    with pytest.raises(ValueError, match=r"(?i)(K2\.5|half-step).*unsupported"):
+        load_exl3_mul1_experts(
+            loader_k25,
+            prefixes,
+            hidden_size=128,
+            intermediate_size=128,
+            intermediate_range=None,
+            swiglu_limit=None,
+            layer=0,
+        )
+
+
+def test_t067_estimator_and_loader_require_every_expert_projection_trellis(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    metadata = tmp_path / "missing_expert_projection"
+    _write_exl3_header(
+        metadata,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 4],
+        omit_trellis={("layers", 0, 5, "w3")},
+    )
+    with pytest.raises(ValueError, match=r"missing EXL3 expert tensor .*experts\.5\.w3\.trellis"):
+        _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    with pytest.raises(ValueError, match=r"missing EXL3 expert tensor .*experts\.5\.w3\.trellis"):
+        estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+    prefixes = ["layers.0.ffn.experts.0"]
+    loader = _fake_expert_loader(
+        prefixes, default_bits=4, omit_keys={"layers.0.ffn.experts.0.w3.trellis"}
+    )
+    with pytest.raises(ValueError, match=r"missing EXL3 expert tensor .*w3\.trellis"):
+        load_exl3_mul1_experts(
+            loader,
+            prefixes,
+            hidden_size=128,
+            intermediate_size=128,
+            intermediate_range=None,
+            swiglu_limit=None,
+            layer=0,
+        )
+
+
+def test_t067_estimator_accepts_supported_k6_routed_headers(tmp_path):
+    cfg = _exl3_config(mtp_bits=6.0)
+    metadata = tmp_path / "routed_k6"
+    _write_exl3_header(metadata, backbone_bits=6, mtp_bits=[6, 6, 6])
+    backbone_bits, draft_bits = _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    assert backbone_bits == [6] * 40
+    assert draft_bits == [6, 6, 6]
+    estimate = estimate_exl3_checkpoint_bytes(metadata, cfg)
+    assert estimate.backbone_routed_sharded_bytes > 0
