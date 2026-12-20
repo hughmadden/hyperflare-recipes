@@ -1182,7 +1182,7 @@ def _global_kv_tap_q_down_splitk_kernel(
     tl.store(
         OutPartials + pid_k * (M * N) + m_off[:, None] * N + n_off[None, :],
         acc,
-        mask=m_mask[:, None] & n_mask[:, None],
+        mask=m_mask[:, None] & n_mask[None, :],
     )
 
 
@@ -1321,7 +1321,7 @@ def _global_kv_tap_o_down_inv_rope_splitk_kernel(
     tl.store(
         OutPartials + pid_s * (M * O_RANK) + m_off[:, None] * O_RANK + n_off[None, :],
         acc,
-        mask=m_mask[:, None] & n_mask[:, None],
+        mask=m_mask[:, None] & n_mask[None, :],
     )
 
 
@@ -1381,13 +1381,13 @@ def _global_kv_tap_o_up_epilogue_kernel(
     if ADD_RESIDUAL:
         res = tl.load(
             Residual + m_off[:, None] * DIM + n_off[None, :],
-            mask=m_mask[:, None] & n_mask[:, None],
+            mask=m_mask[:, None] & n_mask[None, :],
             other=0.0,
         )
         out_bf16 = (res.to(tl.float32) + delta.to(tl.float32)).to(tl.bfloat16)
     else:
         out_bf16 = delta
-    tl.store(HeadOut + m_off[:, None] * DIM + n_off[None, :], out_bf16, mask=m_mask[:, None] & n_mask[:, None])
+    tl.store(HeadOut + m_off[:, None] * DIM + n_off[None, :], out_bf16, mask=m_mask[:, None] & n_mask[None, :])
     if EMIT_SS:
         of = out_bf16.to(tl.float32)
         tl.store(SSPartials + m_off * (DIM // BLOCK_N) + pid_n, tl.sum(of * of, axis=1), mask=m_mask)

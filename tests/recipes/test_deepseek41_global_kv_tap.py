@@ -2679,3 +2679,67 @@ def test_r7_serving_contract_excludes_global_kv_tap_and_wave3_keys(monkeypatch, 
         assert mp["deepseek41.global_kv_tap_sha256"] == (ParameterScope.DRAFT_WEIGHT, expected_tap_sha)
     finally:
         ds41_recipe.clear_prepared_global_kv_tap_digest(recipe=RECIPE)
+
+
+def test_global_kv_tap_triton_kernels_asymmetric_block_m_block_n_masks():
+    """Verify all 3 split-K / epilogue Triton kernels use 2D `m_mask[:, None] & n_mask[None, :]` masks."""
+    import os
+    import subprocess
+    import sys
+
+    probe = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from hyperflare_recipes.recipes.deepseek41.global_kv_tap import (
+    _global_kv_tap_o_down_inv_rope_splitk_kernel,
+    _global_kv_tap_o_up_epilogue_kernel,
+    _global_kv_tap_q_down_splitk_kernel,
+)
+
+torch.manual_seed(0)
+# 1. q_down split-K with BLOCK_M=16 != BLOCK_N=32 and M=7, N=48 (non-multiples of block dims)
+M, N, K, SPLIT_K = 7, 48, 64, 2
+x_f32 = torch.randn((M, K), dtype=torch.float32)
+w_f32 = torch.randn((N, K), dtype=torch.float32)
+partials = torch.full((SPLIT_K, M, N), -999.0, dtype=torch.float32)
+_global_kv_tap_q_down_splitk_kernel[(2, SPLIT_K, 1)](
+    x_f32, w_f32, partials,
+    M=M, N=N, K=K, BLOCK_M=16, BLOCK_N=32, BLOCK_K=32, SPLIT_K=SPLIT_K,
+)
+torch.testing.assert_close(partials.sum(dim=0), x_f32 @ w_f32.T, rtol=1e-3, atol=1e-3)
+
+# 2. o_down inverse-RoPE split-K with BLOCK_M=16 != BLOCK_N=32, M=7, O_RANK=48, NUM_HEADS=1, HEAD_DIM=512
+O_RANK, NUM_HEADS, HEAD_DIM = 48, 1, 512
+att = torch.randn((M, NUM_HEADS * HEAD_DIM), dtype=torch.bfloat16)
+wod = torch.randn((O_RANK, NUM_HEADS * HEAD_DIM), dtype=torch.bfloat16)
+angles = torch.zeros((M, 64), dtype=torch.float32)
+angles[:, :32] = 1.0
+opart = torch.full((NUM_HEADS * 2, M, O_RANK), -999.0, dtype=torch.float32)
+_global_kv_tap_o_down_inv_rope_splitk_kernel[(2, NUM_HEADS * 2, 1)](
+    att, wod, angles, opart,
+    M=M, O_RANK=O_RANK, NUM_HEADS=NUM_HEADS, HEAD_DIM=HEAD_DIM, BLOCK_M=16, BLOCK_N=32,
+)
+assert bool((opart != -999.0).all())
+
+# 3. o_up epilogue with BLOCK_M=16 != BLOCK_N=32, M=7, DIM=64, ADD_RESIDUAL=True, EMIT_SS=True
+DIM = 64
+olow = torch.randn((M, 32), dtype=torch.bfloat16)
+woup = torch.randn((DIM, 32), dtype=torch.bfloat16)
+res = torch.randn((M, DIM), dtype=torch.bfloat16)
+out = torch.full((M, DIM), -999.0, dtype=torch.bfloat16)
+ss = torch.full((M, DIM // 32), -1.0, dtype=torch.float32)
+_global_kv_tap_o_up_epilogue_kernel[(DIM // 32, 1)](
+    olow, woup, res, out, ss,
+    M=M, O_RANK=32, DIM=DIM, BLOCK_M=16, BLOCK_N=32, BLOCK_K=32,
+    ADD_RESIDUAL=True, EMIT_SS=True,
+)
+assert bool((out != -999.0).all())
+assert bool((ss >= 0.0).all())
+print("TRITON_INTERPRET_ALL_3_KERNELS_OK")
+"""
+    env = dict(os.environ, TRITON_INTERPRET="1")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "TRITON_INTERPRET_ALL_3_KERNELS_OK" in proc.stdout
+
