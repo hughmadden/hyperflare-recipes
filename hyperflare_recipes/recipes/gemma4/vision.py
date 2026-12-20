@@ -16,6 +16,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tuning import register_finalizer
 
 
 HIDDEN = 1152
@@ -220,6 +221,73 @@ def _pool_segments(
     return pooled.to(hidden.dtype).float() * root_hidden_size
 
 
+class _TorchFlashAttention:
+    def __init__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        output_buffer: torch.Tensor,
+        *,
+        softmax_scale: float = 1.0,
+    ):
+        self.q = q
+        self.k = k
+        self.v = v
+        self.cu = cu_seqlens
+        self.out = output_buffer
+        self.capacity = q.shape[0]
+        self.softmax_scale = float(softmax_scale)
+        self.output_layout = None
+
+    def functional(self, *, session):
+        self.output_layout = (tuple(self.out.shape), tuple(self.out.stride()), self.out.dtype)
+        register_finalizer(session, self._finalize_functional)
+        return self
+
+    def _finalize_functional(self):
+        self.q = self.k = self.v = self.cu = self.out = None
+
+    def __call__(self, q=None, k=None, v=None, cu=None):
+        from torch.nn.attention.varlen import varlen_attn_out
+
+        # Preserve Gemma 4 vision softmax_scale=1.0 natively and keep CUDA-graph capture zero-alloc.
+        if self.out is None:
+            shape, stride, dtype = self.output_layout
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device).zero_()
+        else:
+            q, k, v, cu, output = self.q, self.k, self.v, self.cu, self.out
+            output.zero_()
+        if output.is_contiguous():
+            varlen_attn_out(
+                output,
+                q,
+                k,
+                v,
+                cu,
+                cu,
+                self.capacity,
+                self.capacity,
+                scale=self.softmax_scale,
+            )
+        else:
+            contiguous = torch.zeros_like(q, memory_format=torch.contiguous_format)
+            varlen_attn_out(
+                contiguous,
+                q,
+                k,
+                v,
+                cu,
+                cu,
+                self.capacity,
+                self.capacity,
+                scale=self.softmax_scale,
+            )
+            output.copy_(contiguous)
+        return output
+
+
 class _Attention(torch.nn.Module):
     def __init__(self, module, scratch, metadata, weights, *, session, name, shared=None,
                  workspace=None):
@@ -239,10 +307,22 @@ class _Attention(torch.nn.Module):
         self.o_proj = UnquantizedProjection(
             scratch.attention, weights["o_proj"], scratch.projected,
             session=session, name=f"{name}.o_proj")
-        self.attention = shared.attention if shared is not None else PreparedVarlenAttention(
-            scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,
-            scratch.attention.view_as(scratch.query), session=session, workspace=workspace,
-            name=name, softmax_scale=1.0)
+        if shared is not None:
+            self.attention = shared.attention
+        elif torch.cuda.get_device_capability(scratch.query.device)[0] < 9:
+            self.attention = _TorchFlashAttention(
+                scratch.query,
+                scratch.key,
+                scratch.value,
+                metadata.cu_seqlens,
+                scratch.attention.view_as(scratch.query),
+                softmax_scale=1.0,
+            )
+        else:
+            self.attention = PreparedVarlenAttention(
+                scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,
+                scratch.attention.view_as(scratch.query), session=session, workspace=workspace,
+                name=name, softmax_scale=1.0)
 
     def functional(self, *, session):
         for projection in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
