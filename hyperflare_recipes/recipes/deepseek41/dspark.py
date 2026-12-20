@@ -328,6 +328,7 @@ class PreparedDraft:
                     max_rows=head_rows,
                     k_sel=tap_weights.k_sel,
                     mla_compute_mode="bf16",
+                    memory_capacity=None if global_kv_index_state is None else global_kv_index_state.memory_capacity,
                 )
         else:
             self.global_kv_tap = None
@@ -597,6 +598,7 @@ class PreparedDraft:
                     selected_indices=None,
                     index_table=idx_state.indices,
                     state_rows=metadata.state_rows,
+                    memory_capacity=idx_state.memory_capacity,
                 )
             else:
                 head_hidden = (

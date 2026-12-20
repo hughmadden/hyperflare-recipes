@@ -2212,3 +2212,185 @@ def test_r5_p2_7_global_kv_index_state_vmm_backed_in_continuation_pool():
     assert 'register_benchmark_resource(\n                "global_kv_indices"' not in boot_src
     assert '"global_kv_indices"' not in boot_src
     assert state_deferred.indices.data_ptr() == state.indices.data_ptr()
+
+
+# ---------------------------------------------------------------------------
+# Round 6: Fused map_slots_table kernel & PreparedGlobalKVTap memory_capacity guard
+# ---------------------------------------------------------------------------
+
+
+def test_r6_fused_map_slots_enforces_memory_capacity_on_both_launch_paths():
+    from hyperflare_recipes.recipes.deepseek41 import dspark as ds41_dspark
+    from hyperflare_recipes.recipes.deepseek41 import global_kv_tap as gkt_mod
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+    from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
+
+    # 1. GlobalKVIndexState.memory_capacity property exposure.
+    standalone = GlobalKVIndexState.allocate(8, "cpu", topk=512)
+    assert standalone.memory_capacity is None
+
+    full_text = {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "compress_ratios": [*QUALIFIED_ENCODER_SCHEDULE["compress_ratios"], 0, 0, 0],
+        "num_nextn_predict_layers": 3,
+        "dspark_block_size": 8,
+        "dspark_noise_token_id": 0,
+        "dspark_target_layer_ids": [0, 19, 39],
+        "dspark_markov_rank": 256,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": 3,
+    }
+    cfg = ModelConfig(full_text, {})
+    pool = ContinuationPool.allocate(cfg, slots=24, pages=4, device="cpu", dspark=True, global_kv_tap=True)
+    pool.memory_capacity[0] = 6
+    pooled_state = GlobalKVIndexState.from_pool(pool)
+    assert pooled_state.memory_capacity is pool.memory_capacity
+
+    # 2. PreparedGlobalKVTap validates and stores memory_capacity.
+    tap_w = GlobalKVTapWeights.from_tensors(_make_stage1_tap_tensors(seed=7), "cpu")
+    latent_page = torch.zeros((4, 128 * 288), dtype=torch.uint8)
+    fake_rotary = SimpleNamespace(frequencies={True: torch.ones((32,), dtype=torch.float32)})
+    with pytest.raises(ValueError, match="memory_capacity"):
+        PreparedGlobalKVTap(
+            tap_w, latent_page, fake_rotary, page_size=128, memory_capacity=torch.tensor([6], dtype=torch.int32)
+        )
+    tap = PreparedGlobalKVTap(
+        tap_w, latent_page, fake_rotary, page_size=128, memory_capacity=pooled_state.memory_capacity
+    )
+    assert tap._memory_capacity is pool.memory_capacity
+
+    # 3. Verify BOTH launch paths (_has_aux_stream=True and _has_aux_stream=False) forward
+    #    memory_capacity and HAS_CAPACITY=True (and False when use_state_table=False or None).
+    class _StopAfterMapSlots(RuntimeError):
+        pass
+
+    x_norm = torch.zeros((2, tap.dim), dtype=torch.bfloat16)
+    positions = torch.tensor([10, 11], dtype=torch.int64)
+    starts = torch.tensor([10], dtype=torch.int64)
+    page_table = torch.zeros((1, 4), dtype=torch.int32)
+    state_rows = torch.tensor([3], dtype=torch.int64)
+
+    # Path A: aux-stream custom op path (_has_aux_stream = True).
+    aux_calls = []
+
+    def _fake_start(*args):
+        aux_calls.append(args)
+        raise _StopAfterMapSlots()
+
+    tap._has_aux_stream = True
+    tap._aux_stream_handle = 12345
+    with patch.object(gkt_mod, "_start_global_kv_tap_map_slots", side_effect=_fake_start):
+        with pytest.raises(_StopAfterMapSlots):
+            tap._forward_b12x_mla_fused(
+                x_norm,
+                positions=positions,
+                starts=starts,
+                page_table=page_table,
+                index_src=pooled_state.indices,
+                state_rows=state_rows,
+                use_state_table=True,
+                batch=1,
+                k_sel=512,
+            )
+        # Call-time memory_capacity override (e.g. from forward_fused_draft_tail when tap._memory_capacity is None).
+        tap._memory_capacity = None
+        override_cap = torch.tensor([9, 4], dtype=torch.int64)
+        with pytest.raises(_StopAfterMapSlots):
+            tap._forward_b12x_mla_fused(
+                x_norm,
+                positions=positions,
+                starts=starts,
+                page_table=page_table,
+                index_src=pooled_state.indices,
+                state_rows=state_rows,
+                use_state_table=True,
+                batch=1,
+                k_sel=512,
+                memory_capacity=override_cap,
+            )
+        # Direct selected_indices (use_state_table=False) -> has_capacity=False.
+        with pytest.raises(_StopAfterMapSlots):
+            tap._forward_b12x_mla_fused(
+                x_norm,
+                positions=positions,
+                starts=starts,
+                page_table=page_table,
+                index_src=torch.full((1, 512), -1, dtype=torch.int32),
+                state_rows=None,
+                use_state_table=False,
+                batch=1,
+                k_sel=512,
+                memory_capacity=override_cap,
+            )
+
+    assert len(aux_calls) == 3
+    # args layout: (idx_c, srows_c, cap_c, pt_c, starts_c, ..., use_state_table[-3], has_capacity[-2], handle[-1])
+    assert aux_calls[0][2] is pool.memory_capacity and aux_calls[0][-3] is True and aux_calls[0][-2] is True
+    assert aux_calls[1][2] is override_cap and aux_calls[1][-3] is True and aux_calls[1][-2] is True
+    assert aux_calls[2][-3] is False and aux_calls[2][-2] is False
+
+    # Path B: direct Triton launch path (_has_aux_stream = False).
+    triton_calls = []
+
+    class _FakeGridLauncher:
+        def __init__(self, kernel):
+            self._kernel = kernel
+
+        def __getitem__(self, _grid):
+            def _launch(*args, **kwargs):
+                triton_calls.append((self._kernel, args, kwargs))
+                raise _StopAfterMapSlots()
+            return _launch
+
+    tap._has_aux_stream = False
+    tap._memory_capacity = pool.memory_capacity
+    with patch("torch.library.wrap_triton", side_effect=_FakeGridLauncher):
+        with pytest.raises(_StopAfterMapSlots):
+            tap._forward_b12x_mla_fused(
+                x_norm,
+                positions=positions,
+                starts=starts,
+                page_table=page_table,
+                index_src=pooled_state.indices,
+                state_rows=state_rows,
+                use_state_table=True,
+                batch=1,
+                k_sel=512,
+            )
+        tap._memory_capacity = None
+        with pytest.raises(_StopAfterMapSlots):
+            tap._forward_b12x_mla_fused(
+                x_norm,
+                positions=positions,
+                starts=starts,
+                page_table=page_table,
+                index_src=pooled_state.indices,
+                state_rows=state_rows,
+                use_state_table=True,
+                batch=1,
+                k_sel=512,
+            )
+
+    assert len(triton_calls) == 2
+    assert triton_calls[0][0] is gkt_mod._global_kv_tap_map_slots_table_kernel
+    assert triton_calls[0][1][2] is pool.memory_capacity
+    assert triton_calls[0][2]["USE_STATE_TABLE"] is True
+    assert triton_calls[0][2]["HAS_CAPACITY"] is True
+    assert triton_calls[1][2]["USE_STATE_TABLE"] is True
+    assert triton_calls[1][2]["HAS_CAPACITY"] is False
+
+    # 4. Source & signature contracts: Triton kernel + custom op + dspark wiring.
+    kernel_src = inspect.getsource(gkt_mod._global_kv_tap_map_slots_table_kernel.fn)
+    assert "HAS_CAPACITY: tl.constexpr" in kernel_src
+    assert "tl.minimum(tl.load(MemoryCapacity).to(tl.int64), cap_i64)" in kernel_src
+    assert "valid_srow = (srow >= 0) & (srow < limit)" in kernel_src
+    start_src = inspect.getsource(gkt_mod._start_global_kv_tap_map_slots._init_fn)
+    assert "HAS_CAPACITY=bool(has_capacity)" in start_src
+    dspark_src = inspect.getsource(ds41_dspark)
+    assert "memory_capacity=None if global_kv_index_state is None else global_kv_index_state.memory_capacity" in dspark_src
+    assert "memory_capacity=idx_state.memory_capacity" in dspark_src

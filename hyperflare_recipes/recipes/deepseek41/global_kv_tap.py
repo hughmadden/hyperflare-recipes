@@ -405,6 +405,11 @@ class GlobalKVIndexState:
         self.indices = indices
         self._memory_capacity = memory_capacity
 
+    @property
+    def memory_capacity(self) -> torch.Tensor | None:
+        """Device ``int64`` tensor whose element 0 bounds physically backed ``STATE_ROWS`` slots."""
+        return self._memory_capacity
+
     @classmethod
     def from_pool(cls, pool, *, reset: bool = True) -> "GlobalKVIndexState":
         """Bind ``GlobalKVIndexState`` directly to ``ContinuationPool``'s VMM-backed index region.
@@ -965,6 +970,7 @@ def _global_kv_tap_rope_angles_kernel(
 def _global_kv_tap_map_slots_table_kernel(
     IndexSrc,
     StateRows,
+    MemoryCapacity,
     PageTable,
     CommittedLens,
     Positions,
@@ -982,6 +988,7 @@ def _global_kv_tap_map_slots_table_kernel(
     BK: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     USE_STATE_TABLE: tl.constexpr,
+    HAS_CAPACITY: tl.constexpr,
 ):
     """Map logical global-KV indices (direct or state-table indexed) to physical slots and RoPE angles."""
     b = tl.program_id(0).to(tl.int64)
@@ -990,7 +997,12 @@ def _global_kv_tap_map_slots_table_kernel(
 
     if USE_STATE_TABLE:
         srow = tl.load(StateRows + b).to(tl.int64)
-        valid_srow = (srow >= 0) & (srow < INDEX_CAP)
+        cap_i64 = tl.full((), INDEX_CAP, tl.int64)
+        if HAS_CAPACITY:
+            limit = tl.minimum(tl.load(MemoryCapacity).to(tl.int64), cap_i64)
+        else:
+            limit = cap_i64
+        valid_srow = (srow >= 0) & (srow < limit)
         safe_srow = tl.where(valid_srow, srow, 0)
         slot = tl.load(IndexSrc + safe_srow * IDX_STRIDE + k, mask=km & valid_srow, other=-1).to(tl.int64)
     else:
@@ -1028,6 +1040,7 @@ def _global_kv_tap_map_slots_table_kernel(
 def _start_global_kv_tap_map_slots(
     index_src: torch.Tensor,
     state_rows: torch.Tensor,
+    memory_capacity: torch.Tensor,
     page_table: torch.Tensor,
     starts: torch.Tensor,
     positions: torch.Tensor,
@@ -1040,6 +1053,7 @@ def _start_global_kv_tap_map_slots(
     k_sel: int,
     page_size: int,
     use_state_table: bool,
+    has_capacity: bool,
     stream_handle: int,
 ) -> None:
     """Launch global-KV slot mapping and RoPE angle generation on an auxiliary CUDA stream."""
@@ -1053,6 +1067,7 @@ def _start_global_kv_tap_map_slots(
         _global_kv_tap_map_slots_table_kernel[(batch,)](
             index_src,
             state_rows,
+            memory_capacity,
             page_table,
             starts,
             positions,
@@ -1070,6 +1085,7 @@ def _start_global_kv_tap_map_slots(
             BK=bk,
             PAGE_SIZE=int(page_size),
             USE_STATE_TABLE=bool(use_state_table),
+            HAS_CAPACITY=bool(has_capacity),
             num_warps=4 if bk >= 256 else 1,
         )
 
@@ -1078,6 +1094,7 @@ def _start_global_kv_tap_map_slots(
 def _fake_start_global_kv_tap_map_slots(
     index_src,
     state_rows,
+    memory_capacity,
     page_table,
     starts,
     positions,
@@ -1090,6 +1107,7 @@ def _fake_start_global_kv_tap_map_slots(
     k_sel,
     page_size,
     use_state_table,
+    has_capacity,
     stream_handle,
 ) -> None:
     pass
@@ -1672,10 +1690,23 @@ class PreparedGlobalKVTap:
         max_rows: int | None = None,
         k_sel: int = 512,
         mla_compute_mode: str = "bf16",
+        memory_capacity: torch.Tensor | None = None,
     ) -> None:
         self.weights = weights
         self.latent_page = latent_page
         self._rotary = rotary
+        if memory_capacity is not None:
+            if (
+                not isinstance(memory_capacity, torch.Tensor)
+                or memory_capacity.ndim < 1
+                or memory_capacity.numel() < 1
+                or memory_capacity.dtype != torch.int64
+                or memory_capacity.device != latent_page.device
+            ):
+                raise ValueError(
+                    "PreparedGlobalKVTap memory_capacity must be a nonempty int64 tensor on latent_page.device"
+                )
+        self._memory_capacity = memory_capacity
         self.frequencies = rotary.frequencies[True]
         record_numeric_tensor(self.frequencies)
         self.eps = float(eps)
@@ -2000,6 +2031,7 @@ class PreparedGlobalKVTap:
         use_state_table: bool,
         batch: int,
         k_sel: int,
+        memory_capacity: torch.Tensor | None = None,
         residual_add: torch.Tensor | None = None,
         draft_norm_weight: torch.Tensor | None = None,
         order_anchor: torch.Tensor | None = None,
@@ -2017,6 +2049,19 @@ class PreparedGlobalKVTap:
         idx_c = index_src if index_src.stride(1) == 1 else index_src.contiguous()
         starts_c = starts.to(torch.int64).contiguous()
         srows_c = state_rows.to(torch.int64).contiguous() if (use_state_table and state_rows is not None) else starts_c
+        eff_mem_cap = self._memory_capacity if memory_capacity is None else memory_capacity
+        if eff_mem_cap is not None and (
+            not isinstance(eff_mem_cap, torch.Tensor)
+            or eff_mem_cap.ndim < 1
+            or eff_mem_cap.numel() < 1
+            or eff_mem_cap.dtype != torch.int64
+            or eff_mem_cap.device != idx_c.device
+        ):
+            raise ValueError(
+                "PreparedGlobalKVTap memory_capacity must be a nonempty int64 tensor on index_src.device"
+            )
+        has_capacity = bool(use_state_table and eff_mem_cap is not None)
+        cap_c = eff_mem_cap if has_capacity else starts_c
 
         phys_slots = torch.empty((total_rows, k_sel), dtype=torch.int32, device=dev)
         idx_lens = torch.empty((total_rows,), dtype=torch.int32, device=dev)
@@ -2027,6 +2072,7 @@ class PreparedGlobalKVTap:
             _start_global_kv_tap_map_slots(
                 idx_c,
                 srows_c,
+                cap_c,
                 pt_c,
                 starts_c,
                 pos_c,
@@ -2039,6 +2085,7 @@ class PreparedGlobalKVTap:
                 k_sel,
                 self.page_size,
                 use_state_table,
+                has_capacity,
                 self._aux_stream_handle,
             )
             anchor = x_norm if order_anchor is None else order_anchor
@@ -2047,6 +2094,7 @@ class PreparedGlobalKVTap:
             torch.library.wrap_triton(_global_kv_tap_map_slots_table_kernel)[(batch,)](
                 idx_c,
                 srows_c,
+                cap_c,
                 pt_c,
                 starts_c,
                 pos_c,
@@ -2064,6 +2112,7 @@ class PreparedGlobalKVTap:
                 BK=bk,
                 PAGE_SIZE=self.page_size,
                 USE_STATE_TABLE=use_state_table,
+                HAS_CAPACITY=has_capacity,
                 num_warps=4 if bk >= 256 else 1,
             )
 
@@ -2235,6 +2284,7 @@ class PreparedGlobalKVTap:
         selected_indices: torch.Tensor | None = None,
         index_table: torch.Tensor | None = None,
         state_rows: torch.Tensor | None = None,
+        memory_capacity: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fuse 4-stream mHC collapse, ``GlobalKVTap``, residual addition, and final draft RMSNorm."""
         w = self.weights
@@ -2259,6 +2309,7 @@ class PreparedGlobalKVTap:
             use_state_table=use_state_table,
             batch=batch,
             k_sel=k_sel,
+            memory_capacity=memory_capacity,
             residual_add=head_in,
             draft_norm_weight=draft_norm_weight,
             order_anchor=x_norm,
