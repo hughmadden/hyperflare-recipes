@@ -110,6 +110,7 @@ STAGE1_GLOBAL_KV_TAP_SPECS: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
 # + q_up [8192,256] BF16 (4,194,304) + attn_sink [16] FP32 (64)
 # + o_down [256,8192] BF16 (4,194,304) + o_up [5120,256] BF16 (2,621,440) = 13,642,304 B.
 GLOBAL_KV_TAP_DEVICE_BYTES = 13_642_304
+GLOBAL_KV_INDEX_ROW_BYTES = STAGE1_K_SEL * 4  # 512 int32 = 2,048 B per continuation state row
 GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK = STAGE1_K_SEL * 2  # 512 int32 = 1024 BF16 elems = 2048 B/req
 GLOBAL_KV_TAP_WORKSPACE_BYTES = 8 << 20  # Conservative tap MLA/Triton workspace charge (graph_bytes)
 

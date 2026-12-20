@@ -58,6 +58,7 @@ from hyperflare_recipes.recipes.deepseek41.recipe import (
     _prepared_global_kv_tap_digest,
 )
 from hyperflare_recipes.recipes.deepseek41.solospec_weights import (
+    GLOBAL_KV_INDEX_ROW_BYTES,
     GLOBAL_KV_TAP_DEVICE_BYTES,
     GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK,
     GlobalKVTapWeights,
@@ -1360,62 +1361,80 @@ def test_p2_11_compact_pcie_sync_channel_and_max_batch_size():
 
 
 def test_p2_12_exact_index_state_vram_and_separate_graph_overhead(stage1_bundle):
-    gpu_sm89 = SimpleNamespace(capability=(8, 9), total_bytes=48 << 30, free_bytes=45 << 30, integrated=False)
-    gpu_sm121 = SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, free_bytes=110 << 30, integrated=True)
+    from ignition.planning import Gpu
+    from ignition.preparation.bootstrap import common_preparation_kwargs
 
-    for mc, draft_toks in ((8, 3), (16, 7), (32, 7)):
-        spec = SpeculationParameters(
-            draft_tokens=draft_toks, max_draft_tokens=7, packed_verification=True, draft_prefix_selection="gpu"
-        )
-        params_off = DeepSeek41Parameters(
-            max_concurrency=mc, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
-            vocabulary_parallel_sampling=True,
-        )
-        params_on = DeepSeek41Parameters(
-            max_concurrency=mc, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
-            vocabulary_parallel_sampling=True, global_kv_tap_checkpoint=str(stage1_bundle),
-        )
-        ctx_tp8 = ParameterContext(recipe=RECIPE, checkpoint=None, root=params_on, gpus=(gpu_sm89,) * 8, world_size=8)
-        slots = request_capacity(mc)
-        expected_snapshots = max(
-            default_dspark_snapshot_capacity(),
-            planning.CACHE_STATES_PER_REQUEST * mc,
-        )
-        assert expected_snapshots == 1411
-        expected_idx_bytes = global_kv_index_state_bytes(
-            snapshots=expected_snapshots,
-            request_capacity=slots,
-            max_speculative_width=1 + draft_toks,
-        )
-        assert expected_idx_bytes == 2048 * (expected_snapshots + slots * (1 + draft_toks) + 1)
-        delta_w = params_on.adjust_weights_bytes(100 << 30, ctx_tp8) - params_off.adjust_weights_bytes(100 << 30, ctx_tp8)
-        assert delta_w == GLOBAL_KV_TAP_DEVICE_BYTES + expected_idx_bytes
+    ckpt_1214 = next(c for c in RECIPE.checkpoints if c.alias == "deepseek-v4.1-flash-1214")
+    gpus_sm121 = tuple(
+        Gpu(index=i, name="GB10", uuid=f"GPU-sm121-{i}", capability=(12, 1),
+            total_bytes=128 << 30, free_bytes=120 << 30, integrated=True)
+        for i in range(4)
+    )
+    gpus_sm89 = tuple(
+        Gpu(index=i, name="RTX 4090 D", uuid=f"GPU-sm89-{i}", capability=(8, 9),
+            total_bytes=48 << 30, free_bytes=45 << 30, integrated=False)
+        for i in range(8)
+    )
+    spec = SpeculationParameters(
+        draft_tokens=7, max_draft_tokens=7, packed_verification=True, draft_prefix_selection="gpu"
+    )
+    params_off_roce = DeepSeek41Parameters(
+        max_concurrency=16, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
+        vocabulary_parallel_sampling=True, multi_host=True,
+    )
+    params_on_roce = DeepSeek41Parameters(
+        max_concurrency=16, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
+        vocabulary_parallel_sampling=True, multi_host=True, global_kv_tap_checkpoint=str(stage1_bundle),
+    )
 
-        # Graph overhead charged separately via adjust_rank_costs using exact b12x PCIe staging layout.
-        base_costs = RECIPE.costs(8, spec, None)
-        costs_off = params_off.adjust_rank_costs(base_costs, ctx_tp8)
-        costs_on_pcie = params_on.adjust_rank_costs(base_costs, ctx_tp8)
-        exp_pcie_ov = global_kv_tap_graph_overhead_bytes(request_capacity=slots, world_size=8, multi_host=False)
-        assert costs_on_pcie.graph_bytes - costs_off.graph_bytes == exp_pcie_ov
-        if slots == 16:
-            assert pcie_dcp_staging_bytes(rows=16, cols=8192, world_size=8) == 1_856_000
+    # Exact 0-byte error across default (128), 256, and 2,048 snapshots in real planning.fit()!
+    for requested_snaps, expected_idx_bytes in (
+        (None, 526_336),   # 128 default snapshots: 2048 * (128 + 16*8 + 1)
+        (256, 788_480),    # 256 snapshots:         2048 * (256 + 16*8 + 1)
+        (2048, 4_458_496), # 2048 snapshots:        2048 * (2048 + 16*8 + 1)
+    ):
+        p_off = planning.fit(
+            RECIPE, ckpt_1214, gpus_sm121, parameters=params_off_roce, cache_states=requested_snaps
+        )
+        p_on = planning.fit(
+            RECIPE, ckpt_1214, gpus_sm121, parameters=params_on_roce, cache_states=requested_snaps
+        )
+        assert p_on.snapshots == p_off.snapshots
+        assert p_on.weights_bytes - p_off.weights_bytes == GLOBAL_KV_TAP_DEVICE_BYTES
+        assert p_on.costs.state_row_bytes - p_off.costs.state_row_bytes == GLOBAL_KV_INDEX_ROW_BYTES
+        planned_idx_bytes = (
+            (p_on.live_bytes - p_off.live_bytes)
+            + (p_on.to_dict()["snapshot_virtual_bytes"] - p_off.to_dict()["snapshot_virtual_bytes"])
+        )
+        exact_alloc_bytes = global_kv_index_state_bytes(
+            snapshots=p_on.snapshots,
+            request_capacity=request_capacity(16),
+            max_speculative_width=8,
+        )
+        assert planned_idx_bytes == exact_alloc_bytes == expected_idx_bytes
+        # Verify bootstrap.py recovers exact plan.snapshots with 0-row drift!
+        prep_kw = common_preparation_kwargs(p_on, kernel_cache=None, retain_graphs=False)
+        recovered_snaps = prep_kw["snapshot_budget_bytes"] // (3_043_840 + GLOBAL_KV_INDEX_ROW_BYTES)
+        assert recovered_snaps == p_on.snapshots
 
-        params_roce = DeepSeek41Parameters(
-            max_concurrency=mc, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
-            vocabulary_parallel_sampling=True, multi_host=True, global_kv_tap_checkpoint=str(stage1_bundle),
-        )
-        ctx_roce = ParameterContext(recipe=RECIPE, checkpoint=None, root=params_roce, gpus=(gpu_sm121,) * 4, world_size=4)
-        base_c4 = RECIPE.costs(4, spec, None)
-        exp_roce_ov = global_kv_tap_graph_overhead_bytes(request_capacity=slots, world_size=4, multi_host=True)
-        assert (
-            params_roce.adjust_rank_costs(base_c4, ctx_roce).graph_bytes
-            - DeepSeek41Parameters(
-                max_concurrency=mc, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
-                vocabulary_parallel_sampling=True, multi_host=True,
-            ).adjust_rank_costs(base_c4, ctx_roce).graph_bytes
-            == exp_roce_ov
-        )
-        assert exp_pcie_ov > exp_roce_ov > 0
+    # Verify TP8 PCIe staging matches exact b12x _staging_layout (1,856,000 B at 16 rows)
+    # and exceeds RoCE TP4 graph overhead.
+    params_off_tp8 = DeepSeek41Parameters(
+        max_concurrency=16, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
+        vocabulary_parallel_sampling=True,
+    )
+    params_on_tp8 = DeepSeek41Parameters(
+        max_concurrency=16, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
+        vocabulary_parallel_sampling=True, global_kv_tap_checkpoint=str(stage1_bundle),
+    )
+    p_off_8 = planning.fit(RECIPE, ckpt_1214, gpus_sm89, parameters=params_off_tp8, cache_states=256)
+    p_on_8 = planning.fit(RECIPE, ckpt_1214, gpus_sm89, parameters=params_on_tp8, cache_states=256)
+    assert pcie_dcp_staging_bytes(rows=16, cols=8192, world_size=8) == 1_856_000
+    exp_pcie_ov = global_kv_tap_graph_overhead_bytes(request_capacity=16, world_size=8, multi_host=False)
+    exp_roce_ov = global_kv_tap_graph_overhead_bytes(request_capacity=16, world_size=4, multi_host=True)
+    assert p_on_8.graph_bytes - p_off_8.graph_bytes == exp_pcie_ov
+    assert p_on.graph_bytes - p_off.graph_bytes == exp_roce_ov
+    assert exp_pcie_ov > exp_roce_ov > 0
 
 
 # ---------------------------------------------------------------------------
@@ -2014,9 +2033,20 @@ def test_r2_p2_8_extractor_cache_key_separates_revisions_and_index():
     spec = importlib.util.spec_from_file_location("extract_localspark_stage1", script_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    ns_base = mod.range_cache_namespace("org/repo-a", "rev1", "idxhash1")
-    ns_repo = mod.range_cache_namespace("org/repo-b", "rev1", "idxhash1")
-    ns_rev = mod.range_cache_namespace("org/repo-a", "rev2", "idxhash1")
-    ns_idx = mod.range_cache_namespace("org/repo-a", "rev1", "idxhash2")
+
+    # Mutable branch/tag/short refs MUST be rejected before cache key or URL construction.
+    for bad_rev in ("gb202", "main", "HEAD", "fd61330db966", "g" * 40, ""):
+        with pytest.raises(ValueError, match="immutable 40-hex commit SHA"):
+            mod.validate_pinned_commit_sha(bad_rev)
+        with pytest.raises(ValueError, match="immutable 40-hex commit SHA"):
+            mod.range_cache_namespace("org/repo-a", bad_rev, "idxhash1")
+
+    rev1 = "fd61330db9663c027c82c19da7f3bbd8cb89b7c1"
+    rev2 = "0123456789abcdef0123456789abcdef01234567"
+    assert mod.validate_pinned_commit_sha(rev1.upper()) == rev1
+    ns_base = mod.range_cache_namespace("org/repo-a", rev1, "idxhash1")
+    ns_repo = mod.range_cache_namespace("org/repo-b", rev1, "idxhash1")
+    ns_rev = mod.range_cache_namespace("org/repo-a", rev2, "idxhash1")
+    ns_idx = mod.range_cache_namespace("org/repo-a", rev1, "idxhash2")
     assert len({ns_base, ns_repo, ns_rev, ns_idx}) == 4
-    assert ns_base == mod.range_cache_namespace("org/repo-a", "rev1", "idxhash1")
+    assert ns_base == mod.range_cache_namespace("org/repo-a", rev1.upper(), "idxhash1")

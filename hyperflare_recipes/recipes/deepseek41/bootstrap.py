@@ -147,6 +147,7 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import GlobalKVIndexState, PreparedDraft
 from .solospec_weights import (
+    GLOBAL_KV_INDEX_ROW_BYTES,
     GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK,
     inspect_global_kv_tap_checkpoint,
     pcie_dcp_staging_bytes,
@@ -3578,7 +3579,16 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     )
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
-        snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
+        snapshot_row_bytes = layout.row_bytes + (
+            GLOBAL_KV_INDEX_ROW_BYTES
+            if (
+                config.dspark
+                and not config.is_dfly2
+                and getattr(config, "global_kv_tap_checkpoint", None) is not None
+            )
+            else 0
+        )
+        snapshots = config.snapshot_budget_bytes // snapshot_row_bytes
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // PAGE_TOKENS

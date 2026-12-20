@@ -46,9 +46,8 @@ from hyperflare_recipes.components.split_draft import load_confidence_mlp_sideca
 
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 from .solospec_weights import (
+    GLOBAL_KV_INDEX_ROW_BYTES,
     GLOBAL_KV_TAP_DEVICE_BYTES,
-    default_dspark_snapshot_capacity,
-    global_kv_index_state_bytes,
     global_kv_tap_graph_overhead_bytes,
     inspect_global_kv_tap_checkpoint,
 )
@@ -1332,6 +1331,7 @@ class DeepSeek41Parameters(RecipeParameters):
         if include_dspark and self.global_kv_tap_checkpoint is not None:
             costs = replace(
                 costs,
+                state_row_bytes=costs.state_row_bytes + GLOBAL_KV_INDEX_ROW_BYTES,
                 graph_bytes=costs.graph_bytes
                 + global_kv_tap_graph_overhead_bytes(
                     request_capacity=request_capacity(self.max_concurrency),
@@ -1411,21 +1411,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 retain_body_scale_rows=exl3_estimate is not None,
             )
             if include_dspark and self.global_kv_tap_checkpoint is not None:
-                slots = request_capacity(self.max_concurrency)
-                max_spec_width = (
-                    1 + self.speculation.draft_tokens
-                    if (self.speculation is not None and self.speculation.draft_tokens > 0)
-                    else 1
-                )
-                snapshots = max(
-                    default_dspark_snapshot_capacity(),
-                    planning.CACHE_STATES_PER_REQUEST * self.max_concurrency,
-                )
-                weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES + global_kv_index_state_bytes(
-                    snapshots=snapshots,
-                    request_capacity=slots,
-                    max_speculative_width=max_spec_width,
-                )
+                weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
