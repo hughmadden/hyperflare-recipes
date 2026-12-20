@@ -752,8 +752,9 @@ class PreparationConfig(BasePreparationConfig):
         ):
             raise ValueError("coupled_gumbel_draft_temperature must be a finite positive number")
         if self.confidence_mlp_path is not None:
-            if self.sm103 is not None or any(
-                cap == (10, 3) for cap in (self.preparation_capabilities or ())
+            if self.sm103 is not None or (
+                bool(self.preparation_capabilities)
+                and all(cap == (10, 3) for cap in self.preparation_capabilities)
             ):
                 raise ValueError(
                     "reference SM103 preparation does not support --confidence-mlp-path"
@@ -772,8 +773,9 @@ class PreparationConfig(BasePreparationConfig):
             except (ValueError, OSError, TypeError) as exc:
                 raise ValueError(f"--confidence-mlp-path: {exc}") from exc
         if self.coupled_gumbel_speculation:
-            if self.sm103 is not None or any(
-                cap == (10, 3) for cap in (self.preparation_capabilities or ())
+            if self.sm103 is not None or (
+                bool(self.preparation_capabilities)
+                and all(cap == (10, 3) for cap in self.preparation_capabilities)
             ):
                 raise ValueError(
                     "reference SM103 preparation does not support --coupled-gumbel-speculation"
@@ -787,8 +789,9 @@ class PreparationConfig(BasePreparationConfig):
                     "--coupled-gumbel-speculation requires --vocabulary-parallel-sampling"
                 )
         if self.copy_drafting:
-            if self.sm103 is not None or any(
-                cap == (10, 3) for cap in (self.preparation_capabilities or ())
+            if self.sm103 is not None or (
+                bool(self.preparation_capabilities)
+                and all(cap == (10, 3) for cap in self.preparation_capabilities)
             ):
                 raise ValueError(
                     "reference SM103 preparation does not support --copy-drafting"
@@ -3169,6 +3172,37 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         return model
 
 
+def _validate_live_device_sm103_flags(config: PreparationConfig, device: torch.device) -> None:
+    """Fail closed when live rank preparation targets an SM103 GPU with unsupported flags."""
+    if not (
+        config.confidence_mlp_path is not None
+        or config.coupled_gumbel_speculation
+        or config.copy_drafting
+        or config.certified_lm_head
+    ):
+        return
+    from hyperflare_recipes.components.sm103 import is_sm103
+
+    if not is_sm103(device):
+        return
+    if config.confidence_mlp_path is not None:
+        raise ValueError(
+            "reference SM103 preparation does not support --confidence-mlp-path"
+        )
+    if config.coupled_gumbel_speculation:
+        raise ValueError(
+            "reference SM103 preparation does not support --coupled-gumbel-speculation"
+        )
+    if config.copy_drafting:
+        raise ValueError(
+            "reference SM103 preparation does not support --copy-drafting"
+        )
+    if config.certified_lm_head:
+        raise ValueError(
+            "reference SM103 preparation does not support --certified-lm-head"
+        )
+
+
 def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, l2_prefetch_guard=None):
     if l2_prefetch_guard is None:
         l2_prefetch_guard = _PreparedL2PrefetchGuard()
@@ -3225,6 +3259,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         and (policy is None or policy.memory.engram_full_projection)
     )
     from hyperflare_recipes.components.sm103 import is_sm103
+    _validate_live_device_sm103_flags(config, device)
     sharded_embedding = sm89
     shared_mxfp8_head = (
         _sm89_shared_mxfp8_head_enabled(sm89=sm89, world_size=shard.world_size)

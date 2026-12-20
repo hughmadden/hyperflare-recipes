@@ -6173,3 +6173,131 @@ def test_wave3_2_w3r11_post_prepare_manifest_parameters_zero_toctou(
     finally:
         recipe_mod.clear_prepared_confidence_mlp_digest(sidecar)
         recipe_mod.clear_prepared_confidence_mlp_digest(sidecar, recipe=plan_recipe)
+
+
+def test_preparation_config_accepts_full_recipe_capabilities_and_rejects_sm103_only(tmp_path):
+    """Regression: RECIPE.preparation_capabilities includes (10, 3) alongside (8, 9)/(12, 0)/(12, 1).
+
+    PreparationConfig.__post_init__ must allow Wave 3 flags when preparation_capabilities is the
+    unmodified multi-arch RECIPE.preparation_capabilities tuple, while still failing closed on
+    SM103-only capability tuples ((10, 3),).
+    """
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    sidecar = _cfmlp_sidecar_path(tmp_path)
+    assert (10, 3) in RECIPE.preparation_capabilities
+    assert (8, 9) in RECIPE.preparation_capabilities
+    assert (12, 1) in RECIPE.preparation_capabilities
+
+    params = replace(
+        RECIPE.parameters,
+        mla_compute_mode="auto",
+        max_concurrency=4,
+        vocabulary_parallel_sampling=True,
+        copy_drafting=True,
+        coupled_gumbel_speculation=True,
+        confidence_mlp_path=str(sidecar),
+        certified_lm_head=True,
+    )
+    # Full multi-arch RECIPE.preparation_capabilities must succeed for TP4 and TP8.
+    cfg_tp4 = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=params,
+        preparation_capabilities=RECIPE.preparation_capabilities,
+    )
+    assert cfg_tp4.copy_drafting is True
+    assert cfg_tp4.coupled_gumbel_speculation is True
+    assert cfg_tp4.confidence_mlp_path == str(sidecar)
+
+    cfg_tp8 = PreparationConfig(
+        devices=tuple(range(8)),
+        parameters=params,
+        preparation_capabilities=RECIPE.preparation_capabilities,
+    )
+    assert cfg_tp8.copy_drafting is True
+    assert cfg_tp8.coupled_gumbel_speculation is True
+    assert cfg_tp8.confidence_mlp_path == str(sidecar)
+
+    # SM103-only capability tuples must still fail closed for each Wave 3 flag.
+    for kw, msg in (
+        ({"confidence_mlp_path": str(sidecar)}, "--confidence-mlp-path"),
+        ({"coupled_gumbel_speculation": True}, "--coupled-gumbel-speculation"),
+        ({"copy_drafting": True}, "--copy-drafting"),
+    ):
+        p_one = replace(
+            RECIPE.parameters,
+            mla_compute_mode="auto",
+            max_concurrency=4,
+            vocabulary_parallel_sampling=True,
+            **kw,
+        )
+        with pytest.raises(ValueError, match=msg):
+            PreparationConfig(
+                devices=(0, 1, 2, 3),
+                parameters=p_one,
+                preparation_capabilities=((10, 3),),
+            )
+
+
+def test_live_device_sm103_guard_rejects_each_flag_and_accepts_sm89_sm120_sm121(
+    monkeypatch, tmp_path
+):
+    """Exercise the live-device SM103 guard for each restricted flag independently."""
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        PreparationConfig,
+        _validate_live_device_sm103_flags,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+    import hyperflare_recipes.components.sm103 as sm103_mod
+
+    sidecar = _cfmlp_sidecar_path(tmp_path)
+    device = torch.device("cuda", 0)
+
+    # When no restricted flag is enabled, is_sm103() must NOT be called (CPU-only tests safe).
+    def _must_not_query(_dev):
+        raise AssertionError("is_sm103 must not be queried when all restricted flags are off")
+
+    monkeypatch.setattr(sm103_mod, "is_sm103", _must_not_query)
+    plain_cfg = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=replace(
+            RECIPE.parameters,
+            mla_compute_mode="auto",
+            max_concurrency=4,
+            vocabulary_parallel_sampling=True,
+        ),
+        preparation_capabilities=RECIPE.preparation_capabilities,
+    )
+    _validate_live_device_sm103_flags(plain_cfg, device)
+
+    flag_cases = (
+        ({"confidence_mlp_path": str(sidecar)}, "--confidence-mlp-path"),
+        ({"coupled_gumbel_speculation": True}, "--coupled-gumbel-speculation"),
+        ({"copy_drafting": True}, "--copy-drafting"),
+        ({"certified_lm_head": True}, "--certified-lm-head"),
+    )
+    for cap in ((10, 3), (8, 9), (12, 0), (12, 1)):
+        monkeypatch.setattr(
+            sm103_mod,
+            "is_sm103",
+            lambda _dev, _cap=cap: _cap == (10, 3),
+        )
+        for kw, msg in flag_cases:
+            cfg = PreparationConfig(
+                devices=(0, 1, 2, 3),
+                parameters=replace(
+                    RECIPE.parameters,
+                    mla_compute_mode="auto",
+                    max_concurrency=4,
+                    vocabulary_parallel_sampling=True,
+                    **kw,
+                ),
+                preparation_capabilities=RECIPE.preparation_capabilities,
+            )
+            if cap == (10, 3):
+                with pytest.raises(ValueError, match=msg):
+                    _validate_live_device_sm103_flags(cfg, device)
+            else:
+                _validate_live_device_sm103_flags(cfg, device)
+
