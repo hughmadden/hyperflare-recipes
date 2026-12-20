@@ -60,3 +60,65 @@ def test_split_mhc_recipe_owns_sufficient_partials_for_each_execution(monkeypatc
         assert pending.partials.device == residual.device
         assert pending.partials.shape == runner.partials_shape
         assert pending.partials.nbytes == rows * expected_splits * 32 * 4
+    assert runner.arrive_counter is None
+
+
+@pytest.mark.parametrize(
+    ("capability", "expect_fused_m18", "expect_done_flag"),
+    [((8, 9), False, False), ((12, 0), True, True), ((12, 1), True, True)],
+)
+def test_split_mhc_sm89_disables_arrive_counter_and_done_flag_while_sm12x_enables(
+    monkeypatch, capability, expect_fused_m18, expect_done_flag
+):
+    """SM89 _build_sm89_readonly_fn_sinkhorn does not accept arrive_counter or done_flag."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
+    monkeypatch.setattr(mhc_overlap, "register_finalizer", lambda *a: None)
+    monkeypatch.setattr(mhc_overlap, "record_numeric_tensor", lambda *a: None)
+    from hyperflare_recipes.components import side_streams
+
+    monkeypatch.setattr(side_streams, "side_stream", lambda *a, **kw: SimpleNamespace(cuda_stream=1234))
+
+    dev = torch.device("cuda", 0)
+    assert mhc_overlap._supports_readonly_fn_fused_m18(dev) is expect_fused_m18
+    assert mhc_overlap._supports_readonly_fn_done_flag(dev) is expect_done_flag
+
+    hidden = 5120
+    with FakeTensorMode(), torch.device("cuda:0"):
+        weights = mhc_overlap.MHCWeights(
+            fn=torch.empty((24, hidden * 4)),
+            scale=torch.empty(3),
+            base=torch.empty(24),
+            norm=torch.empty(hidden, dtype=torch.bfloat16),
+        )
+        residual = torch.empty((16, 4, hidden), dtype=torch.bfloat16)
+        runner = mhc_overlap.SplitLaggedMHC(
+            (residual,),
+            weights,
+            session=object(),
+            workspace=_Arena(),
+            rms_eps=1e-20,
+            hc_eps=1e-6,
+            sinkhorn_iters=20,
+            norm_eps=1e-6,
+        )
+        assert (runner.arrive_counter is not None) is expect_fused_m18
+        if not expect_done_flag:
+            with pytest.raises(ValueError, match="has_done_flag"):
+                mhc_overlap.SplitLaggedMHC(
+                    (residual,),
+                    weights,
+                    session=object(),
+                    workspace=_Arena(),
+                    rms_eps=1e-20,
+                    hc_eps=1e-6,
+                    sinkhorn_iters=20,
+                    norm_eps=1e-6,
+                    emit_done_flag=True,
+                )
+            with pytest.raises(ValueError, match="has_done_flag"):
+                runner.enable_done_flag()
+        else:
+            runner.enable_done_flag()
+            assert runner.emit_done_flag is True
+            assert runner.arrive_counter is not None
+

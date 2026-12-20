@@ -2982,7 +2982,7 @@ def test_roce_rtt_hidden_sinkhorn_layer_linking_and_storage_dag(monkeypatch):
     assert has_path(joins[2], call_tags[22])
 
     # Verify fallback when b12x lacks has_done_flag: RoCE keeps pre-RTT-hide wiring cleanly.
-    monkeypatch.setattr(mhc_overlap, "_supports_readonly_fn_done_flag", lambda: False)
+    monkeypatch.setattr(mhc_overlap, "_supports_readonly_fn_done_flag", lambda device=None: False)
     l0_fb = make_layer(0, carry=False, engram=None, defer_post=True, rt=rt)
     l1_fb = make_layer(1, carry=True, engram=None, defer_post=False, rt=rt)
     link_fused_mhc_layers([l0_fb, l1_fb])

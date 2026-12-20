@@ -17,14 +17,17 @@ import torch
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.mhc import MHCWeights
+from hyperflare_recipes.components.sm89 import is_sm89
 from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 
-def _supports_readonly_fn_done_flag() -> bool:
+def _supports_readonly_fn_done_flag(device=None) -> bool:
     """Return True when ``b12x`` ``compile_readonly_fn_sinkhorn`` supports GPU ``done_flag`` signaling."""
+    if device is not None and is_sm89(device):
+        return False
     try:
         from b12x.norm.mhc import compile_readonly_fn_sinkhorn
     except ImportError:
@@ -35,8 +38,10 @@ def _supports_readonly_fn_done_flag() -> bool:
         return False
 
 
-def _supports_readonly_fn_fused_m18() -> bool:
+def _supports_readonly_fn_fused_m18(device=None) -> bool:
     """Return True when ``b12x`` supports single-launch ``ReadOnlyFnFusedM18`` via ``arrive_counter``."""
+    if device is not None and is_sm89(device):
+        return False
     try:
         from b12x.norm import mhc as _split_lagged
     except ImportError:
@@ -1603,13 +1608,13 @@ class SplitLaggedMHC:
         self.dense_encoded_layout = None
         self.compile_post_y = bool(compile_post_y)
         self.emit_done_flag = bool(emit_done_flag)
-        if self.emit_done_flag and not _supports_readonly_fn_done_flag():
+        if self.emit_done_flag and not _supports_readonly_fn_done_flag(self.device):
             raise ValueError(
                 "SplitLaggedMHC emit_done_flag=True requires b12x compile_readonly_fn_sinkhorn has_done_flag support"
             )
         self.arrive_counter = (
             persistent_zeros((1,), torch.int32, self.device)
-            if (self.emit_done_flag or _supports_readonly_fn_fused_m18())
+            if (self.emit_done_flag or _supports_readonly_fn_fused_m18(self.device))
             else None
         )
         self._finalized = False
@@ -1652,7 +1657,7 @@ class SplitLaggedMHC:
 
     def enable_done_flag(self) -> None:
         """Enable GPU-L2 done_flag signaling for concurrent RoCE fused mHC overlap."""
-        if not _supports_readonly_fn_done_flag():
+        if not _supports_readonly_fn_done_flag(self.device):
             raise ValueError(
                 "SplitLaggedMHC emit_done_flag=True requires b12x compile_readonly_fn_sinkhorn has_done_flag support"
             )
@@ -2809,7 +2814,7 @@ def link_fused_mhc_sublayer(
         not isinstance(producer_hc, SplitLaggedMHC)
         or not isinstance(fused_mhc, PreparedFusedMhcAllReducePostYNorm)
         or not getattr(fused_mhc, "_is_roce", False)
-        or not _supports_readonly_fn_done_flag()
+        or not _supports_readonly_fn_done_flag(producer_hc.device)
     ):
         return False
     prev_emit = bool(getattr(producer_hc, "emit_done_flag", False))
