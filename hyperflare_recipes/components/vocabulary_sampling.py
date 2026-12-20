@@ -985,7 +985,7 @@ def coupled_gumbel_verify_cpu(
             k[None, :] < accepted[:, None],
             torch.ones((batch, depth), dtype=torch.float32, device=device),
             torch.where(
-                k[None, :] == accepted[:, None],
+                k[None, :] < offered[:, None],
                 torch.zeros((batch, depth), dtype=torch.float32, device=device),
                 torch.full((batch, depth), -1.0, dtype=torch.float32, device=device),
             ),
@@ -1121,7 +1121,7 @@ def copy_verify_greedy_cpu(
             k[None, :] < accepted[:, None],
             torch.ones((batch, depth), dtype=torch.float32, device=device),
             torch.where(
-                k[None, :] == accepted[:, None],
+                k[None, :] < offered[:, None],
                 torch.zeros((batch, depth), dtype=torch.float32, device=device),
                 torch.full((batch, depth), -1.0, dtype=torch.float32, device=device),
             ),
@@ -3997,6 +3997,7 @@ def _coupled_gumbel_complete_block(
     SURVIVAL: tl.constexpr = 1,
     POSITIONS: tl.constexpr = 1,
     WORLD: tl.constexpr = 1,
+    WORLD_PAD: tl.constexpr = 1,
     CAPACITY: tl.constexpr = 1,
     BATCH: tl.constexpr = 1,
     RUNNING: tl.constexpr = 1,
@@ -4021,15 +4022,17 @@ def _coupled_gumbel_complete_block(
     presence = tl.load(params_base + 4)
     frequency = tl.load(params_base + 5)
     top_k = tl.load(TopK + slot)
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
     grammar_on = tl.load(GrammarEnabled + slot) != 0
+    step_ids = tl.arange(0, POSITIONS)
     if HAS_ASYNC_GRAMMAR:
-        for step in tl.static_range(WIDTH):
-            base_row = tl.load(RowOffsets + row).to(tl.int64) if HAS_ROW_OFFSETS else row.to(tl.int64) * WIDTH
-            packed_row = base_row + step
-            in_range = (packed_row >= 0) & (packed_row < MAX_PACKED_ROWS)
-            safe_packed = tl.minimum(tl.maximum(packed_row, 0), MAX_PACKED_ROWS - 1)
-            rmi = tl.load(GrammarRowMaskIndex + safe_packed, in_range, other=-1).to(tl.int64)
-            grammar_on = grammar_on | (rmi >= 0)
+        base_row = tl.load(RowOffsets + row).to(tl.int64) if HAS_ROW_OFFSETS else row.to(tl.int64) * WIDTH
+        packed_rows = base_row + step_ids.to(tl.int64)
+        active_limit = tl.minimum(tl.maximum(limit, 0), WIDTH)
+        in_range = (step_ids < active_limit) & (packed_rows >= 0) & (packed_rows < MAX_PACKED_ROWS)
+        safe_packed = tl.minimum(tl.maximum(packed_rows, 0), MAX_PACKED_ROWS - 1)
+        rmi = tl.load(GrammarRowMaskIndex + safe_packed, mask=in_range, other=-1).to(tl.int64)
+        grammar_on = grammar_on | (tl.sum((in_range & (rmi >= 0)).to(tl.int32), axis=0) != 0)
     if HAS_LOGPROBS:
         logprobs_flag = tl.load(LogprobsRequested + slot) != 0
     else:
@@ -4051,53 +4054,80 @@ def _coupled_gumbel_complete_block(
         & (~grammar_on)
         & (~logprobs_flag)
     )
-    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
     live = _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
     valid_row = (limit >= 1) & (limit <= WIDTH) & live
     coupled_sel = valid_row & eligible
-    step_ids = tl.arange(0, POSITIONS)
-    winners = tl.zeros((POSITIONS,), dtype=tl.int64)
+    ranks = tl.arange(0, WORLD_PAD)
+    rank_mask = ranks < WORLD
     row_finite = tl.full((), 1, tl.int1)
-    for step in tl.static_range(WIDTH):
-        best_value = tl.full((), -float("inf"), tl.float32)
-        best_id = tl.full((), 1 << 30, tl.int64)
-        step_invalid = tl.full((), 0, tl.int1)
+    accepted = tl.zeros((), dtype=tl.int32)
+    prefix_ok = valid_row
+    bonus_id = tl.full((), -1, dtype=tl.int64)
+    # Single runtime loop over WIDTH with vectorized rank reduction avoids static
+    # WIDTH x WORLD unrolling and eliminates the winners[POSITIONS] local stack spill
+    # (which otherwise inflates CU_LIMIT_STACK_SIZE to 4096 B across all SMs).
+    for step in range(WIDTH):
         record_base = CoupledGathered + (row * WIDTH + step) * (WORLD * SUMMARY_COLS)
-        for rank in tl.static_range(WORLD):
-            value = tl.load(record_base + rank * SUMMARY_COLS)
-            token_id = tl.load(record_base + rank * SUMMARY_COLS + 1).to(tl.int64)
-            rank_invalid = tl.load(record_base + rank * SUMMARY_COLS + 4) != 0.0
-            step_invalid = step_invalid | rank_invalid
-            better = (value > best_value) | ((value == best_value) & (token_id < best_id))
-            best_value = tl.where(better, value, best_value)
-            best_id = tl.where(better, token_id, best_id)
+        values = tl.load(record_base + ranks * SUMMARY_COLS, mask=rank_mask, other=-float("inf"))
+        token_ids = tl.load(record_base + ranks * SUMMARY_COLS + 1, mask=rank_mask, other=0.0).to(tl.int64)
+        rank_invalids = tl.load(record_base + ranks * SUMMARY_COLS + 4, mask=rank_mask, other=0.0) != 0.0
+        val_is_nan = values != values
+        step_invalid = tl.sum((rank_mask & (rank_invalids | val_is_nan)).to(tl.int32), axis=0) != 0
+        clean_values = tl.where(rank_mask & (~val_is_nan), values, -float("inf"))
+        best_value = tl.max(clean_values, axis=0)
+        tied_ids = tl.where(
+            rank_mask & (~val_is_nan) & (clean_values == best_value),
+            token_ids,
+            tl.full((WORLD_PAD,), 1 << 30, dtype=tl.int64),
+        )
+        best_id = tl.min(tied_ids, axis=0)
         step_active = step < limit
         step_ok = (
             (~step_invalid)
             & (best_value > -float("inf"))
+            & (best_value < float("inf"))
             & (best_value == best_value)
             & (best_id >= 0)
             & (best_id < VOCAB)
         )
         row_finite = row_finite & ((~step_active) | step_ok)
-        winners = tl.where(step_ids == step, best_id, winners)
-    coupled_valid = valid_row & row_finite
-    accepted = tl.zeros((), dtype=tl.int32)
-    prefix_ok = coupled_valid
-    if WIDTH > 1:
-        for step in tl.static_range(WIDTH - 1):
-            draft_token = tl.load(Drafts + row * (WIDTH - 1) + step)
-            winner_k = tl.sum(tl.where(step_ids == step, winners, 0), 0)
-            matches = (step < limit - 1) & (draft_token == winner_k)
+        bonus_id = tl.where(prefix_ok & (step == accepted), best_id, bonus_id)
+        if WIDTH > 1:
+            safe_draft_step = tl.minimum(step, WIDTH - 2)
+            draft_token = tl.load(
+                Drafts + row * (WIDTH - 1) + safe_draft_step,
+                mask=(step < WIDTH - 1),
+                other=-1,
+            )
+            matches = (step < limit - 1) & (draft_token == best_id)
             prefix_ok = prefix_ok & matches
             accepted = tl.where(prefix_ok, step + 1, accepted)
+    coupled_valid = valid_row & row_finite
+    accepted = tl.where(coupled_valid, accepted, 0)
     proposed = tl.where(coupled_valid, accepted + 1, 0)
     coupled_offered = tl.where(coupled_valid, tl.minimum(tl.maximum(limit - 1, 0), WIDTH - 1), 0)
-    coupled_tokens = tl.where(coupled_valid & (step_ids <= accepted), winners, tl.full((POSITIONS,), -1, tl.int64))
+    if WIDTH > 1:
+        drafts_vec = tl.load(
+            Drafts + row * (WIDTH - 1) + step_ids,
+            mask=(step_ids < (WIDTH - 1)),
+            other=-1,
+        )
+        emitted = tl.where(step_ids < accepted, drafts_vec, bonus_id)
+    else:
+        emitted = tl.full((POSITIONS,), 0, dtype=tl.int64) + bonus_id
+    coupled_tokens = tl.where(
+        coupled_valid & (step_ids <= accepted),
+        emitted,
+        tl.full((POSITIONS,), -1, tl.int64),
+    )
     coupled_survival = tl.where(
         coupled_valid & (step_ids < accepted),
         tl.full((POSITIONS,), 1.0, tl.float32),
-        tl.where(coupled_valid & (step_ids == accepted), tl.zeros((POSITIONS,), tl.float32), tl.full((POSITIONS,), -1.0, tl.float32)),
+        tl.where(
+            coupled_valid & (step_ids < coupled_offered),
+            tl.zeros((POSITIONS,), tl.float32),
+            tl.full((POSITIONS,), -1.0, tl.float32),
+        ),
     )
     old_valid = tl.load(Valid + row)
     old_accepted = tl.load(Accepted + row)
@@ -5942,6 +5972,7 @@ class PreparedVocabularyBlockVerification:
                 SURVIVAL=out.survival.shape[1],
                 POSITIONS=triton.next_power_of_2(max(w, out.survival.shape[1])),
                 WORLD=self.world,
+                WORLD_PAD=triton.next_power_of_2(self.world),
                 CAPACITY=state.capacity,
                 BATCH=b,
                 RUNNING=RUNNING,

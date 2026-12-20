@@ -357,6 +357,7 @@ class PrefillSchedulePolicy:
     chunked_live_rows_ar: bool = False
     share_kv_on_prefill: bool = False
     non_ar_packed_prefill_max_tokens: int = 1024
+    packed_prefill_max_tokens: int | None = None
     prefill_graphs: tuple[int, ...] | None = None
     prefill_skip_suffix: tuple[int, ...] | None = None
 
@@ -466,6 +467,12 @@ class PrefillSchedulePolicy:
             raise ValueError(f"engram_prefetch_blk0 must be in (0, 1, 2, 3), got {self.engram_prefetch_blk0!r}")
         if self.pace_engram_cr_mlp1 not in (0, 1, 2):
             raise ValueError(f"pace_engram_cr_mlp1 must be in (0, 1, 2), got {self.pace_engram_cr_mlp1!r}")
+        if self.packed_prefill_max_tokens is not None and (
+            type(self.packed_prefill_max_tokens) is not int or self.packed_prefill_max_tokens <= 0
+        ):
+            raise ValueError(
+                f"packed_prefill_max_tokens must be None or a positive int, got {self.packed_prefill_max_tokens!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -1301,6 +1308,7 @@ class DeepSeek41TP3Policy:
             examples_pool_flush_bytes=(16 << 20) if is_sm89 else 0,
         )
         prefill = PrefillSchedulePolicy(
+            packed_prefill_max_tokens=2048 if is_sm89 else None,
             staged_compile=bool(staged_compile) and not is_sm103,
         )
         decode = DecodeFusionPolicy(

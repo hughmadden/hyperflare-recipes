@@ -6313,3 +6313,156 @@ def test_live_device_sm103_guard_rejects_each_flag_and_accepts_sm89_sm120_sm121(
             else:
                 _validate_live_device_sm103_flags(cfg, device)
 
+
+def test_coupled_gumbel_and_copy_greedy_survival_matches_helios_observed_prefix():
+    """Verify survival != -1.0 iff depth < offered (Helios scheduler.rs:5223-5234)."""
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        copy_verify_greedy_cpu,
+        coupled_gumbel_verify_cpu,
+    )
+
+    vocab = 32
+    depth = 7
+    width = depth + 1
+    # 5 rows covering: accepted < offered - 1, partial limit, all accepted, 0 accepted, limit == 1.
+    batch = 5
+    logits = torch.full((batch, width, vocab), -10.0, dtype=torch.float32)
+    winners = torch.tensor(
+        [
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+        ],
+        dtype=torch.int64,
+    )
+    for b in range(batch):
+        for s in range(width):
+            logits[b, s, int(winners[b, s])] = 100.0
+    drafts = torch.tensor(
+        [
+            [1, 2, 9, 9, 9, 9, 9],  # limit=8 (offered=7), accepted=2 (< offered - 1)
+            [1, 9, 9, 9, 9, 9, 9],  # limit=5 (offered=4), accepted=1 (< offered - 1)
+            [1, 2, 3, 4, 5, 6, 7],  # limit=8 (offered=7), accepted=7 (all accepted)
+            [9, 9, 9, 9, 9, 9, 9],  # limit=8 (offered=7), accepted=0
+            [1, 2, 3, 4, 5, 6, 7],  # limit=1 (offered=0), accepted=0
+        ],
+        dtype=torch.int64,
+    )
+    limits = torch.tensor([8, 5, 8, 8, 1], dtype=torch.int32)
+    expected_survival = [
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+    ]
+    expected_accepted = [2, 1, 7, 0, 0]
+    expected_offered = [7, 4, 7, 7, 0]
+
+    greedy = copy_verify_greedy_cpu(logits, drafts, token_limits=limits)
+    assert greedy["accepted_drafts"].tolist() == expected_accepted
+    assert greedy["offered_drafts"].tolist() == expected_offered
+    assert greedy["survival"].tolist() == expected_survival
+
+    # With tiny T=1e-4 and +/-100 logit separation, Gumbel winners equal argmax deterministically.
+    coupled = coupled_gumbel_verify_cpu(
+        logits,
+        drafts,
+        temperature=torch.full((batch,), 1e-4, dtype=torch.float32),
+        seeds=torch.arange(100, 100 + batch, dtype=torch.int64),
+        consumed_tokens=torch.zeros((batch,), dtype=torch.int64),
+        token_limits=limits,
+    )
+    assert coupled["accepted_drafts"].tolist() == expected_accepted
+    assert coupled["offered_drafts"].tolist() == expected_offered
+    assert coupled["survival"].tolist() == expected_survival
+
+    # Invalid row (limit=0) must produce all -1.0 survival.
+    bad_limits = torch.tensor([0, 8, 8, 8, 8], dtype=torch.int32)
+    bad = coupled_gumbel_verify_cpu(
+        logits,
+        drafts,
+        temperature=torch.full((batch,), 1e-4, dtype=torch.float32),
+        seeds=torch.arange(100, 100 + batch, dtype=torch.int64),
+        consumed_tokens=torch.zeros((batch,), dtype=torch.int64),
+        token_limits=bad_limits,
+    )
+    assert bad["valid"][0].item() is False
+    assert bad["survival"][0].tolist() == [-1.0] * depth
+
+
+def test_sm89_policy_caps_packed_prefill_to_2048_while_sm121_keeps_full_chunk():
+    """SM89 48 GB cards cap non-row-sharded packed prefill at P=2048; SM121 stays uncapped."""
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
+        DeepSeek41TP3Policy,
+        PrefillSchedulePolicy,
+    )
+
+    with pytest.raises(ValueError, match="packed_prefill_max_tokens"):
+        PrefillSchedulePolicy(packed_prefill_max_tokens=0)
+    with pytest.raises(ValueError, match="packed_prefill_max_tokens"):
+        PrefillSchedulePolicy(packed_prefill_max_tokens=True)
+
+    sm89_policy = DeepSeek41TP3Policy.resolve(
+        world_size=8,
+        prefill_chunk_size=8192,
+        is_sm89=True,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+    )
+    assert sm89_policy.prefill.packed_prefill_max_tokens == 2048
+
+    sm89_cfg = PreparationConfig(
+        devices=tuple(range(8)),
+        parameters=replace(
+            RECIPE.parameters,
+            mla_compute_mode="auto",
+            max_concurrency=32,
+            prefill_chunk=8192,
+            packed_prefill=True,
+        ),
+        policy=sm89_policy,
+    )
+    sm89_shapes = sm89_cfg.packed_prefill_shapes_for(all_reduce_capable=True)
+    assert sm89_shapes == (
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+        (16, 128, 2048),
+        (4, 512, 2048),
+    )
+    assert max(p for _, _, p in sm89_shapes) == 2048
+    assert sm89_cfg.packed_prefill_shapes_for(all_reduce_capable=False) == (
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+    )
+
+    sm121_policy = DeepSeek41TP3Policy.resolve(
+        world_size=4,
+        prefill_chunk_size=4096,
+        is_sm121=True,
+        is_roce=True,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+    )
+    assert sm121_policy.prefill.packed_prefill_max_tokens is None
+    sm121_cfg = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=replace(
+            RECIPE.parameters,
+            max_concurrency=32,
+            prefill_chunk=4096,
+            packed_prefill=True,
+        ),
+        policy=sm121_policy,
+    )
+    sm121_shapes = sm121_cfg.packed_prefill_shapes_for(all_reduce_capable=True)
+    assert (8, 1024, 4096) in sm121_shapes
+    assert max(p for _, _, p in sm121_shapes) == 4096
+
+

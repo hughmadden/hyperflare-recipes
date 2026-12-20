@@ -741,16 +741,17 @@ class PreparationConfig(BasePreparationConfig):
             else bool(all_reduce_capable)
         )
         policy = getattr(self, "policy", None)
-        max_tokens = (
-            None
-            if ar_capable
-            else min(
+        policy_cap = None if policy is None else policy.prefill.packed_prefill_max_tokens
+        if ar_capable:
+            max_tokens = policy_cap
+        else:
+            non_ar_cap = min(
                 NON_AR_PACKED_PREFILL_MAX_TOKENS,
                 policy.prefill.non_ar_packed_prefill_max_tokens
                 if policy is not None
                 else NON_AR_PACKED_PREFILL_MAX_TOKENS,
             )
-        )
+            max_tokens = non_ar_cap if policy_cap is None else min(non_ar_cap, policy_cap)
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
