@@ -147,7 +147,6 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import GlobalKVIndexState, PreparedDraft
 from .solospec_weights import (
-    GLOBAL_KV_INDEX_ROW_BYTES,
     GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK,
     inspect_global_kv_tap_checkpoint,
     pcie_dcp_staging_bytes,
@@ -3578,17 +3577,18 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
     )
     with phase(progress, "Allocate model state and collectives"):
-        layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
-        snapshot_row_bytes = layout.row_bytes + (
-            GLOBAL_KV_INDEX_ROW_BYTES
-            if (
-                config.dspark
-                and not config.is_dfly2
-                and getattr(config, "global_kv_tap_checkpoint", None) is not None
-            )
-            else 0
+        tap_enabled = (
+            getattr(config, "global_kv_tap_checkpoint", None) is not None
+            and config.dspark
+            and not config.is_dfly2
         )
-        snapshots = config.snapshot_budget_bytes // snapshot_row_bytes
+        layout = continuation_layout(
+            weights.config,
+            dspark=config.dspark and not config.is_dfly2,
+            dfly2=config.is_dfly2,
+            global_kv_tap=tap_enabled,
+        )
+        snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // PAGE_TOKENS
@@ -3604,7 +3604,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
-            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2,
+            global_kv_tap=tap_enabled)
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
         has_steering = getattr(weights, "steering", None) is not None
@@ -3757,7 +3758,6 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         confidence_mlp_sha256 = getattr(
             getattr(weights, "draft", None), "confidence_mlp_sha256", None
         )
-        tap_enabled = getattr(config, "global_kv_tap_checkpoint", None) is not None and config.dspark
         global_kv_tap_sha256 = (
             getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
             if tap_enabled
@@ -3933,14 +3933,10 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 "global_kv_tap_checkpoint is configured but weights.draft.global_kv_tap was not loaded"
             )
         global_kv_index_state = (
-            GlobalKVIndexState.allocate(state_rows + 1, device, topk=tap_weights.k_sel)
+            GlobalKVIndexState.from_pool(pool, reset=not bool(unbacked_dynamic))
             if tap_weights is not None
             else None
         )
-        if global_kv_index_state is not None:
-            session.register_benchmark_resource(
-                "global_kv_indices", global_kv_index_state, restore=global_kv_index_state.reset
-            )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -4729,7 +4725,11 @@ def _finalize_prepared_rank_model(
     )
     if coupled_confidence_sha is None and getattr(config, "confidence_mlp_path", None) is not None:
         coupled_confidence_sha = load_confidence_mlp_sidecar(config.confidence_mlp_path)[1]
-    tap_enabled = getattr(config, "global_kv_tap_checkpoint", None) is not None and config.dspark
+    tap_enabled = (
+        getattr(config, "global_kv_tap_checkpoint", None) is not None
+        and config.dspark
+        and not config.is_dfly2
+    )
     tap_report_fields: dict[str, object] = {}
     if tap_enabled:
         resolved_tap_sha = (

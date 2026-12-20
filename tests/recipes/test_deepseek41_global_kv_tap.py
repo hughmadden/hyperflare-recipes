@@ -1361,8 +1361,32 @@ def test_p2_11_compact_pcie_sync_channel_and_max_batch_size():
 
 
 def test_p2_12_exact_index_state_vram_and_separate_graph_overhead(stage1_bundle):
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+    from hyperflare_recipes.recipes.deepseek41.pool import continuation_layout
     from ignition.planning import Gpu
     from ignition.preparation.bootstrap import common_preparation_kwargs
+
+    full_text = {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "compress_ratios": [*QUALIFIED_ENCODER_SCHEDULE["compress_ratios"], 0, 0, 0],
+        "num_nextn_predict_layers": 3,
+        "dspark_block_size": 8,
+        "dspark_noise_token_id": 0,
+        "dspark_target_layer_ids": [0, 19, 39],
+        "dspark_markov_rank": 256,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": 3,
+    }
+    full_cfg = ModelConfig(full_text, {})
+    layout_off = continuation_layout(full_cfg, dspark=True, global_kv_tap=False)
+    layout_on = continuation_layout(full_cfg, dspark=True, global_kv_tap=True)
+    assert layout_off.row_bytes == 3_043_840
+    assert layout_on.row_bytes == 3_043_840 + GLOBAL_KV_INDEX_ROW_BYTES == 3_045_888
 
     ckpt_1214 = next(c for c in RECIPE.checkpoints if c.alias == "deepseek-v4.1-flash-1214")
     gpus_sm121 = tuple(
@@ -1387,11 +1411,16 @@ def test_p2_12_exact_index_state_vram_and_separate_graph_overhead(stage1_bundle)
         vocabulary_parallel_sampling=True, multi_host=True, global_kv_tap_checkpoint=str(stage1_bundle),
     )
 
-    # Exact 0-byte error across default (128), 256, and 2,048 snapshots in real planning.fit()!
-    for requested_snaps, expected_idx_bytes in (
-        (None, 526_336),   # 128 default snapshots: 2048 * (128 + 16*8 + 1)
-        (256, 788_480),    # 256 snapshots:         2048 * (256 + 16*8 + 1)
-        (2048, 4_458_496), # 2048 snapshots:        2048 * (2048 + 16*8 + 1)
+    exp_roce_ov = global_kv_tap_graph_overhead_bytes(request_capacity=16, world_size=4, multi_host=True)
+    live_rows = 1 + request_capacity(16) * 8  # null row + execution_rows = 129
+    exp_live_physical_delta = live_rows * GLOBAL_KV_INDEX_ROW_BYTES  # 264,192 B (snapshot-invariant!)
+
+    # Verify physical VRAM accounting separately from virtual STATE_ROWS reservation across
+    # default (128), 256, and 2,048 snapshots: 0 physical snapshot bytes charged or allocated!
+    for requested_snaps, expected_total_logical in (
+        (None, 526_336),    # 128 snapshots: 264,192 physical live + 262,144 virtual snapshot
+        (256, 788_480),     # 256 snapshots: 264,192 physical live + 524,288 virtual snapshot
+        (2048, 4_458_496),  # 2048 snapshots: 264,192 physical live + 4,194,304 virtual snapshot
     ):
         p_off = planning.fit(
             RECIPE, ckpt_1214, gpus_sm121, parameters=params_off_roce, cache_states=requested_snaps
@@ -1400,22 +1429,32 @@ def test_p2_12_exact_index_state_vram_and_separate_graph_overhead(stage1_bundle)
             RECIPE, ckpt_1214, gpus_sm121, parameters=params_on_roce, cache_states=requested_snaps
         )
         assert p_on.snapshots == p_off.snapshots
+        assert p_off.costs.state_row_bytes == layout_off.row_bytes
+        assert p_on.costs.state_row_bytes == layout_on.row_bytes
+        # Physical VRAM deltas (strictly separate from virtual snapshot reservation):
         assert p_on.weights_bytes - p_off.weights_bytes == GLOBAL_KV_TAP_DEVICE_BYTES
-        assert p_on.costs.state_row_bytes - p_off.costs.state_row_bytes == GLOBAL_KV_INDEX_ROW_BYTES
-        planned_idx_bytes = (
-            (p_on.live_bytes - p_off.live_bytes)
-            + (p_on.to_dict()["snapshot_virtual_bytes"] - p_off.to_dict()["snapshot_virtual_bytes"])
+        assert p_on.live_bytes - p_off.live_bytes == exp_live_physical_delta
+        assert p_on.graph_bytes - p_off.graph_bytes == exp_roce_ov
+        assert (p_on.fixed_bytes - p_off.fixed_bytes) == (
+            GLOBAL_KV_TAP_DEVICE_BYTES + exp_live_physical_delta + exp_roce_ov
         )
-        exact_alloc_bytes = global_kv_index_state_bytes(
-            snapshots=p_on.snapshots,
-            request_capacity=request_capacity(16),
-            max_speculative_width=8,
+        # Virtual STATE_ROWS reservation delta (excluded from physical fixed_bytes):
+        virt_delta = (
+            p_on.to_dict()["snapshot_virtual_bytes"] - p_off.to_dict()["snapshot_virtual_bytes"]
         )
-        assert planned_idx_bytes == exact_alloc_bytes == expected_idx_bytes
-        # Verify bootstrap.py recovers exact plan.snapshots with 0-row drift!
+        assert virt_delta == p_on.snapshots * GLOBAL_KV_INDEX_ROW_BYTES
+        assert (
+            exp_live_physical_delta + virt_delta
+            == global_kv_index_state_bytes(
+                snapshots=p_on.snapshots,
+                request_capacity=request_capacity(16),
+                max_speculative_width=8,
+            )
+            == expected_total_logical
+        )
+        # Verify ContinuationPool layout recovers exact plan.snapshots with 0-row drift!
         prep_kw = common_preparation_kwargs(p_on, kernel_cache=None, retain_graphs=False)
-        recovered_snaps = prep_kw["snapshot_budget_bytes"] // (3_043_840 + GLOBAL_KV_INDEX_ROW_BYTES)
-        assert recovered_snaps == p_on.snapshots
+        assert layout_on.snapshot_capacity(prep_kw["snapshot_budget_bytes"]) == p_on.snapshots
 
     # Verify TP8 PCIe staging matches exact b12x _staging_layout (1,856,000 B at 16 rows)
     # and exceeds RoCE TP4 graph overhead.
@@ -1431,7 +1470,6 @@ def test_p2_12_exact_index_state_vram_and_separate_graph_overhead(stage1_bundle)
     p_on_8 = planning.fit(RECIPE, ckpt_1214, gpus_sm89, parameters=params_on_tp8, cache_states=256)
     assert pcie_dcp_staging_bytes(rows=16, cols=8192, world_size=8) == 1_856_000
     exp_pcie_ov = global_kv_tap_graph_overhead_bytes(request_capacity=16, world_size=8, multi_host=False)
-    exp_roce_ov = global_kv_tap_graph_overhead_bytes(request_capacity=16, world_size=4, multi_host=True)
     assert p_on_8.graph_bytes - p_off_8.graph_bytes == exp_pcie_ov
     assert p_on.graph_bytes - p_off.graph_bytes == exp_roce_ov
     assert exp_pcie_ov > exp_roce_ov > 0
@@ -2050,3 +2088,127 @@ def test_r2_p2_8_extractor_cache_key_separates_revisions_and_index():
     ns_idx = mod.range_cache_namespace("org/repo-a", rev1, "idxhash2")
     assert len({ns_base, ns_repo, ns_rev, ns_idx}) == 4
     assert ns_base == mod.range_cache_namespace("org/repo-a", rev1.upper(), "idxhash1")
+
+
+# ---------------------------------------------------------------------------
+# Round 5 (P2 #7): GlobalKVIndexState VMM-backed natively in ContinuationPool
+# ---------------------------------------------------------------------------
+
+
+def test_r5_p2_7_global_kv_index_state_vmm_backed_in_continuation_pool():
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds41_bootstrap
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+    from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool, continuation_layout
+    from ignition.components.state import gather_rows
+
+    full_text = {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "compress_ratios": [*QUALIFIED_ENCODER_SCHEDULE["compress_ratios"], 0, 0, 0],
+        "num_nextn_predict_layers": 3,
+        "dspark_block_size": 8,
+        "dspark_noise_token_id": 0,
+        "dspark_target_layer_ids": [0, 19, 39],
+        "dspark_markov_rank": 256,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": 3,
+    }
+    cfg = ModelConfig(full_text, {})
+
+    # 1. continuation_layout guards & exact 2,048 B region geometry + draft-prefix naming.
+    with pytest.raises(ValueError, match="requires dspark=True"):
+        continuation_layout(cfg, dspark=False, global_kv_tap=True)
+    layout_off = continuation_layout(cfg, dspark=True, global_kv_tap=False)
+    layout_on = continuation_layout(cfg, dspark=True, global_kv_tap=True)
+    assert layout_off.row_bytes == 3_043_840
+    assert layout_on.row_bytes == 3_045_888 == layout_off.row_bytes + GLOBAL_KV_INDEX_ROW_BYTES
+    region = layout_on.region("draft_global_kv_indices")
+    assert region.name.startswith("draft")  # Excluded automatically on -no-mtp maintenance graphs.
+    assert region.shape == (512,) and region.dtype == torch.int32 and region.nbytes == 2048
+    assert region.offset % 256 == 0
+    assert default_dspark_snapshot_capacity(global_kv_tap=True) == layout_on.snapshot_capacity()
+
+    # 2. ContinuationPool allocation aliases reserved_backing directly (zero separate GPU allocation).
+    pool = ContinuationPool.allocate(cfg, slots=24, pages=4, device="cpu", dspark=True, global_kv_tap=True)
+    view = pool.global_kv_indices()
+    assert view.shape == (24, 512)
+    assert view.dtype == torch.int32
+    assert view.stride(1) == 1
+    assert view.stride(0) == layout_on.row_bytes // 4
+    assert view.untyped_storage().data_ptr() == pool.reserved_backing.untyped_storage().data_ptr()
+
+    # 3. Simulate partial VMM backing (memory_capacity[0] = 6 of 24 reserved rows) with canary
+    #    values in unbacked rows 6..23; verify zero unbacked-row touches across all operations.
+    canary = 777_777
+    view.fill_(canary)
+    pool.memory_capacity[0] = 6
+
+    # reset=False (tight_tp3_resident unmapped-dynamic-during-compile mode) performs zero writes.
+    state_deferred = GlobalKVIndexState.from_pool(pool, reset=False)
+    assert torch.all(view == canary)
+
+    # reset=True (and pool.clear_for_preparation()) initialize ONLY rows 0..5 to -1.
+    state = GlobalKVIndexState.from_pool(pool, reset=True)
+    assert torch.all(state.indices[:6] == -1)
+    assert torch.all(state.indices[6:] == canary)
+    pool.backing[:6].fill_(42)
+    pool.clear_for_preparation()
+    assert torch.all(pool.backing[:6, :region.offset] == 0)
+    assert torch.all(state.indices[:6] == -1)
+    assert torch.all(state.indices[6:] == canary)
+
+    # commit() writes backed row 3 and refuses to touch unbacked row 10 (>= memory_capacity[0]).
+    selected = torch.arange(2 * 512, dtype=torch.int32).view(2, 512)
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        state_rows=torch.tensor([3, 10], dtype=torch.int64),
+    )
+    counts = torch.tensor([1, 1], dtype=torch.int32)
+    state.commit(selected, counts, meta)
+    assert torch.equal(state.indices[3], selected[0])
+    assert torch.all(state.indices[10] == canary)
+
+    # load() returns row 3's committed indices and -1 for unbacked row 10 and OOB row -1.
+    loaded = state.load(torch.tensor([3, 10, -1], dtype=torch.int64))
+    assert torch.equal(loaded[0], selected[0])
+    assert torch.all(loaded[1] == -1)
+    assert torch.all(loaded[2] == -1)
+
+    # gather_rows works cleanly on the strided 2D ContinuationPool view.
+    gathered = torch.empty((1, 512), dtype=torch.int32)
+    gather_rows(pool.global_kv_indices(), torch.tensor([3], dtype=torch.int64), gathered)
+    assert torch.equal(gathered[0], selected[0])
+
+    # clear_admitted_rows() clears backed row 3 and refuses to touch unbacked row 15.
+    state.clear_admitted_rows(
+        admission_slots=torch.tensor([0, 1], dtype=torch.int64),
+        admission_count=torch.tensor([2], dtype=torch.int32),
+        request_state_rows=torch.tensor([[3, 0], [15, 0]], dtype=torch.int64),
+        command_errors=torch.tensor([0, 0], dtype=torch.int32),
+        admission_errors=torch.tensor([0, 0], dtype=torch.int32),
+        capacity=2,
+    )
+    assert torch.all(state.indices[3] == -1)
+    assert torch.all(state.indices[15] == canary)
+
+    # Simulate Helios runtime VMM STATE_ROWS growth (memory_capacity[0]: 6 -> 12):
+    # row 10 immediately becomes writable and readable without reallocation!
+    pool.memory_capacity[0] = 12
+    state.commit(selected, counts, meta)
+    loaded_grown = state.load(torch.tensor([3, 10, 15], dtype=torch.int64))
+    assert torch.equal(loaded_grown[0], selected[0])
+    assert torch.equal(loaded_grown[1], selected[1])
+    assert torch.all(loaded_grown[2] == -1)
+
+    # 4. Bootstrap wiring contract: from_pool only, zero eager GlobalKVIndexState.allocate,
+    #    zero duplicate benchmark resource registration aliasing ContinuationPool.
+    boot_src = inspect.getsource(ds41_bootstrap)
+    assert "GlobalKVIndexState.from_pool(pool, reset=not bool(unbacked_dynamic))" in boot_src
+    assert "GlobalKVIndexState.allocate(" not in boot_src
+    assert 'register_benchmark_resource(\n                "global_kv_indices"' not in boot_src
+    assert '"global_kv_indices"' not in boot_src
+    assert state_deferred.indices.data_ptr() == state.indices.data_ptr()

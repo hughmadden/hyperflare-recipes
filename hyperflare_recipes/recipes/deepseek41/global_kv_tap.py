@@ -112,18 +112,25 @@ def _global_kv_index_commit_direct_kernel(
     Counts,
     StateRows,
     IndexTable,
+    MemoryCapacity,
     SEL_STRIDE,
     TAB_STRIDE,
     TOTAL_ROWS,
     CAP,
     TOPK: tl.constexpr,
     BK: tl.constexpr,
+    HAS_CAPACITY: tl.constexpr,
 ):
     """Copy each live request's terminal logical top-K row into ``IndexTable[state_row]``."""
     b = tl.program_id(0).to(tl.int64)
     count = tl.load(Counts + b).to(tl.int64)
     srow = tl.load(StateRows + b).to(tl.int64)
-    if count <= 0 or srow < 0 or srow >= CAP or TOTAL_ROWS <= 0:
+    cap_i64 = tl.full((), CAP, tl.int64)
+    if HAS_CAPACITY:
+        limit = tl.minimum(tl.load(MemoryCapacity).to(tl.int64), cap_i64)
+    else:
+        limit = cap_i64
+    if count <= 0 or srow < 0 or srow >= limit or TOTAL_ROWS <= 0:
         return
     qsl = tl.load(QueryStartLoc + b).to(tl.int64)
     term_flat = tl.minimum(tl.maximum(qsl + count - 1, 0), TOTAL_ROWS - 1)
@@ -185,6 +192,7 @@ def _global_kv_index_scatter_from_allgather_kernel(
     Counts,
     StateRows,
     IndexTable,
+    MemoryCapacity,
     TAB_STRIDE,
     CAP,
     WORLD: tl.constexpr,
@@ -193,12 +201,18 @@ def _global_kv_index_scatter_from_allgather_kernel(
     BK: tl.constexpr,
     SENTINEL: tl.constexpr,
     USE_OWNERSHIP_SCAN: tl.constexpr,
+    HAS_CAPACITY: tl.constexpr,
 ):
     """Consume gathered ``[TOPK]`` terminal indices (rank-0 slice or unique owner) and scatter."""
     b = tl.program_id(0).to(tl.int64)
     count = tl.load(Counts + b).to(tl.int64)
     srow = tl.load(StateRows + b).to(tl.int64)
-    if count <= 0 or srow < 0 or srow >= CAP:
+    cap_i64 = tl.full((), CAP, tl.int64)
+    if HAS_CAPACITY:
+        limit = tl.minimum(tl.load(MemoryCapacity).to(tl.int64), cap_i64)
+    else:
+        limit = cap_i64
+    if count <= 0 or srow < 0 or srow >= limit:
         return
     k = tl.arange(0, BK)
     km = k < TOPK
@@ -238,12 +252,14 @@ def _global_kv_index_clear_admitted_kernel(
     CommandErrors,
     AdmissionErrors,
     IndexTable,
+    MemoryCapacity,
     RSR_STRIDE,
     TAB_STRIDE,
     CAP,
     SLOTS_CAP,
     TOPK: tl.constexpr,
     BK: tl.constexpr,
+    HAS_CAPACITY: tl.constexpr,
 ):
     """Fill ``IndexTable[state_row] = -1`` for every admitted/restored slot with zero errors."""
     cmd = tl.program_id(0).to(tl.int64)
@@ -256,7 +272,12 @@ def _global_kv_index_clear_admitted_kernel(
     if slot < 0 or slot >= SLOTS_CAP:
         return
     srow = tl.load(RequestStateRows + slot * RSR_STRIDE).to(tl.int64)
-    if srow < 0 or srow >= CAP:
+    cap_i64 = tl.full((), CAP, tl.int64)
+    if HAS_CAPACITY:
+        limit = tl.minimum(tl.load(MemoryCapacity).to(tl.int64), cap_i64)
+    else:
+        limit = cap_i64
+    if srow < 0 or srow >= limit:
         return
     k = tl.arange(0, BK)
     km = k < TOPK
@@ -364,12 +385,39 @@ class GlobalKVIndexState:
     never read stale indices or trigger out-of-bounds KV loads.
     """
 
-    def __init__(self, indices: torch.Tensor) -> None:
-        if indices.ndim != 2 or indices.dtype != torch.int32:
+    def __init__(self, indices: torch.Tensor, *, memory_capacity: torch.Tensor | None = None) -> None:
+        if indices.ndim != 2 or indices.dtype != torch.int32 or indices.stride(1) != 1:
             raise ValueError(
-                f"GlobalKVIndexState requires 2D int32 tensor, got {tuple(indices.shape)} {indices.dtype}"
+                "GlobalKVIndexState requires 2D int32 tensor with unit inner stride, got "
+                f"shape={tuple(indices.shape)} dtype={indices.dtype} stride={tuple(indices.stride())}"
             )
+        if memory_capacity is not None:
+            if (
+                not isinstance(memory_capacity, torch.Tensor)
+                or memory_capacity.ndim < 1
+                or memory_capacity.numel() < 1
+                or memory_capacity.dtype != torch.int64
+                or memory_capacity.device != indices.device
+            ):
+                raise ValueError(
+                    "GlobalKVIndexState memory_capacity must be a nonempty int64 tensor on indices.device"
+                )
         self.indices = indices
+        self._memory_capacity = memory_capacity
+
+    @classmethod
+    def from_pool(cls, pool, *, reset: bool = True) -> "GlobalKVIndexState":
+        """Bind ``GlobalKVIndexState`` directly to ``ContinuationPool``'s VMM-backed index region.
+
+        Physical VRAM backing matches ``ContinuationPool``'s ``backed_slots`` (live + execution rows),
+        while snapshot rows remain virtually reserved in ``STATE_ROWS`` with zero extra eager VRAM.
+        Pass ``reset=False`` when ``ContinuationPool``'s dynamic VMM backing is temporarily unmapped
+        during tight-VRAM compilation (``materialize()`` restores & clears before capture).
+        """
+        state = cls(pool.global_kv_indices(), memory_capacity=pool.memory_capacity)
+        if reset:
+            state.reset()
+        return state
 
     @classmethod
     def allocate(
@@ -383,6 +431,11 @@ class GlobalKVIndexState:
         return cls(buf)
 
     def reset(self) -> None:
+        if self._memory_capacity is not None:
+            backed = min(int(self.indices.shape[0]), max(0, int(self._memory_capacity[0].item())))
+            if backed > 0:
+                self.indices[:backed].fill_(-1)
+            return
         self.indices.fill_(-1)
 
     def clear_admitted_rows(
@@ -414,6 +467,7 @@ class GlobalKVIndexState:
             return
         if self.indices.is_cuda:
             bk = max(16, triton.next_power_of_2(topk))
+            cap_tensor = admission_slots if self._memory_capacity is None else self._memory_capacity
             torch.library.wrap_triton(_global_kv_index_clear_admitted_kernel)[(int(capacity),)](
                 admission_slots.contiguous(),
                 admission_count.contiguous(),
@@ -421,15 +475,22 @@ class GlobalKVIndexState:
                 command_errors.contiguous(),
                 admission_errors.contiguous(),
                 self.indices,
+                cap_tensor,
                 int(request_state_rows.stride(0)),
                 self.indices.stride(0),
                 cap,
                 slots_cap,
                 TOPK=topk,
                 BK=bk,
+                HAS_CAPACITY=self._memory_capacity is not None,
                 num_warps=4 if bk >= 256 else 1,
             )
             return
+        limit = (
+            min(cap, max(0, int(self._memory_capacity[0].item())))
+            if self._memory_capacity is not None
+            else cap
+        )
         rsr_col0 = request_state_rows[:, 0] if request_state_rows.ndim == 2 else request_state_rows
         count = min(int(capacity), max(0, int(admission_count.reshape(-1)[0].item())))
         for cmd in range(count):
@@ -438,16 +499,38 @@ class GlobalKVIndexState:
             slot = int(admission_slots[cmd].item())
             if 0 <= slot < slots_cap:
                 srow = int(rsr_col0[slot].item())
-                if 0 <= srow < cap:
+                if 0 <= srow < limit:
                     self.indices[srow].fill_(-1)
 
     def load(self, state_rows: torch.Tensor) -> torch.Tensor:
-        """Return ``[B, topk]`` int32 cached indices for ``state_rows`` (OOB rows yield ``-1``)."""
+        """Return ``[B, topk]`` int32 cached indices for ``state_rows`` (OOB/unbacked rows yield ``-1``)."""
         cap = int(self.indices.shape[0])
+        topk = int(self.indices.shape[1])
         srows = state_rows.to(torch.int64)
-        valid = (srows >= 0) & (srows < cap)
-        safe = srows.clamp(0, max(cap - 1, 0))
-        gathered = self.indices.index_select(0, safe)
+        if cap == 0:
+            return torch.full(
+                (int(srows.numel()), topk),
+                -1,
+                dtype=self.indices.dtype,
+                device=self.indices.device,
+            )
+        if self._memory_capacity is not None:
+            limit = self._memory_capacity[0].to(device=srows.device, dtype=torch.int64).clamp(min=0, max=cap)
+        else:
+            limit = cap
+        valid = (srows >= 0) & (srows < limit)
+        safe = torch.where(valid, srows, torch.zeros_like(srows))
+        if self.indices.is_cuda:
+            from ignition.components.state import gather_rows
+
+            gathered = torch.empty(
+                (int(safe.numel()), topk),
+                dtype=self.indices.dtype,
+                device=self.indices.device,
+            )
+            gather_rows(self.indices, safe, gathered)
+        else:
+            gathered = self.indices.index_select(0, safe)
         return torch.where(valid[:, None], gathered, torch.full_like(gathered, -1))
 
     def commit(
@@ -492,6 +575,7 @@ class GlobalKVIndexState:
             qsl_c = metadata.query_start_loc.contiguous()
             cnt_c = counts.contiguous()
             srows_c = metadata.state_rows.contiguous()
+            cap_tensor = cnt_c if self._memory_capacity is None else self._memory_capacity
             if not use_sync and not use_row_map:
                 torch.library.wrap_triton(_global_kv_index_commit_direct_kernel)[(batch,)](
                     sel_c,
@@ -499,12 +583,14 @@ class GlobalKVIndexState:
                     cnt_c,
                     srows_c,
                     self.indices,
+                    cap_tensor,
                     sel_c.stride(0),
                     self.indices.stride(0),
                     total_rows,
                     cap,
                     TOPK=topk,
                     BK=bk,
+                    HAS_CAPACITY=self._memory_capacity is not None,
                     num_warps=4 if bk >= 256 else 1,
                 )
                 return
@@ -533,6 +619,7 @@ class GlobalKVIndexState:
                     cnt_c,
                     srows_c,
                     self.indices,
+                    cap_tensor,
                     self.indices.stride(0),
                     cap,
                     WORLD=sync_indices_fn.world_size,
@@ -541,12 +628,18 @@ class GlobalKVIndexState:
                     BK=bk,
                     SENTINEL=UNOWNED_INDEX_SENTINEL,
                     USE_OWNERSHIP_SCAN=use_row_map,
+                    HAS_CAPACITY=self._memory_capacity is not None,
                     num_warps=4 if bk >= 256 else 1,
                 )
                 return
             synced = sync_indices_fn(term_sel) if use_sync else term_sel
             srows = srows_c.to(torch.int64)
-            active = (cnt_c.to(torch.int64) > 0) & (srows >= 0) & (srows < cap)
+            limit = (
+                self._memory_capacity[0].to(device=srows.device, dtype=torch.int64).clamp(min=0, max=cap)
+                if self._memory_capacity is not None
+                else cap
+            )
+            active = (cnt_c.to(torch.int64) > 0) & (srows >= 0) & (srows < limit)
             if bool(active.any()):
                 self.indices[srows[active]] = synced[active]
             return
@@ -601,8 +694,13 @@ class GlobalKVIndexState:
                 term_sel,
             )
 
+        limit = (
+            min(cap, max(0, int(self._memory_capacity[0].item())))
+            if self._memory_capacity is not None
+            else cap
+        )
         srows = metadata.state_rows.to(torch.int64)
-        active = (counts64 > 0) & (srows >= 0) & (srows < cap)
+        active = (counts64 > 0) & (srows >= 0) & (srows < limit)
         if bool(active.any()):
             self.indices[srows[active]] = synced[active]
 

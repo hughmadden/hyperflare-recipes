@@ -28,9 +28,11 @@ def page_bytes(config):
     return sum(shape[0] for _, shape in page_specs(config))
 
 
-def continuation_layout(config, *, dspark=False, dfly2=False):
+def continuation_layout(config, *, dspark=False, dfly2=False, global_kv_tap=False):
     if dspark and dfly2:
         raise ValueError("continuation layout cannot enable both DSpark and DFly2 regions")
+    if global_kv_tap and not dspark:
+        raise ValueError("global_kv_tap continuation region requires dspark=True")
     regions = [(f"layer{i}.window", (config.text["sliding_window"] * SWA_RECORD_BYTES,), torch.uint8)
                for i in range(config.layers)]
     for source in config.sources:
@@ -44,6 +46,8 @@ def continuation_layout(config, *, dspark=False, dfly2=False):
     if dspark:
         regions.extend((f"draft{i}.window", (128 * SWA_RECORD_BYTES,), torch.uint8)
                        for i in range(config.draft.layers))
+        if global_kv_tap:
+            regions.append(("draft_global_kv_indices", (512,), torch.int32))
     elif dfly2:
         regions.extend((f"draft_index{i}", (config.draft.index_topk,), torch.int32)
                        for i in range(len(config.draft.target_index_layers)))
@@ -61,10 +65,11 @@ class ContinuationPool(PagedStateStorage):
 
     @classmethod
     def allocate(cls, config, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
-                 backed_slots=None, dspark=False, dfly2=False):
+                 backed_slots=None, dspark=False, dfly2=False, global_kv_tap=False):
         specs = tuple(page_specs(config))
         backing = PagedStateStorage.allocate(
-            continuation_layout(config, dspark=dspark, dfly2=dfly2), specs, slots, pages, device,
+            continuation_layout(config, dspark=dspark, dfly2=dfly2, global_kv_tap=global_kv_tap),
+            specs, slots, pages, device,
             storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots,
             pinned_pages=(name for name, _ in specs if name.endswith(".index_page")),
         )
@@ -77,3 +82,17 @@ class ContinuationPool(PagedStateStorage):
 
     def draft_index(self, ordinal):
         return self.region(f"draft_index{ordinal}")
+
+    def global_kv_indices(self):
+        """Expose reserved VMM-backed GlobalKVTap logical index rows inside ContinuationPool."""
+        return self.reserved_region("draft_global_kv_indices")
+
+    def clear_for_preparation(self):
+        super().clear_for_preparation()
+        if any(region.name == "draft_global_kv_indices" for region in self.layout.regions):
+            backed = min(
+                int(self.reserved_backing.shape[0]),
+                max(0, int(self.memory_capacity[0].item())),
+            )
+            if backed > 0:
+                self.global_kv_indices()[:backed].fill_(-1)

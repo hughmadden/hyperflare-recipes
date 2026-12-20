@@ -131,7 +131,11 @@ _SAFETENSORS_DTYPE_MAP: dict[str, torch.dtype] = {
 }
 
 
-def default_dspark_snapshot_capacity(snapshot_budget_bytes: int | None = None) -> int:
+def default_dspark_snapshot_capacity(
+    snapshot_budget_bytes: int | None = None,
+    *,
+    global_kv_tap: bool = False,
+) -> int:
     """Derive snapshot row capacity from ``continuation_layout(..., dspark=True)``."""
     from ignition.preparation.bootstrap import BasePreparationConfig
     from .config import ModelConfig, QUALIFIED_ENCODER_SCHEDULE, TEXT_GEOMETRY
@@ -156,7 +160,7 @@ def default_dspark_snapshot_capacity(snapshot_budget_bytes: int | None = None) -
         "dspark_n_routed_experts": 128,
         "dspark_num_experts_per_tok": 3,
     }
-    layout = continuation_layout(ModelConfig(text, {}), dspark=True)
+    layout = continuation_layout(ModelConfig(text, {}), dspark=True, global_kv_tap=bool(global_kv_tap))
     return int(layout.snapshot_capacity(budget))
 
 
@@ -213,10 +217,13 @@ def global_kv_index_state_bytes(
     max_speculative_width: int,
     k_sel: int = STAGE1_K_SEL,
 ) -> int:
-    """Return exact device bytes for ``GlobalKVIndexState`` matching ``bootstrap.py`` allocation.
+    """Return total logical (live physical + snapshot virtual) ``draft_global_kv_indices`` bytes.
 
-    ``bootstrap.py`` allocates ``state_rows + 1`` rows of ``k_sel`` int32 indices where
-    ``state_rows = snapshots + request_capacity * max_speculative_width``.
+    ``GlobalKVIndexState.from_pool(pool)`` binds directly to ``ContinuationPool``'s VMM-backed
+    ``STATE_ROWS`` region ``draft_global_kv_indices`` (``GLOBAL_KV_INDEX_ROW_BYTES = 2,048 B/row``):
+    live/execution rows are physically backed in VRAM (matching ``plan.live_bytes``), while
+    snapshot rows are virtually reserved in ``STATE_ROWS`` (matching ``plan.snapshot_virtual_bytes``)
+    with zero separate eager physical GPU allocation.
     """
     if (
         type(snapshots) is not int
