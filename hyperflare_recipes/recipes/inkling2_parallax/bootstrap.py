@@ -1049,6 +1049,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         raise ValueError("Inkling-2 Parallax requires an SM103 GPU (GB300/B300)")
 
     parallax = config.parallax
+    core_storage.bind_worker_sm_count(parallax.worker_sm_count)
     worker_sms, compute_sms = query_green_context_compute_sms(config.devices[0], parallax.worker_sm_count)
 
     with phase(progress, "Inspect checkpoint"):

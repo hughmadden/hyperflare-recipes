@@ -759,6 +759,8 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
 
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
+    if config.sm103 is not None and config.sm103.dynamic_mover is not None:
+        core_storage.bind_worker_sm_count(config.sm103.dynamic_mover.worker_sm_count)
     if rank != 0 or group is not None or len(config.devices) != 1:
         raise ValueError("reference SM103 preparation requires one local GPU rank")
     snapshot = Path(snapshot).resolve()
