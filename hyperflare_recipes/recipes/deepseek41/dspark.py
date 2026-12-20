@@ -34,6 +34,7 @@ from .global_kv_tap import (
     PreparedGlobalKVTap,
     _fast_rmsnorm_cuda,
 )
+from .solospec_weights import validate_target_global_kv_geometry
 from .decoder import (
     PreparedLayer,
     _link_cute_megakernel_post_norm_layers,
@@ -292,6 +293,15 @@ class PreparedDraft:
         )
         self.global_kv_index_state = global_kv_index_state
         if tap_weights is not None:
+            kv_page_key = f"layer{tap_weights.kv_source_layer}.latent_page"
+            if kv_page_key not in pool.pages:
+                raise KeyError(f"GlobalKVTap requires read-only target KV page {kv_page_key!r}")
+            validate_target_global_kv_geometry(
+                weights.config,
+                tap_weights,
+                latent_page=pool.pages[kv_page_key],
+                page_size=PAGE_TOKENS,
+            )
             backbone_tap = None if backbone is None else getattr(backbone, "global_kv_tap", None)
             if (
                 backbone_tap is not None
@@ -300,9 +310,6 @@ class PreparedDraft:
             ):
                 self.global_kv_tap = backbone_tap
             else:
-                kv_page_key = f"layer{tap_weights.kv_source_layer}.latent_page"
-                if kv_page_key not in pool.pages:
-                    raise KeyError(f"GlobalKVTap requires read-only target KV page {kv_page_key!r}")
                 tap_rotary = (
                     self._rotary
                     if self._rotary is not None

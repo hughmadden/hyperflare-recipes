@@ -11348,6 +11348,10 @@ class PreparedDecoder:
             if (global_kv_index_state is not None and tap_weights is not None and not self.encoder_only)
             else None
         )
+        if self.global_kv_index_layer is not None:
+            from .solospec_weights import validate_target_global_kv_geometry
+
+            validate_target_global_kv_geometry(weights.config, tap_weights)
         self._global_kv_to_local_row = None
         self.global_kv_index_sync = None
         self._compact_logits_requested = bool(compact_logits)

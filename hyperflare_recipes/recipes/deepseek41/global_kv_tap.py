@@ -1582,6 +1582,26 @@ class PreparedGlobalKVTap:
         record_numeric_tensor(self.frequencies)
         self.eps = float(eps)
         self.page_size = int(page_size)
+        if self.page_size != PAGE_TOKENS:
+            raise ValueError(
+                f"Stage-1 GlobalKVTap requires page_size={PAGE_TOKENS} (ratio=1), got {self.page_size!r}"
+            )
+        if int(k_sel) != int(weights.k_sel):
+            raise ValueError(
+                f"GlobalKVTap k_sel={k_sel!r} disagrees with weights.k_sel={weights.k_sel!r}"
+            )
+        expected_page_bytes = self.page_size * 288
+        if (
+            getattr(latent_page, "ndim", None) != 2
+            or getattr(latent_page, "dtype", None) != torch.uint8
+            or int(latent_page.shape[0]) < 1
+            or int(latent_page.shape[1]) != expected_page_bytes
+        ):
+            raise ValueError(
+                f"GlobalKVTap requires 2D uint8 latent_page with width {expected_page_bytes} B "
+                f"(ratio=1, {self.page_size} NVFP4 records/page); got "
+                f"shape={getattr(latent_page, 'shape', None)} dtype={getattr(latent_page, 'dtype', None)}"
+            )
         self.dim = int(weights.dim)
         self.head_dim = int(weights.head_dim)
         self.num_heads = int(weights.num_heads)

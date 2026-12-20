@@ -149,6 +149,7 @@ from .dspark import GlobalKVIndexState, PreparedDraft
 from .solospec_weights import (
     GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK,
     inspect_global_kv_tap_checkpoint,
+    pcie_dcp_staging_bytes,
 )
 from .engram import LookaheadInputs, Tables, engram_allgather_min_tokens
 from hyperflare_recipes.components.grammar_delivery import (
@@ -1584,9 +1585,10 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
             shard_bytes = _align256(max_kv_shard_rows * 512 * 2)
             total += _align256((world - 1) * shard_bytes + 272 * 128 + 4096)
     if config.dspark and getattr(config, "global_kv_tap_checkpoint", None) is not None:
-        total += _dcp_bytes(
-            max(16, config.request_capacity),
-            GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * world,
+        total += pcie_dcp_staging_bytes(
+            rows=max(16, config.request_capacity),
+            cols=GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * world,
+            world_size=world,
         )
     push_v2_bytes = _push_v2_inbox_aligned_bytes(policy, world)
     if push_v2_bytes > 0:

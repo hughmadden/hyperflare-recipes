@@ -74,13 +74,17 @@ from hyperflare_recipes.recipes.deepseek41.solospec_weights import (
     STAGE1_O_RANK,
     STAGE1_Q_RANK,
     STAGE1_TRAINED_HEAD_SPECS,
+    _parse_safetensors_header,
     _validate_stage1_tensor_inventory,
+    default_dspark_snapshot_capacity,
     global_kv_index_state_bytes,
     global_kv_tap_graph_overhead_bytes,
     inspect_global_kv_tap_checkpoint,
     load_mtp_merged_overrides,
     load_verified_stage1_snapshot,
+    pcie_dcp_staging_bytes,
     unswizzle_f8_128x4_scale_mma_to_32x32,
+    validate_target_global_kv_geometry,
 )
 from hyperflare_recipes.recipes.deepseek41.staged import wrap_staged_forward
 from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
@@ -1162,6 +1166,7 @@ def test_p2_9_lossless_fp8_markov_head_direct_resharding(stage1_bundle, world_si
                 self.device = torch.device("cpu")
                 self.global_kv_tap_checkpoint = stage1_bundle
                 self._global_kv_tap_info = snap.info
+                self._global_kv_tap_tensors = snap.tensors
                 self._sources = snap.tensors
 
             def load_tensor(self, name, *, dtype=None, **kw):
@@ -1226,6 +1231,7 @@ def test_p2_10_fused_q_angles_extend_uses_q_angles_present():
         is_cuda = True
         device = torch.device("cpu")
         ndim = 2
+        dtype = torch.uint8
         shape = (2, 128 * 288)
 
     with (
@@ -1371,21 +1377,28 @@ def test_p2_12_exact_index_state_vram_and_separate_graph_overhead(stage1_bundle)
         )
         ctx_tp8 = ParameterContext(recipe=RECIPE, checkpoint=None, root=params_on, gpus=(gpu_sm89,) * 8, world_size=8)
         slots = request_capacity(mc)
+        expected_snapshots = max(
+            default_dspark_snapshot_capacity(),
+            planning.CACHE_STATES_PER_REQUEST * mc,
+        )
+        assert expected_snapshots == 1411
         expected_idx_bytes = global_kv_index_state_bytes(
-            snapshots=planning.CACHE_STATES_PER_REQUEST * mc,
+            snapshots=expected_snapshots,
             request_capacity=slots,
             max_speculative_width=1 + draft_toks,
         )
-        assert expected_idx_bytes == 2048 * (planning.CACHE_STATES_PER_REQUEST * mc + slots * (1 + draft_toks) + 1)
+        assert expected_idx_bytes == 2048 * (expected_snapshots + slots * (1 + draft_toks) + 1)
         delta_w = params_on.adjust_weights_bytes(100 << 30, ctx_tp8) - params_off.adjust_weights_bytes(100 << 30, ctx_tp8)
         assert delta_w == GLOBAL_KV_TAP_DEVICE_BYTES + expected_idx_bytes
 
-        # Graph overhead charged separately via adjust_rank_costs (PCIe TP8 > RoCE TP4 > 0).
+        # Graph overhead charged separately via adjust_rank_costs using exact b12x PCIe staging layout.
         base_costs = RECIPE.costs(8, spec, None)
         costs_off = params_off.adjust_rank_costs(base_costs, ctx_tp8)
         costs_on_pcie = params_on.adjust_rank_costs(base_costs, ctx_tp8)
         exp_pcie_ov = global_kv_tap_graph_overhead_bytes(request_capacity=slots, world_size=8, multi_host=False)
         assert costs_on_pcie.graph_bytes - costs_off.graph_bytes == exp_pcie_ov
+        if slots == 16:
+            assert pcie_dcp_staging_bytes(rows=16, cols=8192, world_size=8) == 1_856_000
 
         params_roce = DeepSeek41Parameters(
             max_concurrency=mc, speculation=spec, vision=VisionParameters(), mla_compute_mode="auto",
@@ -1674,3 +1687,336 @@ def test_prepare_draft_batch_gate_and_default_off():
             global_kv_index_state=None,
         )
         assert captured[-1]["use_global_kv_tap"] is False
+
+
+# ---------------------------------------------------------------------------
+# Independent review Round 2 targeted regressions (P1 #1–5, P2 #6–8)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_1_base_model_kv_geometry_and_ratio2_rejection():
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+
+    tap_w = GlobalKVTapWeights.from_tensors(_make_stage1_tap_tensors(seed=11), "cpu")
+    base_text = {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "compress_ratios": [*QUALIFIED_ENCODER_SCHEDULE["compress_ratios"], 0, 0, 0],
+    }
+    good_cfg = ModelConfig(base_text, {})
+    good_page = torch.zeros((2, 128 * 288), dtype=torch.uint8)
+    validate_target_global_kv_geometry(good_cfg, tap_w, latent_page=good_page, page_size=128)
+
+    # Ratio-2 at layers 20..39 produces 64 records/page (18,432 B) -> MUST be rejected.
+    ratio2_text = {
+        **base_text,
+        "compress_ratios": [0, 0] + [2] * 38 + [0, 0, 0],
+    }
+    ratio2_cfg = ModelConfig(ratio2_text, {})
+    with pytest.raises(ValueError, match="compression ratio=1"):
+        validate_target_global_kv_geometry(ratio2_cfg, tap_w)
+
+    # Layer 36 indexing a different KV source (layer 30 instead of layer 20) -> MUST be rejected.
+    split_kv_text = {
+        **base_text,
+        "kv_source_layer_ids": [2, 8, 14, 20, 30],
+        "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 30, 32, 36],
+    }
+    with pytest.raises(ValueError, match="selector layer 36 to index ratio=1 KV source layer 20"):
+        validate_target_global_kv_geometry(ModelConfig(split_kv_text, {}), tap_w)
+
+    # Mismatched index_topk -> MUST be rejected.
+    bad_topk_text = {**base_text, "index_topk": 256}
+    with pytest.raises(ValueError, match="index_topk=256"):
+        validate_target_global_kv_geometry(ModelConfig(bad_topk_text, {}), tap_w)
+
+    # Physical ratio-2 page width (64 * 288) rejected by BOTH validator and PreparedGlobalKVTap.
+    ratio2_page = torch.zeros((2, 64 * 288), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="width 36864 B"):
+        validate_target_global_kv_geometry(good_cfg, tap_w, latent_page=ratio2_page, page_size=128)
+    fake_rotary = SimpleNamespace(frequencies={True: torch.linspace(0.01, 0.5, 32, dtype=torch.float32)})
+    with pytest.raises(ValueError, match="width 36864 B"):
+        PreparedGlobalKVTap(tap_w, ratio2_page, fake_rotary, page_size=128)
+
+
+def test_r2_p1_2_safetensors_rejects_duplicate_json_keys_overlaps_holes_trailer():
+    def _pack(header_json: str, payload: bytes) -> bytes:
+        hb = header_json.encode("utf-8")
+        return struct.pack("<Q", len(hb)) + hb + payload
+
+    # Valid contiguous [0, 8] + [8, 16] passes.
+    ok_raw = _pack(
+        '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+        '"b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}',
+        b"\x00" * 16,
+    )
+    _, entries = _parse_safetensors_header(ok_raw, "ok")
+    assert set(entries) == {"a", "b"}
+
+    # Duplicate JSON key within one header -> rejected.
+    dup_json = _pack(
+        '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+        '"a":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}',
+        b"\x00" * 16,
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        _parse_safetensors_header(dup_json, "dup")
+
+    # Overlapping payload ranges (identical offsets [0, 8]) -> rejected.
+    overlap_raw = _pack(
+        '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+        '"b":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}',
+        b"\x00" * 8,
+    )
+    with pytest.raises(ValueError, match="overlaps preceding payload range"):
+        _parse_safetensors_header(overlap_raw, "overlap")
+
+    # Unreferenced gap/hole [8, 16) -> rejected.
+    hole_raw = _pack(
+        '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+        '"b":{"dtype":"F32","shape":[2],"data_offsets":[16,24]}}',
+        b"\x00" * 24,
+    )
+    with pytest.raises(ValueError, match="unreferenced payload gap"):
+        _parse_safetensors_header(hole_raw, "hole")
+
+    # Trailing unreferenced bytes [16, 24) -> rejected.
+    trailer_raw = _pack(
+        '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+        '"b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}',
+        b"\x00" * 24,
+    )
+    with pytest.raises(ValueError, match="trailing unreferenced payload bytes"):
+        _parse_safetensors_header(trailer_raw, "trailer")
+
+
+def test_r2_p1_3_immutable_record_no_reresolve_and_require_checksums(stage1_bundle, tmp_path):
+    # Bundle with NO checksum declarations (no files_sha256 and no SHA256SUMS) MUST fail closed.
+    no_cs_dir = _clone_bundle_dir(stage1_bundle, tmp_path / "no_checksums")
+    cfg_p = no_cs_dir / "global_kv_tap_config.json"
+    cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+    del cfg_d["files_sha256"]
+    cfg_p.write_text(json.dumps(cfg_d, indent=2), encoding="utf-8")
+    (no_cs_dir / "SHA256SUMS").unlink()
+    with pytest.raises(ValueError, match="usable checksum coverage"):
+        inspect_global_kv_tap_checkpoint(no_cs_dir, verify_sha256=True)
+
+    # Even if a file is replaced by a symlink mid-verification (after first read), composite digest
+    # and deserialized tensors MUST come strictly from the single-read immutable record.
+    race_dir = _clone_bundle_dir(stage1_bundle, tmp_path / "race")
+    expected_snap = load_verified_stage1_snapshot(race_dir, verify_sha256=True)
+    decoy_path = race_dir / "decoy.safetensors"
+    decoy_path.write_bytes(b"DECOY_BYTES_NEVER_READ")
+
+    orig_read_bytes = Path.read_bytes
+    swapped = {"done": False}
+
+    def _swap_after_tap_read(self: Path):
+        data = orig_read_bytes(self)
+        if not swapped["done"] and self.name == "global_kv_tap.safetensors":
+            swapped["done"] = True
+            self.unlink()
+            self.symlink_to(decoy_path.name)
+        return data
+
+    with patch.object(Path, "read_bytes", _swap_after_tap_read):
+        raced_snap = load_verified_stage1_snapshot(race_dir, verify_sha256=True)
+    assert swapped["done"] is True
+    assert raced_snap.checkpoint_sha256 == expected_snap.checkpoint_sha256
+    assert torch.equal(
+        raced_snap.tensors["mtp.2.global_kv_tap.attn_sink"],
+        expected_snap.tensors["mtp.2.global_kv_tap.attn_sink"],
+    )
+
+
+def test_r2_p1_4_fp8_markov_ignores_unverified_base_checkpoint_tensors(stage1_bundle):
+    """When verified overlay omits fp8_values/fp8_scale, base checkpoint FP8 pair MUST be ignored."""
+    snap = load_verified_stage1_snapshot(stage1_bundle, verify_sha256=True)
+    # Build overlay tensors WITHOUT the optional lossless FP8 Markov pair.
+    overlay_no_fp8 = {
+        k: v
+        for k, v in snap.tensors.items()
+        if k not in STAGE1_OPTIONAL_LOSSLESS_MARKOV_SPECS
+    }
+    # Combined _sources contains stray unverified base FP8 Markov tensors with sentinel values.
+    poison_vals = torch.full((129280, 256), 0x38, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    poison_scale = torch.full((129280,), 999.0, dtype=torch.float32)
+    combined_sources = {
+        **overlay_no_fp8,
+        "mtp.2.markov_head.head.fp8_values": poison_vals,
+        "mtp.2.markov_head.head.fp8_scale": poison_scale,
+    }
+    shard = TensorParallelShard(0, 4)
+
+    class _OverlayNoFp8Loader:
+        def __init__(self):
+            self.config = SimpleNamespace(draft=SimpleNamespace(layers=3), text={"hidden_size": 5120})
+            self.shard = shard
+            self.block_size = 32
+            self.device = torch.device("cpu")
+            self.global_kv_tap_checkpoint = stage1_bundle
+            self._global_kv_tap_info = snap.info
+            self._global_kv_tap_tensors = overlay_no_fp8
+            self._sources = combined_sources
+
+        def load_tensor(self, name, *, dtype=None, **kw):
+            assert "fp8_values" not in name and "fp8_scale" not in name
+            t = self._sources.get(name)
+            if t is None:
+                return torch.zeros((4,), dtype=torch.bfloat16)
+            return t.to(dtype=dtype) if dtype is not None else t.clone()
+
+        def load_padded_tensor(self, name, *, rows, temporary=False):
+            assert "fp8_values" not in name and "fp8_scale" not in name
+            src = self._sources[name]
+            r0, r1 = rows
+            out = torch.zeros((r1 - r0, *src.shape[1:]), dtype=src.dtype)
+            cnt = max(0, min(r1, src.shape[0]) - r0)
+            if cnt > 0:
+                out[:cnt].copy_(src[r0 : r0 + cnt])
+            return out
+
+        def load_linear(self, name, **kw):
+            return f"linear:{name}"
+
+        def load_linear_group(self, names, **kw):
+            return f"group:{names}"
+
+        def load_layer(self, i, draft=False):
+            return f"layer:{i}:{draft}"
+
+    draft = DSparkWeights.load(
+        _OverlayNoFp8Loader(),
+        vocabulary_parallel_sampling=True,
+        markov_head_quantization="fp8",
+    )
+    # Must return the verified overlay BF16 tensor (to be quantized by ModelWeights.load), NOT poison FP8!
+    assert isinstance(draft.markov_head, torch.Tensor)
+    assert draft.markov_head.dtype == torch.bfloat16
+
+
+def test_r2_p1_5_prepare_closes_prepared_group_on_digest_error(stage1_bundle, tmp_path):
+    import hyperflare_recipes.recipes.deepseek41.recipe as ds41_recipe
+
+    spec = SpeculationParameters(
+        draft_tokens=7, max_draft_tokens=7, packed_verification=True, draft_prefix_selection="gpu"
+    )
+    params = DeepSeek41Parameters(
+        speculation=spec,
+        vision=VisionParameters(),
+        mla_compute_mode="auto",
+        vocabulary_parallel_sampling=True,
+        global_kv_tap_checkpoint=str(stage1_bundle),
+    )
+    gpu_sm121 = SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, free_bytes=110 << 30, integrated=True)
+    plan = SimpleNamespace(
+        parameters=params,
+        speculation=spec,
+        checkpoint=None,
+        gpus=(gpu_sm121,) * 4,
+        world_size=4,
+        minimum_pages=8,
+        declared_context=1048576,
+        snapshots=128,
+        costs=SimpleNamespace(state_row_bytes=3_043_840),
+        headroom_bytes=0,
+        reserve_bytes=0,
+        tuning_replica=0,
+        recipe=RECIPE,
+        parameter_context=ParameterContext(recipe=RECIPE, checkpoint=None, root=params, gpus=(gpu_sm121,) * 4, world_size=4),
+    )
+
+    for bad_ranks, match in (
+        (
+            [
+                SimpleNamespace(server_config={"global_kv_tap_sha256": "a" * 64}),
+                SimpleNamespace(server_config={"global_kv_tap_sha256": "b" * 64}),
+            ],
+            "digest mismatch across prepared ranks",
+        ),
+        (
+            [SimpleNamespace(server_config={}), SimpleNamespace(server_config={})],
+            "without a verified loaded checkpoint digest",
+        ),
+    ):
+        closed = []
+        fake_prepared = SimpleNamespace(ranks=bad_ranks, close=lambda: closed.append(True))
+        with (
+            patch("ignition.preparation.rank_group.prepare_group", return_value=fake_prepared),
+            patch(
+                "hyperflare_recipes.recipes.deepseek41.recipe.common_preparation_kwargs",
+                return_value={
+                    "parameters": params,
+                    "preparation_capabilities": ((12, 1),),
+                    "tuning_replica": 0,
+                    "context": 1048576,
+                    "snapshot_budget_bytes": 128 * 3_043_840,
+                    "headroom_bytes": 0,
+                    "retain_graphs": False,
+                    "kernel_cache": None,
+                },
+            ),
+        ):
+            with pytest.raises(RuntimeError, match=match):
+                ds41_recipe.prepare(
+                    tmp_path,
+                    plan,
+                    compile_forwards=False,
+                    kernel_cache=None,
+                    progress=None,
+                )
+        assert closed == [True], f"prepared.close() must be called on error ({match})"
+
+
+def test_r2_p2_6_default_off_selected_names_and_plan_to_dict(stage1_bundle):
+    # 1. Base checkpoint _selected_names MUST filter out embedded global_kv_tap & fp8 Markov tensors.
+    base_names = {
+        "layers.0.attn.wq_a.weight",
+        "mtp.0.main_proj.weight",
+        "mtp.2.markov_head.head.weight",
+        "mtp.2.markov_head.head.fp8_values",
+        "mtp.2.markov_head.head.fp8_scale",
+        "mtp.2.global_kv_tap.in_norm.weight",
+        "mtp.2.global_kv_tap.attn_sink",
+    }
+    loader = object.__new__(DeepSeekWeightLoader)
+    loader.dspark = True
+    loader.trellismx_source = None
+    with patch(
+        "hyperflare_recipes.components.block_fp8_weights.BlockFP8WeightLoader._selected_names",
+        return_value=base_names,
+    ):
+        selected = DeepSeekWeightLoader._selected_names(loader)
+    assert "mtp.0.main_proj.weight" in selected
+    assert "mtp.2.markov_head.head.weight" in selected
+    assert not any(".global_kv_tap." in n for n in selected)
+    assert "mtp.2.markov_head.head.fp8_values" not in selected
+    assert "mtp.2.markov_head.head.fp8_scale" not in selected
+
+    # 2. Serialized plan to_dict() omits global_kv_tap_checkpoint when None, retains when set.
+    p_off = DeepSeek41Parameters()
+    assert "global_kv_tap_checkpoint" not in p_off.to_dict()
+    p_on = DeepSeek41Parameters(global_kv_tap_checkpoint=str(stage1_bundle))
+    assert p_on.to_dict()["global_kv_tap_checkpoint"] == str(stage1_bundle)
+
+
+def test_r2_p2_8_extractor_cache_key_separates_revisions_and_index():
+    env_script = os.environ.get("FLARE_TEST_STAGE1_EXTRACTOR")
+    script_path = Path(env_script) if env_script else None
+    if script_path is None or not script_path.is_file():
+        pytest.skip("external extractor script not mounted (set FLARE_TEST_STAGE1_EXTRACTOR)")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("extract_localspark_stage1", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    ns_base = mod.range_cache_namespace("org/repo-a", "rev1", "idxhash1")
+    ns_repo = mod.range_cache_namespace("org/repo-b", "rev1", "idxhash1")
+    ns_rev = mod.range_cache_namespace("org/repo-a", "rev2", "idxhash1")
+    ns_idx = mod.range_cache_namespace("org/repo-a", "rev1", "idxhash2")
+    assert len({ns_base, ns_repo, ns_rev, ns_idx}) == 4
+    assert ns_base == mod.range_cache_namespace("org/repo-a", "rev1", "idxhash1")

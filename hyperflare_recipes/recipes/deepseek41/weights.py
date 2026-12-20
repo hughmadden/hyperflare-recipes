@@ -235,13 +235,20 @@ class DSparkWeights:
         else:
             confidence_mlp = confidence_mlp_sha256 = None
         loader_sources = getattr(loader, "_sources", ())
+        verified_overlay_tensors = getattr(loader, "_global_kv_tap_tensors", None)
         fp8_vals_name = last + ".markov_head.head.fp8_values"
         fp8_scale_name = last + ".markov_head.head.fp8_scale"
+        has_verified_fp8_markov = (
+            isinstance(verified_overlay_tensors, Mapping)
+            and fp8_vals_name in verified_overlay_tensors
+            and fp8_scale_name in verified_overlay_tensors
+            and fp8_vals_name in loader_sources
+            and fp8_scale_name in loader_sources
+        )
         if (
             markov_head_quantization == "fp8"
             and global_kv_tap_checkpoint is not None
-            and fp8_vals_name in loader_sources
-            and fp8_scale_name in loader_sources
+            and has_verified_fp8_markov
         ):
             if vocabulary_parallel_sampling:
                 mk_rows = loader.shard.padded_partition(129280, alignment=64)
@@ -973,6 +980,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     or name in ("embed.weight", "norm.weight", "head.weight",
                                 "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name
+                and ".global_kv_tap." not in name
+                and not name.endswith((".markov_head.head.fp8_values", ".markov_head.head.fp8_scale"))
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
 

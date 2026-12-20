@@ -32,6 +32,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
 from typing import Any
@@ -129,6 +130,81 @@ _SAFETENSORS_DTYPE_MAP: dict[str, torch.dtype] = {
 }
 
 
+def default_dspark_snapshot_capacity(snapshot_budget_bytes: int | None = None) -> int:
+    """Derive snapshot row capacity from ``continuation_layout(..., dspark=True)``."""
+    from ignition.preparation.bootstrap import BasePreparationConfig
+    from .config import ModelConfig, QUALIFIED_ENCODER_SCHEDULE, TEXT_GEOMETRY
+    from .pool import continuation_layout
+
+    budget = (
+        int(BasePreparationConfig.snapshot_budget_bytes)
+        if snapshot_budget_bytes is None
+        else int(snapshot_budget_bytes)
+    )
+    if budget < 0:
+        raise ValueError(f"snapshot_budget_bytes must be non-negative, got {budget}")
+    text = {
+        **TEXT_GEOMETRY,
+        **QUALIFIED_ENCODER_SCHEDULE,
+        "compress_ratios": [*QUALIFIED_ENCODER_SCHEDULE["compress_ratios"], 0, 0, 0],
+        "num_nextn_predict_layers": 3,
+        "dspark_block_size": 8,
+        "dspark_noise_token_id": 0,
+        "dspark_target_layer_ids": [0, 19, 39],
+        "dspark_markov_rank": STAGE1_MARKOV_RANK,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": 3,
+    }
+    layout = continuation_layout(ModelConfig(text, {}), dspark=True)
+    return int(layout.snapshot_capacity(budget))
+
+
+def pcie_dcp_staging_bytes(*, rows: int, cols: int, world_size: int) -> int:
+    """Return 256B-aligned PCIe ``DcpAllToAll`` staging bytes matching ``bootstrap._small_peer_slab_bytes``."""
+    rows = int(rows)
+    cols = int(cols)
+    world = int(world_size)
+    if rows < 1 or cols < 1 or world < 2:
+        return 0
+
+    def _align256(nbytes: int) -> int:
+        return ((int(nbytes) + 255) // 256) * 256
+
+    try:
+        from b12x.comm.pcie import pcie_dcp_a2a as _dcp_mod
+    except ImportError:
+        _dcp_mod = None
+
+    if _dcp_mod is not None and hasattr(_dcp_mod, "_staging_layout") and cols % (world * 64) == 0:
+        signal_bytes = int(getattr(_dcp_mod, "_SIGNAL_BYTES", 266240))
+        try:
+            from b12x.comm.pcie import pcie_oneshot as _oneshot_mod
+
+            loader = getattr(_oneshot_mod, "_load_extension", None)
+            if callable(loader):
+                mod = loader()
+                if mod is not None and hasattr(mod, "meta_size"):
+                    signal_bytes = max(signal_bytes, int(mod.meta_size()))
+        except Exception:
+            pass
+        layout = _dcp_mod._staging_layout(
+            signal_bytes=signal_bytes,
+            world_size=world,
+            max_batch_size=rows,
+            total_heads=cols // 64,
+            head_dim=64,
+        )
+        return _align256(int(layout.slab_bytes))
+
+    per_bank = rows * cols * 2 + rows * (cols // 64) * 4 + 4096
+    local_elems = cols // world
+    ex_words = min(8192 if world == 8 else 4096, rows * local_elems // 2) if world in (2, 3, 4, 8) else 0
+    ex_chunks = (ex_words + 63) // 64
+    per_bank += ex_chunks * world * 64 * 8
+    counter_bytes = _align256(ex_chunks * 4) if ex_chunks else 0
+    return _align256(2 * per_bank + counter_bytes + (288 << 10))
+
+
 def global_kv_index_state_bytes(
     *,
     snapshots: int,
@@ -166,15 +242,79 @@ def global_kv_tap_graph_overhead_bytes(
     world_size: int,
     multi_host: bool,
 ) -> int:
-    """Return separate graph workspace + compact PCIe collective overhead for ``GlobalKVTap``."""
+    """Return separate graph workspace + exact PCIe ``DcpAllToAll`` staging overhead for ``GlobalKVTap``."""
     overhead = GLOBAL_KV_TAP_WORKSPACE_BYTES
     if int(world_size) > 1 and not bool(multi_host):
         sync_rows = max(16, int(request_capacity))
         cols = GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * int(world_size)
-        # Dual-bank staging + signals for compact DcpAllToAll channel.
-        per_bank = sync_rows * cols * 2 + sync_rows * (cols // 64) * 4 + 4096
-        overhead += ((2 * per_bank + (512 << 10) + 255) // 256) * 256
+        overhead += pcie_dcp_staging_bytes(rows=sync_rows, cols=cols, world_size=int(world_size))
     return overhead
+
+
+def validate_target_global_kv_geometry(
+    model_config,
+    tap_weights: "GlobalKVTapWeights",
+    *,
+    latent_page: torch.Tensor | None = None,
+    page_size: int = 128,
+) -> None:
+    """Enforce exact target KV source, ratio=1 schedule, selector source, and physical page geometry."""
+    text = getattr(model_config, "text", None)
+    if not isinstance(text, Mapping):
+        raise ValueError("GlobalKVTap requires a target ModelConfig with text geometry metadata")
+    kv_layer = int(tap_weights.kv_source_layer)
+    idx_layer = int(tap_weights.index_source_layer)
+    k_sel = int(tap_weights.k_sel)
+    if kv_layer != STAGE1_KV_SOURCE_LAYER or idx_layer != STAGE1_INDEX_SOURCE_LAYER or k_sel != STAGE1_K_SEL:
+        raise ValueError(
+            f"Stage-1 GlobalKVTap requires (kv={STAGE1_KV_SOURCE_LAYER}, idx={STAGE1_INDEX_SOURCE_LAYER}, "
+            f"k_sel={STAGE1_K_SEL}); got ({kv_layer}, {idx_layer}, {k_sel})"
+        )
+    kv_ids = tuple(text.get("kv_source_layer_ids") or ())
+    idx_ids = tuple(text.get("index_source_layer_ids") or ())
+    if kv_layer not in kv_ids:
+        raise ValueError(
+            f"Target model kv_source_layer_ids {kv_ids!r} does not contain GlobalKVTap source layer {kv_layer}"
+        )
+    if idx_layer not in idx_ids:
+        raise ValueError(
+            f"Target model index_source_layer_ids {idx_ids!r} does not contain GlobalKVTap selector layer {idx_layer}"
+        )
+    source_fn = getattr(model_config, "source", None)
+    if not callable(source_fn):
+        raise ValueError("GlobalKVTap requires ModelConfig.source(layer) to verify KV compression ratio")
+    kv_src = source_fn(kv_layer)
+    if kv_src is None or int(kv_src.layer) != kv_layer or int(kv_src.ratio) != 1:
+        raise ValueError(
+            f"GlobalKVTap requires target KV source layer {kv_layer} with compression ratio=1 "
+            f"(128 latent records/page); got {kv_src!r}"
+        )
+    idx_src = source_fn(idx_layer)
+    if idx_src is None or int(idx_src.layer) != kv_layer or int(idx_src.ratio) != 1:
+        raise ValueError(
+            f"GlobalKVTap requires selector layer {idx_layer} to index ratio=1 KV source layer {kv_layer}; "
+            f"got {idx_src!r}"
+        )
+    index_topk = int(text.get("index_topk", STAGE1_K_SEL))
+    if index_topk != k_sel:
+        raise ValueError(
+            f"Target model index_topk={index_topk} disagrees with GlobalKVTap k_sel={k_sel}"
+        )
+    if latent_page is not None:
+        expected_row_bytes = int(page_size) * 288
+        if int(page_size) != 128:
+            raise ValueError(f"Stage-1 GlobalKVTap requires page_size=128, got {page_size!r}")
+        if (
+            getattr(latent_page, "ndim", None) != 2
+            or getattr(latent_page, "dtype", None) != torch.uint8
+            or int(latent_page.shape[0]) < 1
+            or int(latent_page.shape[1]) != expected_row_bytes
+        ):
+            raise ValueError(
+                f"GlobalKVTap requires 2D uint8 layer{kv_layer}.latent_page with width "
+                f"{expected_row_bytes} B (128 ratio-1 NVFP4 records/page); got "
+                f"shape={tuple(latent_page.shape)} dtype={getattr(latent_page, 'dtype', None)}"
+            )
 
 
 def file_sha256(path: Path) -> str:
@@ -390,6 +530,44 @@ class VerifiedStage1Snapshot:
         return str(self.info["checkpoint_sha256"])
 
 
+@dataclass(frozen=True)
+class _ImmutableFileRecord:
+    """Single-read immutable file snapshot binding logical relative path, raw bytes, and SHA-256."""
+
+    rel_path: str
+    raw: bytes
+    sha256: str
+
+
+def _json_loads_no_duplicate_keys(raw_text: str, label: str) -> Any:
+    """Parse JSON while strictly rejecting duplicate keys in any object."""
+
+    def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"{label} contains duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw_text, object_pairs_hook=_reject_dups)
+
+
+def _logical_rel_within_root(root: Path, base_dir: Path, rel_path: str, *, source_label: str) -> str:
+    """Compute a normalized logical POSIX relative path under ``root`` without resolving symlinks."""
+    if not rel_path or os.path.isabs(rel_path):
+        raise ValueError(f"{source_label} references absolute or empty path: {rel_path!r}")
+    root_resolved = root.resolve()
+    base_rel = base_dir.resolve().relative_to(root_resolved).as_posix()
+    joined = rel_path if base_rel in ("", ".") else f"{base_rel}/{rel_path}"
+    normalized = os.path.normpath(joined).replace("\\", "/")
+    if normalized in (".", "..") or normalized.startswith("../") or os.path.isabs(normalized):
+        raise ValueError(
+            f"{source_label} references path outside checkpoint directory: {rel_path!r}"
+        )
+    return normalized
+
+
 def _safe_child_path(root: Path, rel_path: str, *, source_label: str) -> Path:
     root_resolved = root.resolve()
     candidate = (root_resolved / rel_path).resolve()
@@ -410,12 +588,13 @@ def _parse_safetensors_header(
     (header_len,) = struct.unpack("<Q", raw[:8])
     if header_len == 0 or 8 + header_len > len(raw):
         raise ValueError(f"{label} has invalid safetensors header length {header_len}")
-    header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    header = _json_loads_no_duplicate_keys(raw[8 : 8 + header_len].decode("utf-8"), f"{label} safetensors header")
     if not isinstance(header, dict):
         raise ValueError(f"{label} safetensors header must be a JSON object")
     data_start = 8 + header_len
     payload_len = len(raw) - data_start
     entries: dict[str, tuple[tuple[int, ...], torch.dtype, tuple[int, int]]] = {}
+    spans: list[tuple[int, int, str]] = []
     for name, entry in header.items():
         if name == "__metadata__":
             continue
@@ -443,6 +622,25 @@ def _parse_safetensors_header(
                 f"shape {shape} dtype {dtype} (expected {expected_bytes} B, payload {payload_len} B)"
             )
         entries[str(name)] = (shape, dtype, (start, end))
+        spans.append((start, end, str(name)))
+
+    # Enforce strict non-overlapping, contiguous, complete payload coverage (no aliasing, holes, or trailer).
+    spans.sort(key=lambda item: (item[0], item[1], item[2]))
+    cursor = 0
+    for start, end, name in spans:
+        if start < cursor:
+            raise ValueError(
+                f"{label} tensor {name!r} overlaps preceding payload range ({start} < {cursor})"
+            )
+        if start > cursor:
+            raise ValueError(
+                f"{label} has unreferenced payload gap [{cursor}, {start}) before tensor {name!r}"
+            )
+        cursor = end
+    if cursor != payload_len:
+        raise ValueError(
+            f"{label} has trailing unreferenced payload bytes [{cursor}, {payload_len})"
+        )
     return data_start, entries
 
 
@@ -578,8 +776,8 @@ def _read_and_verify_bundle_bytes(
     checkpoint_dir: str | Path,
     *,
     verify_sha256: bool = True,
-) -> tuple[dict[str, Any], dict[Path, bytes], Path, Path | None]:
-    """Read all Stage-1 checkpoint files ONCE into memory and verify digests, geometry, and inventory."""
+) -> tuple[dict[str, Any], _ImmutableFileRecord, _ImmutableFileRecord | None]:
+    """Read each logical Stage-1 file ONCE into an immutable ``(rel_path, raw, sha256)`` record."""
     root = Path(checkpoint_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"GlobalKVTap checkpoint directory does not exist: {root}")
@@ -590,88 +788,88 @@ def _read_and_verify_bundle_bytes(
             f"GlobalKVTap checkpoint requires mtp_merged.safetensors under {root}"
         )
     mtp_dir = mtp_dir.resolve()
-    mtp_rel_path = mtp_dir / "mtp_merged.safetensors"
-    mtp_path = _safe_child_path(root, mtp_rel_path.relative_to(root).as_posix(), source_label="checkpoint")
 
     cfg_path = mtp_dir / "global_kv_tap_config.json"
     if not cfg_path.is_file():
         cfg_path = root / "global_kv_tap_config.json"
-    manifest_rel_path = cfg_path if cfg_path.is_file() else (mtp_dir / "merge_manifest.json")
-    manifest_path = (
-        _safe_child_path(root, manifest_rel_path.relative_to(root).as_posix(), source_label="checkpoint")
-        if manifest_rel_path.is_file()
-        else manifest_rel_path
-    )
+    manifest_logical = cfg_path if cfg_path.is_file() else (mtp_dir / "merge_manifest.json")
+    has_manifest = manifest_logical.is_file()
 
-    tap_rel_path: Path | None = mtp_dir / "global_kv_tap.safetensors"
-    if not tap_rel_path.is_file():
+    tap_logical: Path | None = mtp_dir / "global_kv_tap.safetensors"
+    if not tap_logical.is_file():
         root_tap = root / "global_kv_tap.safetensors"
-        tap_rel_path = root_tap if root_tap.is_file() else None
-    tap_path = (
-        _safe_child_path(root, tap_rel_path.relative_to(root).as_posix(), source_label="checkpoint")
-        if tap_rel_path is not None
+        tap_logical = root_tap if root_tap.is_file() else None
+
+    records_by_rel: dict[str, _ImmutableFileRecord] = {}
+
+    def _read_logical_record(base_dir: Path, rel_str: str, *, source_label: str) -> _ImmutableFileRecord:
+        logical_rel = _logical_rel_within_root(root, base_dir, rel_str, source_label=source_label)
+        cached = records_by_rel.get(logical_rel)
+        if cached is not None:
+            return cached
+        target = _safe_child_path(root, logical_rel, source_label=source_label)
+        if not target.is_file():
+            raise FileNotFoundError(f"{source_label} references missing file: {target}")
+        raw = target.read_bytes()
+        rec = _ImmutableFileRecord(
+            rel_path=logical_rel,
+            raw=raw,
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+        records_by_rel[logical_rel] = rec
+        return rec
+
+    # Step 1: Single immutable read of payload files and optional manifest.
+    mtp_rec = _read_logical_record(mtp_dir, "mtp_merged.safetensors", source_label="checkpoint")
+    tap_rec = (
+        _read_logical_record(tap_logical.parent, tap_logical.name, source_label="checkpoint")
+        if tap_logical is not None
         else None
     )
-
-    file_bytes: dict[Path, bytes] = {}
-    file_digests: dict[Path, str] = {}
-
-    def _read_once(path: Path) -> bytes:
-        resolved = path.resolve()
-        if resolved not in file_bytes:
-            raw = resolved.read_bytes()
-            file_bytes[resolved] = raw
-            file_digests[resolved] = hashlib.sha256(raw).hexdigest()
-        return file_bytes[resolved]
-
-    def _digest_once(path: Path) -> str:
-        resolved = path.resolve()
-        if resolved not in file_digests:
-            _read_once(resolved)
-        return file_digests[resolved]
-
-    # Single read of payload files + manifest.
-    mtp_raw = _read_once(mtp_path)
-    tap_raw = _read_once(tap_path) if tap_path is not None else None
+    manifest_rec = (
+        _read_logical_record(manifest_logical.parent, manifest_logical.name, source_label="checkpoint")
+        if has_manifest
+        else None
+    )
     manifest: dict[str, Any] = {}
-    if manifest_path.is_file():
-        manifest_path = manifest_path.resolve()
-        manifest_raw = _read_once(manifest_path)
-        manifest = json.loads(manifest_raw.decode("utf-8"))
+    if manifest_rec is not None:
+        manifest = _json_loads_no_duplicate_keys(
+            manifest_rec.raw.decode("utf-8"), manifest_rec.rel_path
+        )
         if not isinstance(manifest, dict):
-            raise ValueError(f"Expected JSON object in {manifest_path}")
+            raise ValueError(f"Expected JSON object in {manifest_rec.rel_path}")
 
+    # Step 2: Verify checksum declarations strictly against the already-read immutable records.
     if verify_sha256:
-        if manifest_path.is_file():
+        verified_payloads: set[str] = set()
+        if manifest_rec is not None:
             digests = manifest.get("files_sha256")
             if isinstance(digests, Mapping):
-                covered_targets: set[Path] = set()
+                covered_by_manifest: set[str] = set()
                 for rel_path, expected in digests.items():
-                    target = _safe_child_path(
-                        manifest_rel_path.parent, str(rel_path), source_label=manifest_rel_path.name
+                    rec = _read_logical_record(
+                        manifest_logical.parent, str(rel_path), source_label=manifest_logical.name
                     )
-                    if not target.is_file():
-                        raise FileNotFoundError(
-                            f"{manifest_rel_path.name} references missing file: {target}"
-                        )
-                    actual = _digest_once(target)
-                    if actual != str(expected):
+                    if rec.sha256 != str(expected):
                         raise ValueError(
-                            f"SHA-256 mismatch for {target}: expected {expected}, got {actual}"
+                            f"SHA-256 mismatch for {root / rec.rel_path}: "
+                            f"expected {expected}, got {rec.sha256}"
                         )
-                    covered_targets.add(target)
-                required_targets = {mtp_path} | ({tap_path} if tap_path is not None else set())
-                uncovered = sorted(str(p) for p in (required_targets - covered_targets))
-                if uncovered:
+                    covered_by_manifest.add(rec.rel_path)
+                    verified_payloads.add(rec.rel_path)
+                required_rels = {mtp_rec.rel_path} | ({tap_rec.rel_path} if tap_rec is not None else set())
+                uncovered_manifest = sorted(required_rels - covered_by_manifest)
+                if uncovered_manifest:
                     raise ValueError(
-                        f"{manifest_rel_path.name} files_sha256 omits required payload file(s): {uncovered}"
+                        f"{manifest_logical.name} files_sha256 omits required payload file(s): "
+                        f"{uncovered_manifest}"
                     )
         for sums_dir in dict.fromkeys((mtp_dir, root)):
             sums_path = sums_dir / "SHA256SUMS"
             if not sums_path.is_file():
                 continue
-            sums_text = _read_once(sums_path).decode("utf-8")
-            for raw_line in sums_text.splitlines():
+            sums_rec = _read_logical_record(sums_dir, "SHA256SUMS", source_label="SHA256SUMS")
+            for raw_line in sums_rec.raw.decode("utf-8").splitlines():
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -679,14 +877,20 @@ def _read_and_verify_bundle_bytes(
                 if len(parts) != 2:
                     raise ValueError(f"Malformed SHA256SUMS line in {sums_path}: {raw_line!r}")
                 expected, rel_name = parts[0].strip(), parts[1].strip().lstrip("*")
-                target = _safe_child_path(sums_dir, rel_name, source_label="SHA256SUMS")
-                if not target.is_file():
-                    raise FileNotFoundError(f"SHA256SUMS references missing file: {target}")
-                actual = _digest_once(target)
-                if actual != expected:
+                rec = _read_logical_record(sums_dir, rel_name, source_label="SHA256SUMS")
+                if rec.sha256 != expected:
                     raise ValueError(
-                        f"SHA256SUMS mismatch for {target}: expected {expected}, got {actual}"
+                        f"SHA256SUMS mismatch for {root / rec.rel_path}: "
+                        f"expected {expected}, got {rec.sha256}"
                     )
+                verified_payloads.add(rec.rel_path)
+        required_payloads = {mtp_rec.rel_path} | ({tap_rec.rel_path} if tap_rec is not None else set())
+        uncovered = sorted(required_payloads - verified_payloads)
+        if uncovered:
+            raise ValueError(
+                "GlobalKVTap checkpoint verification requires usable checksum coverage "
+                f"(files_sha256 or SHA256SUMS) for all payload files; uncovered: {uncovered}"
+            )
 
     output_dtype = str(manifest.get("output_dtype", "fp8")).strip().lower()
     if output_dtype not in ("fp8", "bf16"):
@@ -709,11 +913,11 @@ def _read_and_verify_bundle_bytes(
     gkv_cfg_raw = manifest.get("global_kv_tap") if isinstance(manifest, Mapping) else None
     gkv_cfg = _validate_stage1_config_dict(gkv_cfg_raw if isinstance(gkv_cfg_raw, Mapping) else {})
 
-    # Parse safetensors headers directly from the verified in-memory bytes and reject duplicates.
-    _, mtp_entries = _parse_safetensors_header(mtp_raw, "mtp_merged.safetensors")
+    # Step 3: Parse safetensors headers directly from immutable records and reject duplicates/overlaps.
+    _, mtp_entries = _parse_safetensors_header(mtp_rec.raw, "mtp_merged.safetensors")
     combined_specs = {k: (shape, dtype) for k, (shape, dtype, _) in mtp_entries.items()}
-    if tap_raw is not None:
-        _, tap_entries = _parse_safetensors_header(tap_raw, "global_kv_tap.safetensors")
+    if tap_rec is not None:
+        _, tap_entries = _parse_safetensors_header(tap_rec.raw, "global_kv_tap.safetensors")
         tap_specs = {k: (shape, dtype) for k, (shape, dtype, _) in tap_entries.items()}
         duplicates = sorted(set(combined_specs) & set(tap_specs))
         if duplicates:
@@ -727,25 +931,26 @@ def _read_and_verify_bundle_bytes(
         combined_specs, output_dtype=output_dtype
     )
 
-    rel_entries: list[tuple[str, Path]] = [(mtp_rel_path.relative_to(root).as_posix(), mtp_path)]
-    if tap_path is not None and tap_rel_path is not None:
-        rel_entries.append((tap_rel_path.relative_to(root).as_posix(), tap_path))
-    if manifest_path.is_file():
-        rel_entries.append((manifest_rel_path.relative_to(root).as_posix(), manifest_path))
+    # Step 4: Construct composite identity EXCLUSIVELY from the immutable records (zero path re-resolution).
+    identity_records: list[_ImmutableFileRecord] = [mtp_rec]
+    if tap_rec is not None:
+        identity_records.append(tap_rec)
+    if manifest_rec is not None:
+        identity_records.append(manifest_rec)
 
     h = hashlib.sha256()
-    for rel, path in sorted(set(rel_entries), key=lambda item: item[0]):
-        h.update(rel.encode("utf-8"))
+    for rec in sorted(identity_records, key=lambda item: item.rel_path):
+        h.update(rec.rel_path.encode("utf-8"))
         h.update(b"\0")
-        h.update(_digest_once(path).encode("ascii"))
+        h.update(rec.sha256.encode("ascii"))
         h.update(b"\n")
     checkpoint_sha256 = h.hexdigest()
 
     info: dict[str, Any] = {
         "checkpoint_dir": str(root),
-        "mtp_merged_path": str(mtp_path),
-        "global_kv_tap_path": None if tap_path is None else str(tap_path),
-        "config_path": str(manifest_path) if manifest_path.is_file() else None,
+        "mtp_merged_path": str(root / mtp_rec.rel_path),
+        "global_kv_tap_path": None if tap_rec is None else str(root / tap_rec.rel_path),
+        "config_path": None if manifest_rec is None else str(root / manifest_rec.rel_path),
         "checkpoint_sha256": checkpoint_sha256,
         "output_dtype": output_dtype,
         "merged_modules": merged_modules,
@@ -755,7 +960,7 @@ def _read_and_verify_bundle_bytes(
         "source_hf_revision": manifest.get("source_hf_revision"),
         "merge_manifest": manifest,
     }
-    return info, file_bytes, mtp_path, tap_path
+    return info, mtp_rec, tap_rec
 
 
 def inspect_global_kv_tap_checkpoint(
@@ -764,7 +969,7 @@ def inspect_global_kv_tap_checkpoint(
     verify_sha256: bool = True,
 ) -> dict[str, Any]:
     """Validate a Stage-1 GlobalKVTap + distilled MTP checkpoint directory and compute its digest."""
-    info, _, _, _ = _read_and_verify_bundle_bytes(checkpoint_dir, verify_sha256=verify_sha256)
+    info, _, _ = _read_and_verify_bundle_bytes(checkpoint_dir, verify_sha256=verify_sha256)
     return info
 
 
@@ -774,15 +979,15 @@ def load_verified_stage1_snapshot(
     verify_sha256: bool = True,
 ) -> VerifiedStage1Snapshot:
     """Single-read zero-TOCTOU verified loader returning CPU tensors + verified manifest metadata."""
-    info, file_bytes, mtp_path, tap_path = _read_and_verify_bundle_bytes(
+    info, mtp_rec, tap_rec = _read_and_verify_bundle_bytes(
         checkpoint_dir, verify_sha256=verify_sha256
     )
     tensors: dict[str, torch.Tensor] = _load_safetensors_from_bytes(
-        file_bytes[mtp_path], "mtp_merged.safetensors"
+        mtp_rec.raw, "mtp_merged.safetensors"
     )
-    if tap_path is not None:
+    if tap_rec is not None:
         tap_tensors = _load_safetensors_from_bytes(
-            file_bytes[tap_path], "global_kv_tap.safetensors"
+            tap_rec.raw, "global_kv_tap.safetensors"
         )
         duplicates = sorted(set(tensors) & set(tap_tensors))
         if duplicates:

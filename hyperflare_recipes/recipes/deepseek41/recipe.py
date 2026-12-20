@@ -47,6 +47,7 @@ from hyperflare_recipes.components.split_draft import load_confidence_mlp_sideca
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 from .solospec_weights import (
     GLOBAL_KV_TAP_DEVICE_BYTES,
+    default_dspark_snapshot_capacity,
     global_kv_index_state_bytes,
     global_kv_tap_graph_overhead_bytes,
     inspect_global_kv_tap_checkpoint,
@@ -1416,7 +1417,10 @@ class DeepSeek41Parameters(RecipeParameters):
                     if (self.speculation is not None and self.speculation.draft_tokens > 0)
                     else 1
                 )
-                snapshots = planning.CACHE_STATES_PER_REQUEST * self.max_concurrency
+                snapshots = max(
+                    default_dspark_snapshot_capacity(),
+                    planning.CACHE_STATES_PER_REQUEST * self.max_concurrency,
+                )
                 weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES + global_kv_index_state_bytes(
                     snapshots=snapshots,
                     request_capacity=slots,
@@ -1512,6 +1516,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 **result["speculation"],
                 "vocabulary_parallel_sampling": self.vocabulary_parallel_sampling,
             }
+        if self.global_kv_tap_checkpoint is None:
+            result.pop("global_kv_tap_checkpoint", None)
         return result
 
 
@@ -1624,22 +1630,31 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
             ranks=ranks, checkpoint=plan.checkpoint,
         )
-    if confidence_mlp_path is not None:
-        loaded_digest = _prepared_confidence_mlp_digest(prepared)
-        if loaded_digest is not None:
-            record_prepared_confidence_mlp_digest(
-                confidence_mlp_path, loaded_digest, recipe=getattr(plan, "recipe", None)
+    try:
+        if confidence_mlp_path is not None:
+            loaded_digest = _prepared_confidence_mlp_digest(prepared)
+            if loaded_digest is not None:
+                record_prepared_confidence_mlp_digest(
+                    confidence_mlp_path, loaded_digest, recipe=getattr(plan, "recipe", None)
+                )
+        if global_kv_tap_checkpoint is not None:
+            loaded_tap_digest = _prepared_global_kv_tap_digest(prepared)
+            if loaded_tap_digest is None:
+                raise RuntimeError(
+                    f"GlobalKVTap preparation completed for {global_kv_tap_checkpoint} "
+                    "without a verified loaded checkpoint digest"
+                )
+            record_prepared_global_kv_tap_digest(
+                global_kv_tap_checkpoint, loaded_tap_digest, recipe=getattr(plan, "recipe", None)
             )
-    if global_kv_tap_checkpoint is not None:
-        loaded_tap_digest = _prepared_global_kv_tap_digest(prepared)
-        if loaded_tap_digest is None:
-            raise RuntimeError(
-                f"GlobalKVTap preparation completed for {global_kv_tap_checkpoint} "
-                "without a verified loaded checkpoint digest"
-            )
-        record_prepared_global_kv_tap_digest(
-            global_kv_tap_checkpoint, loaded_tap_digest, recipe=getattr(plan, "recipe", None)
-        )
+    except BaseException:
+        close = getattr(prepared, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+        raise
     return prepared
 
 
