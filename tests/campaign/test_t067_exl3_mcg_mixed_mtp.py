@@ -71,38 +71,53 @@ def _write_exl3_header(
     backbone_overrides: dict[tuple[int, int, str], int | float] | None = None,
     mtp_overrides: dict[tuple[int, int, str], int | float] | None = None,
     omit_trellis: set[tuple[str, int, int, str]] | None = None,
+    codebook: str = "mul1",
+    marker_overrides: dict[tuple[str, int, int, str], tuple[str, ...]] | None = None,
+    omit_draft_layers: set[int] | None = None,
 ) -> None:
-    """Write a full per-expert/per-projection EXL3 trellis header fixture."""
+    """Write a full per-expert/per-projection EXL3 trellis and codebook-marker header fixture."""
     metadata.mkdir(parents=True, exist_ok=True)
     backbone_overrides = backbone_overrides or {}
     mtp_overrides = mtp_overrides or {}
     omit_trellis = omit_trellis or set()
+    marker_overrides = marker_overrides or {}
+    omit_draft_layers = omit_draft_layers or set()
+    sentinels = {
+        "mul1": torch.tensor(0x83DCD12D - 2**32, dtype=torch.int32),
+        "mcg": torch.tensor(0xCBAC1FED - 2**32, dtype=torch.int32),
+    }
     tensors: dict[str, torch.Tensor] = {}
+
+    def _add_header(kind: str, layer: int, expert: int, proj: str, bits: int | float):
+        key = (kind, layer, expert, proj)
+        base = f"{'mtp' if kind == 'mtp' else 'layers'}.{layer}.ffn.experts.{expert}.{proj}"
+        if key not in omit_trellis:
+            tensors[f"{base}.trellis"] = torch.zeros(
+                (1, 1, _tile_words(bits)), dtype=torch.int16
+            )
+        for marker in marker_overrides.get(key, (codebook,)):
+            tensors[f"{base}.{marker}"] = sentinels[marker].clone()
+
     for layer in range(40):
         for expert in range(backbone_experts):
             for proj in ("w1", "w3", "w2"):
-                if ("layers", layer, expert, proj) in omit_trellis:
-                    continue
                 bits = backbone_overrides.get((layer, expert, proj), backbone_bits)
-                tensors[f"layers.{layer}.ffn.experts.{expert}.{proj}.trellis"] = torch.zeros(
-                    (1, 1, _tile_words(bits)), dtype=torch.int16
-                )
+                _add_header("layers", layer, expert, proj, bits)
     for layer, bits in enumerate(mtp_bits):
+        if layer in omit_draft_layers:
+            continue
         for expert in range(draft_experts):
             for proj in ("w1", "w3", "w2"):
-                if ("mtp", layer, expert, proj) in omit_trellis:
-                    continue
                 expert_bits = mtp_overrides.get((layer, expert, proj), bits)
-                tensors[f"mtp.{layer}.ffn.experts.{expert}.{proj}.trellis"] = torch.zeros(
-                    (1, 1, _tile_words(expert_bits)), dtype=torch.int16
-                )
+                _add_header("mtp", layer, expert, proj, expert_bits)
     if shared_mtp_bits is not None:
         tensors["mtp.0.ffn.shared_experts.w1.trellis"] = torch.zeros(
             (1, 1, _tile_words(shared_mtp_bits)), dtype=torch.int16
         )
+        tensors[f"mtp.0.ffn.shared_experts.w1.{codebook}"] = sentinels[codebook].clone()
     shard = "model-00001-of-00001.safetensors"
     save_file(tensors, str(metadata / shard))
-    (metadata / "config.json").write_text(json.dumps(_exl3_config()))
+    (metadata / "config.json").write_text(json.dumps(_exl3_config(codebook=codebook)))
     (metadata / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {},
         "weight_map": {name: shard for name in sorted(tensors)},
@@ -298,7 +313,11 @@ def test_t067_routed_expert_inspection_matches_loader_bitrates(tmp_path):
     # MCG routed experts require K3+ (b12x TrellisSource rejects MCG below K3).
     mcg_k2 = tmp_path / "mcg_k2"
     _write_exl3_header(
-        mcg_k2, backbone_bits=3, mtp_bits=[4, 4, 2], shared_mtp_bits=8
+        mcg_k2,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 2],
+        shared_mtp_bits=8,
+        codebook="mcg",
     )
     with pytest.raises(ValueError, match=r"(?i)(K2|bitrate)"):
         _inspect_local_exl3_layer_bits(mcg_k2, 40, 3, codebook="mcg")
@@ -402,3 +421,122 @@ def test_t067_estimator_accepts_supported_k6_routed_headers(tmp_path):
     assert draft_bits == [6, 6, 6]
     estimate = estimate_exl3_checkpoint_bytes(metadata, cfg)
     assert estimate.backbone_routed_sharded_bytes > 0
+
+
+def test_t067_local_missing_probe_fails_closed(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    metadata = tmp_path / "missing_probe"
+    _write_exl3_header(
+        metadata,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 4],
+        shared_mtp_bits=8,
+        omit_trellis={("layers", 0, 0, "w1")},
+    )
+    pattern = r"missing EXL3 expert tensor .*layers\.0\.ffn\.experts\.0\.w1\.trellis"
+    with pytest.raises(ValueError, match=pattern):
+        _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    with pytest.raises(ValueError, match=pattern):
+        estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+
+def test_t067_local_missing_marker_fails_closed(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    metadata = tmp_path / "missing_marker"
+    _write_exl3_header(
+        metadata,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 4],
+        shared_mtp_bits=8,
+        marker_overrides={("layers", 0, 5, "w3"): ()},
+    )
+    pattern = r"layers\.0\.ffn\.experts\.5\.w3: missing EXL3 codebook marker"
+    with pytest.raises(ValueError, match=pattern):
+        _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    with pytest.raises(ValueError, match=pattern):
+        estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+    prefixes = ["layers.0.ffn.experts.0"]
+    loader = _fake_expert_loader(
+        prefixes,
+        default_bits=4,
+        omit_keys={"layers.0.ffn.experts.0.w3.mul1"},
+    )
+    with pytest.raises(ValueError, match=r"missing EXL3 expert tensor .*w3\.mul1"):
+        load_exl3_mul1_experts(
+            loader,
+            prefixes,
+            hidden_size=128,
+            intermediate_size=128,
+            intermediate_range=None,
+            swiglu_limit=None,
+            layer=0,
+        )
+
+
+def test_t067_local_marker_mismatch_and_ambiguity_rejected(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    mismatch = tmp_path / "marker_mismatch"
+    _write_exl3_header(
+        mismatch,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 4],
+        marker_overrides={("mtp", 0, 1, "w2"): ("mcg",)},
+    )
+    pattern = r"mtp\.0\.ffn\.experts\.1\.w2: EXL3 expert uses \.mcg marker but checkpoint codebook is mul1"
+    with pytest.raises(ValueError, match=pattern):
+        _inspect_local_exl3_layer_bits(mismatch, 40, 3)
+    with pytest.raises(ValueError, match=pattern):
+        estimate_exl3_checkpoint_bytes(mismatch, cfg)
+
+    ambiguous = tmp_path / "marker_ambiguous"
+    _write_exl3_header(
+        ambiguous,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 4],
+        marker_overrides={("mtp", 0, 1, "w2"): ("mul1", "mcg")},
+    )
+    pattern = r"mtp\.0\.ffn\.experts\.1\.w2: EXL3 expert carries both \.mul1 and \.mcg markers"
+    with pytest.raises(ValueError, match=pattern):
+        _inspect_local_exl3_layer_bits(ambiguous, 40, 3)
+    with pytest.raises(ValueError, match=pattern):
+        estimate_exl3_checkpoint_bytes(ambiguous, cfg)
+
+
+def test_t067_local_partial_draft_fails_closed(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    metadata = tmp_path / "partial_draft"
+    _write_exl3_header(
+        metadata,
+        backbone_bits=3,
+        mtp_bits=[4, 4, 4],
+        shared_mtp_bits=8,
+        omit_draft_layers={2},
+    )
+    pattern = r"missing EXL3 expert tensor .*mtp\.2\.ffn\.experts\.0\.w1\.trellis"
+    with pytest.raises(ValueError, match=pattern):
+        _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    with pytest.raises(ValueError, match=pattern):
+        estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+
+def test_t067_local_unreadable_shard_fails_closed(tmp_path):
+    cfg = _exl3_config(mtp_bits=4.0)
+    metadata = tmp_path / "unreadable_shard"
+    _write_exl3_header(metadata, backbone_bits=3, mtp_bits=[4, 4, 4])
+    shard = metadata / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"not a safetensors archive\n")
+    pattern = r"unreadable EXL3 checkpoint shard"
+    with pytest.raises(ValueError, match=pattern):
+        _inspect_local_exl3_layer_bits(metadata, 40, 3)
+    with pytest.raises(ValueError, match=pattern):
+        estimate_exl3_checkpoint_bytes(metadata, cfg)
+
+    malformed_index = tmp_path / "malformed_index"
+    malformed_index.mkdir()
+    (malformed_index / "config.json").write_text(json.dumps(cfg))
+    (malformed_index / "model.safetensors.index.json").write_text("{not json")
+    with pytest.raises(ValueError, match=r"unreadable EXL3 checkpoint index"):
+        _inspect_local_exl3_layer_bits(malformed_index, 40, 3)
+    with pytest.raises(ValueError, match=r"unreadable EXL3 checkpoint index"):
+        estimate_exl3_checkpoint_bytes(malformed_index, cfg)

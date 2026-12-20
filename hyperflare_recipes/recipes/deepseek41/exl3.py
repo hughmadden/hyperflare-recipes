@@ -1308,54 +1308,84 @@ def _inspect_local_exl3_layer_bits(
 ) -> tuple[list[int] | None, list[int] | None]:
     """Read and validate per-layer EXL3 expert trellis headers across every expert/projection.
 
-    When local safetensors shards are present, every expected backbone/draft expert
-    projection trellis header is inspected: dtype, rank, tile width, supported bitrate,
-    marker consistency, and layer-wide uniform bitrate must match the routed-expert
-    loader's admission checks.  The estimator returns ``None`` and falls back to
-    ``avg_bits``/``mtp_bits`` metadata only when the local layer headers are absent
-    (metadata-only planning estimate, not execution admission).
+    When a local checkpoint index and safetensors shards are present, every expected
+    backbone/draft expert projection trellis and codebook marker is inspected: index and
+    shard presence, dtype, rank, tile width, supported bitrate, marker presence and
+    consistency, and layer-wide uniform bitrate must match the routed-expert loader's
+    admission checks. The function returns ``(None, None)`` and falls back to the
+    ``avg_bits``/``mtp_bits`` metadata estimate only when no local safetensors shards or
+    EXL3 expert index entries exist. Malformed indexes, missing expected expert headers,
+    missing or inconsistent markers, and unreadable local shards fail closed.
     """
-    allowed_bits = _allowed_expert_bits(codebook)
     normalized_codebook = None if codebook is None else str(codebook).strip().lower()
-    if (num_experts is None or draft_experts is None) and (metadata / "config.json").is_file():
+    if (
+        normalized_codebook is None or num_experts is None or draft_experts is None
+    ) and (metadata / "config.json").is_file():
         try:
-            text = json.loads((metadata / "config.json").read_text()).get("text_config", {})
+            local_config = json.loads((metadata / "config.json").read_text())
         except (OSError, ValueError):
-            text = {}
-        if isinstance(text, dict):
-            if num_experts is None and "n_routed_experts" in text:
-                num_experts = int(text["n_routed_experts"])
-            if draft_experts is None and "dspark_n_routed_experts" in text:
-                draft_experts = int(text["dspark_n_routed_experts"])
+            local_config = None
+        if isinstance(local_config, dict):
+            text = local_config.get("text_config", {})
+            if isinstance(text, dict):
+                if num_experts is None and "n_routed_experts" in text:
+                    num_experts = int(text["n_routed_experts"])
+                if draft_experts is None and "dspark_n_routed_experts" in text:
+                    draft_experts = int(text["dspark_n_routed_experts"])
+            quant = local_config.get("quantization_config", {})
+            if (
+                normalized_codebook is None
+                and isinstance(quant, dict)
+                and isinstance(quant.get("codebook"), str)
+            ):
+                normalized_codebook = quant["codebook"].strip().lower()
+    allowed_bits = _allowed_expert_bits(normalized_codebook)
     index_path = metadata / "model.safetensors.index.json"
+    shard_files = [path for path in metadata.glob("*.safetensors") if path.is_file()]
     if not index_path.is_file():
+        if shard_files:
+            raise ValueError(
+                f"{metadata}: local EXL3 safetensors shards are present without "
+                "model.safetensors.index.json; cannot inspect local layer headers"
+            )
         return None, None
     try:
         index = json.loads(index_path.read_text())
-    except (OSError, ValueError):
-        return None, None
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"{index_path}: unreadable EXL3 checkpoint index: {exc}"
+        ) from exc
+    if not isinstance(index, dict):
+        raise ValueError(f"{index_path}: EXL3 checkpoint index must be a JSON object")
     weight_map = index.get("weight_map")
     if not isinstance(weight_map, dict):
-        return None, None
+        raise ValueError(f"{index_path}: EXL3 checkpoint index has no weight_map object")
+
+    expert_header_pattern = re.compile(
+        r"^(?:layers|mtp)\.\d+\.ffn\.experts\.\d+\.(?:w1|w3|w2)\.(?:trellis|suh|svh|mul1|mcg)$"
+    )
+    has_expert_entries = any(
+        expert_header_pattern.match(str(key)) for key in weight_map
+    )
+    referenced_shards = {
+        metadata / shard
+        for shard in weight_map.values()
+        if isinstance(shard, str) and (metadata / shard).is_file()
+    }
+    if not shard_files and not referenced_shards:
+        if not has_expert_entries:
+            return None, None
+        raise ValueError(
+            f"{metadata}: EXL3 checkpoint index references expert tensors but no "
+            "local safetensors shards are present"
+        )
 
     from safetensors import safe_open
 
-    # Probe presence: absent local layer headers mean metadata-only inspection.
-    for layer in range(num_layers):
-        key = f"layers.{layer}.ffn.experts.0.w1.trellis"
-        shard = weight_map.get(key)
-        if not isinstance(shard, str) or not (metadata / shard).is_file():
-            return None, None
-
-    mtp_complete = True
-    for layer in range(draft_layers):
-        key = f"mtp.{layer}.ffn.experts.0.w1.trellis"
-        shard = weight_map.get(key)
-        if not isinstance(shard, str) or not (metadata / shard).is_file():
-            mtp_complete = False
-            break
+    selected_codebook = normalized_codebook
 
     def _layer_entries(kind: str, layer: int, expected_experts: int | None):
+        nonlocal selected_codebook
         prefix = f"{'mtp' if kind == 'mtp' else 'layers'}.{layer}.ffn.experts"
         if expected_experts is not None:
             experts = list(range(expected_experts))
@@ -1363,87 +1393,133 @@ def _inspect_local_exl3_layer_bits(
             pattern = re.compile(
                 rf"^{re.escape(prefix)}\.(\d+)\.(?:w1|w3|w2)\.trellis$"
             )
-            experts = sorted({
+            discovered = sorted({
                 int(match.group(1))
                 for key in weight_map
                 if (match := pattern.match(str(key)))
             })
+            if not discovered:
+                raise ValueError(
+                    f"{kind}.{layer}: missing EXL3 expert trellis headers under {prefix}"
+                )
+            experts = list(range(discovered[-1] + 1))
+            missing_experts = sorted(set(experts) - set(discovered))
+            if missing_experts:
+                raise ValueError(
+                    f"{kind}.{layer}: missing EXL3 expert trellis headers for "
+                    f"experts {missing_experts} under {prefix}"
+                )
         entries = []
         for expert in experts:
             for proj in ("w1", "w3", "w2"):
                 base = f"{prefix}.{expert}.{proj}"
+                trellis_key = f"{base}.trellis"
+                if trellis_key not in weight_map:
+                    raise ValueError(
+                        f"{kind}.{layer}: missing EXL3 expert tensor {trellis_key} "
+                        f"(expert {expert} {proj})"
+                    )
                 has_mul1 = f"{base}.mul1" in weight_map
                 has_mcg = f"{base}.mcg" in weight_map
                 if has_mul1 and has_mcg:
                     raise ValueError(
                         f"{base}: EXL3 expert carries both .mul1 and .mcg markers"
                     )
-                if normalized_codebook == "mul1" and has_mcg and not has_mul1:
+                if not has_mul1 and not has_mcg:
+                    expected_marker = (
+                        f".{selected_codebook}"
+                        if selected_codebook is not None
+                        else ".mul1 or .mcg"
+                    )
+                    raise ValueError(
+                        f"{base}: missing EXL3 codebook marker (expected "
+                        f"{expected_marker}); exactly one of .mul1 or .mcg is required"
+                    )
+                marker = "mcg" if has_mcg else "mul1"
+                if selected_codebook is None:
+                    selected_codebook = marker
+                if selected_codebook == "mul1" and has_mcg and not has_mul1:
                     raise ValueError(
                         f"{base}: EXL3 expert uses .mcg marker but checkpoint codebook is mul1"
                     )
-                if normalized_codebook == "mcg" and has_mul1 and not has_mcg:
+                if selected_codebook == "mcg" and has_mul1 and not has_mcg:
                     raise ValueError(
                         f"{base}: EXL3 expert uses .mul1 marker but checkpoint codebook is mcg"
                     )
-                entries.append((expert, proj, base, f"{base}.trellis"))
+                entries.append(
+                    (expert, proj, base, f"{base}.trellis", f"{base}.{marker}")
+                )
         return entries
 
-    layer_entries: dict[tuple[str, int], list[tuple[int, str, str, str]]] = {}
+    layer_entries: dict[
+        tuple[str, int], list[tuple[int, str, str, str, str]]
+    ] = {}
     for layer in range(num_layers):
         layer_entries[("layers", layer)] = _layer_entries("layers", layer, num_experts)
-    if mtp_complete:
-        for layer in range(draft_layers):
-            layer_entries[("mtp", layer)] = _layer_entries("mtp", layer, draft_experts)
+    for layer in range(draft_layers):
+        layer_entries[("mtp", layer)] = _layer_entries("mtp", layer, draft_experts)
 
     shard_keys: dict[str, list[tuple[str, str]]] = {}
     for (kind, layer), entries in layer_entries.items():
         layer_label = f"{kind}.{layer}"
-        for expert, proj, base, key in entries:
-            shard = weight_map.get(key)
-            if not isinstance(shard, str):
-                raise ValueError(
-                    f"{layer_label}: missing EXL3 expert tensor {key} "
-                    f"(expert {expert} {proj})"
-                )
-            shard_path = metadata / shard
-            if not shard_path.is_file():
-                raise ValueError(
-                    f"{layer_label}: missing EXL3 expert tensor {key} "
-                    f"(expert {expert} {proj}; shard {shard} not found)"
-                )
-            shard_keys.setdefault(str(shard_path), []).append((base, key))
+        for expert, proj, base, key, marker_key in entries:
+            for required_key in (key, marker_key):
+                shard = weight_map.get(required_key)
+                if not isinstance(shard, str):
+                    raise ValueError(
+                        f"{layer_label}: missing EXL3 expert tensor {required_key} "
+                        f"(expert {expert} {proj})"
+                    )
+                shard_path = metadata / shard
+                if not shard_path.is_file():
+                    raise ValueError(
+                        f"{layer_label}: missing EXL3 expert tensor {required_key} "
+                        f"(expert {expert} {proj}; shard {shard} not found)"
+                    )
+                shard_keys.setdefault(str(shard_path), []).append((base, required_key))
 
     metadata_by_key: dict[str, tuple[str, tuple[int, ...]]] = {}
-    try:
-        for shard_path, entries in shard_keys.items():
-            with safe_open(shard_path, framework="pt", device="cpu") as fh:
+    for shard_path, entries in shard_keys.items():
+        try:
+            opened = safe_open(shard_path, framework="pt", device="cpu")
+        except Exception as exc:
+            raise ValueError(
+                f"{shard_path}: unreadable EXL3 checkpoint shard: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        with opened as fh:
+            try:
                 present = set(fh.keys())
-                for base, key in entries:
-                    if key not in present:
-                        raise ValueError(
-                            f"{base}.trellis: missing EXL3 expert tensor {key} from shard"
-                        )
+            except Exception as exc:
+                raise ValueError(
+                    f"{shard_path}: unreadable EXL3 checkpoint shard: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+            for base, key in entries:
+                if key not in present:
+                    label = f"{base}.trellis" if key.endswith(".trellis") else key
+                    raise ValueError(
+                        f"{label}: missing EXL3 expert tensor {key} from shard"
+                    )
+                try:
                     sl = fh.get_slice(key)
                     metadata_by_key[key] = (
                         str(sl.get_dtype()),
                         tuple(int(dim) for dim in sl.get_shape()),
                     )
-    except ValueError:
-        raise
-    except Exception:
-        return None, None
+                except Exception as exc:
+                    raise ValueError(
+                        f"{key}: unreadable EXL3 tensor header in shard {shard_path}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
 
     backbone_bits = [0] * num_layers
-    draft_bits: list[int] | None = [0] * draft_layers if mtp_complete else None
-    kinds = [("layers", num_layers)]
-    if mtp_complete:
-        kinds.append(("mtp", draft_layers))
-    for kind, layer_count in kinds:
+    draft_bits: list[int] | None = [0] * draft_layers
+    for kind, layer_count in (("layers", num_layers), ("mtp", draft_layers)):
         for layer in range(layer_count):
             layer_label = f"{kind}.{layer}"
             layer_bits: int | None = None
-            for expert, proj, base, key in layer_entries[(kind, layer)]:
+            for expert, proj, base, key, _marker_key in layer_entries[(kind, layer)]:
                 dtype_tag, shape = metadata_by_key[key]
                 if dtype_tag != "I16" or len(shape) != 3:
                     raise ValueError(
@@ -1503,12 +1579,15 @@ def estimate_exl3_checkpoint_bytes(
     Avoids deriving non-MoE backbone or draft sizes from ``registry.py`` pre-scaled replacement
     totals. Uses ``mxfp8_packed_bytes`` (``34/32``, covering E4M3 values plus both ``scale_rows``
     and ``scale_mma`` UE8M0 layouts) and charges every replicated tensor at full per-rank size.
-    When local safetensors shards are present, validates every backbone/draft expert projection
-    trellis header for presence, 3D int16 encoding, supported integer bitrate, codebook marker
-    consistency and layer-uniform bitrate before summing exact per-layer bytes; half-step K2.5
-    execution remains blocked. Falls back to ``quantization_config.avg_bits`` and
-    ``mtp_bits`` only for metadata-only byte estimation when local shards/headers are absent;
-    that fallback is not an execution-admission check.
+    When local checkpoint index entries or safetensors shards are present, validates every
+    expected backbone/draft expert projection trellis and codebook marker for index/shard
+    presence, 3D int16 encoding, supported integer bitrate, marker presence and consistency,
+    and layer-uniform bitrate before summing exact per-layer bytes. Missing expected headers,
+    missing markers, malformed indexes, and unreadable shards fail closed. Half-step K2.5
+    execution remains blocked, and this inspection does not validate ``suh``/``svh`` shapes or
+    sentinels. Falls back to ``quantization_config.avg_bits`` and ``mtp_bits`` only for
+    metadata-only byte estimation when no local safetensors shards or EXL3 expert index entries
+    are present; that fallback is not an execution-admission check.
     """
     text = raw_config["text_config"]
     quant = raw_config["quantization_config"]

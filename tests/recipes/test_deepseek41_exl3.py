@@ -1420,7 +1420,9 @@ def test_exl3_suppresses_trellismx_sidecar_rediscovery(tmp_path: Path) -> None:
     tensors = _make_exl3_tensors(
         "layers.0.ffn.experts.0.w1", in_features=256, out_features=256, bits=3, gen=gen
     )
-    ckpt_dir = _write_indexed_checkpoint(tmp_path / "exl3_with_tmx", cfg, tensors)
+    ckpt_dir = tmp_path / "exl3_with_tmx"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg))
 
     # Plant a valid-looking trellismx_tp2 sidecar directory inside the EXL3 checkpoint directory.
     tmx_dir = ckpt_dir / "trellismx_tp2"
@@ -1436,11 +1438,13 @@ def test_exl3_suppresses_trellismx_sidecar_rediscovery(tmp_path: Path) -> None:
         )
     )
 
+    # Metadata-only inspection must suppress the sidecar; a local index must carry complete headers.
     inspected = recipe.RECIPE.inspect_replacement(ckpt_dir, recipe.RECIPE.checkpoints[0])
     assert inspected is not None
     assert inspected.exl3_codebook == "mul1"
     assert inspected.trellismx_sidecar_bytes is None
 
+    _write_indexed_checkpoint(ckpt_dir, cfg, tensors)
     manifest = inspect_indexed_checkpoint(ckpt_dir)
     loader = DeepSeekWeightLoader(
         manifest,
