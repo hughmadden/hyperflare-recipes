@@ -223,3 +223,62 @@ def test_attention_only_borrows_disjoint_backed_groups(low_memory):
     assert not q.count_nonzero() and not k.count_nonzero()
     assert inputs.q.data_ptr() != q.data_ptr() and inputs.k.data_ptr() != k.data_ptr()
     assert inputs.v.data_ptr() == v.data_ptr() and torch.equal(v, inputs.seed_v)
+
+
+@pytest.fixture
+def probe_compat(monkeypatch):
+    """Simulated driver usable with both baseline (no probe API) and patched fixtures."""
+    holes = set()
+    queries = []
+
+    def query(base, size, address):
+        queries.append(address.value)
+        return 1 if address.value in holes else 0
+
+    lib = SimpleNamespace(cuMemGetAddressRange_v2=query)
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: lib)
+    cache_clear = getattr(getattr(resources, "_address_range_query", None), "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 1 << 30))
+    empty_strided = torch.empty_strided
+
+    def unpinned(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return empty_strided(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty_strided", unpinned)
+    try:
+        yield SimpleNamespace(holes=holes, queries=queries)
+    finally:
+        if cache_clear is not None:
+            cache_clear()
+
+
+def test_baseline_unbacked_projection_spans_are_not_borrowed_behaviorally(probe_compat):
+    storage = torch.zeros(8, 16).as_subclass(_DeviceTensor)
+    source, output = storage[1:4, 3:7], storage[4:7, 1:6]
+    probe_compat.holes.add(source.data_ptr())
+    probe_compat.holes.add(output[-1, -1].data_ptr() + output.element_size() - 1)
+    inputs = projection.Inputs(source, output, reuse_disposable=True)
+    assert inputs.source.data_ptr() != source.data_ptr()
+    assert inputs.output.data_ptr() != output.data_ptr()
+    inputs.source.fill_(float("nan"))
+    inputs.produce()
+    assert torch.equal(inputs.source, inputs.seed)
+    assert not storage.count_nonzero()
+
+
+def test_baseline_unbacked_attention_operands_are_not_borrowed_behaviorally(probe_compat):
+    packed = torch.zeros(6, 3, 2, 8).as_subclass(_DeviceTensor)[1:5]
+    q, k, v = packed.unbind(1)
+    out = torch.zeros(6, 3, 8).as_subclass(_DeviceTensor)[1:5, :2]
+    probe_compat.holes.add(v[-1, -1, -1].data_ptr() + v.element_size() - 1)
+    probe_compat.holes.add(out[-1, -1, -1].data_ptr() + out.element_size() - 1)
+    inputs = varlen_attention.attention_benchmark_inputs(
+        dict(q=q, k=k, v=v, out=out, cu_seqlens_q=torch.zeros(3, dtype=torch.int32), max_seqlen_q=2),
+        reuse_disposable=True,
+    )
+    assert inputs.q.data_ptr() != q.data_ptr()
+    assert inputs.out is not None
+    assert inputs.out.data_ptr() != out.data_ptr()
