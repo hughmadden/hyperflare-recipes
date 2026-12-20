@@ -24,6 +24,7 @@ from b12x.quantization import mla_norm_mxfp8, mxfp8
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.stream_fork import forward_execution
+from hyperflare_recipes.components.vocabulary import MXFP4GroupedOutputWeight
 from hyperflare_recipes.components.attention_output import (
     PreparedGroupedOutputProjection,
     supports_wo_prequantized_out,
@@ -86,6 +87,22 @@ _TRITON_INTERPRET = tl.constexpr(os.environ.get("TRITON_INTERPRET", "0").strip()
 
 def _is_quantized_projection(obj) -> bool:
     return isinstance(QuantizedProjection, type) and isinstance(obj, QuantizedProjection)
+
+
+def _is_mxfp4_weight(weight) -> bool:
+    """Return True when ``weight`` is a packed MXFP4 linear or grouped output weight."""
+    if isinstance(weight, MXFP4GroupedOutputWeight):
+        return True
+    if not isinstance(weight, torch.Tensor) and isinstance(getattr(weight, "wo_a", None), tuple):
+        return True
+    try:
+        from b12x.gemm.blockscaled import MXFP4LinearWeight
+    except Exception:
+        try:
+            from b12x.gemm.blockscaled._a16 import MXFP4LinearWeight
+        except Exception:
+            return False
+    return isinstance(weight, MXFP4LinearWeight)
 
 
 def indexer_query_rows() -> int:
@@ -876,6 +893,7 @@ def _collapse_rmsnorm_kernel(
     WEIGHT,
     HEAD_HIDDEN,
     OUT,
+    L2_NORM,
     EPS: tl.constexpr,
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -884,6 +902,7 @@ def _collapse_rmsnorm_kernel(
     BLOCK_WIDTH: tl.constexpr,
     WRITE_UNNORMED: tl.constexpr,
     HAS_INDICES: tl.constexpr,
+    WRITE_L2_NORM: tl.constexpr,
 ):
     """Fused 4-stream mHC collapse + BF16 seam + RMSNorm in a single launch."""
     row = tl.program_id(0).to(tl.int64)
@@ -908,7 +927,37 @@ def _collapse_rmsnorm_kernel(
         h = collapsed_bf16.to(tl.float32)
         inv = libdevice.rsqrt(tl.sum(h * h, 0) / float(HIDDEN) + EPS)
         w = tl.load(WEIGHT + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(OUT + out_row * HIDDEN + cols, (h * inv * w).to(tl.bfloat16), mask=mask)
+        normed_bf16 = (h * inv * w).to(tl.bfloat16)
+        tl.store(OUT + out_row * HIDDEN + cols, normed_bf16, mask=mask)
+        if WRITE_L2_NORM:
+            y = normed_bf16.to(tl.float32)
+            abs_y = tl.where(mask, tl.abs(y), 0.0)
+            m = tl.max(abs_y, 0)
+            m_finite = (m == m) & (m < float("inf"))
+            m_pos = m_finite & (m > 0.0)
+            safe_m = tl.where(m_pos, m, 1.0)
+            scaled = tl.where(mask & m_pos, y / safe_m, 0.0)
+            l2 = tl.where(
+                m_finite,
+                tl.where(m_pos, m * tl.sqrt(tl.sum(scaled * scaled, 0)), 0.0),
+                float("inf"),
+            )
+            tl.store(L2_NORM + out_row, l2)
+
+
+def _scaled_l2_norm_fp32(out: torch.Tensor) -> torch.Tensor:
+    """Range-safe scaled-max FP32 L2 norm matching the fused collapse kernel."""
+    y = out.to(torch.float32)
+    m = y.abs().amax(dim=-1)
+    finite = torch.isfinite(m)
+    positive = finite & (m > 0.0)
+    safe_m = torch.where(positive, m, torch.ones_like(m))
+    scaled = torch.where(positive[:, None], y / safe_m[:, None], torch.zeros_like(y))
+    return torch.where(
+        finite,
+        torch.where(positive, m * torch.sqrt(scaled.square().sum(dim=-1)), torch.zeros_like(m)),
+        torch.full_like(m, float("inf")),
+    )
 
 
 def collapse_rmsnorm(
@@ -920,6 +969,7 @@ def collapse_rmsnorm(
     indices: torch.Tensor | None = None,
     write_unnormed: bool = False,
     slice_range: tuple[int, int, int] | None = None,
+    return_l2_norm: bool = False,
 ):
     """Collapse 4 residual streams and apply RMSNorm in one Triton launch on CUDA.
 
@@ -965,6 +1015,11 @@ def collapse_rmsnorm(
             if write_unnormed
             else out
         )
+        l2_norm = (
+            torch.empty((out_rows,), dtype=torch.float32, device=residual.device)
+            if return_l2_norm
+            else out
+        )
         idx_arg = pre_mix if indices is None else indices
         torch.library.wrap_triton(_collapse_rmsnorm_kernel)[(rows,)](
             residual,
@@ -973,6 +1028,7 @@ def collapse_rmsnorm(
             weight,
             unnormed,
             out,
+            l2_norm,
             EPS=float(eps),
             HIDDEN=hidden,
             BLOCK=triton.next_power_of_2(hidden),
@@ -981,9 +1037,12 @@ def collapse_rmsnorm(
             BLOCK_WIDTH=block_width,
             WRITE_UNNORMED=write_unnormed,
             HAS_INDICES=indices is not None,
+            WRITE_L2_NORM=bool(return_l2_norm),
             num_warps=8,
             enable_fp_fusion=False,
         )
+        if return_l2_norm:
+            return (unnormed, out, l2_norm) if write_unnormed else (out, l2_norm)
         return (unnormed, out) if write_unnormed else out
     sel_res = residual if indices is None else residual[indices]
     sel_mix = pre_mix if indices is None else pre_mix[indices]
@@ -994,6 +1053,9 @@ def collapse_rmsnorm(
         head_in = collapsed
     out = torch.empty_like(head_in)
     normalize(head_in, weight, out, eps)
+    l2_norm = _scaled_l2_norm_fp32(out) if return_l2_norm else None
+    if return_l2_norm:
+        return (collapsed, out, l2_norm) if write_unnormed else (out, l2_norm)
     return (collapsed, out) if write_unnormed else out
 
 
@@ -2718,6 +2780,408 @@ class PreparedBF16GroupedOutputProjection:
         return self.wo_b(mid)
 
 
+def _wo_projection_mxfp4_available(device) -> bool:
+    marker = getattr(wo_projection, "supports_mxfp4", None)
+    if marker is not None:
+        if callable(marker):
+            try:
+                return bool(marker(device))
+            except TypeError:
+                try:
+                    return bool(marker())
+                except Exception:
+                    return False
+            except Exception:
+                return False
+        return bool(marker)
+    if getattr(wo_projection, "WO_PROJECTION_SUPPORTS_MXFP4", False):
+        checker = getattr(wo_projection, "is_mxfp4_supported", None)
+        if callable(checker):
+            try:
+                return bool(checker(device))
+            except Exception:
+                return False
+        return True
+    return False
+
+
+def _wo_projection_rows_from_mxfp4(weight):
+    rows = getattr(weight, "weight", weight)
+    if (
+        hasattr(rows, "values")
+        and hasattr(rows, "scale_mma")
+        and hasattr(rows, "scale_rows")
+        and hasattr(rows, "values_tiled")
+    ):
+        return rows
+    values = getattr(rows, "values", None)
+    scale_mma = getattr(rows, "scale_mma", None)
+    if not isinstance(values, torch.Tensor) or not isinstance(scale_mma, torch.Tensor):
+        raise ValueError("Path-B MXFP4 WO weights require values and scale_mma")
+    return wo_projection.MXFP8Rows(values, None, scale_mma, None)
+
+
+MXFP4_A16_MAX_ROWS = 80
+
+
+class PreparedMXFP4GroupedOutputProjection:
+    """Grouped low-rank WO projection over MXFP4 draft weights.
+
+    Path A executes one ``QuantizedProjection`` per WO-A group followed by the
+    WO-B projection using b12x's packed MXFP4 blockscaled path: A16 TC-GEMV up to
+    ``MXFP4_A16_MAX_ROWS`` rows and quantized MXFP4 GEMM above it. Path B uses
+    b12x's fused MXFP4 WO projection when the installed runtime exposes it and a
+    stacked WO-A view is available.
+    """
+
+    def __init__(
+        self,
+        source,
+        output_weight,
+        output,
+        *,
+        session,
+        name,
+        workspace=None,
+        angles=None,
+        positions=None,
+        cos_sin_cache=None,
+        **kwargs,
+    ):
+        if not isinstance(output_weight, MXFP4GroupedOutputWeight) and not (
+            hasattr(output_weight, "wo_a")
+            and hasattr(output_weight, "wo_b")
+            and hasattr(output_weight, "groups")
+            and hasattr(output_weight, "group_width")
+            and hasattr(output_weight, "rank")
+            and hasattr(output_weight, "hidden")
+        ):
+            raise ValueError("PreparedMXFP4GroupedOutputProjection requires an MXFP4GroupedOutputWeight")
+        if source.ndim != 3 or source.dtype != torch.bfloat16:
+            raise ValueError("MXFP4 WO projection requires BF16 [tokens, heads, head_dim] source")
+        tokens = int(source.shape[0])
+        self.groups = int(output_weight.groups)
+        self.group_width = int(output_weight.group_width)
+        self.rank = int(output_weight.rank)
+        self.hidden = int(output_weight.hidden)
+        if self.groups < 1 or self.rank < 1 or self.group_width < 1 or self.hidden < 1:
+            raise ValueError("MXFP4 WO projection geometry must be positive")
+        if int(source.shape[1]) % self.groups or int(source.shape[1]) * int(source.shape[2]) != (
+            self.groups * self.group_width
+        ):
+            raise ValueError(
+                "MXFP4 WO projection source geometry does not match groups and group_width: "
+                f"source={tuple(source.shape)}, groups={self.groups}, group_width={self.group_width}"
+            )
+        if self.group_width != int(source.shape[1]) // self.groups * int(source.shape[2]):
+            raise ValueError("MXFP4 WO projection source head layout disagrees with group_width")
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.shape != (tokens, self.hidden)
+            or output.dtype != torch.bfloat16
+            or output.device != source.device
+        ):
+            raise ValueError(
+                f"MXFP4 WO projection requires BF16 output of shape {(tokens, self.hidden)} on {source.device}"
+            )
+        self.output = output
+        self.output_layout = (tuple(output.shape), tuple(output.stride()), output.dtype)
+        self.angles = angles
+        self.positions = positions
+        self.cos_sin_cache = cos_sin_cache
+        self.tokens = tokens
+        self.device = source.device
+        self.workspace = workspace
+        self.path = "a"
+        self._wo_a_rows = ()
+        if (
+            _wo_projection_mxfp4_available(source.device)
+            and getattr(output_weight, "wo_a_stacked", None) is not None
+        ):
+            self._init_path_b(source, output_weight, output, session=session, name=name, workspace=workspace)
+        else:
+            self._init_path_a(source, output_weight, output, session=session, name=name, workspace=workspace)
+
+    def _record_operands(self, operands) -> None:
+        for tensor in operands:
+            if isinstance(tensor, torch.Tensor):
+                record_numeric_tensor(tensor)
+
+    def _init_path_a(self, source, output_weight, output, *, session, name, workspace) -> None:
+        wo_a = getattr(output_weight, "wo_a", None)
+        if not isinstance(wo_a, (tuple, list)) or len(wo_a) != self.groups:
+            raise ValueError(
+                f"MXFP4 WO projection requires {self.groups} packed MXFP4 WO-A group weights"
+            )
+        wo_b = getattr(output_weight, "wo_b", None)
+        if wo_b is None:
+            raise ValueError("MXFP4 WO projection requires packed MXFP4 WO-B weights")
+        for group_weight in wo_a:
+            if int(getattr(group_weight, "in_features", self.group_width)) != self.group_width or int(
+                getattr(group_weight, "out_features", self.rank)
+            ) != self.rank:
+                raise ValueError("MXFP4 WO-A group weight geometry disagrees with output_weight")
+        if int(getattr(wo_b, "in_features", self.groups * self.rank)) != self.groups * self.rank or int(
+            getattr(wo_b, "out_features", self.hidden)
+        ) != self.hidden:
+            raise ValueError("MXFP4 WO-B weight geometry disagrees with output_weight")
+        tokens = self.tokens
+        device = source.device
+        if self.group_width % 32 != 0 or (self.groups * self.rank) % 32 != 0:
+            raise ValueError(
+                "MXFP4 WO projection requires 32-aligned padded K axes; "
+                f"got group_width={self.group_width}, groups*rank={self.groups * self.rank}"
+            )
+        if tokens <= MXFP4_A16_MAX_ROWS:
+            activation_mode = "a16"
+        else:
+            if self.group_width % 256 != 0 or (self.groups * self.rank) % 256 != 0:
+                raise ValueError(
+                    f"MXFP4 WO projection with {tokens} > {MXFP4_A16_MAX_ROWS} rows requires "
+                    "quantized MXFP4 activation with 256-aligned padded K axes; "
+                    f"got group_width={self.group_width}, groups*rank={self.groups * self.rank}"
+                )
+            activation_mode = "quantized"
+        self.group_buf = torch.empty(
+            (self.groups, tokens, self.group_width), dtype=torch.bfloat16, device=device
+        )
+        self.mid_groups = torch.empty(
+            (self.groups, tokens, self.rank), dtype=torch.bfloat16, device=device
+        )
+        self.mid = torch.empty((tokens, self.groups * self.rank), dtype=torch.bfloat16, device=device)
+        self.wo_a = tuple(
+            QuantizedProjection(
+                self.group_buf[g],
+                wo_a[g],
+                self.mid_groups[g],
+                session=session,
+                name=f"{name}.wo_a.g{g}",
+                workspace=workspace,
+                activation_mode=activation_mode,
+            )
+            for g in range(self.groups)
+        )
+        self.wo_b = QuantizedProjection(
+            self.mid,
+            wo_b,
+            output,
+            session=session,
+            name=f"{name}.wo_b",
+            workspace=workspace,
+            activation_mode=activation_mode,
+        )
+        self.plan = self.wo_b.plan
+        operands = []
+        for group_weight in wo_a:
+            rows = getattr(group_weight, "weight", group_weight)
+            operands.extend((getattr(rows, "values", None), getattr(rows, "scale_mma", None)))
+        rows_b = getattr(wo_b, "weight", wo_b)
+        operands.extend((getattr(rows_b, "values", None), getattr(rows_b, "scale_mma", None)))
+        self._record_operands(operands)
+
+    def _init_path_b(self, source, output_weight, output, *, session, name, workspace) -> None:
+        self.path = "b"
+        wo_a_stacked = output_weight.wo_a_stacked
+        if isinstance(wo_a_stacked, (tuple, list)) and len(wo_a_stacked) == 2:
+            wo_a_rows = wo_projection.MXFP8Rows(wo_a_stacked[0], None, wo_a_stacked[1], None)
+        else:
+            wo_a_rows = _wo_projection_rows_from_mxfp4(wo_a_stacked)
+        wo_b_rows = _wo_projection_rows_from_mxfp4(output_weight.wo_b)
+        self._wo_a_rows = wo_a_rows
+        self._b_weights = wo_projection.Weights(
+            wo_a_rows,
+            wo_b_rows,
+            self.groups,
+            self.group_width,
+            self.rank,
+            self.hidden,
+            False,
+        )
+        heads_per_group = int(source.shape[1]) // self.groups
+        head_dim = int(source.shape[2])
+        if heads_per_group * head_dim != self.group_width:
+            raise ValueError("MXFP4 Path-B source heads disagree with group_width")
+        rope_dim = 64
+        nope_dim = head_dim - rope_dim
+        if nope_dim <= 0 or nope_dim % 16 or rope_dim % 16:
+            raise ValueError("MXFP4 Path-B inverse-RoPE requires 16-aligned nope/rope dimensions")
+        positions = self.positions
+        cos_sin_cache = self.cos_sin_cache
+        if self.angles is not None and (positions is None or cos_sin_cache is None):
+            positions = torch.arange(self.tokens, dtype=torch.int64, device=source.device)
+            values = getattr(self.angles, "values", None)
+            if not isinstance(values, torch.Tensor):
+                raise ValueError("MXFP4 Path-B inverse-RoPE requires positions and cos_sin_cache")
+            cos_sin_cache = values[: self.tokens]
+            self.positions, self.cos_sin_cache = positions, cos_sin_cache
+        invocation = {"recipe": "mxfp4"}
+        if self.angles is not None:
+            invocation.update(
+                operation="inv_rope",
+                heads_per_group=heads_per_group,
+                nope_dim=nope_dim,
+                rope_dim=rope_dim,
+                positions_dtype=str(positions.dtype).removeprefix("torch."),
+                cos_sin_dtype=str(cos_sin_cache.dtype).removeprefix("torch."),
+            )
+        self._heads_per_group = heads_per_group
+        self._nope_dim = nope_dim
+        self._rope_dim = rope_dim
+        self.plan = wo_projection.plan(
+            wo_projection.Caps(
+                device=source.device,
+                max_tokens=self.tokens,
+                groups=self.groups,
+                group_width=self.group_width,
+                rank=self.rank,
+                hidden=self.hidden,
+            ),
+            invocation=invocation,
+        )
+        self.scratch = None
+        self.scratch_layout = tuple(
+            (tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs()
+        )
+        operands = []
+        for rows in (wo_a_rows, wo_b_rows):
+            for attr in ("values", "scale_mma", "scale_rows"):
+                tensor = getattr(rows, attr, None)
+                if isinstance(tensor, torch.Tensor):
+                    operands.append(tensor)
+        self._record_operands(operands)
+        from ignition.preparation.scratch import prime_owners, planned_scratch
+
+        def call(state, values, out, pos, cs, *, produce=None, owners=()):
+            scratch = planned_scratch(state.scratch_specs(), workspace)
+            if self.angles is not None:
+                binding = state.bind_inv_rope(
+                    o=values,
+                    positions=pos,
+                    cos_sin_cache=cs,
+                    weights=self._b_weights,
+                    heads_per_group=heads_per_group,
+                    nope_dim=nope_dim,
+                    rope_dim=rope_dim,
+                    scratch=scratch,
+                    out=out,
+                )
+                run = lambda: state.run_inv_rope(binding)
+            else:
+                grouped = values.view(self.tokens, self.groups, self.group_width)
+                binding = state.bind(
+                    source_tgd=grouped,
+                    weights=self._b_weights,
+                    scratch=scratch,
+                    out=out,
+                )
+                run = lambda: state.run(binding)
+            return PreparedCall(
+                run=run,
+                output=out,
+                produce=produce,
+                owners=(*owners, self._b_weights, *prime_owners(workspace, scratch, binding)),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: call(
+                        state, source, output, self.positions, self.cos_sin_cache
+                    ),
+                ),
+            ),
+        )
+        register_finalizer(session, self.rebind, workspace=workspace)
+
+    def rebind(self):
+        from ignition.preparation.scratch import planned_scratch
+
+        if self.path == "b":
+            self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
+
+    def functional(self, *, session, release_weight=False):
+        if self.path == "b":
+            if self.output is not None:
+                self.output_layout = (tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype)
+                self.output = None
+            if release_weight:
+                self._b_weights = None
+                self._wo_a_rows = ()
+            return self
+
+        def _functional(projection):
+            fn = projection.functional
+            try:
+                parameters = inspect.signature(fn).parameters
+                accepts = "release_weight" in parameters or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts = True
+            if accepts:
+                fn(session=session, release_weight=release_weight)
+            else:
+                fn(session=session)
+
+        for projection in self.wo_a:
+            _functional(projection)
+        _functional(self.wo_b)
+        self.group_buf = self.mid_groups = self.mid = None
+        self.output = None
+        return self
+
+    def supports_prequantized(self) -> bool:
+        return False
+
+    def supports_split_wo_ab(self, *, prequantized: bool = False) -> bool:
+        del prequantized
+        return False
+
+    def __call__(self, source, *, positions=None, cos_sin_cache=None, pad_rows=None, weights=None):
+        del pad_rows, weights
+        if self.path == "b":
+            out = self.output
+            if out is None:
+                shape, stride, dtype = self.output_layout
+                out = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+            if self.angles is not None:
+                pos = self.positions if positions is None else positions
+                cs = self.cos_sin_cache if cos_sin_cache is None else cos_sin_cache
+                if pos is None or cs is None:
+                    raise ValueError("MXFP4 WO projection requires positions and cos_sin_cache")
+                wo_projection.run_inv_rope_out(
+                    source, pos, cs, self._b_weights, out=out, scratch=self.scratch, plan=self.plan
+                )
+            else:
+                grouped = source.view(source.shape[0], self.groups, self.group_width)
+                wo_projection.run_out(
+                    grouped, self._b_weights, out=out, scratch=self.scratch, plan=self.plan
+                )
+            return out
+        x = source.clone() if self.angles is not None else source
+        if self.angles is not None:
+            self.angles.apply(x, cos_sin_cache, inverse=True)
+        tokens = int(x.shape[0])
+        if tokens != self.tokens:
+            raise ValueError(
+                f"MXFP4 WO projection expected {self.tokens} tokens, got {tokens}"
+            )
+        grouped = x.reshape(tokens, self.groups, self.group_width)
+        if self.output is None:
+            group_inputs = tuple(grouped[:, g, :].contiguous() for g in range(self.groups))
+            mids = tuple(self.wo_a[g](group_inputs[g]) for g in range(self.groups))
+            mid = mids[0] if self.groups == 1 else torch.cat(mids, dim=1).contiguous()
+            return self.wo_b(mid)
+        for g in range(self.groups):
+            self.group_buf[g].copy_(grouped[:, g, :])
+            mid_g = self.wo_a[g](self.group_buf[g])
+            self.mid[:, g * self.rank:(g + 1) * self.rank].copy_(mid_g)
+        return self.wo_b(self.mid)
+
+
 def _should_use_request_page_table(
     *,
     mode: str,
@@ -3134,9 +3598,14 @@ class PreparedAttention:
             sink_weight = weights["sink"]
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
+        is_mxfp4_wo = isinstance(output_weight, MXFP4GroupedOutputWeight)
         has_valid_output_weight = not (
             self.external_tail
-            or (hasattr(output_weight, "wo_a") and getattr(output_weight.wo_a, "scale_mma", None) is None)
+            or (
+                not is_mxfp4_wo
+                and hasattr(output_weight, "wo_a")
+                and getattr(output_weight.wo_a, "scale_mma", None) is None
+            )
         )
         local_heads = int(query_buf.shape[1])
         if self.split_swa_h24 and local_heads != 24:
@@ -3148,6 +3617,7 @@ class PreparedAttention:
         self._want_mxfp8_wo = bool(
             has_valid_output_weight
             and not sm89_device
+            and not is_mxfp4_wo
             and not isinstance(output_weight, dict)
             and supports_prefill_mg_mxfp8_inv_rope_out()
             and supports_wo_prequantized_out()
@@ -3166,6 +3636,7 @@ class PreparedAttention:
         )
         self.fused_mxfp8_wo = bool(
             not self._want_mxfp8_wo
+            and not is_mxfp4_wo
             and has_valid_output_weight
             and _supports_fused_mxfp8_wo(
                 mode=mode, mla_tokens=mla_tokens, heads=local_heads,
@@ -3341,6 +3812,16 @@ class PreparedAttention:
                 session=session, name=name + ".output", angles=self.angles,
             )
             self._want_mxfp8_wo = False
+        elif is_mxfp4_wo:
+            self.output_projection = PreparedMXFP4GroupedOutputProjection(
+                attended_buf, output_weight, scratch.output[:mla_tokens],
+                session=session, name=name + ".output", workspace=workspace,
+                angles=self.angles,
+                positions=self.token_offsets[:mla_tokens],
+                cos_sin_cache=None if self.angles is None else self.angles.values[:mla_tokens],
+            )
+            self._want_mxfp8_wo = False
+            self.fused_mxfp8_wo = False
         elif self.fused_mxfp8_wo:
             self.output_projection = PreparedGroupedOutputProjection(
                 attended_mxfp8_bases, output_weight, scratch.output[:mla_tokens],
@@ -3654,7 +4135,11 @@ class PreparedAttention:
                 wo_pf = PreparedL2Prefetch(
                     extract_wo_prefetch_tensors(output_weight),
                     device=device,
-                    max_ns=8_000 if mode == "draft" else 10_000,
+                    max_ns=(
+                        4_000
+                        if mode == "draft" and _is_mxfp4_weight(output_weight)
+                        else (8_000 if mode == "draft" else 10_000)
+                    ),
                     purpose="ds41-l2-prefetch",
                     session=session,
                 )

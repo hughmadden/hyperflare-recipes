@@ -135,7 +135,7 @@ def _reduce_row_summary_cg(
     weights = tl.load(base + BLOCKS, tile < BLOCKS, other=0.0, cache_modifier=".cg")
     maximum = tl.max(maxima, 0)
     origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    scale = tl.exp(maxima - origin)
+    scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin), 0.0)
     mass = tl.sum(weights * scale, 0)
     candidates = tl.load(base + 2 * BLOCKS, tile < BLOCKS, other=-float("inf"), cache_modifier=".cg")
     selected = tl.argmax(candidates, 0, tie_break_left=True)
@@ -164,7 +164,15 @@ def _reduce_row_summary_cg(
             rmaxima = tl.load(RawStats + rbase, rtiles < RAW_TILES, other=-float("inf"), cache_modifier=".cg")
             rmasses = tl.load(RawStats + rbase + 1, rtiles < RAW_TILES, other=0.0, cache_modifier=".cg")
             raw_maximum = tl.max(rmaxima, 0)
-            raw_mass = tl.sum(rmasses * tl.exp(rmaxima - tl.where(raw_maximum == -float("inf"), 0.0, raw_maximum)), 0)
+            raw_mass = tl.sum(
+                rmasses
+                * tl.where(
+                    rmaxima > -float("inf"),
+                    tl.exp(rmaxima - tl.where(raw_maximum == -float("inf"), 0.0, raw_maximum)),
+                    0.0,
+                ),
+                0,
+            )
         record = tl.where(
             word == _RAW_STAT_WORD,
             raw_maximum,
@@ -208,7 +216,7 @@ def _reduce_rows_summary_cg_2d(
             maxima = tl.load(Partials + base_off, m_2d, other=-float("inf"), cache_modifier=".cg")
             maximum = tl.max(maxima, axis=1)
             origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-            scale = tl.exp(maxima - origin[:, None])
+            scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin[:, None]), 0.0)
             weights = tl.load(Partials + base_off + BLOCKS, m_2d, other=0.0, cache_modifier=".cg")
             mass = tl.sum(weights * scale, axis=1)
             candidates = tl.load(Partials + base_off + 2 * BLOCKS, m_2d, other=-float("inf"), cache_modifier=".cg")
@@ -253,6 +261,175 @@ def _reduce_rows_summary_cg_2d(
 def verification_summary_words(width: int) -> int:
     """Return FP32 summary words per rank required for block verification of ``width`` columns."""
     return max(SUMMARY_WORDS, 4 * triton.next_power_of_2(int(width)))
+
+
+def score_tiles_empty_rank_reference(
+    logits_per_rank,
+    *,
+    temperature=0.0,
+    seeds=None,
+    positions=None,
+    vocab_offset_step=None,
+    noise_fn=None,
+):
+    """Pure-PyTorch reference for ``_score_tiles`` plus rank-summary reduction.
+
+    Mirrors the hardened empty-rank behavior: all-``-inf`` local logits produce
+    ``mass == 0.0`` for that rank and zero NaNs, while non-empty ranks retain
+    exact global winner selection and safe normalization.
+    """
+    if isinstance(logits_per_rank, torch.Tensor):
+        if logits_per_rank.ndim == 1:
+            ranks = [logits_per_rank.reshape(1, -1)]
+        elif logits_per_rank.ndim == 2:
+            ranks = [logits_per_rank]
+        elif logits_per_rank.ndim == 3:
+            ranks = [logits_per_rank[r] for r in range(int(logits_per_rank.shape[0]))]
+        else:
+            raise ValueError("score_tiles_empty_rank_reference expects 1D/2D/3D logits")
+    else:
+        ranks = list(logits_per_rank)
+    if not ranks:
+        raise ValueError("score_tiles_empty_rank_reference requires at least one rank")
+    ranks = [
+        r.reshape(1, -1) if isinstance(r, torch.Tensor) and r.ndim == 1 else r
+        for r in ranks
+    ]
+    if any(not isinstance(r, torch.Tensor) or r.ndim != 2 for r in ranks):
+        raise ValueError("score_tiles_empty_rank_reference expects 2D [rows, local_vocab] logits per rank")
+    rows = int(ranks[0].shape[0])
+    local_vocab = int(ranks[0].shape[1])
+    if rows < 1 or local_vocab < 1:
+        raise ValueError("score_tiles_empty_rank_reference requires positive rows and vocabulary")
+    device = ranks[0].device
+    if any(tuple(r.shape) != (rows, local_vocab) or r.device != device for r in ranks):
+        raise ValueError("score_tiles_empty_rank_reference requires matching rank logit geometry")
+
+    def _row_tensor(value, dtype, default):
+        if value is None:
+            value = default
+        if isinstance(value, torch.Tensor):
+            if value.device != device:
+                value = value.to(device=device)
+            t = value.to(dtype=dtype)
+        else:
+            t = torch.as_tensor(value, dtype=dtype, device=device)
+        if t.ndim == 0:
+            t = t.reshape(1).expand(rows)
+        if t.ndim != 1 or int(t.shape[0]) != rows:
+            raise ValueError(f"rank score reference row parameter must have shape ({rows},)")
+        return t
+
+    temp = _row_tensor(temperature, torch.float32, 0.0)
+    seeds_t = _row_tensor(seeds, torch.int64, 0)
+    pos_t = _row_tensor(positions, torch.int64, 0)
+    safe_temp = torch.where(temp > 0.0, temp, torch.ones_like(temp))
+    step = local_vocab if vocab_offset_step is None else int(vocab_offset_step)
+    world = len(ranks)
+    raw_maximum = []
+    raw_mass = []
+    raw_mass2 = []
+    choice_maxima = []
+    local_winners = []
+    values = []
+    for rank, logits in enumerate(ranks):
+        value = logits.to(torch.float32) / safe_temp[:, None]
+        values.append(value)
+        maximum = value.amax(dim=-1)
+        stable_max = torch.where(torch.abs(maximum) < float("inf"), maximum, torch.zeros_like(maximum))
+        exp_val = torch.where(
+            value > -float("inf"), torch.exp(value - stable_max[:, None]), torch.zeros_like(value)
+        )
+        mass = exp_val.sum(dim=-1)
+        mass2 = (exp_val * exp_val).sum(dim=-1)
+        choice = value
+        if bool((temp > 0.0).any()):
+            token_ids = (
+                torch.arange(local_vocab, dtype=torch.int64, device=device) + rank * step
+            )
+            fn = noise_fn
+            if fn is None:
+                from .vocabulary import cert_token_noise_cpu
+
+                fn = cert_token_noise_cpu
+            noise = fn(seeds_t[:, None], pos_t[:, None], token_ids[None, :])
+            noise = torch.as_tensor(noise, dtype=torch.float32, device=device)
+            if noise.shape != (rows, local_vocab):
+                noise = torch.broadcast_to(noise, (rows, local_vocab))
+            choice = torch.where(temp[:, None] > 0.0, value + noise, value)
+        choice_max, local_idx = choice.max(dim=-1)
+        raw_maximum.append(maximum)
+        raw_mass.append(mass)
+        raw_mass2.append(mass2)
+        choice_maxima.append(choice_max)
+        local_winners.append(local_idx.to(torch.int64) + rank * step)
+
+    maxima = torch.stack(raw_maximum, dim=0)
+    masses = torch.stack(raw_mass, dim=0)
+    choices = torch.stack(choice_maxima, dim=0)
+    winners = torch.stack(local_winners, dim=0)
+    global_maximum = maxima.amax(dim=0)
+    origin = torch.where(
+        torch.abs(global_maximum) < float("inf"),
+        global_maximum,
+        torch.zeros_like(global_maximum),
+    )
+    scale = torch.where(
+        maxima > -float("inf"),
+        torch.exp(maxima - origin[None, :]),
+        torch.zeros_like(maxima),
+    )
+    total = (masses * scale).sum(dim=0)
+    valid = (
+        (torch.abs(global_maximum) < float("inf"))
+        & (total > 0.0)
+        & (total < float("inf"))
+        & (rows > 0)
+    )
+    safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
+    winning_rank = choices.argmax(dim=0)
+    row_arange = torch.arange(rows, device=device)
+    winning_token = winners[winning_rank, row_arange]
+    winner = torch.where(valid, winning_token, torch.full_like(winning_token, -1))
+    probabilities = []
+    local_mass = []
+    for rank in range(world):
+        value = values[rank]
+        probability = torch.where(
+            value > -float("inf"),
+            torch.exp(value - origin[:, None]),
+            torch.zeros_like(value),
+        ) / safe_total[:, None]
+        probability = torch.where(valid[:, None], probability, torch.zeros_like(probability))
+        probabilities.append(probability)
+        local_mass.append(probability.sum(dim=-1))
+    local_mass_t = torch.stack(local_mass, dim=0)
+    nan_count = 0
+    for tensor in (
+        maxima,
+        masses,
+        choices,
+        scale,
+        total,
+        local_mass_t,
+        *probabilities,
+        winner.to(torch.float32),
+    ):
+        nan_count += int(torch.isnan(tensor).sum().item())
+    return {
+        "mass": local_mass_t,
+        "local_mass": local_mass_t,
+        "raw_mass": masses,
+        "raw_mass2": torch.stack(raw_mass2, dim=0),
+        "total_mass": total,
+        "maximum": global_maximum,
+        "origin": origin,
+        "scale": scale,
+        "winner": winner,
+        "valid": valid,
+        "probabilities": probabilities,
+        "nan_count": nan_count,
+    }
 
 
 @triton.jit
@@ -550,7 +727,7 @@ def _score_tiles(
         invalid |= (tl.load(Params + slot * PARAMETERS + 1) != 1) | (tl.load(Params + slot * PARAMETERS + 2) != 0)
     maximum = tl.max(value, 0)
     stable_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    exp_val = tl.exp(value - stable_max)
+    exp_val = tl.where(value > -float("inf"), tl.exp(value - stable_max), 0.0)
     mass = tl.sum(exp_val, 0)
     if HAS_CONFIDENCE:
         mass2 = tl.sum(exp_val * exp_val, 0)
@@ -856,7 +1033,7 @@ def _score_tiles_markov_batched(
 
     maximum = tl.max(value, axis=0)
     stable_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    exp_val = tl.exp(value - stable_max[None, :])
+    exp_val = tl.where(value > -float("inf"), tl.exp(value - stable_max[None, :]), 0.0)
     mass = tl.sum(exp_val, axis=0)
     if HAS_CONFIDENCE:
         mass2 = tl.sum(exp_val * exp_val, axis=0)
@@ -1201,7 +1378,7 @@ def _score_tiles_markov_batched_t(
 
     maximum = tl.max(value, axis=1)
     stable_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    exp_val = tl.exp(value - stable_max[:, None])
+    exp_val = tl.where(value > -float("inf"), tl.exp(value - stable_max[:, None]), 0.0)
     mass = tl.sum(exp_val, axis=1)
     if HAS_CONFIDENCE:
         mass2 = tl.sum(exp_val * exp_val, axis=1)
@@ -1387,7 +1564,7 @@ def _extract_and_stage_markov(
     masses = tl.load(records + 1, rank < WORLD, other=0.0)
     maximum = tl.max(maxima, 0)
     origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    scale = tl.exp(maxima - origin)
+    scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin), 0.0)
     total = tl.sum(masses * scale, 0)
     invalid = tl.sum(tl.load(records + 4, rank < WORLD, other=0.0), 0)
     row_live = _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
@@ -1419,8 +1596,10 @@ def _extract_and_stage_markov(
         my_rank = my_offset // LOCAL
         my_max = tl.sum(tl.where(rank == my_rank, maxima, 0.0), 0)
         my_mass = tl.sum(tl.where(rank == my_rank, masses, 0.0), 0)
-        my_scaled = tl.where(my_mass > 0.0, my_mass * tl.exp(my_max - origin), 0.0)
-        local_mass = my_scaled / total
+        safe_my_max = tl.where(my_max > -float("inf"), my_max, origin)
+        my_scaled = tl.where(my_mass > 0.0, my_mass * tl.exp(safe_my_max - origin), 0.0)
+        safe_total = tl.where(total > 0.0, total, 1.0)
+        local_mass = my_scaled / safe_total
         slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
         temp = tl.load(Params + slot * PARAMETERS)
         in_shard = (token >= my_offset) & (token < my_offset + LOCAL) & (token < VOCAB)
@@ -1526,7 +1705,7 @@ def _softmax_records(
     weights = tl.load(base + BLOCKS, tile < BLOCKS, other=0.0)
     maximum = tl.max(maxima, 0)
     origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    scale = tl.exp(maxima - origin)
+    scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin), 0.0)
     mass = tl.sum(weights * scale, 0)
     candidates = tl.load(base + 2 * BLOCKS, tile < BLOCKS, other=-float("inf"))
     selected = tl.argmax(candidates, 0, tie_break_left=True)
@@ -1635,7 +1814,7 @@ def _finish_distribution(
     masses = tl.load(records + 1, rank < WORLD, other=0.0)
     maximum = tl.max(maxima, 0)
     origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    scale = tl.exp(maxima - origin)
+    scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin), 0.0)
     total = tl.sum(masses * scale, 0)
     invalid = tl.sum(tl.load(records + 4, rank < WORLD, other=0.0), 0)
     row_live = _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
@@ -1655,7 +1834,9 @@ def _finish_distribution(
     prob_row = tl.load(SampleIndices + distribution) if HAS_INDICES else (row * WIDTH + position)
     destination = Probabilities + prob_row * LOCAL + col
     score = tl.load(destination, col < LOCAL, other=-float("inf"))
-    probability = tl.exp(score - maximum) / total
+    safe_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
+    safe_total = tl.where(total > 0.0, total, 1.0)
+    probability = tl.where(score > -float("inf"), tl.exp(score - safe_max), 0.0) / safe_total
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     probability = tl.where(tl.load(Params + slot * PARAMETERS) > 0, probability, (token_id == token).to(tl.float32))
     final_prob = tl.where(valid, probability, (token_id == 0).to(tl.float32))
@@ -1745,7 +1926,7 @@ def _finish_distribution_batched(
     masses = tl.load(records + 1, rank < WORLD, other=0.0)
     maximum = tl.max(maxima, 0)
     origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    scale = tl.exp(maxima - origin)
+    scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin), 0.0)
     total = tl.sum(masses * scale, 0)
     invalid = tl.sum(tl.load(records + 4, rank < WORLD, other=0.0), 0)
     row_live = _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
@@ -1764,7 +1945,9 @@ def _finish_distribution_batched(
     token_id = tl.load(VocabularyOffset) + col
     destination = Probabilities + (row * WIDTH + position) * LOCAL + col
     score = tl.load(destination, col < LOCAL, other=-float("inf"))
-    probability = tl.exp(score - maximum) / total
+    safe_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
+    safe_total = tl.where(total > 0.0, total, 1.0)
+    probability = tl.where(score > -float("inf"), tl.exp(score - safe_max), 0.0) / safe_total
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     probability = tl.where(tl.load(Params + slot * PARAMETERS) > 0, probability, (token_id == token).to(tl.float32))
     final_prob = tl.where(valid, probability, (token_id == 0).to(tl.float32))
@@ -1871,7 +2054,7 @@ def _finalize_distribution_stats(
     masses = tl.load(records + 1, rank < WORLD, other=0.0)
     maximum = tl.max(maxima, 0)
     origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    scale = tl.exp(maxima - origin)
+    scale = tl.where(maxima > -float("inf"), tl.exp(maxima - origin), 0.0)
     total = tl.sum(masses * scale, 0)
     invalid = tl.sum(tl.load(records + 4, rank < WORLD, other=0.0), 0)
     row_live = _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
@@ -1890,8 +2073,10 @@ def _finalize_distribution_stats(
     my_rank = my_offset // LOCAL
     my_max = tl.sum(tl.where(rank == my_rank, maxima, 0.0), 0)
     my_mass = tl.sum(tl.where(rank == my_rank, masses, 0.0), 0)
-    my_scaled = tl.where(my_mass > 0.0, my_mass * tl.exp(my_max - origin), 0.0)
-    local_mass = my_scaled / total
+    safe_my_max = tl.where(my_max > -float("inf"), my_max, origin)
+    my_scaled = tl.where(my_mass > 0.0, my_mass * tl.exp(safe_my_max - origin), 0.0)
+    safe_total = tl.where(total > 0.0, total, 1.0)
+    local_mass = my_scaled / safe_total
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     temp = tl.load(Params + slot * PARAMETERS)
     in_shard = (token >= my_offset) & (token < my_offset + LOCAL) & (token < VOCAB)
@@ -2055,7 +2240,11 @@ def _selected_records_deferred(
                         q_winner = tl.load(q_ns + 3).to(tl.int64)
                         q_valid = tl.load(DraftValid + row * (WIDTH - 1) + step)
                         q_score = tl.load(Q + (row * (WIDTH - 1) + step) * LOCAL + local_token, present, other=-float("inf"))
-                        q_prob = tl.exp(q_score - q_max) / q_total
+                        safe_q_max = tl.where(tl.abs(q_max) < float("inf"), q_max, 0.0)
+                        safe_q_total = tl.where(q_total > 0.0, q_total, 1.0)
+                        q_prob = tl.where(
+                            q_score > -float("inf"), tl.exp(q_score - safe_q_max), 0.0
+                        ) / safe_q_total
                         q_prob = tl.where(temp > 0, q_prob, (draft_token == q_winner).to(tl.float32))
                         q = tl.where(present, tl.where(q_valid, q_prob, (draft_token == 0).to(tl.float32)), 0.0)
                     tl.store(Summary + row * WORDS + 3 * (WORDS // 4) + step, qmass)
@@ -2065,7 +2254,11 @@ def _selected_records_deferred(
                     p_winner = tl.load(p_ns + 3).to(tl.int64)
                     p_valid = tl.load(TargetValid + row * WIDTH + step)
                     p_score = tl.load(P + p_row * LOCAL + local_token, present, other=-float("inf"))
-                    p_prob = tl.exp(p_score - p_max) / p_total
+                    safe_p_max = tl.where(tl.abs(p_max) < float("inf"), p_max, 0.0)
+                    safe_p_total = tl.where(p_total > 0.0, p_total, 1.0)
+                    p_prob = tl.where(
+                        p_score > -float("inf"), tl.exp(p_score - safe_p_max), 0.0
+                    ) / safe_p_total
                     p_prob = tl.where(temp > 0, p_prob, (draft_token == p_winner).to(tl.float32))
                     p = tl.where(present, tl.where(p_valid, p_prob, (draft_token == 0).to(tl.float32)), 0.0)
                     tl.store(Summary + row * WORDS + step, p)
@@ -2142,7 +2335,14 @@ def _correction_tiles_deferred(
             if step < first_position + POS_PAD - 1:
                 p_chosen = tl.sum(tl.load(selected + step, rank < WORLD, other=0.0), 0)
                 q_chosen = tl.sum(tl.load(selected + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
-                log_prefix = tl.minimum(log_prefix + tl.log(p_chosen) - tl.log(q_chosen), 0.0)
+                ratio_ok = (p_chosen > 0.0) & (q_chosen > 0.0)
+                p_safe = tl.where(p_chosen > 0.0, p_chosen, 1.0)
+                q_safe = tl.where(q_chosen > 0.0, q_chosen, 1.0)
+                log_prefix = tl.where(
+                    ratio_ok,
+                    tl.minimum(log_prefix + tl.log(p_safe) - tl.log(q_safe), 0.0),
+                    -float("inf"),
+                )
     local = tile * BLOCK + tl.arange(0, BLOCK)
     token = tl.load(VocabularyOffset) + local
     active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
@@ -2173,7 +2373,11 @@ def _correction_tiles_deferred(
     p_total = tl.load(p_ns + 1, p_pos, other=1.0)
     p_winner = tl.load(p_ns + 3, p_pos, other=0.0).to(tl.int64)
     p_valid = tl.load(TargetValid + row * WIDTH + position, p_pos, other=False)
-    p_prob = tl.exp(p_score - p_max[:, None]) / p_total[:, None]
+    safe_p_max = tl.where(tl.abs(p_max) < float("inf"), p_max, 0.0)
+    safe_p_total = tl.where(p_total > 0.0, p_total, 1.0)
+    p_prob = tl.where(
+        p_score > -float("inf"), tl.exp(p_score - safe_p_max[:, None]), 0.0
+    ) / safe_p_total[:, None]
     p_prob = tl.where(temp > 0, p_prob, (token[None, :].to(tl.int64) == p_winner[:, None]).to(tl.float32))
     p = tl.where(p_mask, tl.where(p_valid[:, None], p_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
     if POINT_MASS_PROPOSAL:
@@ -2194,7 +2398,11 @@ def _correction_tiles_deferred(
         q_total = tl.load(q_ns + 1, q_pos, other=1.0)
         q_winner = tl.load(q_ns + 3, q_pos, other=0.0).to(tl.int64)
         q_valid = tl.load(DraftValid + row * (WIDTH - 1) + position, q_pos, other=False)
-        q_prob = tl.exp(q_score - q_max[:, None]) / q_total[:, None]
+        safe_q_max = tl.where(tl.abs(q_max) < float("inf"), q_max, 0.0)
+        safe_q_total = tl.where(q_total > 0.0, q_total, 1.0)
+        q_prob = tl.where(
+            q_score > -float("inf"), tl.exp(q_score - safe_q_max[:, None]), 0.0
+        ) / safe_q_total[:, None]
         q_prob = tl.where(temp > 0, q_prob, (token[None, :].to(tl.int64) == q_winner[:, None]).to(tl.float32))
         q = tl.where(q_mask, tl.where(q_valid[:, None], q_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
     correction = tl.where(position[:, None] < limit - 1, tl.maximum(prefix[:, None] * p - q, 0.0), p)
@@ -2262,7 +2470,14 @@ def _correction_tiles(
             if step < first_position + POS_PAD - 1:
                 p_chosen = tl.sum(tl.load(selected + step, rank < WORLD, other=0.0), 0)
                 q_chosen = tl.sum(tl.load(selected + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
-                log_prefix = tl.minimum(log_prefix + tl.log(p_chosen) - tl.log(q_chosen), 0.0)
+                ratio_ok = (p_chosen > 0.0) & (q_chosen > 0.0)
+                p_safe = tl.where(p_chosen > 0.0, p_chosen, 1.0)
+                q_safe = tl.where(q_chosen > 0.0, q_chosen, 1.0)
+                log_prefix = tl.where(
+                    ratio_ok,
+                    tl.minimum(log_prefix + tl.log(p_safe) - tl.log(q_safe), 0.0),
+                    -float("inf"),
+                )
     local = tile * BLOCK + tl.arange(0, BLOCK)
     token = tl.load(VocabularyOffset) + local
     active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
@@ -2397,8 +2612,15 @@ def _complete_block(
                         & (token < VOCAB)
                         & tl.load(DraftValid + row * (WIDTH - 1) + step)
                     )
-                    log_prefix = tl.minimum(log_prefix + tl.log(p) - tl.log(q), 0.0)
-                    prefix = tl.exp(log_prefix)
+                    ratio_ok = (p > 0.0) & (q > 0.0)
+                    p_safe = tl.where(p > 0.0, p, 1.0)
+                    q_safe = tl.where(q > 0.0, q, 1.0)
+                    log_prefix = tl.where(
+                        ratio_ok,
+                        tl.minimum(log_prefix + tl.log(p_safe) - tl.log(q_safe), 0.0),
+                        -float("inf"),
+                    )
+                    prefix = tl.where(log_prefix > -float("inf"), tl.exp(log_prefix), 0.0)
                     probability = prefix
                     if step < limit - 2:
                         next_record = Residual + ((row * WIDTH + step + 1) * WORLD + rank) * WORDS

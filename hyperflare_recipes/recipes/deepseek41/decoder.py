@@ -68,18 +68,24 @@ from hyperflare_recipes.components.ds41_trellismx_megakernel import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import (
+    PreparedFusedRouterTopK,
     PreparedRoutedExperts,
     PreparedRouter,
     RouteRecord,
     RouterScratch,
     record_routed_expert_tensors,
     release_unused_csf_scale_templates,
+    supports_fused_router_topk,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 from hyperflare_recipes.components.sm89 import is_sm89, sm89_env_raw
 from hyperflare_recipes.components.stream_fork import forward_execution
-from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.vocabulary import (
+    CERT_MAX_ROWS,
+    PreparedCertifiedVocabularyHead,
+    PreparedVocabularyProjection,
+)
 from hyperflare_recipes.components.weight_gather import (
     DS41AttentionWeightGatherer,
     PendingDS41QbGather,
@@ -2536,7 +2542,9 @@ def initial_mix(rows, device, *, functional=False):
     return (torch.arange(4, device=device) == 0).to(torch.float32).expand(rows, 4).contiguous()
 
 
-def _collapse_and_normalize(residual, pre_mix, weight, eps, *, samples=None, return_collapsed=False):
+def _collapse_and_normalize(
+    residual, pre_mix, weight, eps, *, samples=None, return_collapsed=False, return_l2_norm=False,
+):
     result = collapse_rmsnorm(
         residual,
         pre_mix,
@@ -2544,7 +2552,14 @@ def _collapse_and_normalize(residual, pre_mix, weight, eps, *, samples=None, ret
         eps,
         indices=samples,
         write_unnormed=return_collapsed,
+        return_l2_norm=return_l2_norm,
     )
+    if return_l2_norm:
+        if return_collapsed:
+            collapsed, out, l2_norm = result
+            return out, collapsed, l2_norm
+        out, l2_norm = result
+        return out, l2_norm
     if return_collapsed:
         collapsed, out = result
         return out, collapsed
@@ -3386,10 +3401,35 @@ def _row_shard_roce_engram_overlap_targets(
     return targets
 
 
+def _can_use_fused_router_topk(
+    *,
+    policy,
+    use_ffn_fused_mhc,
+    has_megakernel,
+    tokens,
+    device,
+    experts,
+    top_k,
+    weights_experts,
+) -> bool:
+    del experts, top_k
+    return bool(
+        policy is not None
+        and getattr(getattr(policy, "decode", None), "fused_router_topk", False)
+        and use_ffn_fused_mhc
+        and not has_megakernel
+        and not is_sm89(device)
+        and 1 <= tokens <= 16
+        and isinstance(getattr(weights_experts, "router", None), torch.Tensor)
+        and supports_fused_router_topk(device)
+    )
+
+
 class PreparedLayer:
     hot_map = None
     cute_megakernel = None
     cute_megakernel_full_layer = False
+    fused_router_topk = None
     mega_post_norm_hc = None
     mega_post_norm_fused = False
     steering = None
@@ -3518,6 +3558,7 @@ class PreparedLayer:
         )
         prefill_pol = self.policy.prefill
         decode_pol = self.policy.decode
+        self.fused_router_topk = None
         self.scratch, self.carry = s, carry
         self.index = int(index)
         self.mode = mode
@@ -5687,22 +5728,54 @@ class PreparedLayer:
                         use_pdl=True,
                     )
                 else:
-                    self.router_projection = UnquantizedProjection(
-                        s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
-                    )
-                    self.router = PreparedRouter(
-                        s.router_logits,
-                        s.router,
-                        session=session,
-                        name=name + ".topk",
-                        score_func=text["scoring_func"],
-                        renormalize=text["norm_topk_prob"],
-                        routed_scaling_factor=text["routed_scaling_factor"],
-                        correction_bias=weights.experts.correction,
-                        image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
-                        image_mask=self.image_mask,
-                        num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
-                    )
+                    if _can_use_fused_router_topk(
+                        policy=policy,
+                        use_ffn_fused_mhc=use_ffn_fused_mhc,
+                        has_megakernel=(
+                            self.cute_megakernel is not None or _mega_fits_full_layer
+                        ),
+                        tokens=tokens,
+                        device=source.device,
+                        experts=int(text.get("n_routed_experts", 0)),
+                        top_k=int(s.router.ids.shape[1]),
+                        weights_experts=weights.experts,
+                    ):
+                        self.fused_router_topk = PreparedFusedRouterTopK(
+                            s.ffn_hc.normalized,
+                            weights.experts.router,
+                            s.router_logits,
+                            s.router,
+                            session=session,
+                            name=name + ".topk",
+                            score_func=text["scoring_func"],
+                            renormalize=text["norm_topk_prob"],
+                            routed_scaling_factor=text["routed_scaling_factor"],
+                            correction_bias=weights.experts.correction,
+                            image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                            image_mask=self.image_mask,
+                            num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                        )
+                        self.router_projection = None
+                        self.router = None
+                        router_plan = None
+                    else:
+                        self.router_projection = UnquantizedProjection(
+                            s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
+                        )
+                        self.router = PreparedRouter(
+                            s.router_logits,
+                            s.router,
+                            session=session,
+                            name=name + ".topk",
+                            score_func=text["scoring_func"],
+                            renormalize=text["norm_topk_prob"],
+                            routed_scaling_factor=text["routed_scaling_factor"],
+                            correction_bias=weights.experts.correction,
+                            image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                            image_mask=self.image_mask,
+                            num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                        )
+                        router_plan = self.router.plan
                     self.experts = PreparedRoutedExperts(
                         s.ffn_hc.normalized,
                         weights.experts.experts,
@@ -5712,7 +5785,7 @@ class PreparedLayer:
                         session=session,
                         name=name + ".experts",
                         workspace=workspace,
-                        router_plan=self.router.plan,
+                        router_plan=router_plan,
                         reserve_sms=0 if reserve_sms is None else reserve_sms,
                         prequant_mxfp8=self.split_mhc,
                     )
@@ -5847,7 +5920,9 @@ class PreparedLayer:
                             )
                         self.concurrent_shared = ConcurrentSharedExpert(
                             self.shared,
-                            parallel_plans=(self.router.plan, self.experts.plan),
+                            parallel_plans=tuple(
+                                p for p in (router_plan, getattr(self.experts, "plan", None)) if p is not None
+                            ),
                             session=session,
                             workspace=workspace,
                             defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
@@ -5868,9 +5943,9 @@ class PreparedLayer:
                             p
                             for p in (
                                 getattr(self.ffn_hc, "plan", None),
-                                self.router_projection.plan,
-                                self.router.plan,
-                                self.experts.plan,
+                                getattr(self.router_projection, "plan", None),
+                                getattr(self.router, "plan", None),
+                                getattr(self.experts, "plan", None),
                                 getattr(self.experts, "scale_plan", None),
                             )
                             if p is not None
@@ -5993,6 +6068,8 @@ class PreparedLayer:
             self.router_projection.functional(session=session)
         if self.router is not None:
             self.router.functional(session=session)
+        if getattr(self, "fused_router_topk", None) is not None:
+            self.fused_router_topk.functional(session=session)
         if self.experts is not None:
             self.experts.functional(session=session)
         if self.concurrent_shared is None:
@@ -6053,6 +6130,10 @@ class PreparedLayer:
         if self.concurrent_shared is not None:
             self.shared = None
 
+    def fused_router_resources(self) -> tuple:
+        fused = getattr(self, "fused_router_topk", None)
+        return (fused,) if fused is not None else ()
+
     def l2_prefetch_resources(self) -> tuple:
         attn = getattr(self, "attention", None)
         resources = getattr(attn, "l2_prefetch_resources", None)
@@ -6062,19 +6143,34 @@ class PreparedLayer:
         return (pf,) if pf is not None else ()
 
     def close(self) -> None:
+        first_error = None
+        fused_router = getattr(self, "fused_router_topk", None)
+        if fused_router is not None:
+            try:
+                closer = getattr(fused_router, "close", None)
+                if callable(closer):
+                    closer()
+                self.fused_router_topk = None
+            except BaseException as error:
+                first_error = error
         attn = getattr(self, "attention", None)
-        if attn is None:
-            return
-        closer = getattr(attn, "close", None)
-        if callable(closer):
-            closer()
-            if getattr(attn, "wo_l2_prefetch", None) is not None:
-                attn.wo_l2_prefetch = None
-            return
-        pf = getattr(attn, "wo_l2_prefetch", None)
-        if pf is not None:
-            pf.close()
-            attn.wo_l2_prefetch = None
+        if attn is not None:
+            try:
+                closer = getattr(attn, "close", None)
+                if callable(closer):
+                    closer()
+                    if getattr(attn, "wo_l2_prefetch", None) is not None:
+                        attn.wo_l2_prefetch = None
+                else:
+                    pf = getattr(attn, "wo_l2_prefetch", None)
+                    if pf is not None:
+                        pf.close()
+                        attn.wo_l2_prefetch = None
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def __call__(
         self,
@@ -10804,11 +10900,9 @@ class PreparedLayer:
                 shared_srows,
                 shared_srows,
             )
-        router_logits = self.router_projection(normalized)
-        split_shared_after_route = (
-            self.concurrent_shared is not None
-            and bool(getattr(self, "_split_shared_after_route", False))
-        )
+        router_kwargs = {"image_mask": image_mask}
+        if getattr(self, "has_valid_tokens", False):
+            router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
         shared_start_kw = (
             {"encoded_bases": shared_encoded_bases}
             if (
@@ -10817,21 +10911,33 @@ class PreparedLayer:
             )
             else {}
         )
-        pending = (
-            None
-            if (self.concurrent_shared is None or split_shared_after_route)
-            else self.concurrent_shared.start(
-                normalized, anchors=(router_logits,), **shared_start_kw
+        if getattr(self, "fused_router_topk", None) is not None:
+            router_logits, route = self.fused_router_topk(normalized, **router_kwargs)
+            pending = (
+                None
+                if self.concurrent_shared is None
+                else self.concurrent_shared.start(
+                    normalized, anchors=(router_logits, route.ids), **shared_start_kw
+                )
             )
-        )
-        router_kwargs = {"image_mask": image_mask}
-        if getattr(self, "has_valid_tokens", False):
-            router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
-        route = self.router(router_logits, **router_kwargs)
-        if split_shared_after_route:
-            pending = self.concurrent_shared.start(
-                normalized, anchors=(router_logits, route.ids), **shared_start_kw
+        else:
+            router_logits = self.router_projection(normalized)
+            split_shared_after_route = (
+                self.concurrent_shared is not None
+                and bool(getattr(self, "_split_shared_after_route", False))
             )
+            pending = (
+                None
+                if (self.concurrent_shared is None or split_shared_after_route)
+                else self.concurrent_shared.start(
+                    normalized, anchors=(router_logits,), **shared_start_kw
+                )
+            )
+            route = self.router(router_logits, **router_kwargs)
+            if split_shared_after_route:
+                pending = self.concurrent_shared.start(
+                    normalized, anchors=(router_logits, route.ids), **shared_start_kw
+                )
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
@@ -11106,6 +11212,7 @@ class PreparedDecoder:
     returns_context_angles = True
     _compact_logits_requested = False
     compact_logits = False
+    use_certified_head = False
 
     def __init__(
         self,
@@ -11139,6 +11246,7 @@ class PreparedDecoder:
         engram_gather_runtime=None,
         push_v2_peer_ptrs=None,
         policy: DeepSeek41TP3Policy | None = None,
+        cert_runtime=None,
     ):
         if engram_gather_runtime is None and engram_runtime is not None:
             engram_gather_runtime = engram_runtime
@@ -11168,6 +11276,8 @@ class PreparedDecoder:
         self.encoder_only = bool(encoder_only)
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
+        self.cert_runtime = cert_runtime
+        self.vocabulary_runtime = vocabulary_runtime
         self._offload_runtime = None
         if any(
             getattr(getattr(getattr(layer, "experts", None), "experts", None), "_is_offloaded_layer_scales", False)
@@ -12569,6 +12679,56 @@ class PreparedDecoder:
             "auto" if (not isinstance(weights.head, torch.Tensor) and is_sm89(self.head_hidden.device)) else "a16"
         )
         self.compact_logits = bool(self._compact_logits_requested and vocabulary_parallel and self.compact_head)
+        use_certified_head = bool(
+            getattr(self, "policy", None) is not None
+            and getattr(getattr(getattr(self, "policy", None), "decode", None), "certified_lm_head", False)
+            and getattr(self, "mode", None) in ("decode", "verify")
+            and 1 <= head_rows <= CERT_MAX_ROWS
+            and isinstance(weights.head, torch.Tensor)
+            and getattr(weights, "certified_head_coarse", None) is not None
+            and getattr(weights, "certified_head_bounds", None) is not None
+        )
+        self.use_certified_head = use_certified_head
+        if self.use_certified_head:
+            if self.compact_logits:
+                local_slice = scratch.local_logits[:head_rows]
+                local_out = local_slice
+                head_output = local_slice
+                row_indices = None
+            else:
+                head_output = scratch.logits
+                if vocabulary_parallel and self.compact_head:
+                    head_output = scratch.logits.view(-1)[: scratch.local_logits.numel()].view_as(scratch.local_logits)
+                local_out = scratch.local_logits[:head_rows]
+                row_indices = self.output_metadata.sample_indices if self.compact_head else None
+            self.head = PreparedCertifiedVocabularyHead(
+                self.head_hidden,
+                weights.head,
+                weights.certified_head_coarse,
+                weights.certified_head_bounds,
+                local_out,
+                head_output,
+                runtime=vocabulary_runtime,
+                cert_runtime=self.cert_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".head",
+                vocab_offset=weights.shard.rank * weights.head.shape[0],
+                workspace=workspace,
+                gather=not vocabulary_parallel,
+                # Wave 2 production consumers compute softmax/log-softmax requiring full-vocab Z
+                # for T > 0, so production runs CERT=1 (greedy T = 0, fail-closed on T > 0)
+                # until Wave 3 adds the direct argmax(logit/T + Gumbel) consumer.
+                cert_sampled=False,
+                row_indices=row_indices,
+                logical_vocab_size=int(weights.config.text["vocab_size"]),
+            )
+            if self.compact_logits:
+                self.local_logits = local_slice
+            else:
+                self.local_logits = self.head.output if vocabulary_parallel else scratch.local_logits
+            self.head.functional(session=session, dynamic_indices=not self.compact_logits)
+            return
         if self.compact_logits:
             local_slice = scratch.local_logits[:head_rows]
             self.head = PreparedVocabularyProjection(
@@ -12780,6 +12940,7 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        cert_context: object | None = None,
     ):
         source_metadata = metadata
         token_scale = getattr(metadata, "steering_scale", None)
@@ -13278,15 +13439,34 @@ class PreparedDecoder:
                 raise ValueError("concatenated draft feedback must match the auxiliary rows")
         samples = metadata.sample_indices
         eps = self.weights.config.text["rms_norm_eps"]
-        if self.scoring is not None:
+        if getattr(self, "use_certified_head", False) and self.scoring is None:
+            hidden, head_l2_norm = _collapse_and_normalize(
+                residual,
+                pre_mix,
+                self.weights.norm,
+                eps,
+                samples=None if self.compact_head else samples,
+                return_l2_norm=True,
+            )
+            head_cert_context = (
+                cert_context if cert_context is not None else getattr(metadata, "cert_context", None)
+            )
+            logits = self.head(
+                hidden,
+                row_indices=samples if (self.compact_head and not self.compact_logits) else None,
+                l2_norm=head_l2_norm,
+                cert_context=head_cert_context,
+            )
+        elif self.scoring is not None:
             normalized = _collapse_and_normalize(residual, pre_mix, self.weights.norm, eps)
             self.scoring(normalized)
             hidden = normalized[samples]
+            logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         else:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples
             )
-        logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
+            logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]

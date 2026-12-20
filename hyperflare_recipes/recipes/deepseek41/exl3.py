@@ -158,6 +158,13 @@ def _mxfp8_head_bytes(rows: int, columns: int) -> int:
     return rows * columns + rows * (columns // 32) + scale_rows * scale_cols
 
 
+def _mxfp4_head_bytes(rows: int, columns: int) -> int:
+    """Return resident bytes for an MXFP4-packed [rows, columns] head (packed values + swizzled E8M0 scales)."""
+    scale_rows = -(-rows // 128) * 128
+    scale_cols = -(-(columns // 32) // 4) * 4
+    return rows * (columns // 2) + scale_rows * scale_cols
+
+
 def _wo_a_tiled_layer_bytes(
     local_groups: int, o_lora_rank: int, group_width: int
 ) -> int:
@@ -301,6 +308,8 @@ class Exl3CheckpointBytes:
             draft_head_extra = _mxfp8_head_bytes(local_vocab, self.hidden_size)
         elif draft_head_quantization == "nvfp4":
             draft_head_extra = _nvfp4_head_bytes(local_vocab, self.hidden_size)
+        elif draft_head_quantization == "mxfp4":
+            draft_head_extra = _mxfp4_head_bytes(local_vocab, self.hidden_size)
         draft = (
             self.draft_sharded_group_bytes * local_groups // self.o_groups
             + -(-self.draft_sharded_inter_bytes // world_size)

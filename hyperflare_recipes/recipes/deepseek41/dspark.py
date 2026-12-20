@@ -19,7 +19,14 @@ from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary, collapse_rmsnorm, resolve_split_swa_h24
+from .attention import (
+    AttentionGeometry,
+    AttentionIndices,
+    Rotary,
+    _is_mxfp4_weight,
+    collapse_rmsnorm,
+    resolve_split_swa_h24,
+)
 from .decoder import (
     PreparedLayer,
     _link_cute_megakernel_post_norm_layers,
@@ -326,10 +333,13 @@ class PreparedDraft:
                     if isinstance(first_attn, Mapping):
                         qkv_a_t = extract_linear_prefetch_tensors(first_attn.get("qkv_a"))
                         q_b_t = extract_linear_prefetch_tensors(first_attn.get("q_b"))
+                        entry_mxfp4 = _is_mxfp4_weight(first_attn.get("qkv_a")) or _is_mxfp4_weight(
+                            first_attn.get("q_b")
+                        )
                         entry_pf = PreparedL2Prefetch(
                             (*qkv_a_t[:2], *q_b_t[:1]),
                             device=head_scratch_in.device,
-                            max_ns=8_000,
+                            max_ns=4_000 if entry_mxfp4 else 8_000,
                             purpose="ds41-l2-prefetch",
                             session=session,
                         )
@@ -339,7 +349,7 @@ class PreparedDraft:
                 head_pf = PreparedL2Prefetch(
                     head_t,
                     device=head_scratch_in.device,
-                    max_ns=8_000,
+                    max_ns=4_000 if _is_mxfp4_weight(head) else 8_000,
                     purpose="ds41-l2-prefetch",
                     session=session,
                 )

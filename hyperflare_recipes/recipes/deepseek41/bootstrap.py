@@ -52,6 +52,11 @@ from hyperflare_recipes.components._l2_prefetch_cute import (
     close_session_l2_prefetches,
     collect_l2_prefetch_resources,
 )
+from hyperflare_recipes.components.moe import (
+    FusedRouterCloser,
+    close_session_fused_routers,
+    collect_fused_router_resources,
+)
 from ignition.preparation.tuning_replicas import TuningComplete
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
@@ -527,7 +532,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                        engram_gather_runtime=None, engram_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
                        policy: DeepSeek41TP3Policy | None = None,
-                       push_v2_peer_ptrs=None):
+                       push_v2_peer_ptrs=None,
+                       cert_runtime=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     resolved_engram_gather = engram_gather_runtime if engram_gather_runtime is not None else engram_runtime
     draft_factory = (
@@ -543,7 +549,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                     engram_gather_runtime=resolved_engram_gather,
                     examples=examples, row_shard_prefill=row_shard_prefill,
                     row_shard_attention=row_shard_attention, policy=policy,
-                    push_v2_peer_ptrs=push_v2_peer_ptrs),
+                    push_v2_peer_ptrs=push_v2_peer_ptrs,
+                    cert_runtime=cert_runtime),
             draft_factory)
 
 
@@ -644,6 +651,10 @@ class PreparationConfig(BasePreparationConfig):
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
 
+    @property
+    def certified_lm_head(self) -> bool:
+        return self.parameters.certified_lm_head
+
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
         ar_capable = (
@@ -716,11 +727,32 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 DFly2 has no Markov transition head")
             if self.draft_body_quantization not in (None, "mxfp8"):
                 raise ValueError("DeepSeek V4.1 DFly2 draft body quantization must be None or 'mxfp8'")
+            if self.draft_head_quantization == "mxfp4":
+                raise ValueError(
+                    "DeepSeek V4.1 DFly2 does not support --draft-head-quantization mxfp4"
+                )
         else:
             if self.speculative_widths and max(self.speculative_widths) > 8:
                 raise ValueError("DeepSeek V4.1 draft model supports at most seven draft tokens")
-            if self.draft_body_quantization is not None:
-                raise ValueError("DeepSeek V4.1 draft body quantization requires --speculative-method dfly2")
+            if self.draft_body_quantization not in (None, "mxfp4-shared", "mxfp4", "mxfp4-full"):
+                raise ValueError(
+                    "DeepSeek V4.1 DSpark draft body quantization must be None, 'mxfp4-shared', "
+                    "'mxfp4', or 'mxfp4-full'"
+                )
+        uses_mxfp4_draft = (
+            self.draft_body_quantization in ("mxfp4-shared", "mxfp4", "mxfp4-full")
+            or self.draft_head_quantization == "mxfp4"
+        )
+        if uses_mxfp4_draft:
+            if (
+                len(self.devices) == 8
+                or self.sm103 is not None
+                or (
+                    self.preparation_capabilities is not None
+                    and not any(cap in ((12, 0), (12, 1)) for cap in self.preparation_capabilities)
+                )
+            ):
+                raise ValueError("MXFP4 DSpark draft quantization requires SM120 or SM121 GPUs")
         from hyperflare_recipes.components.compressed_mla import validate_mla_compute_mode
 
         validate_mla_compute_mode(self.mla_compute_mode)
@@ -749,6 +781,8 @@ class PreparationConfig(BasePreparationConfig):
         if self.sm103 is not None and self.expert_scale_compression is not None:
             raise ValueError("SM103 MegaMoE requires expanded native expert scales; CSF checkpoint loading remains lossless")
         if self.sm103 is not None:
+            if self.certified_lm_head:
+                raise ValueError("reference SM103 preparation does not support --certified-lm-head")
             if self.prompt_logprobs:
                 raise ValueError("reference SM103 preparation does not support --prompt-logprobs")
             if self.row_shard_prefill:
@@ -821,8 +855,12 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 TP8 requires resident experts without DFly2 or TrellisMX")
         if len(self.devices) == 8 and (self.mla_compute_mode != "auto"
                 or self.draft_head_quantization not in (None, "mxfp8")
+                or self.draft_body_quantization is not None
                 or self.markov_head_quantization not in (None, "fp8")):
-            raise ValueError("SM89 TP8 requires auto MLA, a BF16 or MXFP8 draft head and BF16 or FP8 Markov weights")
+            raise ValueError(
+                "SM89 TP8 requires auto MLA, a BF16 or MXFP8 draft head, no draft body "
+                "quantization and BF16 or FP8 Markov weights"
+            )
         from ignition.planning import host_shape_error
 
         if self.policy is None:
@@ -853,6 +891,7 @@ class PreparationConfig(BasePreparationConfig):
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
                     else 64
                 ),
+                certified_lm_head=self.certified_lm_head,
             )
             object.__setattr__(self, "policy", resolved)
 
@@ -2441,6 +2480,7 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    draft_body_quantization: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2458,6 +2498,8 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if draft_body_quantization is not None:
+        payload["draft_body_quantization"] = draft_body_quantization
     return payload
 
 
@@ -2774,6 +2816,7 @@ class _PreparedL2PrefetchGuard:
         self.forwards = None
         self.extras: list[object] = []
         self.closer: L2PrefetchCloser | None = None
+        self.router_closer: FusedRouterCloser | None = None
         self._disarmed = False
 
     def arm_session(self, session) -> None:
@@ -2786,14 +2829,22 @@ class _PreparedL2PrefetchGuard:
         if extra is not None:
             self.extras.append(extra)
 
-    def build_closer(self) -> L2PrefetchCloser:
+    def _sources(self):
         sources = []
         if isinstance(self.forwards, Mapping):
             sources.extend(self.forwards.values())
         sources.extend(self.extras)
+        return sources
+
+    def build_closer(self) -> L2PrefetchCloser:
+        sources = self._sources()
         self.closer = L2PrefetchCloser(
             session=self.session,
             resources=collect_l2_prefetch_resources(*sources),
+        )
+        self.router_closer = FusedRouterCloser(
+            session=self.session,
+            resources=collect_fused_router_resources(*sources),
         )
         return self.closer
 
@@ -2808,22 +2859,31 @@ class _PreparedL2PrefetchGuard:
                 self.closer.close()
             except BaseException as cleanup:
                 exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
-            return
-        try:
-            sources = []
-            if isinstance(self.forwards, Mapping):
-                sources.extend(self.forwards.values())
-            sources.extend(self.extras)
-            resources = collect_l2_prefetch_resources(*sources) if sources else ()
-            if resources:
-                L2PrefetchCloser(session=None, resources=resources).close()
-        except BaseException as cleanup:
-            exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
-        if self.session is not None:
+        else:
             try:
-                close_session_l2_prefetches(self.session)
+                sources = self._sources()
+                resources = collect_l2_prefetch_resources(*sources) if sources else ()
+                if resources:
+                    L2PrefetchCloser(session=None, resources=resources).close()
             except BaseException as cleanup:
                 exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
+            if self.session is not None:
+                try:
+                    close_session_l2_prefetches(self.session)
+                except BaseException as cleanup:
+                    exc.add_note(f"l2 prefetch cleanup failed: {cleanup!r}")
+        try:
+            if self.router_closer is not None:
+                self.router_closer.close()
+            else:
+                sources = self._sources()
+                resources = collect_fused_router_resources(*sources) if sources else ()
+                if resources:
+                    FusedRouterCloser(session=None, resources=resources).close()
+                if self.session is not None:
+                    close_session_fused_routers(self.session)
+        except BaseException as cleanup:
+            exc.add_note(f"fused router cleanup failed: {cleanup!r}")
 
     def __enter__(self) -> "_PreparedL2PrefetchGuard":
         return self
@@ -2876,6 +2936,15 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     sm89 = (8, 9) in (config.preparation_capabilities or ()) and is_sm89(device)
     if sm89 != (shard.world_size == 8):
         raise ValueError("DeepSeek V4.1 TP8 requires eight SM89 GPUs on one host")
+    if (
+        config.draft_body_quantization in ("mxfp4-shared", "mxfp4", "mxfp4-full")
+        or config.draft_head_quantization == "mxfp4"
+    ):
+        if sm89 or (
+            device.type == "cuda"
+            and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1))
+        ):
+            raise ValueError("MXFP4 DSpark draft quantization requires SM120 or SM121 GPUs")
     sm89_engram_min_tokens = engram_allgather_min_tokens(device, world_size=shard.world_size) if sm89 else 512
     load_engram_full = (
         shard.world_size > 1
@@ -2889,7 +2958,10 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     )
     from hyperflare_recipes.components.sm103 import is_sm103
     sharded_embedding = sm89
-    shared_mxfp8_head = _sm89_shared_mxfp8_head_enabled(sm89=sm89, world_size=shard.world_size)
+    shared_mxfp8_head = (
+        _sm89_shared_mxfp8_head_enabled(sm89=sm89, world_size=shard.world_size)
+        and not getattr(config, "certified_lm_head", False)
+    )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
@@ -2977,6 +3049,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                                     expert_scale_compression=config.expert_scale_compression,
                                     draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
                                     markov_head_quantization=None if config.is_dfly2 else config.markov_head_quantization,
+                                    draft_body_quantization=None if config.is_dfly2 else config.draft_body_quantization,
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
@@ -2989,7 +3062,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                                     trellismx_source=tmx_source,
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
                                     policy=policy,
-                                    peers=peers)
+                                    peers=peers,
+                                    certified_lm_head=getattr(config, "certified_lm_head", False))
         if sm89 and (not weights.vision or not config.image_concurrency):
             raise ValueError("DeepSeek V4.1 TP8 requires MoonViT vision weights and slots")
         if config.is_dfly2:
@@ -3186,10 +3260,11 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         packed_max_batch = packed_prefill_max_batch(packed_shapes)
         use_vp_sampling = config.vocabulary_parallel_sampling and shard.world_size > 1
         sampling_collective = logprob_collective = None
-        if use_vp_sampling:
+        if use_vp_sampling or (getattr(config, "certified_lm_head", False) and shard.world_size > 1):
             sampling_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=64 * shard.world_size,
                 ipc=small_ipc))
+        if use_vp_sampling:
             logprob_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=small_ipc))
@@ -3220,6 +3295,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            draft_body_quantization=None if config.is_dfly2 else config.draft_body_quantization,
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
@@ -3373,7 +3449,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
             policy=policy,
-            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs)
+            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs,
+            cert_runtime=sampling_collective)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -4156,7 +4233,10 @@ def _finalize_prepared_rank_model(
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    if getattr(weights, "certified_head_coarse", None) is not None:
+        weight_components += ("certified_head_coarse", "certified_head_bounds")
     l2_prefetch_closer = l2_prefetch_guard.build_closer()
+    router_closer = l2_prefetch_guard.router_closer
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -4174,7 +4254,7 @@ def _finalize_prepared_rank_model(
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, embedding_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (l2_prefetch_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:

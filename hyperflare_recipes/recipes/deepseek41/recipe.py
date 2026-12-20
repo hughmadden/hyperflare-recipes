@@ -36,6 +36,8 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
+from hyperflare_recipes.components.parallel import TensorParallelShard
+
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 from .tp3_policy import DeepSeek41TP3Policy
 
@@ -52,6 +54,155 @@ def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
 _DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
+_DSPARK_MXFP4_DRAFT_BODY_CHOICES = ("mxfp4-shared", "mxfp4", "mxfp4-full")
+
+
+def _align_up(n: int, a: int) -> int:
+    return ((n + a - 1) // a) * a
+
+
+def _mxfp4_matrix_bytes(rows: int, cols: int) -> int:
+    """Physical bytes for packed MXFP4 values plus swizzled F8_128x4 UE8M0 scales."""
+    if type(rows) is not int or type(cols) is not int or rows < 1 or cols < 32 or cols % 32:
+        raise ValueError(
+            f"MXFP4 matrix geometry requires positive rows and 32-aligned columns; got {(rows, cols)}"
+        )
+    return rows * (cols // 2) + _align_up(rows, 128) * _align_up(cols // 32, 4)
+
+
+def _mxfp8_body_matrix_bytes(
+    rows: int, cols: int, *, retain_scale_rows: bool = False
+) -> int:
+    """Physical bytes for MXFP8 values and swizzled scales, with optional row scale storage."""
+    if type(rows) is not int or type(cols) is not int or rows < 1 or cols < 32 or cols % 32:
+        raise ValueError(
+            f"MXFP8 matrix geometry requires positive rows and 32-aligned columns; got {(rows, cols)}"
+        )
+    base = rows * cols + _align_up(rows, 128) * _align_up(cols // 32, 4)
+    return base + (rows * (cols // 32) if retain_scale_rows else 0)
+
+
+def _mxfp8_matrix_bytes(rows: int, cols: int) -> int:
+    """Physical bytes for MXFP8 values, swizzled scales, and retained row scale storage."""
+    return _mxfp8_body_matrix_bytes(rows, cols, retain_scale_rows=True)
+
+
+def _mxfp8_head_bytes_exact(rows: int, cols: int) -> int:
+    """Exact MXFP8 head bytes matching ``exl3._mxfp8_head_bytes``."""
+    return _mxfp8_matrix_bytes(rows, cols)
+
+
+def _nvfp4_head_bytes_exact(rows: int, cols: int) -> int:
+    """Exact NVFP4 head bytes matching ``exl3._nvfp4_head_bytes``."""
+    if type(rows) is not int or type(cols) is not int or rows < 1 or cols < 16 or cols % 16:
+        raise ValueError(
+            f"NVFP4 head geometry requires positive rows and 16-aligned columns; got {(rows, cols)}"
+        )
+    return rows * (cols // 2) + _align_up(rows, 128) * _align_up(cols // 16, 4) + 4
+
+
+def dspark_draft_and_certified_bytes_delta(
+    world_size: int,
+    *,
+    include_dspark: bool,
+    draft_body_quantization: str | None,
+    draft_head_quantization: str | None,
+    certified_lm_head: bool,
+    include_draft_head_extra: bool = True,
+    shared_mxfp8_head: bool = False,
+    retain_body_scale_rows: bool = False,
+) -> int:
+    """Return the exact per-rank byte delta for DSpark draft overrides and certified-head storage.
+
+    The resident BF16 target head is already counted in the baseline. Additional quantized draft
+    heads are added from physical tensor geometry (never subtracted); MXFP4 draft bodies replace
+    MXFP8 storage, so their delta subtracts the baseline MXFP8 bytes from the MXFP4 bytes.
+    When ``shared_mxfp8_head`` is True (SM89 TP8 without certified LM head), the BF16 target head
+    is replaced in place by the shared MXFP8 head.
+    """
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
+    if draft_body_quantization not in (None, "mxfp8", *_DSPARK_MXFP4_DRAFT_BODY_CHOICES):
+        raise ValueError(
+            f"unsupported DSpark draft body quantization {draft_body_quantization!r}"
+        )
+    if draft_head_quantization not in (None, "nvfp4", "mxfp8", "mxfp4"):
+        raise ValueError(
+            f"unsupported DSpark draft head quantization {draft_head_quantization!r}"
+        )
+    shard = TensorParallelShard(0, world_size)
+    local_vocab_start, local_vocab_end = shard.padded_partition(129280, alignment=64)
+    local_vocab = local_vocab_end - local_vocab_start
+    hidden = 5120
+    first_group, last_group = shard.padded_partition(8)
+    local_groups = last_group - first_group
+    local_heads = local_groups * 8
+    head_dim = 512
+    o_lora_rank = 1024
+    q_lora_rank = 1280
+    kv_lora_rank = 512
+    inter_start, inter_end = shard.partition(2304, alignment=32)
+    local_inter = inter_end - inter_start
+    draft_layers = 3
+
+    delta = 0
+    if shared_mxfp8_head and not certified_lm_head:
+        delta += _mxfp8_head_bytes_exact(local_vocab, hidden) - local_vocab * hidden * 2
+    elif include_dspark and include_draft_head_extra:
+        if draft_head_quantization == "mxfp4":
+            delta += _mxfp4_matrix_bytes(local_vocab, hidden)
+        elif draft_head_quantization == "mxfp8":
+            delta += _mxfp8_head_bytes_exact(local_vocab, hidden)
+        elif draft_head_quantization == "nvfp4":
+            delta += _nvfp4_head_bytes_exact(local_vocab, hidden)
+    if include_dspark and draft_body_quantization in _DSPARK_MXFP4_DRAFT_BODY_CHOICES:
+        def matrix_delta(rows: int, cols: int) -> int:
+            return _mxfp4_matrix_bytes(rows, cols) - _mxfp8_body_matrix_bytes(
+                rows, cols, retain_scale_rows=retain_body_scale_rows
+            )
+
+        def wo_matrix_delta(rows: int, cols: int) -> int:
+            # WO weights never retain baseline MXFP8 scale_rows (_retain_wo_scale_rows() is False).
+            return _mxfp4_matrix_bytes(rows, cols) - _mxfp8_body_matrix_bytes(rows, cols)
+
+        mxfp8_down_cols = _align_up(local_inter, 64)
+        mxfp4_down_cols = _align_up(local_inter, 256)
+        shared_down_delta = _mxfp4_matrix_bytes(hidden, mxfp4_down_cols) - (
+            _mxfp8_body_matrix_bytes(
+                hidden, mxfp8_down_cols, retain_scale_rows=retain_body_scale_rows
+            )
+        )
+        body_delta = draft_layers * (
+            matrix_delta(2 * local_inter, hidden) + shared_down_delta
+        )
+        if draft_body_quantization in ("mxfp4", "mxfp4-full"):
+            main_alignment = 64
+            if world_size > 1 and hidden % (world_size * main_alignment) == 0:
+                main_rows = hidden // world_size
+            else:
+                main_rows = hidden
+            body_delta += matrix_delta(main_rows, hidden)
+            body_delta += draft_layers * (
+                matrix_delta(local_heads * head_dim, q_lora_rank)
+                + local_groups * wo_matrix_delta(o_lora_rank, 8 * head_dim)
+                + wo_matrix_delta(hidden, local_groups * o_lora_rank)
+            )
+        if draft_body_quantization == "mxfp4-full":
+            body_delta += draft_layers * matrix_delta(q_lora_rank + kv_lora_rank, hidden)
+        delta += body_delta
+    if certified_lm_head:
+        delta += local_vocab * 4
+        if not include_dspark or draft_head_quantization != "mxfp8":
+            delta += _mxfp8_head_bytes_exact(local_vocab, hidden)
+    return delta
+
+
+def _is_sm12x_capability(capability) -> bool:
+    """Return True only for SM120 or SM121 (the supported MXFP4 DSpark GPUs)."""
+    try:
+        return (int(capability[0]), int(capability[1])) in ((12, 0), (12, 1))
+    except (TypeError, ValueError, IndexError):
+        return False
 
 
 def _rank_costs_table(
@@ -168,8 +319,10 @@ class DeepSeek41Parameters(RecipeParameters):
         default_predictor_model="deepseek41",
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
-        draft_head_choices=("nvfp4", "mxfp8"),
-        draft_body_choices=("mxfp8",),
+        draft_head_choices=("nvfp4", "mxfp8", "mxfp4"),
+        draft_body_choices=("mxfp8", "mxfp4-shared", "mxfp4", "mxfp4-full"),
+        draft_body_methods=("dspark", "dflash2", "dfly2"),
+        default_method="dspark",
         markov_head_choices=("nvfp4", "fp8"),
     )
     mla_compute_mode: str = param(
@@ -233,6 +386,17 @@ class DeepSeek41Parameters(RecipeParameters):
         help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
+    )
+    certified_lm_head: bool = param(
+        False,
+        flag="--certified-lm-head",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="prepare a bit-exact Cauchy-Schwarz certified LM head using coarse MXFP8 pruning "
+             "and CTA-masked BF16 GEMV on decode/verify (M <= 16)",
+        status_label=lambda v: "certified LM head" if v else None,
     )
     resident_max_concurrency: int | None = param(
         None,
@@ -302,6 +466,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.certified_lm_head) is not bool:
+            raise TypeError("certified_lm_head must be a boolean")
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -386,6 +552,7 @@ class DeepSeek41Parameters(RecipeParameters):
             trellismx=is_trellismx,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+            certified_lm_head=self.certified_lm_head,
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
@@ -449,6 +616,10 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.certified_lm_head and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError(
+                "--certified-lm-head is not supported on SM103; select SM120, SM121, or SM89 GPUs"
+            )
         if _is_exl3_checkpoint(context.checkpoint):
             # Reject multi-GPU selections that include any SM103 device. Single-GPU probes from
             # Ignition automatic selection are disqualified via adjust_headroom_bytes so mixed
@@ -471,6 +642,13 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
                 )
+        if (
+            self.draft_quantization.draft_body_quantization in _DSPARK_MXFP4_DRAFT_BODY_CHOICES
+            or self.draft_quantization.draft_head_quantization == "mxfp4"
+        ) and context.gpus and any(
+            not _is_sm12x_capability(gpu.capability) for gpu in context.gpus
+        ):
+            raise UsageError("MXFP4 DSpark draft quantization requires SM120 or SM121 GPUs")
         tp8 = context.world_size == 8 or any(gpu.capability == (8, 9) for gpu in context.gpus)
         if tp8 and (context.world_size not in (None, 8) or not _sm89_group(context)):
             raise UsageError("DeepSeek V4.1 TP8 requires eight SM89 GPUs on one host")
@@ -489,11 +667,14 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("DeepSeek V4.1 TP8 requires resident experts without TrellisMX or EXL3")
             if self.draft_quantization.draft_head_quantization not in (None, "mxfp8"):
                 raise UsageError("DeepSeek V4.1 SM89 TP8 requires a BF16 or MXFP8 draft head")
+            if self.draft_quantization.draft_body_quantization is not None:
+                raise UsageError("DeepSeek V4.1 SM89 TP8 does not support draft body quantization")
             if self.draft_quantization.markov_head_quantization not in (None, "fp8"):
                 raise UsageError("DeepSeek V4.1 SM89 TP8 requires BF16 or FP8 Markov weights")
             if self.mla_compute_mode != "auto":
                 raise UsageError("DeepSeek V4.1 SM89 TP8 requires --mla-compute-mode auto")
-        if self.speculation is not None and self.speculation.method == "dfly2":
+        method = self.draft_quantization.effective_method(self.speculation)
+        if self.speculation is not None and method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
             if self.speculation.draft_tokens > 5:
@@ -502,6 +683,18 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("DeepSeek V4.1 DFly2 requires --vocabulary-parallel-sampling")
             if self.draft_quantization.markov_head_quantization is not None:
                 raise UsageError("DeepSeek V4.1 DFly2 has no Markov transition head")
+            if self.draft_quantization.draft_body_quantization not in (None, "mxfp8"):
+                raise UsageError("DeepSeek V4.1 DFly2 draft body quantization must be None or 'mxfp8'")
+            if self.draft_quantization.draft_head_quantization == "mxfp4":
+                raise UsageError(
+                    "DeepSeek V4.1 DFly2 does not support --draft-head-quantization mxfp4"
+                )
+        elif method in (None, "dspark"):
+            if self.draft_quantization.draft_body_quantization not in (None, *_DSPARK_MXFP4_DRAFT_BODY_CHOICES):
+                raise UsageError(
+                    "DeepSeek V4.1 DSpark draft body quantization must be None, 'mxfp4-shared', "
+                    "'mxfp4', or 'mxfp4-full'"
+                )
         elif self.draft_quantization.draft_body_quantization is not None:
             raise UsageError("DeepSeek V4.1 draft body quantization requires --speculative-method dfly2")
         if self.vocabulary_parallel_sampling:
@@ -742,9 +935,10 @@ class DeepSeek41Parameters(RecipeParameters):
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
+        method = self.draft_quantization.effective_method(self.speculation)
+        include_dspark = self.speculation is not None and method in (None, "dspark")
         if exl3_estimate is not None and context.world_size is not None:
             is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
-            include_dspark = self.speculation is not None and not is_dfly2
             include_engram_full = (
                 context.world_size > 1
                 and not self.tiered_moe_offload.enabled
@@ -774,6 +968,16 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
+        if context.world_size is not None:
+            weights_bytes += dspark_draft_and_certified_bytes_delta(
+                context.world_size,
+                include_dspark=include_dspark,
+                draft_body_quantization=self.draft_quantization.draft_body_quantization,
+                draft_head_quantization=self.draft_quantization.draft_head_quantization,
+                certified_lm_head=bool(self.certified_lm_head),
+                include_draft_head_extra=exl3_estimate is None,
+                retain_body_scale_rows=exl3_estimate is not None,
+            )
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)

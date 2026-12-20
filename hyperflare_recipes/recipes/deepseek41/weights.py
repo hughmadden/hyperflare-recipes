@@ -20,7 +20,15 @@ from hyperflare_recipes.components.weights import (
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
-from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+from hyperflare_recipes.components.vocabulary import (
+    MXFP4GroupedOutputWeight,
+    certified_head_bounds,
+    mxfp4_draft_head,
+    mxfp4_draft_projection,
+    mxfp4_draft_wo_output,
+    mxfp8_draft_head,
+    nvfp4_draft_head,
+)
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
@@ -157,11 +165,16 @@ class DSparkWeights:
 
     @classmethod
     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
-             park_markov_embedding=None):
+             park_markov_embedding=None, draft_body_quantization=None):
         config = loader.config.draft
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
+        body_quantization = (
+            getattr(loader, "draft_body_quantization", None)
+            if draft_body_quantization is None
+            else draft_body_quantization
+        )
         main_rows = main_projection_partition(
             loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
         )
@@ -173,8 +186,11 @@ class DSparkWeights:
                 markov_embedding = _park_on_host(
                     park_markov_embedding, embed_name, loader.load_tensor(embed_name, temporary=True),
                 )
+        main_projection = loader.load_linear("mtp.0.main_proj", rows=main_rows)
+        if body_quantization in ("mxfp4", "mxfp4-full"):
+            main_projection = mxfp4_draft_projection(main_projection)
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
-            loader.load_linear("mtp.0.main_proj", rows=main_rows),
+            main_projection,
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
             # ~6.1 MB/rank (~3.7 us at 1.65 TB/s), less than a second AllGather (~4.5 us).
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
@@ -199,15 +215,22 @@ class ModelWeights:
     vision: dict | None = None
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
+    certified_head_coarse: object = None
+    certified_head_bounds: torch.Tensor | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
+             draft_body_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              sharded_embedding=False, shared_mxfp8_head=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None, certified_lm_head=False):
+        if type(certified_lm_head) is not bool:
+            raise TypeError("certified_lm_head must be a boolean")
+        if certified_lm_head and shared_mxfp8_head:
+            raise ValueError("certified LM head requires a BF16 target head")
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -219,6 +242,7 @@ class ModelWeights:
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
+                                 draft_body_quantization=draft_body_quantization,
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer,
                                  share_expert_slabs=share_expert_slabs,
@@ -267,17 +291,35 @@ class ModelWeights:
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 markov_head_quantization=markov_head_quantization,
-                park_markov_embedding=park_markov) if dspark else None
+                park_markov_embedding=park_markov,
+                draft_body_quantization=draft_body_quantization) if dspark else None
             if draft is not None:
                 if not shared_mxfp8_head:
                     if draft_head_quantization == "nvfp4":
                         draft = replace(draft, draft_head=nvfp4_draft_head(head))
                     elif draft_head_quantization == "mxfp8":
                         draft = replace(draft, draft_head=mxfp8_draft_head(head))
+                    elif draft_head_quantization == "mxfp4":
+                        draft = replace(draft, draft_head=mxfp4_draft_head(head))
                 if markov_head_quantization == "nvfp4":
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
                 elif markov_head_quantization == "fp8":
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
+            certified_coarse = None
+            certified_bounds = None
+            if certified_lm_head:
+                if not isinstance(head, torch.Tensor):
+                    raise ValueError("certified LM head requires a BF16 target head")
+                try:
+                    from b12x.gemm.blockscaled import MXFP8LinearWeight
+                except ImportError:
+                    MXFP8LinearWeight = ()
+                draft_head = getattr(draft, "draft_head", None) if draft is not None else None
+                if isinstance(draft_head, MXFP8LinearWeight):
+                    certified_coarse = draft_head
+                else:
+                    certified_coarse = mxfp8_draft_head(head)
+                certified_bounds = certified_head_bounds(head, certified_coarse)
             if config.vision is not None and not park_vision:
                 vision = {name: loader.load_tensor(name) for name in loader._sources
                           if name.startswith(("vision.", "aligner.", "image_"))}
@@ -304,7 +346,8 @@ class ModelWeights:
             )
         )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering,
+                     certified_coarse, certified_bounds)
         annotate_deepseek41_weights(
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
@@ -313,16 +356,23 @@ class ModelWeights:
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
-                 expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
+                 expert_scale_compression=None, draft_body_quantization=None,
+                 engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
                  host_allocator=None, policy=None, row_shard_attention=False, peers=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        if draft_body_quantization not in (None, "mxfp8", "mxfp4-shared", "mxfp4", "mxfp4-full"):
+            raise ValueError(
+                "DeepSeek V4.1 draft body quantization must be None, 'mxfp8', "
+                "'mxfp4-shared', 'mxfp4', or 'mxfp4-full'"
+            )
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
+        self.draft_body_quantization = draft_body_quantization
         if self.config.is_exl3:
             self.trellismx_source = None
         elif trellismx_source is _UNSET:
@@ -800,6 +850,13 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
             "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
         }
+        draft_body_quant = self.draft_body_quantization if draft else None
+        if draft_body_quant in ("mxfp4-shared", "mxfp4", "mxfp4-full"):
+            if draft_body_quant in ("mxfp4", "mxfp4-full"):
+                result["q_b"] = mxfp4_draft_projection(result["q_b"])
+                result["output"] = mxfp4_draft_wo_output(result["output"])
+            if draft_body_quant == "mxfp4-full":
+                result["qkv_a"] = mxfp4_draft_projection(result["qkv_a"])
         if not draft and layer in text["kv_source_layer_ids"]:
             ratio = text["compress_ratios"][layer]
             result["compressor"] = {
@@ -864,6 +921,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
             row_ranges=(interval, interval)), shared_down)
+        if draft_body_quant in ("mxfp4-shared", "mxfp4", "mxfp4-full"):
+            shared = MLPWeights(
+                mxfp4_draft_projection(shared.gate_up),
+                mxfp4_draft_projection(shared.down, k_alignment=256),
+            )
         expert_trellis = None
         if getattr(self.config, "is_exl3", False):
             rep = getattr(experts, "representation", None)
@@ -1019,14 +1081,34 @@ def _mxfp8_rows(linear):
     return getattr(linear, "weight", linear)
 
 
+def _is_packed_mxfp4_linear(linear) -> bool:
+    """Identify packed MXFP4 weights explicitly; NVFP4 stays opaque."""
+    try:
+        from b12x.gemm.blockscaled import MXFP4LinearWeight
+    except ImportError:
+        try:
+            from b12x.gemm.blockscaled._a16 import MXFP4LinearWeight
+        except ImportError:
+            return False
+    return isinstance(linear, MXFP4LinearWeight)
+
+
+def _annotate_mxfp4_group_member(linear, *, spec: Opaque) -> None:
+    rows = _mxfp8_rows(linear)
+    for attr in ("values", "scale_mma", "scale_rows", "values_tiled"):
+        tensor = getattr(rows, attr, None)
+        if isinstance(tensor, torch.Tensor):
+            annotate_partition(tensor, spec)
+
+
 def _annotate_mxfp8_dim0(
     linear, lcm_shards: int, shard_indices: tuple[int, ...], *, unpadded: bool,
 ) -> None:
     rows = _mxfp8_rows(linear)
     count = len(shard_indices)
     values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
+    scale_rows = getattr(rows, "scale_rows", None)
+    scale_mma = getattr(rows, "scale_mma", None)
     values_tiled = getattr(rows, "values_tiled", None)
     if unpadded and values.is_contiguous() and values.shape[0] % count == 0:
         annotate_partition(values, partition_dim0(values, lcm_shards, shard_indices))
@@ -1043,14 +1125,31 @@ def _annotate_mxfp8_dim0(
             annotate_partition(scale_rows, Opaque())
     if scale_mma is scale_rows:
         # Ada reads the already annotated linear scale rows directly.
+        if values_tiled is not None:
+            annotate_partition(values_tiled, Opaque())
         return
-    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
-    m_local = int(values.shape[0])
-    m_tiles = int(scale_mma.shape[2])
-    if unpadded and m_local % 128 == 0 and m_tiles % count == 0:
-        annotate_partition(scale_mma, _partition_contiguous_bytes(scale_mma, lcm_shards, shard_indices))
-    else:
-        annotate_partition(scale_mma, Opaque())
+    if scale_mma is not None:
+        if scale_mma.ndim == 3:
+            if (
+                unpadded
+                and scale_mma.is_contiguous()
+                and (scale_mma.numel() * scale_mma.element_size()) % count == 0
+            ):
+                annotate_partition(
+                    scale_mma, _partition_contiguous_bytes(scale_mma, lcm_shards, shard_indices)
+                )
+            else:
+                annotate_partition(scale_mma, Opaque())
+        else:
+            # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+            m_local = int(values.shape[0])
+            m_tiles = int(scale_mma.shape[2])
+            if unpadded and m_local % 128 == 0 and m_tiles % count == 0:
+                annotate_partition(
+                    scale_mma, _partition_contiguous_bytes(scale_mma, lcm_shards, shard_indices)
+                )
+            else:
+                annotate_partition(scale_mma, Opaque())
     if values_tiled is not None:
         annotate_partition(values_tiled, Opaque())
 
@@ -1061,8 +1160,9 @@ def _annotate_wo_a(
     count = len(shard_indices)
     can_split = unpadded and groups % count == 0
     # Physical storage is contiguous along the leading group axis for values, scale_rows, and scale_mma.
-    scale_mma = None if wo_a.scale_mma is wo_a.scale_rows else wo_a.scale_mma
-    for tensor in (wo_a.values, wo_a.scale_rows, scale_mma):
+    scale_rows = getattr(wo_a, "scale_rows", None)
+    scale_mma = None if wo_a.scale_mma is scale_rows else wo_a.scale_mma
+    for tensor in (wo_a.values, scale_rows, scale_mma):
         if tensor is None:
             continue
         if can_split and (tensor.numel() * tensor.element_size()) % count == 0:
@@ -1084,10 +1184,13 @@ def _annotate_mxfp8_dim1(
     rows = _mxfp8_rows(linear)
     count = len(shard_indices)
     values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
+    scale_rows = getattr(rows, "scale_rows", None)
+    scale_mma = getattr(rows, "scale_mma", None)
     values_tiled = getattr(rows, "values_tiled", None)
-    m_rows, k_local = int(values.shape[0]), int(values.shape[1])
+    m_rows = int(values.shape[0])
+    values_columns = int(values.shape[1])
+    is_mxfp4 = _is_packed_mxfp4_linear(linear)
+    k_local = values_columns * 2 if is_mxfp4 else values_columns
     in_features = int(getattr(linear, "in_features", k_local))
     padded_in_features = int(getattr(linear, "padded_in_features", k_local))
     is_unpadded = (
@@ -1096,7 +1199,7 @@ def _annotate_mxfp8_dim1(
         and k_local == in_features
         and (expected_k is None or k_local == expected_k)
     )
-    if is_unpadded and values.is_contiguous() and k_local % count == 0:
+    if is_unpadded and values.is_contiguous() and values_columns % count == 0:
         annotate_partition(values, partition_dim1(values, lcm_shards, shard_indices))
     else:
         annotate_partition(values, Opaque())
@@ -1114,22 +1217,37 @@ def _annotate_mxfp8_dim1(
             annotate_partition(scale_rows, Opaque())
     if scale_mma is scale_rows:
         # Ada reads the already annotated linear scale rows directly.
+        if values_tiled is not None:
+            annotate_partition(values_tiled, Opaque())
         return
-    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
-    # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
-    # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
-    # and diverge from TP ranks whose k_local is not a multiple of 128 (e.g. TP=4 on N=2304).
-    m_tiles = int(scale_mma.shape[2])
-    if (
-        is_unpadded
-        and k_local % (128 * count) == 0
-        and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
-    ):
-        annotate_partition(
-            scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_tiles),
-        )
-    else:
-        annotate_partition(scale_mma, Opaque())
+    if scale_mma is not None:
+        if scale_mma.ndim == 3:
+            if (
+                is_unpadded
+                and scale_mma.is_contiguous()
+                and (scale_mma.numel() * scale_mma.element_size()) % (m_rows * count) == 0
+            ):
+                annotate_partition(
+                    scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_rows),
+                )
+            else:
+                annotate_partition(scale_mma, Opaque())
+        else:
+            # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+            # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
+            # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
+            # and diverge from TP ranks whose k_local is not a multiple of 128 (e.g. TP=4 on N=2304).
+            m_tiles = int(scale_mma.shape[2])
+            if (
+                is_unpadded
+                and k_local % (128 * count) == 0
+                and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
+            ):
+                annotate_partition(
+                    scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_tiles),
+                )
+            else:
+                annotate_partition(scale_mma, Opaque())
     if values_tiled is not None:
         annotate_partition(values_tiled, Opaque())
 
@@ -1140,8 +1258,8 @@ def _annotate_mxfp8_dual_half(
     rows = _mxfp8_rows(linear)
     count = len(shard_indices)
     values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
+    scale_rows = getattr(rows, "scale_rows", None)
+    scale_mma = getattr(rows, "scale_mma", None)
     values_tiled = getattr(rows, "values_tiled", None)
     if (
         unpadded
@@ -1163,15 +1281,29 @@ def _annotate_mxfp8_dual_half(
         else:
             annotate_partition(scale_rows, Opaque())
     if scale_mma is scale_rows:
+        if values_tiled is not None:
+            annotate_partition(values_tiled, Opaque())
         return
-    if (
-        unpadded
-        and local_intermediate % (128 * count) == 0
-        and (scale_mma.numel() * scale_mma.element_size()) % (2 * count) == 0
-    ):
-        annotate_partition(scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=2))
-    else:
-        annotate_partition(scale_mma, Opaque())
+    if scale_mma is not None:
+        if scale_mma.ndim == 3:
+            if (
+                unpadded
+                and scale_mma.is_contiguous()
+                and (scale_mma.numel() * scale_mma.element_size()) % (2 * count) == 0
+            ):
+                annotate_partition(
+                    scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=2),
+                )
+            else:
+                annotate_partition(scale_mma, Opaque())
+        elif (
+            unpadded
+            and local_intermediate % (128 * count) == 0
+            and (scale_mma.numel() * scale_mma.element_size()) % (2 * count) == 0
+        ):
+            annotate_partition(scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=2))
+        else:
+            annotate_partition(scale_mma, Opaque())
     if values_tiled is not None:
         annotate_partition(values_tiled, Opaque())
 
@@ -1350,24 +1482,58 @@ def annotate_deepseek41_weights(
             annotate_partition(weights.head, opaque)
     elif hasattr(weights.head, "weight") and hasattr(weights.head.weight, "scale_mma"):
         _annotate_mxfp8_dim0(weights.head, lcm_shards, my_shards, unpadded=unpadded_vocab)
+    elif _is_packed_mxfp4_linear(weights.head):
+        _annotate_mxfp8_dim0(weights.head, lcm_shards, my_shards, unpadded=unpadded_vocab)
     else:
         _annotate_tree(weights.head, opaque)
+    certified_coarse = getattr(weights, "certified_head_coarse", None)
+    if certified_coarse is not None:
+        _annotate_mxfp8_dim0(certified_coarse, lcm_shards, my_shards, unpadded=unpadded_vocab)
+    certified_bounds = getattr(weights, "certified_head_bounds", None)
+    if certified_bounds is not None:
+        if (
+            unpadded_vocab
+            and isinstance(certified_bounds, torch.Tensor)
+            and certified_bounds.is_contiguous()
+            and certified_bounds.ndim == 1
+            and certified_bounds.shape[0] % len(my_shards) == 0
+        ):
+            annotate_partition(certified_bounds, partition_dim0(certified_bounds, lcm_shards, my_shards))
+        else:
+            annotate_partition(certified_bounds, opaque)
 
     def _annotate_layer(layer: LayerWeights, *, draft: bool) -> None:
         attn = layer.attention
         _annotate_tree(attn["qkv_a"], replicated)
         _annotate_mxfp8_dim0(attn["q_b"], lcm_shards, my_shards, unpadded=unpadded_groups)
         output = attn["output"]
-        _annotate_wo_a(
-            output.wo_a, lcm_shards, my_shards, groups=int(output.groups), unpadded=unpadded_groups,
-        )
-        _annotate_mxfp8_dim1(
-            output.wo_b,
-            lcm_shards,
-            my_shards,
-            unpadded=unpadded_groups,
-            expected_k=int(output.groups) * int(text["o_lora_rank"]),
-        )
+        if isinstance(output, MXFP4GroupedOutputWeight) or isinstance(
+            getattr(output, "wo_a", None), tuple
+        ):
+            for group_weight in output.wo_a:
+                _annotate_mxfp4_group_member(group_weight, spec=opaque)
+            _annotate_mxfp8_dim1(
+                output.wo_b,
+                lcm_shards,
+                my_shards,
+                unpadded=unpadded_groups,
+                expected_k=int(output.groups) * int(text["o_lora_rank"]),
+            )
+            if getattr(output, "wo_a_stacked", None) is not None:
+                _annotate_tree(output.wo_a_stacked, opaque)
+        else:
+            _annotate_wo_a(
+                output.wo_a, lcm_shards, my_shards, groups=int(output.groups), unpadded=unpadded_groups,
+            )
+            _annotate_mxfp8_dim1(
+                output.wo_b,
+                lcm_shards,
+                my_shards,
+                unpadded=unpadded_groups,
+                expected_k=int(output.groups) * int(text["o_lora_rank"]),
+            )
+            if getattr(output, "wo_a_stacked", None) is not None:
+                _annotate_tree(output.wo_a_stacked, opaque)
         annotate_partition(attn["q_norm"], replicated)
         annotate_partition(attn["kv_norm"], replicated)
         sink = attn["sink"]
@@ -1519,9 +1685,11 @@ def annotate_deepseek41_weights(
         else:
             _annotate_tree(markov, replicated)
         if draft.draft_head is not None:
-            # MXFP8 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
+            # MXFP8/MXFP4 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
             # shard-local global_scale from the rank's vocabulary slice and stay Opaque.
             if hasattr(draft.draft_head, "weight") and hasattr(draft.draft_head.weight, "scale_mma"):
+                _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
+            elif _is_packed_mxfp4_linear(draft.draft_head):
                 _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
             else:
                 _annotate_tree(draft.draft_head, opaque)

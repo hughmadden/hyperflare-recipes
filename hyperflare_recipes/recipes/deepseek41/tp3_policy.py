@@ -528,6 +528,12 @@ class DecodeFusionPolicy:
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
 
+    # SM121 fused router GEMV + Top-K (single launch with PDL weight prefetch).
+    fused_router_topk: bool = False
+
+    # Opt-in bit-exact Cauchy-Schwarz certified LM head (coarse MXFP8 pruning + masked BF16 GEMV).
+    certified_lm_head: bool = False
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
         if self.engram_side_split and not self.engram_side_layers:
@@ -653,6 +659,7 @@ class DeepSeek41TP3Policy:
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
+        certified_lm_head: bool = False,
     ) -> "DeepSeek41TP3Policy":
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
@@ -813,6 +820,7 @@ class DeepSeek41TP3Policy:
             )
 
             decode = DecodeFusionPolicy(
+                certified_lm_head=bool(certified_lm_head),
                 spec_graph_budget=int(speculative_graph_budget),
                 prune_wide_p64=True,
                 fuse_decode_prologue=True,
@@ -929,6 +937,7 @@ class DeepSeek41TP3Policy:
                 staged_row_shard_max_tokens=tp4_rs_stage_max,
             )
             decode = DecodeFusionPolicy(
+                certified_lm_head=bool(certified_lm_head),
                 spec_graph_budget=int(speculative_graph_budget),
                 prune_wide_p64=False,
                 fuse_decode_prologue=True,
@@ -1010,6 +1019,7 @@ class DeepSeek41TP3Policy:
                 wo_micro_chunk=True,
             )
             decode = DecodeFusionPolicy(
+                certified_lm_head=bool(certified_lm_head),
                 spec_graph_budget=int(speculative_graph_budget),
                 fuse_decode_prologue=True,
                 rotary_once=True,
@@ -1041,6 +1051,7 @@ class DeepSeek41TP3Policy:
                 cute_megakernel_draft=use_dspark_markov,
                 cute_megakernel_full_layer=False,
                 roce_l2_prefetch=True,
+                fused_router_topk=True,
             )
             return cls(
                 world_size=world,
@@ -1136,6 +1147,7 @@ class DeepSeek41TP3Policy:
                 staged_row_shard_max_tokens=rs_stage_max,
             )
             decode = DecodeFusionPolicy(
+                certified_lm_head=bool(certified_lm_head),
                 spec_graph_budget=int(speculative_graph_budget),
                 prune_wide_p64=False,
                 fuse_decode_prologue=True,
@@ -1225,6 +1237,7 @@ class DeepSeek41TP3Policy:
                 staged_compile=bool(staged_compile),
             )
             decode = DecodeFusionPolicy(
+                certified_lm_head=bool(certified_lm_head),
                 spec_graph_budget=int(speculative_graph_budget),
                 prune_wide_p64=False,
                 fuse_decode_prologue=True,
@@ -1285,6 +1298,7 @@ class DeepSeek41TP3Policy:
             staged_compile=bool(staged_compile) and not is_sm103,
         )
         decode = DecodeFusionPolicy(
+            certified_lm_head=bool(certified_lm_head),
             spec_graph_budget=int(speculative_graph_budget),
             defer_aux_mhc=bool(is_sm89),
             cute_megakernel_target=not is_sm89,

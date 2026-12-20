@@ -636,19 +636,29 @@ def extract_linear_prefetch_tensors(weight: object) -> tuple[torch.Tensor, ...]:
     if isinstance(weight, torch.Tensor):
         view = contiguous_storage_view(weight)
         return () if view is None else (view,)
-    inner = getattr(weight, "weight", None)
-    if inner is not None and hasattr(inner, "values"):
-        candidates = (
-            getattr(inner, "values", None),
-            getattr(inner, "scale_mma", None),
-        )
-    elif hasattr(weight, "values"):
+    try:
+        from b12x.gemm.blockscaled import MXFP4LinearWeight
+    except ImportError:
+        MXFP4LinearWeight = ()
+    if isinstance(weight, MXFP4LinearWeight):
         candidates = (
             getattr(weight, "values", None),
             getattr(weight, "scale_mma", None),
         )
     else:
-        return ()
+        inner = getattr(weight, "weight", None)
+        if inner is not None and hasattr(inner, "values"):
+            candidates = (
+                getattr(inner, "values", None),
+                getattr(inner, "scale_mma", None),
+            )
+        elif hasattr(weight, "values"):
+            candidates = (
+                getattr(weight, "values", None),
+                getattr(weight, "scale_mma", None),
+            )
+        else:
+            return ()
     result: list[torch.Tensor] = []
     for tensor in candidates:
         view = contiguous_storage_view(tensor)
@@ -666,11 +676,23 @@ def extract_wo_prefetch_tensors(output_weight: object) -> tuple[torch.Tensor, ..
     elif hasattr(output_weight, "wo_a") and hasattr(output_weight, "wo_b"):
         wo_a = output_weight.wo_a
         wo_b = output_weight.wo_b
-        candidates = (
-            getattr(wo_a, "values", None),
-            getattr(wo_b, "values", None),
-            getattr(wo_b, "scale_mma", None),
-        )
+        if isinstance(wo_a, (tuple, list)):
+            # MXFP4GroupedOutputWeight stores one packed WO-A matrix per group.
+            group_values = tuple(
+                getattr(group, "values", None)
+                for group in wo_a[:2]
+                if getattr(group, "values", None) is not None
+            )
+            candidates = (
+                *group_values,
+                getattr(getattr(wo_b, "weight", wo_b), "values", None),
+            )
+        else:
+            candidates = (
+                getattr(getattr(wo_a, "weight", wo_a), "values", None),
+                getattr(getattr(wo_b, "weight", wo_b), "values", None),
+                getattr(getattr(wo_b, "weight", wo_b), "scale_mma", None),
+            )
     else:
         return ()
     result: list[torch.Tensor] = []

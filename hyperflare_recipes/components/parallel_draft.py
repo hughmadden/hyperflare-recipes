@@ -33,6 +33,7 @@ from .speculation import (
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
 )
+from .vocabulary import build_cert_context_from_requests
 from .vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from ignition.components.state import save_hidden
 
@@ -1828,6 +1829,37 @@ class PreparedParallelDraftRound:
             decoder_kw["skip_embed_prefetch"] = True
         if prepublished_raw_history is not None:
             decoder_kw["prepublished_raw_history"] = prepublished_raw_history
+        if getattr(self.decoder, "use_certified_head", False):
+            verify_rng = getattr(verify, "rng", None)
+            logprobs_requested = getattr(target, "requested", None)
+            if logprobs_requested is None:
+                logprobs_requested = getattr(
+                    getattr(o, "completion", None), "requested", None
+                )
+            decoder_kw["cert_context"] = build_cert_context_from_requests(
+                o.requests,
+                row_slots,
+                o.inputs.row_generations[:b],
+                o.inputs.live_rows,
+                self.decoder.head.rows,
+                b,
+                width=w,
+                consumer=(
+                    "vocabulary_parallel" if self.vocabulary_parallel else "prepared_sampling"
+                ),
+                compact_head=bool(getattr(self.decoder, "compact_head", False)),
+                query_start_loc=metadata.query_start_loc,
+                lengths=metadata.lengths,
+                token_limits=query_limits,
+                rng_generation=getattr(verify_rng, "generation", None),
+                rng_offset=getattr(verify_rng, "target_offset", None),
+                logprobs_requested=logprobs_requested,
+                grammar_row_mask_index=(
+                    getattr(gd, "row_mask_index", None) if gd is not None else None
+                ),
+                row_offsets=row_offsets,
+                allow_gumbel=False,
+            )
         if decoder_kw:
             hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
         else:
