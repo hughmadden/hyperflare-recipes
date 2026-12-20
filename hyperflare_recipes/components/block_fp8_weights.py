@@ -217,10 +217,11 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         concatenate = torch.cat if temporary or columns % alignment else persistent_cat
         values = concatenate([p[0] for p in parts], dim=dim) if len(parts) > 1 else parts[0][0]
         retain_rows = bool(getattr(self, "retain_linear_scale_rows", True))
-        # Keep expanded row scales transient when dropped (retain_scale_rows=False) so they never
-        # leak into the persistent weight pool, and persistent when retained so strict transient()
-        # scopes exit with zero pinned allocations.
-        scale_cat = torch.cat if (temporary or not retain_rows) else concatenate
+        # Keep expanded row scales transient when dropped (retain_scale_rows=False on non-SM89)
+        # so they never leak into the persistent weight pool, and persistent when retained
+        # (including SM89, where Ada reads linear scale_rows directly and aliases scale_mma to it)
+        # so strict transient() scopes exit with zero pinned allocations.
+        scale_cat = torch.cat if (temporary or (not retain_rows and not sm89)) else concatenate
         scales = scale_cat(
             [
                 p[1].repeat_interleave(p[2], dim=0).repeat_interleave(p[3] // 32, dim=1)

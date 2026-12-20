@@ -80,3 +80,59 @@ def test_block_fp8_projection_avoids_copy_when_output_layout_matches(monkeypatch
     assert strided is not expected
     assert strided.stride() == (1, 8)
     torch.testing.assert_close(strided, expected, rtol=0, atol=0)
+
+
+def test_pack_blocks_sm89_keeps_retained_scales_persistent_when_retain_linear_scale_rows_false(
+    monkeypatch,
+):
+    """Regression: on SM89, Ada aliases scale_mma = scale_rows so scales must use persistent_cat.
+
+    When retain_linear_scale_rows=False (DeepSeek V4.1 non-EXL3 default), SM120/SM121 drop the
+    expanded linear scale tensor after swizzling, so it stays transient (torch.cat). SM89 keeps
+    the expanded linear scale tensor directly inside MXFP8LinearWeight, so allocating it via
+    torch.cat leaks pinned tensors out of CoreStorage.transient().
+    """
+    import hyperflare_recipes.components.block_fp8_weights as bfw
+
+    loader = object.__new__(bfw.BlockFP8WeightLoader)
+    loader.device = torch.device("cpu")
+    loader.retain_linear_scale_rows = False
+    loader._session = SimpleNamespace(flush=lambda: None)
+
+    persistent_calls: list[tuple[int, int]] = []
+
+    def _recording_persistent_cat(tensors, dim=0):
+        out = torch.cat(tensors, dim=dim)
+        persistent_calls.append((tuple(out.shape), dim))
+        return out
+
+    monkeypatch.setattr(bfw, "persistent_cat", _recording_persistent_cat)
+    monkeypatch.setattr(bfw, "is_sm89", lambda _dev: True)
+
+    values = torch.zeros((16, 128), dtype=torch.float8_e4m3fn)
+    scales = torch.full((16, 4), 127, dtype=torch.uint8)
+    packed = loader._pack_blocks([(values, scales, 1, 32)], dim=0, temporary=False)
+
+    assert len(persistent_calls) == 1
+    assert persistent_calls[0] == ((16, 4), 0)
+    assert packed.weight.scale_rows is packed.weight.scale_mma
+    assert tuple(packed.weight.scale_rows.shape) == (1, 16, 4)
+
+    # Non-SM89 with retain_linear_scale_rows=False must still keep expanded scales transient.
+    persistent_calls.clear()
+    monkeypatch.setattr(bfw, "is_sm89", lambda _dev: False)
+    seen_pack_opts: dict[str, object] = {}
+
+    def _fake_pack_weight(v, s, *, recipe, **options):
+        seen_pack_opts["recipe"] = recipe
+        seen_pack_opts["options"] = options
+        seen_pack_opts["scales_shape"] = tuple(s.shape)
+        return SimpleNamespace(weight=SimpleNamespace(values=v, scale_rows=None, scale_mma=s))
+
+    monkeypatch.setattr(blockscaled, "pack_weight", _fake_pack_weight)
+    loader._pack_blocks([(values, scales, 1, 32)], dim=0, temporary=False)
+    assert persistent_calls == []
+    assert seen_pack_opts["recipe"] == "mxfp8"
+    assert seen_pack_opts["options"].get("retain_scale_rows") is False
+    assert seen_pack_opts["scales_shape"] == (16, 4)
+
