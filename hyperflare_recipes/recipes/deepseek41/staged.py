@@ -6691,6 +6691,15 @@ def wrap_staged_forward(
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
             or getattr(forward, "_can_defer_early_prefetch", False)
+            or any(
+                getattr(subject, attribute, False)
+                for subject in (
+                    forward,
+                    getattr(forward, "target", None),
+                    getattr(forward, "source", None),
+                )
+                for attribute in ("copy_drafting", "copy_only")
+            )
         ):
             return forward
         return StagedPackedSpeculativeForward(forward, name=name, policy=resolved)
@@ -6704,6 +6713,9 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or getattr(forward, "copy_drafting", False)
+            or getattr(forward, "copy_only", False)
+            or not getattr(forward, "generate_proposals", True)
         ):
             return forward
         return StagedParallelDraftForward(forward, name=name, policy=resolved)

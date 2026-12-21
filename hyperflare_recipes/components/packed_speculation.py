@@ -25,6 +25,11 @@ from hyperflare_recipes.components.collectives import (
     packed_broadcast_layout,
 )
 from .causal_prefix import PreparedCausalPrefixAllocation
+from .copy_draft import (
+    apply_copy_override_to_proposal,
+    compute_copy_override,
+    copy_offered_mask_from_count,
+)
 from .paged_batch import pack_engram_metadata
 from .split_draft import PreparedDraftConfidence
 
@@ -267,7 +272,10 @@ class PreparedPackedSpeculativeRound:
         on_tokens_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         fuse_decode_prologue: bool | None = None,
         early_engram_publish: bool | None = None,
+        copy_drafting: bool = False,
     ):
+        if type(copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
         s, t = source, target
         if (
             s.batch != t.batch
@@ -302,6 +310,7 @@ class PreparedPackedSpeculativeRound:
         ):
             raise ValueError("host prefix limits must not overlap device-owned query lengths")
         self.source, self.target, self.prefix_limits = s, t, prefix_limits
+        self.copy_drafting = copy_drafting
         self.compilation_variant = getattr(t, "compilation_variant", "shared")
         self.confidence_output = confidence_output
         device = o.pool.backing.device
@@ -532,10 +541,46 @@ class PreparedPackedSpeculativeRound:
         else:
             proposal = s.propose(advance_rng=False, probabilities=probabilities)
         s.commit_draft_rng(proposal=proposal)
+        copy_active = bool(
+            getattr(self, "copy_drafting", False)
+            and getattr(o, "copy_inputs", None) is not None
+        )
         tokens_hook = getattr(self, "on_tokens_ready", None) if on_tokens_ready is None else on_tokens_ready
-        if tokens_hook is not None:
+        if not copy_active and tokens_hook is not None:
             tokens_hook(proposal.candidates, slots)
         confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
+        applied_count = None
+        if copy_active:
+            completion = getattr(o, "completion", None)
+            logprobs_requested = (
+                getattr(completion, "requested", None) if completion is not None else None
+            )
+            t_ops = getattr(t, "operations", None)
+            softmax = None if t_ops is None else t_ops[0]
+            gd = getattr(softmax, "grammar_delivery", None)
+            grammar_rmi = getattr(gd, "row_mask_index", None) if gd is not None else None
+            active_prefix_lim = torch.where(
+                proposal.active, prefix_lim, torch.zeros_like(prefix_lim)
+            )
+            offered_limits = (active_prefix_lim - 1).clamp(min=0)
+            applied_count, _, override_tokens = compute_copy_override(
+                o.requests,
+                row_slots,
+                row_gens,
+                o.inputs.live_rows,
+                o.copy_inputs,
+                max_drafts=s.width - 1,
+                offered_limits=offered_limits,
+                logprobs_requested=logprobs_requested,
+                grammar_row_mask_index=grammar_rmi,
+                row_offsets=None,
+                stochastic_exact=False,
+            )
+            proposal, confidence = apply_copy_override_to_proposal(
+                proposal, applied_count, override_tokens, confidence=confidence
+            )
+            if tokens_hook is not None:
+                tokens_hook(proposal.candidates, slots)
         depth = confidence.shape[1]
         cap, out_d = self.confidence_output.shape[1], self.confidence_output.shape[2]
         block_cap = triton.next_power_of_2(cap)
@@ -710,6 +755,11 @@ class PreparedPackedSpeculativeRound:
             admitted = _run_validation(admitted)
             prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
 
+        final_copy_mask = None
+        if copy_active:
+            final_copy_mask = copy_offered_mask_from_count(
+                applied_count, offered_limit=(q_lengths - 1).clamp(min=0)
+            )
         pad = t.width - s.width
         extra_fields: dict = {}
         if hasattr(proposal, "confidence"):
@@ -739,11 +789,15 @@ class PreparedPackedSpeculativeRound:
             probabilities = torch.nn.functional.pad(probabilities, (0, 0, 0, pad))
         else:
             proposal = replace(proposal, active=proposal.active & admitted, **extra_fields)
+        verify_kwargs = (
+            {} if final_copy_mask is None else {"copy_offered_mask": final_copy_mask}
+        )
         if prepublished_raw_history is not None:
             return t.verify(
                 admitted,
                 probabilities=probabilities,
                 proposal=proposal,
                 prepublished_raw_history=prepublished_raw_history,
+                **verify_kwargs,
             )
-        return t.verify(admitted, probabilities=probabilities, proposal=proposal)
+        return t.verify(admitted, probabilities=probabilities, proposal=proposal, **verify_kwargs)
