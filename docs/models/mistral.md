@@ -12,8 +12,8 @@
     237.4 GiB sharded text and draft device bytes plus 3.16 GiB TP1 / 1.64 GiB
     TP2 / 0.88 GiB TP4 / 0.50 GiB TP8 vision weights per rank (117.0 MiB
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
-    tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload,
-    TP4, or TP8).
+    tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload or
+    on SM103, TP4, or TP8).
   Both variants share a 1,048,576-token context, 64-token logical pages on TP1
   (`128` on TP2 / `256` on TP4 / `512` on TP8 with DCP), and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`

@@ -348,6 +348,14 @@ class Mistral5Parameters(RecipeParameters):
         ):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
 
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
+            is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+            if not is_sm103:
+                sizes = tuple(size for size in sizes if size not in (1, 2))
+        return sizes
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.steering_sidecar is not None:
