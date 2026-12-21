@@ -20,7 +20,11 @@ from hyperflare_recipes.components.weights import (
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
-from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+from hyperflare_recipes.components.vocabulary import (
+    mxfp8_draft_head,
+    norm_channel_importance,
+    nvfp4_draft_head,
+)
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
@@ -259,7 +263,13 @@ class ModelWeights:
                 park_markov_embedding=park_markov) if dspark else None
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
-                    draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                    importance = (
+                        None if draft.norm is None else norm_channel_importance(draft.norm)
+                    )
+                    draft = replace(
+                        draft,
+                        draft_head=nvfp4_draft_head(head, channel_importance=importance),
+                    )
                 elif draft_head_quantization == "mxfp8":
                     draft = replace(draft, draft_head=mxfp8_draft_head(head))
                 if markov_head_quantization == "nvfp4":
