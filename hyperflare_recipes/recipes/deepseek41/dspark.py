@@ -15,7 +15,21 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary, collapse_rmsnorm, resolve_split_swa_h24
+from .attention import (
+    AttentionGeometry,
+    AttentionIndices,
+    PAGE_TOKENS,
+    Rotary,
+    collapse_rmsnorm,
+    resolve_split_swa_h24,
+)
+from .global_kv_tap import (
+    GlobalKVIndexState,
+    PreparedGlobalKVIndexSync,
+    PreparedGlobalKVTap,
+    _fast_rmsnorm_cuda,
+)
+from .solospec_weights import validate_target_global_kv_geometry
 from .decoder import (
     PreparedLayer,
     _link_fused_mhc_layers,
@@ -61,15 +75,23 @@ class PreparedDraft:
     draft_columns = None
     logit_slice = None
     logit_pre_sliced = False
+    _rotary = None
+    global_kv_tap = None
+    global_kv_index_state = None
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
-                 policy: DeepSeek41TP3Policy | None = None):
+                 policy: DeepSeek41TP3Policy | None = None,
+                 use_global_kv_tap: bool = False,
+                 global_kv_index_state: GlobalKVIndexState | None = None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         self.policy = policy
+        self._rotary = None
+        self.global_kv_tap = None
+        self.global_kv_index_state = global_kv_index_state
         self.head_hidden_shape = tuple(scratch.hidden.shape)
         if backbone is not None:
             if (not isinstance(backbone, PreparedDraft)
@@ -84,6 +106,7 @@ class PreparedDraft:
             self.layers = backbone.layers
             self.mma_pad_layouts = backbone.mma_pad_layouts
             self._mma_pads = backbone._mma_pads
+            self._rotary = getattr(backbone, "_rotary", None)
         else:
             self.host_rows = (
                 HostRowGather(
@@ -99,6 +122,7 @@ class PreparedDraft:
                 num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding"
             ).functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
+            self._rotary = rotary
             self.split_swa_h24 = resolve_split_swa_h24(
                 scratch=scratch,
                 tokens=metadata.positions.numel(),
@@ -167,9 +191,56 @@ class PreparedDraft:
         else:
             self.logit_slice = None
             self.logit_pre_sliced = False
+            head_rows = int(scratch.hidden.shape[0])
             head_scratch_in = scratch.hidden
             head_local_out = scratch.local_logits
             head_out = scratch.logits
+        tap_weights = (
+            getattr(weights.draft, "global_kv_tap", None)
+            if (use_global_kv_tap and weights.draft is not None)
+            else None
+        )
+        self.global_kv_index_state = global_kv_index_state
+        if tap_weights is not None:
+            kv_page_key = f"layer{tap_weights.kv_source_layer}.latent_page"
+            if kv_page_key not in pool.pages:
+                raise KeyError(f"GlobalKVTap requires read-only target KV page {kv_page_key!r}")
+            validate_target_global_kv_geometry(
+                weights.config,
+                tap_weights,
+                latent_page=pool.pages[kv_page_key],
+                page_size=PAGE_TOKENS,
+            )
+            backbone_tap = None if backbone is None else getattr(backbone, "global_kv_tap", None)
+            if (
+                backbone_tap is not None
+                and getattr(backbone_tap, "_mla_rows", None) in (None, head_rows)
+                and getattr(backbone_tap, "_mla_k_sel", None) in (None, tap_weights.k_sel)
+            ):
+                self.global_kv_tap = backbone_tap
+            else:
+                tap_rotary = (
+                    self._rotary
+                    if self._rotary is not None
+                    else Rotary(weights.config, scratch.embedding.device)
+                )
+                self._rotary = tap_rotary
+                self.global_kv_tap = PreparedGlobalKVTap(
+                    tap_weights,
+                    pool.pages[kv_page_key],
+                    tap_rotary,
+                    eps=weights.config.text["rms_norm_eps"],
+                    page_size=PAGE_TOKENS,
+                    session=session,
+                    name=f"{name}.global_kv_tap",
+                    workspace=workspace,
+                    max_rows=head_rows,
+                    k_sel=tap_weights.k_sel,
+                    mla_compute_mode="bf16",
+                    memory_capacity=None if global_kv_index_state is None else global_kv_index_state.memory_capacity,
+                )
+        else:
+            self.global_kv_tap = None
         self.head_hidden = torch.zeros_like(scratch.hidden)
         self.logit_shape, self.logit_dtype = tuple(head_out.shape), head_out.dtype
         self.local_logit_shape, self.local_logit_dtype = tuple(head_local_out.shape), head_local_out.dtype
@@ -249,15 +320,65 @@ class PreparedDraft:
                 )
             block = metadata.sample_indices.numel() // rows
             slice_range = (start, stop, block)
-        head_hidden, hidden = collapse_rmsnorm(
-            residual,
-            pre_mix,
-            self.weights.draft.norm,
-            self.weights.config.text["rms_norm_eps"],
-            indices=metadata.sample_indices,
-            write_unnormed=True,
-            slice_range=slice_range,
-        )
+        tap = getattr(self, "global_kv_tap", None)
+        eps = float(self.weights.config.text["rms_norm_eps"])
+        if tap is None:
+            head_hidden, hidden = collapse_rmsnorm(
+                residual,
+                pre_mix,
+                self.weights.draft.norm,
+                eps,
+                indices=metadata.sample_indices,
+                write_unnormed=True,
+                slice_range=slice_range,
+            )
+        else:
+            if slice_range is not None:
+                start, stop, _block = slice_range
+                slice_idx = metadata.sample_indices.view(rows, -1)[:, start:stop].reshape(-1)
+            else:
+                slice_idx = metadata.sample_indices
+            tap_positions = metadata.positions[slice_idx]
+            idx_state = getattr(self, "global_kv_index_state", None)
+            if (
+                residual.is_cuda
+                and idx_state is not None
+                and tap._can_use_fused_draft_tail(int(slice_idx.numel()), int(idx_state.indices.shape[1]))
+            ):
+                head_hidden, hidden = tap.forward_fused_draft_tail(
+                    residual[slice_idx],
+                    pre_mix[slice_idx],
+                    draft_norm_weight=self.weights.draft.norm,
+                    positions=tap_positions,
+                    starts=metadata.starts,
+                    page_table=metadata.page_table,
+                    selected_indices=None,
+                    index_table=idx_state.indices,
+                    state_rows=metadata.state_rows,
+                    memory_capacity=idx_state.memory_capacity,
+                )
+            else:
+                head_hidden = (
+                    residual[slice_idx].float() * pre_mix[slice_idx, :, None]
+                ).sum(1).bfloat16()
+                if idx_state is not None:
+                    kv_idx = idx_state.load(metadata.state_rows)
+                    head_hidden = head_hidden + tap(
+                        head_hidden,
+                        positions=tap_positions,
+                        starts=metadata.starts,
+                        page_table=metadata.page_table,
+                        selected_indices=kv_idx,
+                    )
+                if head_hidden.is_cuda:
+                    hidden = _fast_rmsnorm_cuda(head_hidden, self.weights.draft.norm, eps)
+                else:
+                    hf = head_hidden.float()
+                    hidden = (
+                        hf
+                        * torch.rsqrt(hf.square().mean(dim=-1, keepdim=True) + eps)
+                        * self.weights.draft.norm.float()
+                    ).to(head_hidden.dtype)
         features = {"head_hidden": head_hidden.view(rows, -1, head_hidden.shape[-1])}
         logits = self.head(hidden)
         if self.draft_columns is not None:

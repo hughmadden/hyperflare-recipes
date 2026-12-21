@@ -5734,6 +5734,7 @@ class PreparedLayer:
         residual_handoff=None,
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
+        committed_selected_capture=None,
     ):
         run_fn = getattr(self, "_run", None)
         incoming, next_mix, records, selection, _ = (
@@ -5781,6 +5782,11 @@ class PreparedLayer:
             residual_handoff=residual_handoff,
             has_draft_ctx=has_draft_ctx,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
+            **(
+                {}
+                if committed_selected_capture is None
+                else {"committed_selected_capture": committed_selected_capture}
+            ),
         )
         return incoming, next_mix, records, selection
 
@@ -6076,6 +6082,7 @@ class PreparedLayer:
         engram_gathered=None,
         ffn_engram_overlaps=None,
         shard_inputs=None,
+        committed_selected_capture=None,
     ):
         s_tok = self.shard_tokens
         steering = getattr(self, "steering", None)
@@ -6091,15 +6098,20 @@ class PreparedLayer:
                 incoming = (self.engram(incoming[0], metadata),)
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+        cap_kw = (
+            {}
+            if committed_selected_capture is None
+            else {"committed_selected_capture": committed_selected_capture}
+        )
         if self.row_shard_attn:
             attn_kw = {} if shard_inputs is None else {"shard_inputs": shard_inputs}
             attention_output, records, selection = self.attention(
-                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw
+                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw, **cap_kw
             )
         else:
             norm_full = self.attn_gather(norm_sh)
             attended, records, selection = self.attention(
-                norm_full, metadata, selection, indices=indices, window_cache=window_cache
+                norm_full, metadata, selection, indices=indices, window_cache=window_cache, **cap_kw
             )
             attention_output = self.attention_reduce(attended)
         if steering is not None:
@@ -6217,6 +6229,7 @@ class PreparedLayer:
         out_mlp_b_src=None,
         out_mlp_b_dst=None,
         deferred_src_b=None,
+        committed_selected_capture=None,
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
@@ -6833,6 +6846,8 @@ class PreparedLayer:
             sh_kw_a = {"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
             sh_kw_b = {"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
             mla_kw = {"shard_inputs": shard_inputs} if shard_inputs is not None else {}
+            if committed_selected_capture is not None:
+                mla_kw["committed_selected_capture"] = committed_selected_capture
             phased_cur_qb = attn_weights if isinstance(attn_weights, PhasedDS41Qb) else None
             cur_weights = None if phased_cur_qb is not None else attn_weights
 
@@ -8844,7 +8859,14 @@ class PreparedLayer:
                         else engram_state["partial"][begin:end]
                     )
                     pending_engram = _start_concurrent(cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
-                prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
+                prefix_state = self.attention.run_prefix(
+                    normalized,
+                    metadata,
+                    selection,
+                    indices=indices,
+                    window_cache=window_cache,
+                    committed_selected_capture=committed_selected_capture,
+                )
                 _, wc, kv_records, selection, _, _ = prefix_state
                 out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0)
                 att0_deps = ()
@@ -9581,6 +9603,7 @@ class PreparedLayer:
         residual_handoff=None,
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
+        committed_selected_capture=None,
     ):
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
@@ -9615,6 +9638,7 @@ class PreparedLayer:
                 out_mlp_b_src=out_mlp_b_src,
                 out_mlp_b_dst=out_mlp_b_dst,
                 deferred_src_b=deferred_src_b,
+                committed_selected_capture=committed_selected_capture,
             )
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
@@ -9630,6 +9654,7 @@ class PreparedLayer:
                 engram_gathered=engram_gathered,
                 ffn_engram_overlaps=ffn_engram_overlaps,
                 shard_inputs=shard_inputs,
+                committed_selected_capture=committed_selected_capture,
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
@@ -9790,7 +9815,14 @@ class PreparedLayer:
                 pending_engram = _start_concurrent(
                     cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
                 )
-            prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
+            prefix_state = self.attention.run_prefix(
+                normalized,
+                metadata,
+                selection,
+                indices=indices,
+                window_cache=window_cache,
+                committed_selected_capture=committed_selected_capture,
+            )
             _, wc, kv_records, selection, _, _ = prefix_state
             out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0, pad_rows=wo_pad)
             att0_deps = ()
@@ -9930,6 +9962,11 @@ class PreparedLayer:
                 _full_pad = getattr(self, "full_pad_tokens", _tokens)
                 if _full_pad > _tokens:
                     full_wo_pad = _full_pad
+            cap_kw = (
+                {}
+                if committed_selected_capture is None
+                else {"committed_selected_capture": committed_selected_capture}
+            )
             if hasattr(self.attention, "_run"):
                 after_q_b = _launch_engram_side if defer_engram_side else None
                 attended, records, selection, observations = self.attention._run(
@@ -9942,6 +9979,7 @@ class PreparedLayer:
                     **({} if full_wo_pad is None else {"pad_rows": full_wo_pad}),
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
                     **({} if after_q_b is None else {"after_q_b": after_q_b}),
+                    **cap_kw,
                 )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
@@ -9953,6 +9991,7 @@ class PreparedLayer:
                     indices=indices,
                     window_cache=window_cache,
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
+                    **cap_kw,
                 )
                 observations = {}
             att_reduce_deps = ()
@@ -10484,6 +10523,8 @@ class PreparedDecoder:
         compact_logits=False,
         engram_gather_runtime=None,
         policy: DeepSeek41TP3Policy | None = None,
+        global_kv_index_state=None,
+        global_kv_sync_runtime=None,
     ):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
@@ -10509,6 +10550,19 @@ class PreparedDecoder:
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
         self.mode = mode
         self.encoder_only = bool(encoder_only)
+        self.global_kv_index_state = global_kv_index_state
+        tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
+        self.global_kv_index_layer = (
+            int(tap_weights.index_source_layer)
+            if (global_kv_index_state is not None and tap_weights is not None and not self.encoder_only)
+            else None
+        )
+        if self.global_kv_index_layer is not None:
+            from .solospec_weights import validate_target_global_kv_geometry
+
+            validate_target_global_kv_geometry(weights.config, tap_weights)
+        self._global_kv_to_local_row = None
+        self.global_kv_index_sync = None
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
         self._offload_runtime = None
@@ -11846,6 +11900,54 @@ class PreparedDecoder:
             else (self._first_engram_layer if defer_l15_after_first else None)
         )
         self.defer_l15_engram_publish = self._defer_l15_publish_layer is not None
+        if (
+            self.global_kv_index_layer is not None
+            and self.global_kv_index_state is not None
+            and 0 <= self.global_kv_index_layer < len(self.layers)
+        ):
+            from .global_kv_tap import PreparedGlobalKVIndexSync, build_global_to_local_row_map
+
+            idx_layer = self.layers[self.global_kv_index_layer]
+            idx_meta = (
+                self.output_metadata
+                if (
+                    self.packing is not None
+                    and self.weights.config.decoder_start is not None
+                    and self.global_kv_index_layer >= self.weights.config.decoder_start
+                )
+                else metadata
+            )
+            total_tokens = int(idx_meta.positions.numel())
+            dev = scratch.embedding.device
+            if getattr(idx_layer, "row_shard_dma", False) and getattr(idx_layer, "row_shard_attention", False):
+                self._global_kv_to_local_row = build_global_to_local_row_map(
+                    (idx_layer.shard_rows_a, idx_layer.shard_rows_b), total_tokens, dev
+                )
+            elif getattr(idx_layer, "row_shard_roce", False) and getattr(idx_layer, "row_shard_attn", False):
+                self._global_kv_to_local_row = build_global_to_local_row_map(
+                    (idx_layer.shard_rows,), total_tokens, dev
+                )
+            sync_rt = (
+                global_kv_sync_runtime
+                if global_kv_sync_runtime is not None
+                else (
+                    vocabulary_runtime
+                    if vocabulary_runtime is not None
+                    else (kv_runtime if kv_runtime is not None else runtime)
+                )
+            )
+            batch_cap = int(idx_meta.starts.numel())
+            topk_cap = int(self.global_kv_index_state.indices.shape[1])
+            if sync_rt is not None and getattr(sync_rt, "world_size", 1) > 1 and batch_cap > 0:
+                self.global_kv_index_sync = PreparedGlobalKVIndexSync(
+                    batch_cap,
+                    topk_cap,
+                    dev,
+                    runtime=sync_rt,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.global_kv_index_sync",
+                )
         register_finalizer(session, self.release_outputs)
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
@@ -12276,6 +12378,10 @@ class PreparedDecoder:
             )(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=dev)
         feedbacks = {}
         suffix, records = None, []
+        global_kv_index_layer = getattr(self, "global_kv_index_layer", None)
+        global_kv_index_state = getattr(self, "global_kv_index_state", None)
+        committed_selected_buf = None
+        committed_selected_metadata = None
         image_mask = (
             indices.image_mask
             if (isinstance(indices, AttentionGeometry) and indices.image_mask is not None)
@@ -12449,6 +12555,10 @@ class PreparedDecoder:
                 layer_image_mask = image_mask_sh
             else:
                 layer_image_mask = image_mask
+            committed_selected_slot = None
+            if global_kv_index_layer is not None and index == global_kv_index_layer:
+                committed_selected_slot = []
+                layer_kw["committed_selected_capture"] = committed_selected_slot
             incoming, pre_mix, record, selection = layer(
                 incoming,
                 pre_mix,
@@ -12469,6 +12579,17 @@ class PreparedDecoder:
                 **layer_kw,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
+            if committed_selected_slot is not None:
+                committed_selected_metadata = metadata
+                if len(committed_selected_slot) == 1:
+                    committed_selected_buf = committed_selected_slot[0][0]
+                elif len(committed_selected_slot) > 1:
+                    committed_selected_buf = torch.cat([item[0] for item in committed_selected_slot], dim=0)
+                elif global_kv_index_state is not None:
+                    raise RuntimeError(
+                        f"GlobalKVTap layer {index} did not capture sparse selector indices; "
+                        "refusing to commit synthetic fallback indices"
+                    )
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
@@ -12540,11 +12661,33 @@ class PreparedDecoder:
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
+            if committed_selected_buf is not None and global_kv_index_state is not None:
+                shard_obj = getattr(self.weights, "shard", None)
+                commit_meta = (
+                    committed_selected_metadata
+                    if committed_selected_metadata is not None
+                    else source_metadata
+                )
+                global_kv_index_state.commit(
+                    committed_selected_buf,
+                    commit_meta.lengths,
+                    commit_meta,
+                    sync_indices_fn=getattr(self, "global_kv_index_sync", None),
+                    global_to_local_row=getattr(self, "_global_kv_to_local_row", None),
+                    world_size=int(getattr(shard_obj, "world_size", 1)),
+                )
         context_angles = (
             indices.angles.get((False, 0))
             if self.mode == "verify" and self.packing is None and indices is not None and indices.angles
             else None
         )
+        if self.mode == "verify" and committed_selected_buf is not None:
+            return (
+                hidden,
+                logits,
+                auxiliary,
+                (staging, tuple(records), raw_history, context_angles, committed_selected_buf),
+            )
         return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles)
 
     def commit(self, counts, records, metadata, *, hidden=None, last_hidden=None, width=None):
@@ -12610,3 +12753,15 @@ class PreparedDecoder:
                 save_hidden(selected, last_hidden, metadata.state_rows, counts > 0)
         else:
             self.table_requests.commit(counts, raw_history, metadata)
+        global_kv_index_state = getattr(self, "global_kv_index_state", None)
+        committed_selected_buf = records[4] if len(records) >= 5 else None
+        if committed_selected_buf is not None and global_kv_index_state is not None:
+            shard_obj = getattr(self.weights, "shard", None)
+            global_kv_index_state.commit(
+                committed_selected_buf,
+                counts,
+                metadata,
+                sync_indices_fn=getattr(self, "global_kv_index_sync", None),
+                global_to_local_row=getattr(self, "_global_kv_to_local_row", None),
+                world_size=int(getattr(shard_obj, "world_size", 1)),
+            )
