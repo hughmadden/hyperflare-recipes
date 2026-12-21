@@ -3221,6 +3221,7 @@ def _finalize_distribution_stats(
 def _distribution_masses(
     P, Q, Partials, Limits, LOCAL: tl.constexpr, WIDTH: tl.constexpr,
     BLOCKS: tl.constexpr, BLOCK: tl.constexpr, HAS_LIMITS: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
 ):
     tile, distribution = tl.program_id(0), tl.program_id(1)
     row, step = distribution // WIDTH, distribution % WIDTH
@@ -3236,7 +3237,7 @@ def _distribution_masses(
         tl.sum(((p < 0) | (q < 0) | (p != p) | (q != q) | (p == float("inf")) | (q == float("inf"))).to(tl.int32), 0)
         != 0
     )
-    base = Partials + distribution * 3 * BLOCKS + tile
+    base = Partials + distribution * PARTIAL_WORDS * BLOCKS + tile
     tl.store(base, tl.where(invalid, float("nan"), tl.sum(p, 0)))
     tl.store(base + BLOCKS, tl.where(invalid, float("nan"), tl.sum(q, 0)))
 
@@ -3265,6 +3266,7 @@ def _selected_records(
     HAS_INDICES: tl.constexpr = False,
     POINT_MASS_PROPOSAL: tl.constexpr = False,
     HAS_COPY_MASK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
 ):
     row = tl.program_id(0)
     word = tl.arange(0, WORDS)
@@ -3277,7 +3279,7 @@ def _selected_records(
             if PRECOMPUTED_MASSES:
                 pmass = tl.sum(tl.load(PMass + (row * WIDTH + step) * BLOCKS + tile, tile < BLOCKS, other=0.0), 0)
             else:
-                base = Partials + (row * WIDTH + step) * 3 * BLOCKS + tile
+                base = Partials + (row * WIDTH + step) * PARTIAL_WORDS * BLOCKS + tile
                 pmass = tl.sum(tl.load(base, tile < BLOCKS, other=0.0), 0)
             tl.store(Summary + row * WORDS + 2 * (WORDS // 4) + step, pmass)
             if step < WIDTH - 1:
@@ -3293,7 +3295,7 @@ def _selected_records(
                                 tl.load(QMass + (row * (WIDTH - 1) + step) * BLOCKS + tile, tile < BLOCKS, other=0.0), 0
                             )
                         else:
-                            base = Partials + (row * WIDTH + step) * 3 * BLOCKS + tile
+                            base = Partials + (row * WIDTH + step) * PARTIAL_WORDS * BLOCKS + tile
                             qmass = tl.sum(tl.load(base + BLOCKS, tile < BLOCKS, other=0.0), 0)
                         q = tl.load(Q + (row * (WIDTH - 1) + step) * LOCAL + local_token, present, other=0.0)
                         if HAS_COPY_MASK:
@@ -3439,6 +3441,7 @@ def _correction_tiles_deferred(
     BATCH: tl.constexpr = 0,
     HAS_LIVE_ROWS: tl.constexpr = False,
     HAS_COPY_MASK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
 ):
     """Speculative block correction normalizing raw FP32 P/Q scores on-the-fly in registers."""
     tile, row = tl.program_id(0), tl.program_id(1)
@@ -3448,18 +3451,24 @@ def _correction_tiles_deferred(
     if HAS_LIVE_ROWS:
         live_rows = tl.load(LiveRows)
         if (row >= live_rows) | (live_rows <= 0) | (live_rows > BATCH):
-            base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
+            base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
             tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
             tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            if PARTIAL_WORDS >= 5:
+                tl.store(base + 3 * BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+                tl.store(base + 4 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             return
     limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
     if HAS_LIMITS:
         if first_position >= limit:
-            base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
+            base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
             tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
             tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            if PARTIAL_WORDS >= 5:
+                tl.store(base + 3 * BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+                tl.store(base + 4 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             return
     rank = tl.arange(0, RANK_PAD)
     selected = Selected + (row * WORLD + rank) * WORDS
@@ -3559,15 +3568,27 @@ def _correction_tiles_deferred(
     correction = tl.where(position[:, None] < limit - 1, tl.maximum(prefix[:, None] * p - q, 0.0), p)
     seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
     offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
-    score = tl.log(correction) + _token_noise(seed, offset + position[:, None], token[None, :])
+    noise = _token_noise(seed, offset + position[:, None], token[None, :])
+    score = tl.log(correction) + noise
     score = tl.where(inside & (correction > 0) & (score == score), score, -float("inf"))
     selected_local = tl.argmax(score, 1, tie_break_left=True)
-    base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
+    base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
     tl.store(base, tl.sum(correction, 1), position < WIDTH)
     tl.store(base + BLOCKS, tl.max(score, 1), position < WIDTH)
     tl.store(
         base + 2 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + selected_local).to(tl.float32), position < WIDTH
     )
+    if PARTIAL_WORDS >= 5:
+        # Target-supported recovery draw from p (strictly inside supp(p), zero extra memory
+        # loads or RNG calls), used only when FP32 cancellation empties correction while
+        # acceptance legitimately stays at a rejection step.
+        fb_score = tl.log(p) + noise
+        fb_score = tl.where(inside & (p > 0) & (fb_score == fb_score), fb_score, -float("inf"))
+        fb_local = tl.argmax(fb_score, 1, tie_break_left=True)
+        tl.store(base + 3 * BLOCKS, tl.max(fb_score, 1), position < WIDTH)
+        tl.store(
+            base + 4 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + fb_local).to(tl.float32), position < WIDTH
+        )
 
 
 @triton.jit
@@ -3601,6 +3622,7 @@ def _correction_tiles(
     HAS_INDICES: tl.constexpr = False,
     POINT_MASS_PROPOSAL: tl.constexpr = False,
     HAS_COPY_MASK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
 ):
     tile, row = tl.program_id(0), tl.program_id(1)
     first_position = tl.program_id(2) * POS_PAD
@@ -3608,10 +3630,13 @@ def _correction_tiles(
     limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
     if HAS_LIMITS:
         if first_position >= limit:
-            base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
+            base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
             tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
             tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            if PARTIAL_WORDS >= 5:
+                tl.store(base + 3 * BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+                tl.store(base + 4 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
             return
     rank = tl.arange(0, RANK_PAD)
     selected = Selected + (row * WORLD + rank) * WORDS
@@ -3682,22 +3707,38 @@ def _correction_tiles(
     slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
     offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
-    score = tl.log(correction) + _token_noise(seed, offset + position[:, None], token[None, :])
+    noise = _token_noise(seed, offset + position[:, None], token[None, :])
+    score = tl.log(correction) + noise
     score = tl.where(inside & (correction > 0) & (score == score), score, -float("inf"))
     selected_local = tl.argmax(score, 1, tie_break_left=True)
-    base = Partials + (row * WIDTH + position) * 3 * BLOCKS + tile
+    base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
     tl.store(base, tl.sum(correction, 1), position < WIDTH)
     tl.store(base + BLOCKS, tl.max(score, 1), position < WIDTH)
     tl.store(
         base + 2 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + selected_local).to(tl.float32), position < WIDTH
     )
+    if PARTIAL_WORDS >= 5:
+        fb_score = tl.log(p) + noise
+        fb_score = tl.where(inside & (p > 0) & (fb_score == fb_score), fb_score, -float("inf"))
+        fb_local = tl.argmax(fb_score, 1, tie_break_left=True)
+        tl.store(base + 3 * BLOCKS, tl.max(fb_score, 1), position < WIDTH)
+        tl.store(
+            base + 4 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + fb_local).to(tl.float32), position < WIDTH
+        )
 
 
 @triton.jit
-def _correction_records(Partials, Summary, BLOCKS: tl.constexpr, PAD: tl.constexpr, WORDS: tl.constexpr):
+def _correction_records(
+    Partials,
+    Summary,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    WORDS: tl.constexpr,
+    PARTIAL_WORDS: tl.constexpr = 3,
+):
     distribution = tl.program_id(0)
     tile = tl.arange(0, PAD)
-    base = Partials + distribution * 3 * BLOCKS + tile
+    base = Partials + distribution * PARTIAL_WORDS * BLOCKS + tile
     masses = tl.load(base, tile < BLOCKS, other=0.0)
     scores = tl.load(base + BLOCKS, tile < BLOCKS, other=-float("inf"))
     ids = tl.load(base + 2 * BLOCKS, tile < BLOCKS, other=0.0)
@@ -3707,6 +3748,12 @@ def _correction_records(Partials, Summary, BLOCKS: tl.constexpr, PAD: tl.constex
     record = tl.where(
         word == 0, tl.sum(masses, 0), tl.where(word == 1, tl.max(scores, 0), tl.where(word == 2, token, 0.0))
     )
+    if PARTIAL_WORDS >= 5:
+        fb_scores = tl.load(base + 3 * BLOCKS, tile < BLOCKS, other=-float("inf"))
+        fb_ids = tl.load(base + 4 * BLOCKS, tile < BLOCKS, other=0.0)
+        fb_winner = tl.argmax(fb_scores, 0, tie_break_left=True)
+        fb_token = tl.sum(tl.where(tile == fb_winner, fb_ids, 0.0), 0)
+        record = tl.where(word == 3, tl.max(fb_scores, 0), tl.where(word == 4, fb_token, record))
     tl.store(Summary + distribution * WORDS + word, record)
 
 
@@ -3745,6 +3792,7 @@ def _complete_block(
     WORDS: tl.constexpr,
     SURVIVAL: tl.constexpr,
     POSITIONS: tl.constexpr,
+    HAS_TARGET_FALLBACK: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     rank = tl.arange(0, RANK_PAD)
@@ -3793,8 +3841,28 @@ def _complete_block(
                     if step < limit - 2:
                         next_record = Residual + ((row * WIDTH + step + 1) * WORLD + rank) * WORDS
                         mass = tl.sum(tl.load(next_record, rank < WORLD, other=0.0), 0)
-                        denominator = mass + 1.0 - prefix
-                        probability = tl.where(denominator > 0, mass / denominator, 1.0)
+                        if HAS_TARGET_FALLBACK:
+                            next_has_winner = tl.max(
+                                tl.load(next_record + 1, rank < WORLD, other=-float("inf")), 0
+                            ) > -float("inf")
+                            # Evaluate 1.0 - prefix first so prefix == 1.0 never suffers FP32
+                            # left-to-right absorption ((mass + 1.0) - 1.0 > mass), and suppress
+                            # empty next residuals when prefix < 1.0 without forcing acceptance
+                            # of zero-probability drafts.
+                            prefix_ok = (prefix == prefix) & (prefix >= 0.0)
+                            one_minus_prefix = tl.where(prefix_ok, tl.where(prefix < 1.0, 1.0 - prefix, 0.0), 1.0)
+                            effective_mass = tl.where(next_has_winner & (mass > 0.0), mass, 0.0)
+                            denominator = effective_mass + one_minus_prefix
+                            probability = tl.where(
+                                prefix_ok & (one_minus_prefix <= 0.0),
+                                1.0,
+                                tl.where(denominator > 0.0, effective_mass / denominator, 1.0),
+                            )
+                        else:
+                            # Preserve exact HEAD 3-word completion behavior for legacy callers
+                            # that do not supply target-supported fallback records in words 3..4.
+                            denominator = mass + 1.0 - prefix
+                            probability = tl.where(denominator > 0, mass / denominator, 1.0)
                     counter = (offset + step).to(tl.uint64)
                     bits, _, _, _ = tl.philox(seed, counter.to(tl.uint32), (counter >> 32).to(tl.uint32), 0, 0)
                     draw = (bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10
@@ -3816,9 +3884,18 @@ def _complete_block(
             suffix = tl.minimum(suffix + h * (1.0 - suffix), 1.0)
             survivals = tl.where(step_ids == step, suffix, survivals)
     correction = Residual + ((row * WIDTH + accepted) * WORLD + rank) * WORDS
-    winners = tl.load(correction + 1, rank < WORLD, other=-float("inf"))
+    corr_winners = tl.load(correction + 1, rank < WORLD, other=-float("inf"))
+    corr_ids = tl.load(correction + 2, rank < WORLD, other=0.0)
+    if HAS_TARGET_FALLBACK:
+        corr_has_winner = tl.max(corr_winners, 0) > -float("inf")
+        fb_winners = tl.load(correction + 3, rank < WORLD, other=-float("inf"))
+        fb_ids = tl.load(correction + 4, rank < WORLD, other=0.0)
+        winners = tl.where(corr_has_winner, corr_winners, fb_winners)
+        ids = tl.where(corr_has_winner, corr_ids, fb_ids)
+    else:
+        winners = corr_winners
+        ids = corr_ids
     selected_rank = tl.argmax(winners, 0, tie_break_left=True)
-    ids = tl.load(correction + 2, rank < WORLD, other=0.0)
     next_token = tl.sum(tl.where(rank == selected_rank, ids, 0.0), 0).to(tl.int64)
     valid &= tl.max(winners, 0) > -float("inf")
     draft = tl.load(Drafts + row * (WIDTH - 1) + step_ids, step_ids < WIDTH - 1, other=-1)
@@ -5576,7 +5653,7 @@ class PreparedVocabularyBlockVerification:
         )
         self.scratch = bind_scratch(
             dict(
-                partials=((b, w, 3, partials_blocks), torch.float32),
+                partials=((b, w, 5, partials_blocks), torch.float32),
                 selected_summary=((b, self.summary_words), torch.float32),
                 selected=((b, world * self.summary_words), torch.float32),
                 residual_summary=((b * w, self.summary_words), torch.float32),
@@ -5651,6 +5728,7 @@ class PreparedVocabularyBlockVerification:
                 BLOCKS=blocks,
                 BLOCK=256,
                 HAS_LIMITS=self.has_token_limits,
+                PARTIAL_WORDS=5,
                 num_warps=4,
             )
         )
@@ -5718,6 +5796,7 @@ class PreparedVocabularyBlockVerification:
                 HAS_INDICES=self.has_indices,
                 POINT_MASS_PROPOSAL=self.point_mass_proposal,
                 HAS_COPY_MASK=self._use_copy_mask,
+                PARTIAL_WORDS=5,
                 num_warps=4,
             )
         # Two positions share prefix work while retaining enough independent
@@ -5770,6 +5849,7 @@ class PreparedVocabularyBlockVerification:
                 BATCH=b,
                 HAS_LIVE_ROWS=True,
                 HAS_COPY_MASK=self._use_copy_mask,
+                PARTIAL_WORDS=5,
                 num_warps=corr_warps,
                 enable_fp_fusion=False,
             )
@@ -5808,6 +5888,7 @@ class PreparedVocabularyBlockVerification:
                 HAS_INDICES=self.has_indices,
                 POINT_MASS_PROPOSAL=self.point_mass_proposal,
                 HAS_COPY_MASK=self._use_copy_mask,
+                PARTIAL_WORDS=5,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
@@ -5818,6 +5899,7 @@ class PreparedVocabularyBlockVerification:
             BLOCKS=self.corr_blocks if self.deferred_norm else blocks,
             PAD=triton.next_power_of_2(self.corr_blocks if self.deferred_norm else blocks),
             WORDS=self.summary_words,
+            PARTIAL_WORDS=5,
             num_warps=4,
         )
         finish = prepare_triton(
@@ -5858,6 +5940,7 @@ class PreparedVocabularyBlockVerification:
             WORDS=self.summary_words,
             SURVIVAL=out.survival.shape[1],
             POSITIONS=triton.next_power_of_2(max(w, out.survival.shape[1])),
+            HAS_TARGET_FALLBACK=True,
             num_warps=4,
             enable_fp_fusion=False,
         )

@@ -1276,8 +1276,12 @@ class PreparedParallelDraftRound:
             logprobs_requested=logprobs_requested,
             grammar_row_mask_index=grammar_row_mask_index,
             row_offsets=None,
+            # Copy-only rounds verify point-mass proposals via Sun-et-al. Leviathan
+            # block verification (POINT_MASS_PROPOSAL=True; exact in real arithmetic,
+            # realized at standard FP32 / 32-bit Philox precision matching neural
+            # verification) without enabling coupled Gumbel.
             stochastic_exact=bool(
-                getattr(self, "coupled_gumbel", False)
+                getattr(self, "point_mass_proposal", False)
                 and getattr(self, "vocabulary_parallel", False)
             ),
         )

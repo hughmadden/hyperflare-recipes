@@ -1400,6 +1400,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             add(name, forward, "speculative", batch, logical_width, packed_inputs,
                 enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
     if copy_drafting:
+        spec_vp = bool(getattr(speculation, "vocabulary_parallel_sampling", False))
         for copy_width in sorted(copy_draft_widths, reverse=True):
             name = f"copy-speculative1x{copy_width}"
             forward = glue(PreparedParallelDraftRound(
@@ -1418,6 +1419,15 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             ))
             forward.prepare()
             copy_fields = (*forward_inputs, *COPY_INPUT_NAMES)
+            # Match PreparedParallelDraftRound.propose_copy() fail-closed ownership:
+            # copy-only rounds verify point-mass proposals under Sun-et-al. Leviathan
+            # block verification (exact in real arithmetic, realized at standard FP32 /
+            # 32-bit Philox precision matching neural verification) whenever vocabulary-
+            # parallel point-mass verification is active on the prepared round.
+            copy_only_exact = bool(
+                getattr(forward, "point_mass_proposal", spec_vp)
+                and getattr(forward, "vocabulary_parallel", spec_vp)
+            )
             add(
                 name,
                 forward,
@@ -1430,7 +1440,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                 draft_tokens=copy_width - 1,
                 copy_proposals_supported=True,
                 copy_only=True,
-                stochastic_copy_exact=bool(getattr(config, "coupled_gumbel_speculation", False)),
+                stochastic_copy_exact=copy_only_exact,
                 maintains_draft_cursor=True,
             )
     return confidence

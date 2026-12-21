@@ -2195,7 +2195,7 @@ def test_wave3_copy_drafting_staleness_mask_contract_and_greedy_parity(monkeypat
         records.append((name, forward, sig))
 
     confidence = _prepare_speculation_catalog(
-        new_cfg, SimpleNamespace(), add=_add, buffers=catalog_buffers,
+        new_cfg, SimpleNamespace(vocabulary_parallel_sampling=True), add=_add, buffers=catalog_buffers,
         forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
         host_allocate=_host_allocate, device="cpu",
     )
@@ -6464,5 +6464,1176 @@ def test_sm89_policy_caps_packed_prefill_to_2048_while_sm121_keeps_full_chunk():
     sm121_shapes = sm121_cfg.packed_prefill_shapes_for(all_reduce_capable=True)
     assert (8, 1024, 4096) in sm121_shapes
     assert max(p for _, _, p in sm121_shapes) == 4096
+
+
+def _philox4x32_10_u32(
+    seeds: torch.Tensor,
+    c0: torch.Tensor,
+    c1: torch.Tensor,
+    c2: torch.Tensor,
+    c3: torch.Tensor,
+) -> torch.Tensor:
+    """Bit-exact Philox4x32-10 matching Triton ``tl.philox`` (returns uint32 word 0 as int64)."""
+    seed, x0, x1, x2, x3 = torch.broadcast_tensors(
+        torch.as_tensor(seeds, dtype=torch.int64),
+        torch.as_tensor(c0, dtype=torch.int64),
+        torch.as_tensor(c1, dtype=torch.int64),
+        torch.as_tensor(c2, dtype=torch.int64),
+        torch.as_tensor(c3, dtype=torch.int64),
+    )
+    mask = 0xFFFFFFFF
+    key0 = seed & mask
+    key1 = (seed >> 32) & mask
+    x0, x1, x2, x3 = x0 & mask, x1 & mask, x2 & mask, x3 & mask
+    for _ in range(10):
+        low0, high0 = _reference_mul32(x0, 0xD2511F53)
+        low1, high1 = _reference_mul32(x2, 0xCD9E8D57)
+        x0, x1, x2, x3 = (
+            (high1 ^ x1 ^ key0) & mask,
+            low1,
+            (high0 ^ x3 ^ key1) & mask,
+            low0,
+        )
+        key0 = (key0 + 0x9E3779B9) & mask
+        key1 = (key1 + 0xBB67AE85) & mask
+    return x0 & mask
+
+
+def _block_verify_fp32_reference(
+    target_probs: torch.Tensor,
+    drafts: torch.Tensor,
+    *,
+    draft_probs: torch.Tensor | None = None,
+    seeds: torch.Tensor | None = None,
+    num_draws: int | None = None,
+    offset: int = 0,
+    world: int = 4,
+    limit: int | None = None,
+    target_valid: torch.Tensor | None = None,
+    draft_valid: torch.Tensor | None = None,
+    denom_mode: str = "fixed",
+    has_target_fallback: bool = True,
+    use_strict_lt: bool = False,
+    from_raw_logits: bool = False,
+    return_survivals: bool = False,
+):
+    """Strict FP32 + bit-exact Philox4x32-10 mirror of ``_distribution_masses`` + ``_selected_records`` + ``_correction_tiles`` + ``_correction_records`` + ``_complete_block``.
+
+    Matches production validity checks (non-negative finite probabilities, aggregate mass
+    tolerance ``1e-4``, token bounds ``0 <= tok < vocab``, ``target_valid``/``draft_valid``),
+    target-supported fallback words 3..4, and output masking on invalid rows (``accepted=0``,
+    ``next_token=-1``, ``survivals=-1.0``).
+    """
+    from hyperflare_recipes.components.speculation import TARGET_RNG_DOMAIN
+
+    width, vocab = target_probs.shape
+    assert vocab % world == 0
+    local = vocab // world
+    eff_limit = width if limit is None else int(limit)
+    assert 1 <= eff_limit <= width
+    assert drafts.shape == (width - 1,)
+    point_mass = draft_probs is None
+    if not point_mass:
+        assert draft_probs.shape == (width - 1, vocab)
+
+    if seeds is None:
+        assert num_draws is not None and num_draws >= 1
+        raw_seeds = torch.arange(1, num_draws + 1, dtype=torch.int64)
+    else:
+        raw_seeds = torch.as_tensor(seeds, dtype=torch.int64).reshape(-1)
+        num_draws = int(raw_seeds.numel())
+    target_seeds = raw_seeds ^ int(TARGET_RNG_DOMAIN)
+
+    t_valid = torch.ones((width,), dtype=torch.bool) if target_valid is None else target_valid.to(torch.bool)
+    d_valid = torch.ones((width - 1,), dtype=torch.bool) if draft_valid is None else draft_valid.to(torch.bool)
+
+    def _softmax_fp32_sharded(raw_logits: torch.Tensor) -> torch.Tensor:
+        raw = raw_logits.to(torch.float32)
+        p_max = raw.max(dim=-1, keepdim=True).values
+        ex = torch.where(raw > -float("inf"), torch.exp(raw - p_max), torch.zeros_like(raw))
+        p_total = ex.view(raw.shape[0], world, local).sum(dim=2).sum(dim=1, keepdim=True)
+        return ex / torch.where(p_total > 0.0, p_total, torch.ones_like(p_total))
+
+    if from_raw_logits:
+        p = _softmax_fp32_sharded(target_probs)
+        q_dist = None if point_mass else _softmax_fp32_sharded(draft_probs)
+    else:
+        p = target_probs.to(torch.float32)
+        q_dist = None if point_mass else draft_probs.to(torch.float32)
+
+    # Production distribution element checks (vocabulary_sampling.py:3234-3241):
+    # reject negative, NaN, and +inf/-inf; upper bound is governed by aggregate mass tolerance.
+    p_elem_ok = bool((torch.isfinite(p[:eff_limit]) & (p[:eff_limit] >= 0.0)).all())
+    q_elem_ok = True if point_mass or eff_limit == 1 else bool(
+        (torch.isfinite(q_dist[: eff_limit - 1]) & (q_dist[: eff_limit - 1] >= 0.0)).all()
+    )
+
+    # 1. _selected_records: FP32 shard mass & chosen p/q with strict token-bounds guard.
+    p_shards = p.view(width, world, local)
+    pmass = p_shards.sum(dim=2).sum(dim=1)  # [width], float32
+    p_chosen = torch.zeros(width - 1, dtype=torch.float32)
+    q_chosen = torch.zeros(width - 1, dtype=torch.float32)
+    qmass = torch.zeros(width - 1, dtype=torch.float32)
+    tokens_in_bounds = True
+    for step in range(eff_limit - 1):
+        tok = int(drafts[step].item())
+        if not (0 <= tok < vocab):
+            tokens_in_bounds = False
+            continue
+        owner = tok // local
+        tok_off = tok % local
+        p_chosen[step] = p_shards[step, owner, tok_off]
+        if point_mass:
+            q_chosen[step] = torch.tensor(1.0, dtype=torch.float32)
+            qmass[step] = torch.tensor(1.0, dtype=torch.float32)
+        else:
+            q_shards = q_dist[step].view(world, local)
+            q_chosen[step] = q_shards[owner, tok_off]
+            qmass[step] = q_shards.sum(dim=1).sum(dim=0)
+
+    # 2. Pure FP32 log_prefix / prefix matching _correction_tiles & _complete_block.
+    zero_f = torch.tensor(0.0, dtype=torch.float32)
+    one_f = torch.tensor(1.0, dtype=torch.float32)
+    ninf_f = torch.tensor(-float("inf"), dtype=torch.float32)
+    prefix_before = torch.zeros((width,), dtype=torch.float32)
+    prefix_after = torch.zeros((width - 1,), dtype=torch.float32)
+    log_prefix = zero_f.clone()
+    for step in range(eff_limit):
+        prefix_before[step] = torch.exp(log_prefix) if bool(log_prefix > ninf_f) else zero_f
+        if step < eff_limit - 1:
+            pv = p_chosen[step]
+            qv = q_chosen[step]
+            if bool((pv > zero_f) & (qv > zero_f)):
+                log_prefix = torch.minimum(log_prefix + torch.log(pv) - torch.log(qv), zero_f)
+            else:
+                log_prefix = ninf_f
+            prefix_after[step] = torch.exp(log_prefix) if bool(log_prefix > ninf_f) else zero_f
+
+    # 3. _correction_tiles + _correction_records (pure FP32 + target-supported fallback words 3..4).
+    correction = torch.zeros((eff_limit, vocab), dtype=torch.float32)
+    for step in range(eff_limit):
+        if step < eff_limit - 1:
+            if point_mass:
+                q_vec = torch.zeros(vocab, dtype=torch.float32)
+                tok = int(drafts[step].item())
+                if 0 <= tok < vocab:
+                    q_vec[tok] = one_f
+            else:
+                q_vec = q_dist[step]
+            correction[step] = torch.maximum(prefix_before[step] * p[step] - q_vec, zero_f)
+        else:
+            correction[step] = p[step]
+    res_mass = correction.view(eff_limit, world, local).sum(dim=2).sum(dim=1)  # [eff_limit], float32
+
+    pos_idx = torch.arange(eff_limit, dtype=torch.int64) + int(offset)
+    tok_idx = torch.arange(vocab, dtype=torch.int64)
+    gumbel = _independent_gumbel_noise(
+        target_seeds[:, None, None],
+        pos_idx[None, :, None],
+        tok_idx[None, None, :],
+    ).to(torch.float32)
+    rank_offsets = (torch.arange(world, dtype=torch.int64) * local).view(1, 1, world)
+
+    def _reduce_gumbel(dist: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pos_mask = dist > zero_f
+        log_d = torch.where(pos_mask, torch.log(torch.where(pos_mask, dist, torch.ones_like(dist))), ninf_f)
+        sc = torch.where(pos_mask.unsqueeze(0), log_d.unsqueeze(0) + gumbel, ninf_f)
+        sh_sc = sc.view(num_draws, eff_limit, world, local)
+        sh_max, sh_arg = sh_sc.max(dim=3)
+        sh_tok = sh_arg + rank_offsets
+        best_sc, best_rk = sh_max.max(dim=2)
+        best_tok = sh_tok.gather(2, best_rk.unsqueeze(2)).squeeze(2)
+        return best_sc, best_tok
+
+    corr_score, corr_token = _reduce_gumbel(correction)
+    fb_score, fb_token = _reduce_gumbel(p[:eff_limit])
+
+    # 4. _complete_block forward acceptance loop in strict FP32 + exact Philox4x32-10.
+    tol_f = torch.tensor(1e-4, dtype=torch.float32)
+    valid_static = bool(
+        p_elem_ok
+        and q_elem_ok
+        and tokens_in_bounds
+        and bool(t_valid[:eff_limit].all())
+        and (torch.abs(pmass[:eff_limit] - one_f) <= tol_f).all()
+        and (
+            eff_limit == 1
+            or (
+                bool(d_valid[: eff_limit - 1].all())
+                and (torch.abs(qmass[: eff_limit - 1] - one_f) <= tol_f).all()
+                and (q_chosen[: eff_limit - 1] > zero_f).all()
+            )
+        )
+    )
+    accepted = torch.zeros(num_draws, dtype=torch.int64)
+    step_probs = torch.zeros((num_draws, width - 1), dtype=torch.float32)
+    if eff_limit > 1:
+        step_counters = torch.arange(eff_limit - 1, dtype=torch.int64) + int(offset)
+        bits = _philox4x32_10_u32(
+            target_seeds[:, None],
+            step_counters[None, :] & 0xFFFFFFFF,
+            (step_counters[None, :] >> 32) & 0xFFFFFFFF,
+            torch.zeros((), dtype=torch.int64),
+            torch.zeros((), dtype=torch.int64),
+        )
+        draws = (
+            bits.to(torch.float32) + torch.tensor(0.5, dtype=torch.float32)
+        ) * torch.tensor(2.3283064365386963e-10, dtype=torch.float32)
+        for step in range(eff_limit - 1):
+            pref = prefix_after[step]
+            next_has_winner = corr_score[:, step + 1] > ninf_f
+            if step < eff_limit - 2:
+                mass_next = res_mass[step + 1]
+                if denom_mode == "legacy_left_to_right":
+                    denom = (mass_next + one_f) - pref
+                    prob = torch.full((num_draws,), float((mass_next / denom) if bool(denom > zero_f) else one_f), dtype=torch.float32)
+                else:
+                    prefix_ok = bool((pref == pref) & (pref >= zero_f))
+                    one_minus_prefix = (one_f - pref) if (prefix_ok and bool(pref < one_f)) else (zero_f if prefix_ok else one_f)
+                    eff_mass = torch.where(next_has_winner & (mass_next > zero_f), mass_next, zero_f)
+                    denom = eff_mass + one_minus_prefix
+                    prob = torch.where(
+                        torch.full((num_draws,), prefix_ok and bool(one_minus_prefix <= zero_f), dtype=torch.bool),
+                        one_f,
+                        torch.where(denom > zero_f, eff_mass / denom, one_f),
+                    )
+            else:
+                prob = torch.full((num_draws,), float(pref), dtype=torch.float32)
+            take = (draws[:, step] < prob) if use_strict_lt else (draws[:, step] <= prob)
+            accepted = torch.where(take, torch.full_like(accepted, step + 1), accepted)
+            step_probs[:, step] = torch.where(prob == prob, prob.clamp(0.0, 1.0), zero_f)
+
+    survivals = torch.full((num_draws, width - 1), -1.0, dtype=torch.float32)
+    suffix = torch.zeros(num_draws, dtype=torch.float32)
+    for step in range(eff_limit - 2, -1, -1):
+        h = step_probs[:, step]
+        suffix = torch.minimum(suffix + h * (one_f - suffix), one_f)
+        survivals[:, step] = suffix
+
+    draw_idx = torch.arange(num_draws, dtype=torch.int64)
+    chosen_corr = corr_score[draw_idx, accepted]
+    chosen_corr_tok = corr_token[draw_idx, accepted]
+    if has_target_fallback:
+        use_corr = chosen_corr > ninf_f
+        chosen_score = torch.where(use_corr, chosen_corr, fb_score[draw_idx, accepted])
+        next_tokens = torch.where(use_corr, chosen_corr_tok, fb_token[draw_idx, accepted])
+    else:
+        chosen_score = chosen_corr
+        next_tokens = chosen_corr_tok
+    valid = torch.full((num_draws,), valid_static, dtype=torch.bool) & (chosen_score > ninf_f)
+    # Mirror _complete_block output masking on invalid rows.
+    accepted = torch.where(valid, accepted, torch.zeros_like(accepted))
+    next_tokens = torch.where(valid, next_tokens, torch.full_like(next_tokens, -1))
+    survivals = torch.where(valid[:, None], survivals, torch.full_like(survivals, -1.0))
+    if return_survivals:
+        return accepted, next_tokens, valid, survivals
+    return accepted, next_tokens, valid
+
+
+def _run_triton_full_pipeline_interpreted() -> dict[str, object]:
+    """Execute the LITERAL 4-shard production verification kernels under ``TRITON_INTERPRET=1``.
+
+    Runs BOTH materialized (``_selected_records`` + ``_correction_tiles``) AND deferred
+    (``_selected_records_deferred`` + ``_correction_tiles_deferred``) pipelines through
+    ``_correction_records`` and ``_complete_block`` with 4 vocabulary shards, multiple
+    tiles (``local=519, BLOCK=256, BLOCKS=3``), NaN-poisoned 5-word scratch, inactive
+    batch rows (``batch=2, live_rows=1``), partial position groups, and nonzero-rank
+    recovery across ``W in (16, 32, 64)``, plus 3-word legacy behavioral parity on R2.
+    """
+    import json
+    import subprocess
+    import sys
+
+    driver = r"""
+import json, math, sys
+import numpy as np
+import torch, triton
+import triton.language as tl
+from triton.runtime.interpreter import TensorHandle
+
+# CPU interpreter shim for CUDA libdevice.log1p used inside _token_noise.
+def _cpu_log1p(x):
+    if hasattr(x, "handle"):
+        return tl.tensor(TensorHandle(np.log1p(x.handle.data).astype(np.float32), x.handle.dtype), x.type)
+    if isinstance(x, TensorHandle):
+        return TensorHandle(np.log1p(x.data).astype(np.float32), x.dtype)
+    return np.log1p(np.asarray(x, dtype=np.float32)).astype(np.float32)
+
+import hyperflare_recipes.components.markov_sampling as ms
+import hyperflare_recipes.components.vocabulary_sampling as vs
+from ignition.components.sampling import RUNNING
+
+ms.libdevice.log1p = _cpu_log1p
+
+WORLD = 4
+LOCAL = 519  # 3 tiles of 256 (multi-tile with partial tail tile)
+VOCAB = WORLD * LOCAL
+BLOCKS = triton.cdiv(LOCAL, 256)
+BLOCK = 256
+CAP = 4
+BATCH = 2  # row 0 active, row 1 inactive (live_rows = 1)
+
+
+def _norm_stats_4shards(raw_logits):
+    # raw_logits: [BATCH, S, VOCAB] -> per-rank [BATCH, S, 4] matching _score_tiles norm_stats.
+    b, s, v = raw_logits.shape
+    rmax = raw_logits.max(dim=-1).values  # [b, s]
+    ex = torch.where(raw_logits > -float("inf"), torch.exp(raw_logits - rmax.unsqueeze(-1)), torch.zeros_like(raw_logits))
+    rtot = ex.view(b, s, WORLD, LOCAL).sum(dim=3).sum(dim=2)  # [b, s]
+    winner = raw_logits.argmax(dim=-1).to(torch.float32)  # [b, s]
+    per_rank = []
+    for rk in range(WORLD):
+        sh = ex[:, :, rk * LOCAL : (rk + 1) * LOCAL]
+        sh_mass = sh.sum(dim=-1) / torch.where(rtot > 0.0, rtot, torch.ones_like(rtot))
+        ns = torch.stack((rmax, rtot, sh_mass, winner), dim=-1).to(torch.float32).contiguous()
+        per_rank.append(ns)
+    return per_rank, (ex / torch.where(rtot > 0.0, rtot, torch.ones_like(rtot)).unsqueeze(-1)).to(torch.float32)
+
+
+def _run_case(
+    *,
+    width,
+    limit,
+    seed,
+    t_logits,
+    q_logits,
+    drafts_row0,
+    point_mass,
+    deferred,
+    partial_words=5,
+    has_target_fallback=True,
+    live_rows_val=1,
+    draft_override_row0=None,
+):
+    words = vs.verification_summary_words(width)
+    t_ns_ranks, t_probs = _norm_stats_4shards(t_logits)
+    if not point_mass:
+        q_ns_ranks, q_probs = _norm_stats_4shards(q_logits)
+    else:
+        q_ns_ranks, q_probs = None, None
+
+    drafts = torch.zeros((BATCH, width - 1), dtype=torch.int64)
+    drafts[0, : len(drafts_row0)] = torch.tensor(drafts_row0, dtype=torch.int64)
+    if draft_override_row0 is not None:
+        drafts[0, 0] = int(draft_override_row0)
+    draft_valid = torch.ones((BATCH, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((BATCH, width), dtype=torch.bool)
+    limits = torch.tensor([limit, 0], dtype=torch.int32)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+    gens = torch.tensor([5, 5], dtype=torch.int64)
+    live_rows = torch.tensor([live_rows_val], dtype=torch.int32)
+    state_gen = torch.full((CAP,), 5, dtype=torch.int64)
+    state_status = torch.full((CAP,), RUNNING, dtype=torch.int32)
+    seeds = torch.full((CAP,), seed, dtype=torch.int64)
+    rng_gen = torch.full((CAP,), 5, dtype=torch.int64)
+    rng_off = torch.zeros((CAP,), dtype=torch.int64)
+    params = torch.zeros((CAP, 6), dtype=torch.float32)
+    params[:, 0] = 1.0  # T = 1.0
+    params[:, 1] = 1.0  # top_p = 1.0
+    params[:, 3] = 1.0  # repeat = 1.0
+
+    selected_gathered = torch.zeros((BATCH, WORLD * words), dtype=torch.float32)
+    for rk in range(WORLD):
+        v_off = torch.tensor([rk * LOCAL], dtype=torch.int32)
+        sel_rk = torch.full((BATCH, words), float("nan"), dtype=torch.float32)
+        if deferred:
+            p_sh = t_logits[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            q_sh = p_sh if point_mass else q_logits[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            vs._selected_records_deferred[(BATCH, 1, 1)](
+                v_off, p_sh, q_sh, drafts,
+                t_ns_ranks[rk], t_ns_ranks[rk] if point_mass else q_ns_ranks[rk],
+                target_valid, draft_valid, params, slots, sel_rk, limits, None, None, drafts,
+                CAPACITY=CAP, LOCAL=LOCAL, WIDTH=width, WORDS=words, PARAMETERS=6,
+                HAS_LIMITS=True, HAS_INDICES=False, POINT_MASS_PROPOSAL=point_mass, HAS_COPY_MASK=False,
+            )
+        else:
+            p_sh = t_probs[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            q_sh = p_sh if point_mass else q_probs[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            # Precompute tile masses per shard cleanly like _score_tiles.
+            p_tm = torch.zeros((BATCH, width, BLOCKS), dtype=torch.float32)
+            q_tm = None if point_mass else torch.zeros((BATCH, width - 1, BLOCKS), dtype=torch.float32)
+            for blk in range(BLOCKS):
+                c0, c1 = blk * BLOCK, min((blk + 1) * BLOCK, LOCAL)
+                p_tm[:, :, blk] = p_sh[:, :, c0:c1].sum(dim=-1)
+                if not point_mass:
+                    q_tm[:, :, blk] = q_sh[:, :, c0:c1].sum(dim=-1)
+            part_dummy = torch.full((BATCH, width, partial_words, BLOCKS), float("nan"), dtype=torch.float32)
+            vs._selected_records[(BATCH, 1, 1)](
+                v_off, p_sh, q_sh, drafts, part_dummy, p_tm, p_tm if point_mass else q_tm,
+                sel_rk, limits, None, None, drafts,
+                LOCAL=LOCAL, WIDTH=width, BLOCKS=BLOCKS, PAD=triton.next_power_of_2(BLOCKS),
+                WORDS=words, PRECOMPUTED_MASSES=True, HAS_LIMITS=True, HAS_INDICES=False,
+                POINT_MASS_PROPOSAL=point_mass, HAS_COPY_MASK=False, PARTIAL_WORDS=partial_words,
+            )
+        selected_gathered[:, rk * words : (rk + 1) * words] = sel_rk
+
+    residual_gathered = torch.full((BATCH * width, WORLD * words), float("nan"), dtype=torch.float32)
+    pos_pad = 2
+    pos_groups = triton.cdiv(width, pos_pad)
+    for rk in range(WORLD):
+        v_off = torch.tensor([rk * LOCAL], dtype=torch.int32)
+        # NaN-poisoned scratch verifies every active & inactive partial slot is overwritten cleanly.
+        partials = torch.full((BATCH, width, partial_words, BLOCKS), float("nan"), dtype=torch.float32)
+        if deferred:
+            p_sh = t_logits[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            q_arg = drafts if point_mass else q_logits[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            vs._correction_tiles_deferred[(BLOCKS, BATCH, pos_groups)](
+                v_off, p_sh, q_arg,
+                t_ns_ranks[rk], t_ns_ranks[rk] if point_mass else q_ns_ranks[rk],
+                target_valid, draft_valid, params, selected_gathered, partials, limits,
+                seeds, rng_gen, rng_off, slots, gens, None, None, live_rows, drafts, drafts,
+                CAPACITY=CAP, LOCAL=LOCAL, VOCAB=VOCAB, WIDTH=width, POS_PAD=pos_pad,
+                WORLD=WORLD, RANK_PAD=WORLD, BLOCKS=BLOCKS, BLOCK=BLOCK,
+                HAS_LIMITS=True, WORDS=words, PARAMETERS=6, HAS_INDICES=False,
+                POINT_MASS_PROPOSAL=point_mass, BATCH=BATCH, HAS_LIVE_ROWS=True,
+                HAS_COPY_MASK=False, PARTIAL_WORDS=partial_words,
+            )
+        else:
+            p_sh = t_probs[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            q_arg = drafts if point_mass else q_probs[:, :, rk * LOCAL : (rk + 1) * LOCAL].contiguous()
+            vs._correction_tiles[(BLOCKS, BATCH, pos_groups)](
+                v_off, p_sh, q_arg, selected_gathered, partials, limits,
+                seeds, rng_gen, rng_off, slots, gens, None, None, drafts, drafts,
+                CAPACITY=CAP, LOCAL=LOCAL, VOCAB=VOCAB, WIDTH=width, POS_PAD=pos_pad,
+                WORLD=WORLD, RANK_PAD=WORLD, BLOCKS=BLOCKS, BLOCK=BLOCK,
+                HAS_LIMITS=True, WORDS=words, HAS_INDICES=False,
+                POINT_MASS_PROPOSAL=point_mass, HAS_COPY_MASK=False, PARTIAL_WORDS=partial_words,
+            )
+        res_rk = torch.full((BATCH * width, words), float("nan"), dtype=torch.float32)
+        vs._correction_records[(BATCH * width, 1, 1)](
+            partials, res_rk,
+            BLOCKS=BLOCKS, PAD=triton.next_power_of_2(BLOCKS), WORDS=words,
+            PARTIAL_WORDS=partial_words,
+        )
+        residual_gathered[:, rk * words : (rk + 1) * words] = res_rk
+
+    tokens = torch.full((BATCH, width), -1, dtype=torch.int64)
+    count = torch.zeros((BATCH,), dtype=torch.int32)
+    accepted = torch.zeros((BATCH,), dtype=torch.int32)
+    offered = torch.zeros((BATCH,), dtype=torch.int32)
+    valid = torch.zeros((BATCH,), dtype=torch.bool)
+    incr = torch.zeros((BATCH,), dtype=torch.int64)
+    surv = torch.full((BATCH, width - 1), -1.0, dtype=torch.float32)
+    vs._complete_block[(BATCH, 1, 1)](
+        selected_gathered, residual_gathered, drafts, draft_valid, target_valid, limits,
+        slots, gens, live_rows, state_gen, state_status, seeds, rng_gen, rng_off,
+        tokens, count, accepted, offered, valid, incr, surv,
+        WIDTH=width, WORLD=WORLD, RANK_PAD=WORLD, CAPACITY=CAP, BATCH=BATCH, VOCAB=VOCAB,
+        RUNNING=RUNNING, RESERVATION=4 * ((width + 4) // 4), HAS_LIMITS=True,
+        WORDS=words, SURVIVAL=width - 1, POSITIONS=width,
+        HAS_TARGET_FALLBACK=has_target_fallback,
+    )
+    return {
+        "row0": [int(accepted[0]), int(count[0]), bool(valid[0]), tokens[0, :limit].tolist(), surv[0, :max(limit - 1, 0)].tolist()],
+        "row1": [int(accepted[1]), int(count[1]), bool(valid[1]), tokens[1, :2].tolist(), surv[1, :2].tolist()],
+    }
+
+
+out = {}
+eps_55 = float(55.0 * (2.0 ** -24))
+# Nonzero-rank token IDs: rank 1 token 520 (= 519 + 1), rank 3 token 1801 (= 3*519 + 244).
+ALT_RANK1 = LOCAL + 1
+REC_RANK3 = 3 * LOCAL + 244
+
+for width in (16, 32, 64):
+    # R1 point-mass absorption (rank 1 alternative token 520, limit=3 -> partial pos group!).
+    t_r1 = torch.full((BATCH, width, VOCAB), -float("inf"), dtype=torch.float32)
+    t_r1[:, 0, 0] = 0.0
+    t_r1[:, 1, 0] = 0.0
+    t_r1[:, 1, ALT_RANK1] = float(math.log(eps_55 / (1.0 - eps_55)))
+    t_r1[:, 2:, 7] = 0.0
+    for mode, deferred in (("mat", False), ("def", True)):
+        out[f"r1_w{width}_{mode}"] = _run_case(
+            width=width, limit=3, seed=3730007, t_logits=t_r1, q_logits=None,
+            drafts_row0=[0, 0], point_mass=True, deferred=deferred,
+        )
+
+    # R2 neural empty residual (both 5-word recovery AND 3-word legacy HEAD parity).
+    t_r2 = torch.full((BATCH, width, VOCAB), -float("inf"), dtype=torch.float32)
+    q_r2 = torch.full((BATCH, width - 1, VOCAB), -float("inf"), dtype=torch.float32)
+    t_r2[:, 0, 0], t_r2[:, 0, 1] = float(-(2.0 ** -24)), 0.0
+    q_r2[:, 0, 0], q_r2[:, 0, 1] = 0.0, 0.0
+    t_r2[:, 1, 55], t_r2[:, 1, 143] = -4.0, float(2.0 ** -18)
+    q_r2[:, 1, 55], q_r2[:, 1, 143] = -4.0, 0.0
+    t_r2[:, 2:, 7] = 0.0
+    q_r2[:, 2:, 7] = 0.0
+    for mode, deferred in (("mat", False), ("def", True)):
+        out[f"r2_w{width}_{mode}_5w"] = _run_case(
+            width=width, limit=3, seed=3730007, t_logits=t_r2, q_logits=q_r2,
+            drafts_row0=[0, 55], point_mass=False, deferred=deferred,
+            partial_words=5, has_target_fallback=True,
+        )
+        out[f"r2_w{width}_{mode}_3w_legacy"] = _run_case(
+            width=width, limit=3, seed=3730007, t_logits=t_r2, q_logits=q_r2,
+            drafts_row0=[0, 55], point_mass=False, deferred=deferred,
+            partial_words=3, has_target_fallback=False,
+        )
+
+    # R3 zero-target neural counterexample with recovery token on NONZERO RANK 3 (1801)
+    # across BOTH limit=2 AND limit=4 (3 consecutive zero-target drafts [168, 9, 9]).
+    t_r3 = torch.full((BATCH, width, VOCAB), -float("inf"), dtype=torch.float32)
+    q_r3 = torch.full((BATCH, width - 1, VOCAB), -float("inf"), dtype=torch.float32)
+    t_r3[:, 0, REC_RANK3] = 0.0  # p_0(168)=0, p_0(1801 on rank 3)=1
+    q_r3[:, 0, 168], q_r3[:, 0, REC_RANK3] = -17.0, 0.0
+    t_r3[:, 1:, 7] = 0.0
+    q_r3[:, 1:, 9] = 0.0
+    for mode, deferred in (("mat", False), ("def", True)):
+        out[f"r3_l2_w{width}_{mode}"] = _run_case(
+            width=width, limit=2, seed=14770, t_logits=t_r3, q_logits=q_r3,
+            drafts_row0=[168], point_mass=False, deferred=deferred,
+        )
+        out[f"r3_l4_w{width}_{mode}"] = _run_case(
+            width=width, limit=4, seed=14770, t_logits=t_r3, q_logits=q_r3,
+            drafts_row0=[168, 9, 9], point_mass=False, deferred=deferred,
+        )
+
+# Max-draw endpoint (limit=2, seed=26730645 -> draw == 1.0f) + negative draft invalidation.
+t_max = torch.full((BATCH, 16, VOCAB), -float("inf"), dtype=torch.float32)
+t_max[:, 0, 0] = 0.0
+t_max[:, 1:, 5] = 0.0
+out["max_draw_l2"] = _run_case(
+    width=16, limit=2, seed=26730645, t_logits=t_max, q_logits=None,
+    drafts_row0=[0], point_mass=True, deferred=True,
+)
+out["neg_draft"] = _run_case(
+    width=16, limit=2, seed=26730645, t_logits=t_max, q_logits=None,
+    drafts_row0=[0], point_mass=True, deferred=False, draft_override_row0=-1,
+)
+
+print(json.dumps(out))
+"""
+    env = dict(os.environ, TRITON_INTERPRET="1", PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_wave3_copy_only_leviathan_point_mass_block_verification_exact_and_edges():
+    """Verify Sun-et-al. Leviathan POINT_MASS_PROPOSAL=True & shared _complete_block FP32 invariants across W=16/32/64."""
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.speculation import TARGET_RNG_DOMAIN
+
+    # 1. Summary-word sizing and _complete_block / _correction_records target-fallback invariants.
+    for width, expected_words in ((16, 64), (32, 128), (64, 256)):
+        words = vs.verification_summary_words(width)
+        assert words == expected_words
+        assert words >= 4 * width and (words % 4) == 0 and (words // 4) >= width
+
+    vs_src = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes"
+        / "components"
+        / "vocabulary_sampling.py"
+    ).read_text()
+    vs_tree = ast.parse(vs_src)
+    fn_by_name = {
+        node.name: node for node in ast.walk(vs_tree) if isinstance(node, ast.FunctionDef)
+    }
+    complete_code = ast.unparse(fn_by_name["_complete_block"])
+    assert "if HAS_TARGET_FALLBACK:" in complete_code
+    assert "fb_winners" in complete_code and "fb_ids" in complete_code
+    assert "one_minus_prefix" in complete_code and "prefix_ok" in complete_code
+    assert "denominator = effective_mass + one_minus_prefix" in complete_code
+    assert "must_advance" not in complete_code
+    for kname in ("_correction_tiles", "_correction_tiles_deferred", "_correction_records"):
+        kcode = ast.unparse(fn_by_name[kname])
+        assert "PARTIAL_WORDS" in kcode and "fb_" in kcode
+    for kname in ("_correction_tiles", "_correction_tiles_deferred"):
+        kcode = ast.unparse(fn_by_name[kname])
+        assert "fb_score = tl.log(p) + noise" in kcode
+
+    # 2. Deterministic regression for R1 point-mass FP32 absorption counterexample:
+    #    p_0(d_0) = 1.0, p_1(d_1) = 1.0 - 55 * 2^-24, request seed = 3730007, offset = 0.
+    vocab = 8
+    drafts16 = torch.zeros(15, dtype=torch.int64)
+    p_fp32_bug = torch.zeros((16, vocab), dtype=torch.float32)
+    p_fp32_bug[0, 0] = 1.0
+    eps_55 = float(55.0 * (2.0 ** -24))
+    p_fp32_bug[1, 0] = float(1.0 - eps_55)
+    p_fp32_bug[1, 1] = eps_55
+    p_fp32_bug[2:] = 1.0 / vocab
+    seed_bug = torch.tensor([3730007], dtype=torch.int64)
+    w0 = int(_philox4x32_10_u32(seed_bug ^ int(TARGET_RNG_DOMAIN), 0, 0, 0, 0).item())
+    w1 = int(_philox4x32_10_u32(seed_bug ^ int(TARGET_RNG_DOMAIN), 1, 0, 0, 0).item())
+    assert w0 == 0xFD2BE9A6 and w1 == 0xFFFFE5EC
+    # Legacy (mass + 1.0) - prefix without target fallback fails into empty Residual[0] (valid=False).
+    acc_old, nxt_old, valid_old = _block_verify_fp32_reference(
+        p_fp32_bug, drafts16, seeds=seed_bug, limit=3,
+        denom_mode="legacy_left_to_right", has_target_fallback=False,
+    )
+    assert acc_old.tolist() == [0] and nxt_old.tolist() == [-1] and valid_old.tolist() == [False]
+    # Fixed _complete_block preserves probability == 1.0f and selects alt token 1 across W=16/32/64.
+    for width_edge in (16, 32, 64):
+        p_edge = torch.zeros((width_edge, vocab), dtype=torch.float32)
+        p_edge[0, 0] = 1.0
+        p_edge[1, 0] = float(1.0 - eps_55)
+        p_edge[1, 1] = eps_55
+        p_edge[2:] = 1.0 / vocab
+        d_edge = torch.zeros(width_edge - 1, dtype=torch.int64)
+        acc_new, nxt_new, valid_new = _block_verify_fp32_reference(
+            p_edge, d_edge, seeds=seed_bug, limit=3, denom_mode="fixed", has_target_fallback=True,
+        )
+        assert acc_new.tolist() == [1] and nxt_new.tolist() == [1] and valid_new.tolist() == [True]
+
+    # 2b. Deterministic regression for R2 neural FP32 empty-residual counterexample across
+    #     W in (16, 32, 64) and BOTH materialized and raw-logit deferred normalization:
+    #     step 0 target logits [-2^-24, 0] vs draft [0, 0] -> m_0 == 0 yet P_1 = 1 - 2^-24;
+    #     step 1 target logits [-4, 2^-18] vs draft [-4, 0] -> m_1 = 2^-24; drafts [0, 55].
+    n_vocab = 256
+    for width_n in (16, 32, 64):
+        t_logits = torch.full((width_n, n_vocab), -float("inf"), dtype=torch.float32)
+        q_logits = torch.full((width_n - 1, n_vocab), -float("inf"), dtype=torch.float32)
+        t_logits[0, 0], t_logits[0, 1] = float(-(2.0 ** -24)), 0.0
+        q_logits[0, 0], q_logits[0, 1] = 0.0, 0.0
+        t_logits[1, 55], t_logits[1, 143] = -4.0, float(2.0 ** -18)
+        q_logits[1, 55], q_logits[1, 143] = -4.0, 0.0
+        t_logits[2:, 7] = 0.0
+        q_logits[2:, 7] = 0.0
+        n_drafts = torch.zeros(width_n - 1, dtype=torch.int64)
+        n_drafts[0], n_drafts[1] = 0, 55
+        t_probs = torch.softmax(t_logits, dim=-1)
+        q_probs = torch.softmax(q_logits, dim=-1)
+
+        for use_raw in (False, True):
+            t_in = t_logits if use_raw else t_probs
+            q_in = q_logits if use_raw else q_probs
+            # Legacy 3-word denominator preserves HEAD behavior (acc=1, nxt=143, valid=True).
+            acc_leg, nxt_leg, val_leg = _block_verify_fp32_reference(
+                t_in, n_drafts, draft_probs=q_in, seeds=seed_bug, limit=3,
+                denom_mode="legacy_left_to_right", has_target_fallback=False, from_raw_logits=use_raw,
+            )
+            assert acc_leg.tolist() == [1] and nxt_leg.tolist() == [143] and val_leg.tolist() == [True]
+            # 5-word target-supported fallback rejects at step 0 and recovers seeded token 0 in supp(p_0).
+            acc_fb, nxt_fb, val_fb = _block_verify_fp32_reference(
+                t_in, n_drafts, draft_probs=q_in, seeds=seed_bug, limit=3,
+                denom_mode="fixed", has_target_fallback=True, from_raw_logits=use_raw,
+            )
+            assert acc_fb.tolist() == [0] and val_fb.tolist() == [True] and nxt_fb.tolist() == [0]
+
+    # 2c. Deterministic regression for R3 neural zero-target-probability counterexample
+    #     (limit=2 AND extended consecutive-empty limit=4, seed=14770, W=16/32/64, BOTH
+    #     materialized and raw-logit deferred normalization + survival check):
+    seed_r3 = torch.tensor([14770], dtype=torch.int64)
+    for width_n in (16, 32, 64):
+        for bad_logit in (-float("inf"), -200.0):
+            t_l = torch.full((width_n, n_vocab), -float("inf"), dtype=torch.float32)
+            q_l = torch.full((width_n - 1, n_vocab), -float("inf"), dtype=torch.float32)
+            t_l[0, 168], t_l[0, 244] = bad_logit, 0.0
+            q_l[0, 168], q_l[0, 244] = -17.0, 0.0
+            t_l[1:, 7] = 0.0
+            q_l[1:, 9] = 0.0
+            d_r3 = torch.full((width_n - 1,), 9, dtype=torch.int64)
+            d_r3[0] = 168
+            t_p = torch.softmax(t_l, dim=-1)
+            q_p = torch.softmax(q_l, dim=-1)
+            for use_raw in (False, True):
+                t_in = t_l if use_raw else t_p
+                q_in = q_l if use_raw else q_p
+                acc2, nxt2, val2, surv2 = _block_verify_fp32_reference(
+                    t_in, d_r3, draft_probs=q_in, seeds=seed_r3, limit=2,
+                    denom_mode="fixed", has_target_fallback=True, from_raw_logits=use_raw,
+                    return_survivals=True,
+                )
+                assert acc2.tolist() == [0] and nxt2.tolist() == [244] and val2.tolist() == [True]
+                assert surv2[0, 0].item() == 0.0
+
+                acc4, nxt4, val4, surv4 = _block_verify_fp32_reference(
+                    t_in, d_r3, draft_probs=q_in, seeds=seed_r3, limit=4,
+                    denom_mode="fixed", has_target_fallback=True, from_raw_logits=use_raw,
+                    return_survivals=True,
+                )
+                assert acc4.tolist() == [0] and nxt4.tolist() == [244] and val4.tolist() == [True]
+                assert surv4[0, :3].tolist() == [0.0, 0.0, 0.0]
+
+    # 2d. Execute the FULL 4-shard production pipeline (_selected_records[_deferred] ->
+    #     _correction_tiles[_deferred] -> _correction_records -> _complete_block) under
+    #     TRITON_INTERPRET=1 with NaN-poisoned 5-word scratch, multi-tile local=519,
+    #     inactive batch row 1, partial position groups, and nonzero-rank recovery.
+    triton_res = _run_triton_full_pipeline_interpreted()
+    alt_rank1 = 519 + 1
+    rec_rank3 = 3 * 519 + 244
+    for width_k in (16, 32, 64):
+        for mode in ("mat", "def"):
+            r1 = triton_res[f"r1_w{width_k}_{mode}"]
+            assert r1["row0"][:4] == [1, 2, True, [0, alt_rank1, -1]]
+            assert r1["row0"][4][0] == 1.0
+            assert r1["row1"] == [0, 0, False, [-1, -1], [-1.0, -1.0]]
+
+            r2_5w = triton_res[f"r2_w{width_k}_{mode}_5w"]
+            assert r2_5w["row0"][:4] == [0, 1, True, [0, -1, -1]]
+            assert r2_5w["row1"] == [0, 0, False, [-1, -1], [-1.0, -1.0]]
+
+            # Legacy 3-word callers preserve exact HEAD completion behavior.
+            r2_3w = triton_res[f"r2_w{width_k}_{mode}_3w_legacy"]
+            assert r2_3w["row0"][:4] == [1, 2, True, [0, 143, -1]]
+            assert r2_3w["row1"] == [0, 0, False, [-1, -1], [-1.0, -1.0]]
+
+            # R3 zero-target drafts never accepted; recovery token 1801 on rank 3 emitted cleanly.
+            r3_l2 = triton_res[f"r3_l2_w{width_k}_{mode}"]
+            assert r3_l2["row0"] == [0, 1, True, [rec_rank3, -1], [0.0]]
+            assert r3_l2["row1"] == [0, 0, False, [-1, -1], [-1.0, -1.0]]
+
+            r3_l4 = triton_res[f"r3_l4_w{width_k}_{mode}"]
+            assert r3_l4["row0"] == [0, 1, True, [rec_rank3, -1, -1, -1], [0.0, 0.0, 0.0]]
+            assert r3_l4["row1"] == [0, 0, False, [-1, -1], [-1.0, -1.0]]
+
+    # 3. Exact Philox endpoint where draw rounds to 1.0f (word 0xffffffa7, seed 26730645):
+    #    Use limit=2 so step 0 IS the sole acceptance test; strict '<' fails while '<=' passes!
+    seed_max = torch.tensor([26730645], dtype=torch.int64)
+    w_max = int(_philox4x32_10_u32(seed_max ^ int(TARGET_RNG_DOMAIN), 0, 0, 0, 0).item())
+    assert w_max == 0xFFFFFFA7
+    draw_max = (torch.tensor(w_max, dtype=torch.float32) + 0.5) * torch.tensor(2.3283064365386963e-10, dtype=torch.float32)
+    assert float(draw_max.item()) == 1.0
+    p_lim2_max = torch.zeros((16, vocab), dtype=torch.float32)
+    p_lim2_max[0, 0] = 1.0
+    p_lim2_max[1, 5] = 1.0
+    p_lim2_max[2:] = 1.0 / vocab
+    acc_lt, nxt_lt, val_lt = _block_verify_fp32_reference(
+        p_lim2_max, drafts16, seeds=seed_max, limit=2, has_target_fallback=False, use_strict_lt=True
+    )
+    assert acc_lt.tolist() == [0] and nxt_lt.tolist() == [-1] and val_lt.tolist() == [False]
+    acc_le, nxt_le, val_le = _block_verify_fp32_reference(
+        p_lim2_max, drafts16, seeds=seed_max, limit=2, has_target_fallback=False, use_strict_lt=False
+    )
+    assert acc_le.tolist() == [1] and nxt_le.tolist() == [5] and val_le.tolist() == [True]
+    # Also verify max-draw endpoint & negative draft rejection on literal 4-shard Triton pipeline.
+    assert triton_res["max_draw_l2"]["row0"] == [1, 2, True, [0, 5], [1.0]]
+    assert triton_res["neg_draft"]["row0"][:4] == [0, 0, False, [-1, -1]]
+
+    # 3b. Reference validity & output-masking parity with production _distribution_masses /
+    #     _complete_block: tolerate p > 1.0 within 1e-4 aggregate mass tolerance, reject
+    #     negative elements, negative drafts, and target_valid=False with masked outputs.
+    p_tol_ok = torch.zeros((16, vocab), dtype=torch.float32)
+    p_tol_ok[0, 0] = float(1.0000499486923218)  # mass error ~5e-5 <= 1e-4 matches production
+    p_tol_ok[1, 5] = 1.0
+    p_tol_ok[2:] = 1.0 / vocab
+    acc_ok, nxt_ok, val_ok = _block_verify_fp32_reference(p_tol_ok, drafts16, seeds=seed_max, limit=2)
+    assert acc_ok.tolist() == [1] and nxt_ok.tolist() == [5] and val_ok.tolist() == [True]
+
+    bad_drafts_ref = drafts16.clone()
+    bad_drafts_ref[0] = -1
+    acc_nd, nxt_nd, val_neg_d = _block_verify_fp32_reference(p_lim2_max, bad_drafts_ref, seeds=seed_max, limit=2)
+    assert acc_nd.tolist() == [0] and nxt_nd.tolist() == [-1] and val_neg_d.tolist() == [False]
+    bad_probs_ref = torch.full((16, vocab), 1.0 / vocab, dtype=torch.float32)
+    bad_probs_ref[0] = torch.tensor([1.1, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    acc_bp, nxt_bp, val_bad_p = _block_verify_fp32_reference(bad_probs_ref, drafts16, seeds=seed_max, limit=2)
+    assert acc_bp.tolist() == [0] and nxt_bp.tolist() == [-1] and val_bad_p.tolist() == [False]
+    tv_false = torch.ones((16,), dtype=torch.bool)
+    tv_false[0] = False
+    acc_tv, nxt_tv, val_tv = _block_verify_fp32_reference(p_lim2_max, drafts16, seeds=seed_max, limit=2, target_valid=tv_false)
+    assert acc_tv.tolist() == [0] and nxt_tv.tolist() == [-1] and val_tv.tolist() == [False]
+
+    # 4. 50,000-draw chi-square statistical exactness across W in (16, 32, 64) at T=1.0
+    #    using pure FP32 + Philox4x32-10, verifying deferred-norm & materialized logits
+    #    and EVERY populated position step in range(width).
+    num_draws = 50_000
+    for width, use_raw in ((16, False), (32, True), (64, False)):
+        gen = torch.Generator().manual_seed(1000 + width)
+        drafts = torch.randint(0, vocab, (width - 1,), generator=gen, dtype=torch.int64)
+        logits = torch.randn((width, vocab), generator=gen, dtype=torch.float32) * 0.6
+        boost = 4.2 if width == 16 else (4.8 if width == 32 else 5.4)
+        for step in range(width - 1):
+            logits[step, int(drafts[step].item())] += boost
+        probs = torch.softmax(logits, dim=-1)  # T = 1.0
+
+        seeds = torch.arange(100_000 * width, 100_000 * width + num_draws, dtype=torch.int64)
+        accepted, next_tokens, valid = _block_verify_fp32_reference(
+            logits if use_raw else probs,
+            drafts,
+            seeds=seeds,
+            world=4,
+            from_raw_logits=use_raw,
+        )
+        assert bool(valid.all()), f"invalid verification draw at W={width}"
+
+        theo_accept = torch.zeros(width, dtype=torch.float64)
+        prefix = 1.0
+        for step in range(width - 1):
+            pk = float(probs[step, int(drafts[step].item())].item())
+            theo_accept[step] = prefix * (1.0 - pk)
+            prefix *= pk
+        theo_accept[width - 1] = prefix
+        assert abs(float(theo_accept.sum().item()) - 1.0) < 1e-6
+
+        obs_accept = torch.bincount(accepted, minlength=width).to(torch.float64)
+        keep = theo_accept * num_draws >= 20.0
+        if bool((~keep).any()):
+            obs_grouped = torch.cat((obs_accept[keep], obs_accept[~keep].sum().unsqueeze(0)))
+            theo_grouped = torch.cat((theo_accept[keep], theo_accept[~keep].sum().unsqueeze(0)))
+        else:
+            obs_grouped, theo_grouped = obs_accept, theo_accept
+        _, p_accept = _chi_square_p(obs_grouped, theo_grouped)
+        assert p_accept > 0.01, f"W={width} acceptance distribution chi2 p={p_accept:.5f}"
+
+        min_p = 1.0
+        for step in range(width):
+            reached = accepted >= step
+            n_reached = int(reached.sum().item())
+            assert n_reached >= 1000, f"W={width} step={step} under-populated ({n_reached})"
+            if step < width - 1:
+                emitted = torch.where(
+                    accepted[reached] > step,
+                    torch.full((n_reached,), int(drafts[step].item()), dtype=torch.int64),
+                    next_tokens[reached],
+                )
+            else:
+                emitted = next_tokens[reached]
+            obs_tok = torch.bincount(emitted, minlength=vocab).to(torch.float64)
+            exp_tok = probs[step].to(torch.float64)
+            keep_tok = exp_tok * n_reached >= 15.0
+            if bool((~keep_tok).any()):
+                obs_t = torch.cat((obs_tok[keep_tok], obs_tok[~keep_tok].sum().unsqueeze(0)))
+                exp_t = torch.cat((exp_tok[keep_tok], exp_tok[~keep_tok].sum().unsqueeze(0)))
+            else:
+                obs_t, exp_t = obs_tok, exp_tok
+            _, p_tok = _chi_square_p(obs_t, exp_t)
+            min_p = min(min_p, p_tok)
+        assert min_p > 1e-4, f"W={width} min token marginal chi2 p={min_p:.6f}"
+
+    # 5. Deterministic, zero-probability, sub-resolution, and limit=1 edge cases.
+    # 5a. All draft steps p_j(d_j) == 1.0: always accepts all 15 drafts and samples bonus p_15.
+    p_all1 = torch.zeros((16, vocab), dtype=torch.float32)
+    p_all1[:15, 0] = 1.0
+    p_all1[15] = torch.tensor([0.05, 0.10, 0.15, 0.20, 0.25, 0.12, 0.08, 0.05], dtype=torch.float32)
+    acc, nxt, valid = _block_verify_fp32_reference(p_all1, drafts16, num_draws=20_000)
+    assert bool(valid.all()) and int((acc == 15).sum().item()) == 20_000
+    _, p_bonus = _chi_square_p(torch.bincount(nxt, minlength=vocab), p_all1[15])
+    assert p_bonus > 0.01
+
+    # 5b. Intermediate p_1(d_1) == 1.0 (m_1 == 0): accepted == 1 must NEVER occur.
+    p_mid1 = torch.zeros((16, vocab), dtype=torch.float32)
+    p_mid1[0] = torch.tensor([0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    p_mid1[1] = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    p_mid1[2] = torch.tensor([0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    p_mid1[3:] = 1.0 / vocab
+    acc, _, valid = _block_verify_fp32_reference(
+        p_mid1, drafts16, num_draws=20_000, limit=4
+    )
+    assert bool(valid.all()) and int((acc == 1).sum().item()) == 0
+    obs_mid = torch.tensor(
+        [int((acc == 0).sum().item()), int((acc == 2).sum().item()), int((acc == 3).sum().item())],
+        dtype=torch.float64,
+    )
+    _, p_mid = _chi_square_p(obs_mid, torch.tensor([0.5, 0.25, 0.25], dtype=torch.float64))
+    assert p_mid > 0.01
+
+    # 5c. p_0(d_0) == 0.0: always rejects at step 0 and emits exact sample from p_0.
+    p_zero0 = torch.full((16, vocab), 1.0 / vocab, dtype=torch.float32)
+    p_zero0[0] = torch.tensor([0.0, 0.25, 0.20, 0.15, 0.15, 0.10, 0.10, 0.05], dtype=torch.float32)
+    acc, nxt, valid = _block_verify_fp32_reference(p_zero0, drafts16, num_draws=20_000)
+    assert bool(valid.all()) and int((acc == 0).sum().item()) == 20_000
+    assert int((nxt == 0).sum().item()) == 0
+    _, p_z = _chi_square_p(torch.bincount(nxt, minlength=vocab)[1:], p_zero0[0, 1:])
+    assert p_z > 0.01
+
+    # 5d. Sub-resolution finite-precision boundary (p_0 = 2^-34 < u_min = 2^-33) and deep W=64
+    #     tail (0.05^8 < u_min): cleanly stays valid=True without division-by-zero or empty residual.
+    p_sub = torch.full((16, vocab), 0.0, dtype=torch.float32)
+    p_sub[0] = torch.tensor([2.0 ** -34, 1.0 - 2.0 ** -34, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    p_sub[1:] = 1.0 / vocab
+    acc_sub, nxt_sub, valid_sub = _block_verify_fp32_reference(p_sub, drafts16, num_draws=2_000, limit=2)
+    assert bool(valid_sub.all()) and int((acc_sub == 0).sum().item()) == 2_000 and int((nxt_sub == 1).sum().item()) == 2_000
+
+    p_under = torch.full((64, vocab), (1.0 - 0.05) / (vocab - 1), dtype=torch.float32)
+    p_under[:, 0] = 0.05
+    drafts64 = torch.zeros(63, dtype=torch.int64)
+    acc, _, valid = _block_verify_fp32_reference(p_under, drafts64, num_draws=10_000)
+    assert bool(valid.all()) and int(acc.max().item()) < 8
+
+    # 5e. limit == 1 fallback (applied_count == 0 for penalized/ineligible T>0 request): exact p_0 sample.
+    p_lim1 = torch.full((16, vocab), 1.0 / vocab, dtype=torch.float32)
+    p_lim1[0] = torch.tensor([0.30, 0.20, 0.15, 0.10, 0.10, 0.05, 0.05, 0.05], dtype=torch.float32)
+    acc, nxt, valid = _block_verify_fp32_reference(
+        p_lim1, drafts16, num_draws=20_000, limit=1
+    )
+    assert bool(valid.all()) and int((acc == 0).sum().item()) == 20_000
+    _, p_l1 = _chi_square_p(torch.bincount(nxt, minlength=vocab), p_lim1[0])
+    assert p_l1 > 0.01
+
+
+def test_wave3_copy_only_stochastic_exact_without_coupled_gumbel_contract(monkeypatch):
+    """Copy-only graphs advertise & enforce exact Leviathan T>0 copy drafting without coupled Gumbel."""
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import runtime_core_pb2 as p
+    from ignition.preparation.execution import GraphSignature
+
+    from hyperflare_recipes.components import packed_speculation, parallel_draft
+    from hyperflare_recipes.components.copy_draft import COPY_INPUT_NAMES, CopyDraftInputs
+    from hyperflare_recipes.recipes.deepseek41 import contract
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        PreparationConfig,
+        _prepare_speculation_catalog,
+    )
+
+    class _FakeDraftRound:
+        def __init__(self, owner, batch, width, name, **options):
+            self.owner, self.batch, self.width, self.name = owner, batch, width, name
+            self.options, self.prepared = options, False
+            self.vocabulary_parallel = bool(getattr(owner, "vocabulary_parallel_sampling", False))
+            self.point_mass_proposal = (
+                bool(self.vocabulary_parallel)
+                if options.get("copy_only", False)
+                else bool(
+                    options.get("point_mass_proposal", False)
+                    and self.vocabulary_parallel
+                    and not options.get("generate_proposals", True)
+                )
+            )
+            self.draft = SimpleNamespace(tag=(batch, width)) if options.get("proposal_only") else None
+
+        def prepare(self):
+            self.prepared = True
+
+    class _FakePacked:
+        def __init__(self, source, target, prefix_limits, confidence_output, **options):
+            self.source, self.target = source, target
+            self.prefix_limits, self.options = prefix_limits, options
+
+    def _run_catalog(*, vp_config: bool, coupled_gumbel: bool, speculation_owner):
+        base_params = PreparationConfig().parameters
+        params = replace(
+            base_params,
+            max_concurrency=4,
+            copy_drafting=True,
+            vocabulary_parallel_sampling=vp_config,
+            coupled_gumbel_speculation=coupled_gumbel,
+        )
+        cfg = PreparationConfig(parameters=params)
+        records = []
+
+        def _host_allocate(name, shape, dtype):
+            del name
+            value = torch.zeros(shape, dtype=dtype)
+            return SimpleNamespace(device_view=value, host_view=value)
+
+        def _add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
+                 draft_tokens=None, copy_proposals_supported=False, copy_only=False,
+                 stochastic_copy_exact=False, maintains_draft_cursor=None):
+            kwargs = {}
+            if copy_only and maintains_draft_cursor is not None:
+                kwargs["maintains_draft_cursor"] = maintains_draft_cursor
+            sig = GraphSignature(
+                kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
+                packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,
+                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0,
+                copy_proposals_supported=copy_proposals_supported,
+                copy_only=copy_only, stochastic_copy_exact=stochastic_copy_exact,
+                **kwargs,
+            )
+            records.append((name, forward, sig))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(parallel_draft, "PreparedParallelDraftRound", _FakeDraftRound)
+            mp.setattr(packed_speculation, "PreparedPackedSpeculativeRound", _FakePacked)
+            _prepare_speculation_catalog(
+                cfg, speculation_owner, add=_add, buffers={},
+                forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
+                host_allocate=_host_allocate, device="cpu",
+            )
+        return {name: (forward, sig) for name, forward, sig in records}
+
+    # 1. VP=True, coupled_gumbel=False: copy-only graphs are stochastic_exact=True,
+    #    while hybrid neural packed-speculative graphs stay stochastic_exact=False.
+    by_name = _run_catalog(
+        vp_config=True,
+        coupled_gumbel=False,
+        speculation_owner=SimpleNamespace(vocabulary_parallel_sampling=True),
+    )
+    for width in (16, 32, 64):
+        name = f"copy-speculative1x{width}"
+        forward, sig = by_name[name]
+        assert sig.copy_only is True and sig.copy_proposals_supported is True
+        assert sig.stochastic_copy_exact is True
+        assert sig.maintains_draft_cursor is True
+        assert forward.options["point_mass_proposal"] is True
+        assert forward.options["coupled_gumbel"] is False
+    hybrid = [
+        (name, forward, sig)
+        for name, (forward, sig) in by_name.items()
+        if name.startswith("packed-speculative")
+    ]
+    assert hybrid
+    for name, forward, sig in hybrid:
+        assert sig.copy_only is False and sig.copy_proposals_supported is True
+        assert sig.stochastic_copy_exact is False, name
+        assert forward.options["coupled_gumbel"] is False
+
+    pool = SimpleNamespace(
+        pages={},
+        layout=SimpleNamespace(row_bytes=32, region=lambda name: SimpleNamespace(offset=24, nbytes=8)),
+    )
+    doc = contract.prepare(
+        {name: sig for name, (_, sig) in by_name.items()},
+        {"page_tables": None, "draft_page_tables": None},
+        pool, page_tokens=128, draft_lag=0, copy_drafting=True, steering=True,
+    )
+    ParseDict(doc, p.ModelContract())
+    raw_by_name = {graph["graph"]: graph for graph in doc["graphs"]}
+    for width in (16, 32, 64):
+        assert raw_by_name[f"copy-speculative1x{width}"]["copy_proposals"] == {
+            "copy_only": True,
+            "stochastic_exact": True,
+        }
+    for name, _, _ in hybrid:
+        assert raw_by_name[name]["copy_proposals"] == {
+            "copy_only": False,
+            "stochastic_exact": False,
+        }
+
+    # 2. Fail-closed when runtime speculation has vocabulary_parallel_sampling=False
+    #    (e.g. TP=1) OR lacks the attribute (matching PreparedParallelDraftRound.__init__),
+    #    and PreparationConfig itself rejects copy_drafting without VP.
+    for bad_owner in (
+        SimpleNamespace(vocabulary_parallel_sampling=False),
+        SimpleNamespace(),
+    ):
+        closed_by_name = _run_catalog(
+            vp_config=True,
+            coupled_gumbel=False,
+            speculation_owner=bad_owner,
+        )
+        for width in (16, 32, 64):
+            assert closed_by_name[f"copy-speculative1x{width}"][1].stochastic_copy_exact is False
+
+    with pytest.raises(ValueError, match="vocabulary-parallel-sampling"):
+        _run_catalog(
+            vp_config=False,
+            coupled_gumbel=False,
+            speculation_owner=SimpleNamespace(),
+        )
+
+    # 3. propose_copy() enables exact T>0 copy override on copy_only + point_mass_proposal
+    #    + vocabulary_parallel even with coupled_gumbel=False, and still fails closed for
+    #    filtered/penalized requests or when point_mass_proposal/vocabulary_parallel is False.
+    class _Validator:
+        def validate(self):
+            return torch.zeros(1), True
+
+        def begin(self, reduced, *, present):
+            del reduced, present
+            return SimpleNamespace(
+                lengths=torch.tensor([4, 4, 4, 4], dtype=torch.int32), rotary_positions=None
+            )
+
+    state = _pb_copy_state(4, 64)
+    _pb_set_params(state, 0, temp=1.0, top_p=1.0, top_k=-1, min_p=0.0)  # eligible T=1.0
+    _pb_set_params(state, 1, temp=1.0, top_p=0.95, top_k=-1, min_p=0.0)  # filtered -> fail closed
+    _pb_set_params(state, 2, temp=1.0, top_p=1.0, top_k=-1, min_p=0.0, repeat=1.05)  # penalized -> fail closed
+    _pb_set_params(state, 3, temp=0.0, top_p=1.0, top_k=0, min_p=0.0)  # greedy -> eligible
+    inputs = SimpleNamespace(
+        row_slot_ids=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        row_generations=torch.tensor([5, 5, 5, 5], dtype=torch.int64),
+        live_rows=torch.tensor([4], dtype=torch.int32),
+        query_lengths=torch.tensor([4, 4, 4, 4], dtype=torch.int32),
+    )
+    copy_in = CopyDraftInputs.allocate(4, 3, torch.device("cpu"))
+    for row in range(4):
+        copy_in.copy_token_ids[row, :3] = torch.tensor([1 + row * 3, 2 + row * 3, 3 + row * 3], dtype=torch.int64)
+    copy_in.copy_token_count[:] = 3
+    copy_in.copy_consumed_tokens[:] = 10
+    copy_in.copy_generation[:] = 5
+    owner = SimpleNamespace(
+        requests=state,
+        inputs=inputs,
+        copy_inputs=copy_in,
+        generation=torch.tensor([5, 5, 5, 5], dtype=torch.int64),
+        offset=torch.tensor([0, 0, 0, 0], dtype=torch.int64),
+        completion=SimpleNamespace(requested=None),
+    )
+
+    def _run_copy_only(*, point_mass: bool, vp: bool, coupled: bool):
+        op = parallel_draft.PreparedParallelDraftRound.__new__(parallel_draft.PreparedParallelDraftRound)
+        op.owner = owner
+        op.batch, op.width = 4, 4
+        op.copy_only, op.copy_drafting = True, True
+        op.point_mass_proposal, op.vocabulary_parallel = point_mass, vp
+        op.coupled_gumbel = coupled
+        op.validator = _Validator()
+        op.validation = lambda value: value
+        op.operations = (None, (), None, None)
+        op.draft = None
+        captured = {}
+
+        def _capture_verify(**kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+        op.verify = _capture_verify
+        proposal, _ = op._round()
+        return proposal, captured
+
+    prop_vp, cap_vp = _run_copy_only(point_mass=True, vp=True, coupled=False)
+    assert cap_vp["token_limits"].tolist() == [4, 1, 1, 4]
+    assert cap_vp["copy_offered_mask"].tolist() == [7, 0, 0, 7]
+    assert prop_vp.drafts[0].tolist() == [1, 2, 3]
+    assert prop_vp.drafts[1].tolist() == [0, 0, 0]
+    assert prop_vp.drafts[2].tolist() == [0, 0, 0]
+    assert prop_vp.drafts[3].tolist() == [10, 11, 12]
+
+    _, cap_novp = _run_copy_only(point_mass=False, vp=False, coupled=False)
+    assert cap_novp["token_limits"].tolist() == [1, 1, 1, 4]
+    assert cap_novp["copy_offered_mask"].tolist() == [0, 0, 0, 7]
+
+    # 4. Neural _round() (copy_only=False) keeps stochastic_exact gated on coupled_gumbel=True.
+    neural_op = parallel_draft.PreparedParallelDraftRound.__new__(parallel_draft.PreparedParallelDraftRound)
+    neural_op.owner = owner
+    neural_op.batch, neural_op.width = 4, 4
+    neural_op.copy_only, neural_op.copy_drafting = False, True
+    neural_op.point_mass_proposal, neural_op.vocabulary_parallel = False, True
+    neural_op.coupled_gumbel = False
+    neural_op.sparse_verification = True
+    neural_op.probability_shape = (4, 3, 16)
+    neural_op.operations = (None, (), None, None)
+    orig_drafts = torch.full((4, 3), 42, dtype=torch.int64)
+    neural_prop = parallel_draft.DraftProposalState(
+        before=torch.full((4,), 10, dtype=torch.int64),
+        active=torch.ones(4, dtype=torch.bool),
+        candidates=torch.cat((torch.full((4, 1), 7, dtype=torch.int64), orig_drafts), dim=1),
+        drafts=orig_drafts.clone(),
+        valid=torch.ones((4, 3), dtype=torch.bool),
+        base_offset=torch.zeros(4, dtype=torch.int64),
+        metadata=None,
+        features=None,
+        rotary_offsets=None,
+        confidence=None,
+    )
+    neural_op.propose = lambda probabilities=None: neural_prop
+    neural_cap = {}
+
+    def _capture_neural_verify(**kwargs):
+        neural_cap.update(kwargs)
+        return "ok"
+
+    neural_op.verify = _capture_neural_verify
+    got_neural_prop, _ = neural_op._round()
+    # Row 0 (T=1.0) must NOT receive stochastic copy override when coupled_gumbel=False;
+    # Row 3 (greedy T=0.0) still receives greedy copy override.
+    assert neural_cap["copy_offered_mask"].tolist() == [0, 0, 0, 7]
+    assert got_neural_prop.drafts[0].tolist() == [42, 42, 42]
+    assert got_neural_prop.drafts[3].tolist() == [10, 11, 12]
+
+    # 5. packed_speculation.py preserves coupled_gumbel gating on neural packed rounds.
+    packed_src = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes"
+        / "components"
+        / "packed_speculation.py"
+    ).read_text()
+    packed_tree = ast.parse(packed_src)
+    packed_override_calls = [
+        node
+        for node in ast.walk(packed_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "compute_copy_override"
+    ]
+    assert len(packed_override_calls) == 1
+    se_kw = next(kw for kw in packed_override_calls[0].keywords if kw.arg == "stochastic_exact")
+    assert "coupled_gumbel" in ast.unparse(se_kw.value)
 
 
