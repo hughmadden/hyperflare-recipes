@@ -43,9 +43,17 @@ def test_deepseek41_packed_prefill_parameter_and_catalog_filtering():
         (8, 128, 1024),
         (16, 128, 1024),
         (16, 128, 2048),
+        (4, 512, 2048),
+        (8, 512, 4096),
+        (8, 1024, 4096),
     )
-    assert all(width <= 128 for _, width, _ in c16.packed_prefill_shapes)
-    assert c16.packed_prefill_max_tokens == 2048
+    assert c16.packed_prefill_shapes_for(all_reduce_capable=False) == (
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+    )
+    assert max(width for _, width, _ in c16.packed_prefill_shapes) == 1024
+    assert c16.packed_prefill_max_tokens == 4096
     assert c16.packed_prefill_max_batch == 16
 
     c8_1024 = PreparationConfig(
@@ -88,7 +96,7 @@ def test_deepseek41_packed_prefill_sizing_disabled_and_enabled(monkeypatch):
     assert ctx_off.max_rows == max(128, cfg_off.decode_tokens)
     assert _prefill_dma_tokens(cfg_off) == 2048
 
-    # Enabled: TP4 context gather covers packed_prefill_max_tokens (2048) and DMA covers 1.2x (2496).
+    # Enabled: TP4 context gather covers packed_prefill_max_tokens (4096) and DMA covers 1.2x (4928).
     cfg_on = PreparationConfig(
         devices=(0, 1, 2, 3),
         parameters=replace(
@@ -98,8 +106,8 @@ def test_deepseek41_packed_prefill_sizing_disabled_and_enabled(monkeypatch):
     ctx_on = bootstrap._context_gather_runtime(
         cfg_on, None, "cpu", coordinator=local_coord, core_storage=storage, collective="shared"
     )
-    assert ctx_on.max_rows == 2048
-    assert _prefill_dma_tokens(cfg_on) == 2496
+    assert ctx_on.max_rows == 4096
+    assert _prefill_dma_tokens(cfg_on) == 4928
 
 
 def test_deepseek41_packed_prefill_rejects_sm103_and_absent_terminal_op(monkeypatch, tmp_path):
@@ -135,17 +143,17 @@ def test_deepseek41_packed_prefill_rejects_sm103_and_absent_terminal_op(monkeypa
 
 
 @pytest.mark.parametrize("width", [129, 256])
-def test_deepseek41_packed_prefill_decoder_rejects_lanes_above_128(monkeypatch, width):
-    from hyperflare_recipes.recipes.deepseek41 import decoder
+def test_deepseek41_packed_prefill_decoder_accepts_wide_suffix(width):
+    meta = Metadata.allocate(512, 2, 2, "cpu", max_query_tokens=width)
+    suffix = PreparedDecoderSuffix(meta)
+    assert suffix.batch == 2
+    assert suffix.suffix_tokens == 256
+    assert suffix.metadata.positions.numel() == 256
+    assert suffix.metadata.max_query_tokens == 128
 
-    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
-    monkeypatch.setattr(decoder.Scratch, "allocate", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        decoder,
-        "PreparedEmbedding",
-        lambda *args, **kwargs: pytest.fail("unsupported packed lane width reached component construction"),
-    )
-    weights = SimpleNamespace(
+
+def _wide_packed_decoder_weights():
+    return SimpleNamespace(
         config=SimpleNamespace(
             decoder_start=20,
             sources=(SimpleNamespace(layer=2), SimpleNamespace(layer=20)),
@@ -156,18 +164,71 @@ def test_deepseek41_packed_prefill_decoder_rejects_lanes_above_128(monkeypatch, 
         shard=SimpleNamespace(world_size=4),
         embedding=None,
     )
-    scratch = SimpleNamespace(
+
+
+def _wide_packed_decoder_scratch():
+    return SimpleNamespace(
         embedding=torch.zeros(1),
         hidden=torch.zeros((1, 5120)),
         local_logits=torch.zeros((1, 1)),
         logits=torch.zeros((1, 1)),
     )
-    meta = Metadata.allocate(512, 2, 2, "cpu", max_query_tokens=width)
-    with pytest.raises(ValueError, match="max_query_tokens <= 128"):
+
+
+def test_deepseek41_packed_prefill_decoder_rejects_degenerate_wide_prefill(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder.Scratch, "allocate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        decoder,
+        "PreparedEmbedding",
+        lambda *args, **kwargs: pytest.fail("degenerate packed lane width reached component construction"),
+    )
+    meta = Metadata.allocate(256, 2, 2, "cpu", max_query_tokens=256)
+    with pytest.raises(ValueError, match="packed tokens > batch \\* 128"):
         decoder.PreparedDecoder(
-            weights, None, scratch, meta, None,
-            mode="prefill", runtime=None, vocabulary_runtime=None, coordinator=None,
-            session=None, name="packed-wide", workspace=None,
+            _wide_packed_decoder_weights(),
+            None,
+            _wide_packed_decoder_scratch(),
+            meta,
+            None,
+            mode="prefill",
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=None,
+            name="packed-wide-degenerate",
+            workspace=None,
+        )
+
+
+def test_deepseek41_packed_prefill_decoder_rejects_vision_wide_prefill(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
+    monkeypatch.setattr(decoder.Scratch, "allocate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        decoder,
+        "PreparedEmbedding",
+        lambda *args, **kwargs: pytest.fail("vision packed lane width reached component construction"),
+    )
+    meta = Metadata.allocate(512, 2, 2, "cpu", max_query_tokens=256)
+    with pytest.raises(ValueError, match="vision"):
+        decoder.PreparedDecoder(
+            _wide_packed_decoder_weights(),
+            None,
+            _wide_packed_decoder_scratch(),
+            meta,
+            None,
+            mode="prefill",
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=None,
+            name="packed-wide-vision",
+            workspace=None,
+            vision=object(),
         )
 
 

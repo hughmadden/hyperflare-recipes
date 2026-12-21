@@ -440,6 +440,7 @@ class PrefillSchedulePolicy:
     # Staged compilation (-12.7x compile speedup).
     staged_compile: bool = True
     staged_row_shard_max_tokens: int = 6144
+    packed_prefill_max_tokens: int | None = None
 
     # Optional asymmetric row-shard weights across ranks.
     row_shard_weights: tuple[int, ...] | None = None
@@ -518,6 +519,8 @@ class DecodeFusionPolicy:
 
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
+    # Fused router projection + top-k kernel on SM120/SM121 non-megakernel MoE layers.
+    fused_router_topk: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
@@ -1014,6 +1017,7 @@ class DeepSeek41TP3Policy:
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 roce_l2_prefetch=True,
+                fused_router_topk=True,
             )
             return cls(
                 world_size=world,

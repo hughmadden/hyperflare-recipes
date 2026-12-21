@@ -13,6 +13,14 @@ DEFAULT_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
     (16, 128, 2048),
 )
 
+MEDIUM_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
+    *DEFAULT_PACKED_PREFILL_CANDIDATES,
+    (4, 512, 2048),
+    (8, 512, 4096),
+    (8, 1024, 4096),
+    (8, 1024, 8192),
+)
+
 SMALL_BATCH_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
     (2, 128, 256),
 )

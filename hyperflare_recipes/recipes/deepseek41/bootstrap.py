@@ -91,12 +91,18 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_recipes.components.packed_prefill import (
+    MEDIUM_PACKED_PREFILL_CANDIDATES,
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     has_terminal_prefill_op,
     packed_prefill_graph_name,
     packed_prefill_max_batch,
     packed_prefill_max_tokens,
     packed_prefill_shapes as _packed_prefill_shapes,
+)
+from hyperflare_recipes.components.moe import (
+    FusedRouterCloser,
+    close_session_fused_routers,
+    collect_fused_router_resources,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
@@ -483,18 +489,31 @@ class PreparationConfig(BasePreparationConfig):
         max_tokens = (
             None
             if ar_capable
-            else (
+            else min(
+                NON_AR_PACKED_PREFILL_MAX_TOKENS,
                 policy.prefill.non_ar_packed_prefill_max_tokens
                 if policy is not None
-                else NON_AR_PACKED_PREFILL_MAX_TOKENS
+                else NON_AR_PACKED_PREFILL_MAX_TOKENS,
             )
         )
+        policy_cap = (
+            policy.prefill.packed_prefill_max_tokens
+            if policy is not None
+            else None
+        )
+        if policy_cap is not None:
+            max_tokens = (
+                int(policy_cap)
+                if max_tokens is None
+                else min(int(max_tokens), int(policy_cap))
+            )
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
             max_tokens=max_tokens,
+            candidates=MEDIUM_PACKED_PREFILL_CANDIDATES,
         )
 
     @property
@@ -2690,6 +2709,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and not config.tiered_moe_offload.enabled
     )
     primary_exc: BaseException | None = None
+    session = None
     if progress is not None:
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
         if getattr(weights, "embedding_host_region", None) is not None:
@@ -3462,6 +3482,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         )
     except BaseException as exc:
         primary_exc = exc
+        if session is not None:
+            close_session_fused_routers(session)
         if grammar_delivery is not None:
             grammar_delivery.close()
         tiered.close()
@@ -3559,6 +3581,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    router_closer = FusedRouterCloser(
+        session=session,
+        resources=collect_fused_router_resources(forwards, compiled, speculation),
+    )
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -3576,7 +3602,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (router_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
