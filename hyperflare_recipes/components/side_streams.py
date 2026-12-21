@@ -114,6 +114,15 @@ class Task:
         _TASKS[self.handle] = self
 
     def _require_open(self) -> None:
+        if torch.compiler.is_compiling():
+            # Under TorchDynamo/AOT unbacked_sources tracing, ``self.handle`` is an unbacked
+            # SymInt and compile_pool workers unpickle tasks with ``self.run`` replaced by an
+            # ``_Unavailable`` placeholder and an empty process-local ``_TASKS``. Never touch
+            # ``self.handle`` or ``self.run`` while tracing; eager execution and runtime
+            # ``_launch``/``_join``/``_wait_on`` validate ``_TASKS`` and ``self.run``.
+            if getattr(self, "_closed", False):
+                raise RuntimeError(f"side-stream task ({self.purpose}) is closed")
+            return
         if getattr(self, "_closed", False) or self.handle not in _TASKS or self.run is None:
             raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
 
@@ -220,16 +229,16 @@ def _spans_may_overlap(lo: object, hi: object, prev_lo: object, prev_hi: object)
 
 def _check_disjoint(anchor, inputs, outputs, *, check_storage: bool = True):
     # A mutated operand may not alias another operand of the same call (functionalization); fail at trace time.
-    seen_ids: dict[int, str] = {}
+    seen_tensors: list[tuple[torch.Tensor, str]] = []
     seen_spans: dict[object, list[tuple[object, object, str]]] = {}
     for role, group in (("anchor", (anchor,)), ("input", inputs), ("output", outputs)):
         for tensor in group:
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"side-stream {role} must be a tensor")
-            obj_key = id(tensor)
-            if obj_key in seen_ids and "output" in (seen_ids[obj_key], role):
-                raise ValueError("a side-stream output may not also be passed as another operand")
-            seen_ids[obj_key] = role
+            for prev_tensor, prev_role in seen_tensors:
+                if prev_tensor is tensor and "output" in (prev_role, role):
+                    raise ValueError("a side-stream output may not also be passed as another operand")
+            seen_tensors.append((tensor, role))
 
             if not check_storage:
                 continue
