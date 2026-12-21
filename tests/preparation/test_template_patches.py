@@ -89,6 +89,37 @@ def test_gemma_fetches_pinned_canonical_template(hidden, filename, repository, r
         chat_template_asset(4096, cache_dir=tmp_path)
 
 
+def test_gemma_chat_template_asset_uses_matching_snapshot_offline(monkeypatch, tmp_path):
+    from hyperflare_recipes.recipes.gemma4 import frontend
+
+    source = b"{{ messages }}"
+    mark = b"{%- mark -%}"
+    insertion = 5
+    expected = source[:insertion] + mark + source[insertion:]
+    patch = {
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "result_sha256": hashlib.sha256(expected).hexdigest(),
+        "insertions": [insertion],
+    }
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "chat_template.google.patch.json").write_text(json.dumps(patch))
+    monkeypatch.setattr(frontend, "__file__", str(tmp_path / "frontend.py"))
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "chat_template.jinja").write_bytes(source)
+    calls = []
+
+    def download(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("hf_hub_download must not be called for a matching snapshot template")
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=download))
+    asset = frontend.chat_template_asset(5376, snapshot=snapshot)
+    assert asset == {"text": expected.decode(), "sha256": patch["result_sha256"]}
+    assert not calls
+
+
 HUB = Path.home() / ".cache/huggingface/hub"
 ZAI = dict(repository="zai-org/GLM-5.3-Flash", filename="chat_template.jinja",
            revision="46a050bec13002ad29ee795c16e61cf4fa3c4a9c")

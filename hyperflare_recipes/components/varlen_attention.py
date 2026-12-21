@@ -98,15 +98,15 @@ class PreparedVarlenAttention:
 
             if self.out is None:
                 shape, stride, dtype = self.output_layout
-                output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device).zero_()
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device)
             else:
                 q, k, v, cu, output = self.q, self.k, self.v, self.cu, self.out
-                output.zero_()
-            # Inactive rows lie outside the cumulative lengths and need defined output.
             scale_kwargs = (
                 {} if self.softmax_scale == q.shape[-1] ** -0.5 else {"scale": self.softmax_scale}
             )
             if output.is_contiguous():
+                # Inactive rows lie outside the cumulative lengths and need defined output.
+                output.zero_()
                 varlen_attn_out(output, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen, **scale_kwargs)
             else:
                 contiguous = torch.zeros_like(q, memory_format=torch.contiguous_format)

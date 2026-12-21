@@ -602,8 +602,8 @@ class PreparedSlidingPagedPrefill:
         q, kc, vc, pt, _lens, _cu, kd, vd, out = self.arguments
         self.descales = (kd, vd)
         self.query_layout = (tuple(q.shape), q.dtype, q.device)
-        self.k_cache_layout = (tuple(kc.shape), kc.dtype, kc.device)
-        self.v_cache_layout = (tuple(vc.shape), vc.dtype, vc.device)
+        self.k_cache_layout = (tuple(kc.shape), tuple(kc.stride()), kc.dtype, kc.device)
+        self.v_cache_layout = (tuple(vc.shape), tuple(vc.stride()), vc.dtype, vc.device)
         self.metadata_layout = tuple(pt.shape)
         self.output_shape = tuple(out.shape)
         self.output_dtype = out.dtype
@@ -636,8 +636,8 @@ class PreparedSlidingPagedPrefill:
         if (tuple(q.shape), q.dtype, q.device) != self.query_layout or not q.is_contiguous():
             raise ValueError("functional sliding paged prefill query differs from prepared geometry")
         if (
-            (tuple(k_cache.shape), k_cache.dtype, k_cache.device) != self.k_cache_layout
-            or (tuple(v_cache.shape), v_cache.dtype, v_cache.device) != self.v_cache_layout
+            (tuple(k_cache.shape), tuple(k_cache.stride()), k_cache.dtype, k_cache.device) != self.k_cache_layout
+            or (tuple(v_cache.shape), tuple(v_cache.stride()), v_cache.dtype, v_cache.device) != self.v_cache_layout
             or k_cache.stride(-1) != 1
             or v_cache.stride(-1) != 1
         ):

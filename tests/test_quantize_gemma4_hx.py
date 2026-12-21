@@ -30,6 +30,13 @@ def test_invalid_mode_raises(tmp_path: Path) -> None:
         qg4.quantize_checkpoint(src, dst, device="cpu", mode="bogus", assistant_dir=None)
 
 
+def test_same_src_and_dst_directory_raises(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    with pytest.raises(ValueError, match="src and dst must be distinct directories"):
+        qg4.quantize_checkpoint(src, src, device="cpu", mode="hx8", assistant_dir=None)
+
+
 def test_zero_matched_linears_raises_before_writing_metadata(tmp_path: Path) -> None:
     src = tmp_path / "src"
     dst = tmp_path / "dst"

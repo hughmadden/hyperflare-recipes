@@ -1996,6 +1996,8 @@ class DirectWeightLoader:
                 offset += source.shape[0]
             self._session.flush()
             return pack_weight(values, recipe=fmt, allocate=allocate)
+        if fmt not in ("mxfp4", "mxfp8"):
+            raise ValueError(f"{prefixes[0]}: unsupported DirectWeightLoader format {fmt!r}")
         fp4 = fmt == "mxfp4"
         pack = 2 if fp4 else 1
         dtype = torch.uint8 if fp4 else torch.float8_e4m3fn

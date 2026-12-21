@@ -70,6 +70,34 @@ def test_varlen_releases_templates_and_preserves_strided_output(monkeypatch):
     assert unit_scale.q is unit_scale.out is unit_scale.scratch is None
 
 
+def test_sliding_prefill_functional_rejects_mismatched_outer_kv_stride():
+    from hyperflare_recipes.components import sliding_paged_prefill as module
+
+    q = torch.zeros((32, 8, 128), dtype=torch.bfloat16)
+    k_cache = torch.zeros((2, 64, 4, 128), dtype=torch.bfloat16)
+    v_cache = torch.zeros_like(k_cache)
+    page_table = torch.zeros((1, 4), dtype=torch.int32)
+    cache_seqlens = torch.zeros((1,), dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 32], dtype=torch.int32)
+    output = torch.zeros_like(q)
+    scale = torch.ones((1,), dtype=torch.float32)
+    session = SimpleNamespace(prepare=lambda _requests: None)
+    op = module.PreparedSlidingPagedPrefill(
+        q, k_cache, v_cache, page_table, cache_seqlens, cu_seqlens_q, output,
+        window=8, k_descale=scale, v_descale=scale, session=session,
+        workspace=None, name="sliding.functional.stride",
+    ).functional(session=session)
+    padded = torch.empty((2, 64, 4, 136), dtype=torch.bfloat16)[..., :128]
+    assert padded.shape == k_cache.shape and padded.stride(-1) == 1
+    assert padded.stride() != k_cache.stride()
+    with pytest.raises(ValueError, match="KV cache"):
+        op(q, k_cache=padded, v_cache=v_cache, page_table=page_table,
+           cache_seqlens=cache_seqlens, cu_seqlens_q=cu_seqlens_q)
+    with pytest.raises(ValueError, match="KV cache"):
+        op(q, k_cache=k_cache, v_cache=padded, page_table=page_table,
+           cache_seqlens=cache_seqlens, cu_seqlens_q=cu_seqlens_q)
+
+
 def test_varlen_validates_max_seqlen_and_softmax_scale():
     from hyperflare_recipes.components import varlen_attention as module
 

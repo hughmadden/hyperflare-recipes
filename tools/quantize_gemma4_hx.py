@@ -191,6 +191,8 @@ def quantize_checkpoint(src: Path, dst: Path, *, device: str, mode: str, assista
     t0 = time.monotonic()
     src = src.resolve()
     dst = dst.resolve()
+    if src.resolve() == dst.resolve():
+        raise ValueError("src and dst must be distinct directories")
     dst.mkdir(parents=True, exist_ok=True)
 
     config = json.loads((src / "config.json").read_text())

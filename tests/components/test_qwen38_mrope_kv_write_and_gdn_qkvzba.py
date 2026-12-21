@@ -320,8 +320,15 @@ def test_load_linear_group_row_alignment_validation(monkeypatch):
         loader.load_linear_group(("a",), row_alignment=0, temporary=True)
     with pytest.raises(ValueError, match="positive integer"):
         loader.load_linear_group(("a",), row_alignment=True, temporary=True)
-    with pytest.raises(ValueError, match="MXFP8 and MXFP4"):
+    with pytest.raises(ValueError, match="MXFP8, MXFP4, HEXINT8, and HEXINT6"):
         loader.load_linear_group(("a",), row_alignment=32, temporary=True)
+
+
+def test_load_linear_group_rejects_unsupported_format(monkeypatch):
+    sources = {"a.weight": torch.zeros((16, 128), dtype=torch.bfloat16)}
+    loader, _ = _make_fake_mxfp8_loader(monkeypatch, sources=sources, formats={"a": "mystery"})
+    with pytest.raises(ValueError, match="a: unsupported DirectWeightLoader format 'mystery'"):
+        loader.load_linear_group(("a",), temporary=True)
 
 
 @pytest.mark.parametrize(

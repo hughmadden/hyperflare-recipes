@@ -266,6 +266,22 @@ def test_prepared_sliding_paged_prefill_functional_zeros_padded_rows() -> None:
                 cu_seqlens_q=cu_seqlens_q,
             )
 
+        # Exact outer-stride equality is required even when shape, dtype and inner stride match.
+        padded = torch.empty(
+            (n_pages, page_size, hkv, dim + 8), dtype=torch.bfloat16, device=dev
+        )[..., :dim]
+        assert padded.shape == k_cache.shape and padded.stride(-1) == 1
+        assert padded.stride() != k_cache.stride()
+        with pytest.raises(ValueError, match="KV cache"):
+            fn(
+                q,
+                k_cache=padded,
+                v_cache=v_cache,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+            )
+
     ref = _ref_paged_attention(
         q,
         k_cache,

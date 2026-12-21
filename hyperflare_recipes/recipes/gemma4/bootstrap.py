@@ -968,7 +968,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         torch.distributed.barrier(group=group)
     assets = {
         "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
-        "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
+        "chat_template": chat_template_asset(weights.config.hidden, snapshot=snapshot, cache_dir=config.hub_cache),
     }
     raw_eos = []
     gen_path = snapshot / "generation_config.json"
