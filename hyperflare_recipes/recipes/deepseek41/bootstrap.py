@@ -3575,6 +3575,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     coordinator=coordinator, session=session, name=name, workspace=arena,
                     encoder_only=False,
                     lookahead_inputs=None,
+                    vision=None,
                 )
                 batch = PreparedBatch(
                     inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
