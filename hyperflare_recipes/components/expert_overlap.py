@@ -660,13 +660,14 @@ def _start_shared_expert_flags(
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
-    if not launch_order:
+    if launch_order in (0, 2):
         _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                            workspace, plans, activation, limit, round_silu, auxiliary,
                            encoded, encoding_offsets, quantizers,
                            streamk_offset=streamk_offset, streamk_nbytes=streamk_nbytes,
                            swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
-                           flags=flags, flag_indices=flag_indices)
+                           flags=flags, flag_indices=flag_indices,
+                           phase=1 if launch_order == 2 else 0)
 
 
 @_start_shared_expert_flags.register_fake
@@ -696,13 +697,14 @@ def _join_shared_expert_flags(
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    if launch_order:
+    if launch_order in (1, 2):
         _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                            workspace, plans, activation, limit, round_silu, auxiliary,
                            encoded, encoding_offsets, quantizers,
                            streamk_offset=streamk_offset, streamk_nbytes=streamk_nbytes,
                            swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta,
-                           flags=flags, flag_indices=flag_indices)
+                           flags=flags, flag_indices=flag_indices,
+                           phase=2 if launch_order == 2 else 0)
     main.wait_stream(auxiliary)
 
 
