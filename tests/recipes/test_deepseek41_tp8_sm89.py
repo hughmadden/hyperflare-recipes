@@ -264,6 +264,20 @@ def test_varlen_attention_sm89_uses_torch_varlen_without_b12x_plan(monkeypatch):
     assert actual.stride() == out.stride()
     assert torch.equal(actual[:3], k[:3]) and not actual[3].count_nonzero()
 
+    # Custom softmax_scale (e.g. Gemma 4 vision softmax_scale=1.0) forwards scale=... on SM89.
+    seen_scales = []
+
+    def scaled_rows(output, queries, keys, values, cu_q, cu_k, max_q, max_k, *, scale=None):
+        seen_scales.append(scale)
+        output[:cu_q[-1]].copy_(queries[:cu_q[-1]])
+
+    monkeypatch.setattr(varlen, "varlen_attn_out", scaled_rows)
+    attn_unit = varlen_attention.PreparedVarlenAttention(
+        q, k, v, cu, out, session=None, workspace=None, name="v_unit", softmax_scale=1.0
+    )
+    attn_unit()
+    assert seen_scales == [1.0]
+
 
 def test_tp8_bootstrap_collectives_and_alignment(monkeypatch):
     cfg = bootstrap.PreparationConfig(

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ignition import planning
 from ignition.declaration import (
     Checkpoint,
     RankCosts,
@@ -324,6 +325,7 @@ def usage(prepared):
 RECIPE = Recipe(
     name="gemma4",
     served_model_name="Gemma-4",
+    preparation_capabilities=(*planning.SUPPORTED_CAPABILITIES, (8, 9)),
     prepare=prepare,
     usage=usage,
     inspect_replacement=_inspect_replacement,

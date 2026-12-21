@@ -8,12 +8,16 @@ from typing import NamedTuple
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.hexint import HexInt6Projection, HexInt6Weight, HexInt8Projection, HexInt8Weight
 from hyperflare_recipes.components.image_sliding_attention import PreparedImageSlidingAttention
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.sliding_paged_prefill import PreparedSlidingPagedPrefill
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from hyperflare_recipes.components.wide_paged_decode import PreparedWidePagedDecode
+from hyperflare_recipes.components.wide_paged_prefill import PreparedWidePagedPrefill
 from hyperflare_recipes.components.window_attention import PreparedWindowAttention, commit_circular_kv
 from hyperflare_recipes.components.window_staging import PreparedWindowStaging
 from ignition.preparation.examples import declaration_tensor
@@ -25,6 +29,10 @@ def prepare_projection(source, weight, output, *, session, name, workspace=None)
         return UnquantizedProjection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    if isinstance(weight, HexInt8Weight):
+        return HexInt8Projection(source, weight, output, session=session, name=name, workspace=workspace)
+    if isinstance(weight, HexInt6Weight):
+        return HexInt6Projection(source, weight, output, session=session, name=name, workspace=workspace)
     return QuantizedProjection(
         source, weight, output, activation_mode="auto", session=session, workspace=workspace, name=name
     )
@@ -161,7 +169,10 @@ class PreparedAttention:
         is_bf16_kv = kv_dtype == torch.bfloat16
         k_descale_arg = None if is_bf16_kv else k_descale
         unit_scale_arg = None if is_bf16_kv else unit_scale
-        self.prefill_query_scale = math.sqrt(self.dim) if is_bf16_kv else None
+        sm89 = is_sm89(source.device)
+        # PreparedPagedAttention hardcodes 1/sqrt(d), so BF16 KV pre-scales Q by sqrt(d);
+        # SM89 Triton prefill accepts softmax_scale=1.0 directly (like PreparedWidePagedDecode).
+        self.prefill_query_scale = math.sqrt(self.dim) if (is_bf16_kv and not sm89) else None
         self.image_attention = None
         if self.is_sliding:
             history_key, history_value = pool.attention(layer, config, shard=shard)
@@ -191,25 +202,44 @@ class PreparedAttention:
                         session=session,
                         name=name + ".window_stage",
                     )
-                self.attention = PreparedPagedAttention(
-                    self.q,
-                    staged_key,
-                    staged_value,
-                    self.staged_pages,
-                    staged_lengths,
-                    metadata.query_start_loc,
-                    self.attended.view(tokens, self.heads, self.dim),
-                    mode="prefill",
-                    window=self.window - 1,
-                    width=1,
-                    session=session,
-                    name=name + ".attention",
-                    workspace=workspace,
-                    caller_owned_placeholders=True,
-                    tuning_page_count=pages,
-                    k_descale=k_descale_arg,
-                    v_descale=unit_scale_arg,
-                )
+                if sm89:
+                    self.attention = PreparedSlidingPagedPrefill(
+                        self.q,
+                        staged_key,
+                        staged_value,
+                        self.staged_pages,
+                        staged_lengths,
+                        metadata.query_start_loc,
+                        self.attended.view(tokens, self.heads, self.dim),
+                        window=self.window - 1,
+                        k_descale=k_descale_arg,
+                        v_descale=unit_scale_arg,
+                        softmax_scale=1.0 if is_bf16_kv else None,
+                        session=session,
+                        workspace=workspace,
+                        name=name + ".attention",
+                        tuning_page_count=pages,
+                    )
+                else:
+                    self.attention = PreparedPagedAttention(
+                        self.q,
+                        staged_key,
+                        staged_value,
+                        self.staged_pages,
+                        staged_lengths,
+                        metadata.query_start_loc,
+                        self.attended.view(tokens, self.heads, self.dim),
+                        mode="prefill",
+                        window=self.window - 1,
+                        width=1,
+                        session=session,
+                        name=name + ".attention",
+                        workspace=workspace,
+                        caller_owned_placeholders=True,
+                        tuning_page_count=pages,
+                        k_descale=k_descale_arg,
+                        v_descale=unit_scale_arg,
+                    )
                 if image_token is not None:
                     self.image_span_end = zeros("image_span_end", (tokens,), dtype=torch.int32)
                     self.row_request = zeros("row_request", (tokens,), dtype=torch.int32)
@@ -288,7 +318,26 @@ class PreparedAttention:
             self.attention = None
             self.attention_lo = None
             self.attention_hi = None
-            if mode in ("prefill", "extend"):
+            page_count = int(pool.memory_capacity[1].item())
+            if mode in ("prefill", "extend") and sm89:
+                self.attention = PreparedWidePagedPrefill(
+                    self.q,
+                    key_cache,
+                    value_lo_cache,
+                    value_hi_cache,
+                    metadata.page_table,
+                    cache_metadata.lengths,
+                    metadata.query_start_loc,
+                    self.attended.view(tokens, self.heads, self.dim),
+                    k_descale=k_descale_arg,
+                    v_descale=unit_scale_arg,
+                    softmax_scale=1.0 if is_bf16_kv else None,
+                    session=session,
+                    workspace=workspace,
+                    name=name + ".attention",
+                    tuning_page_count=page_count,
+                )
+            elif mode in ("prefill", "extend"):
                 self.attended_lo = zeros("attended_lo", (tokens, self.heads, half_dim))
                 self.attended_hi = zeros("attended_hi", (tokens, self.heads, half_dim))
                 self.attention_lo = PreparedPagedAttention(
@@ -306,7 +355,7 @@ class PreparedAttention:
                     name=name + ".attention_lo",
                     workspace=workspace,
                     caller_owned_placeholders=True,
-                    tuning_page_count=int(pool.memory_capacity[1].item()),
+                    tuning_page_count=page_count,
                     k_descale=k_descale_arg,
                     v_descale=unit_scale_arg,
                 )
@@ -325,7 +374,7 @@ class PreparedAttention:
                     name=name + ".attention_hi",
                     workspace=workspace,
                     caller_owned_placeholders=True,
-                    tuning_page_count=int(pool.memory_capacity[1].item()),
+                    tuning_page_count=page_count,
                     k_descale=k_descale_arg,
                     v_descale=unit_scale_arg,
                 )
@@ -346,7 +395,7 @@ class PreparedAttention:
                     session=session,
                     workspace=workspace,
                     name=name + ".attention",
-                    tuning_page_count=int(pool.memory_capacity[1].item()),
+                    tuning_page_count=page_count,
                 )
 
         for projection in (self.q_proj, self.o_proj, self.k_proj, self.v_proj):

@@ -33,10 +33,9 @@ class PreparedVarlenAttention:
                 window is not None
                 or sink is not None
                 or math_mode != "flash"
-                or (softmax_scale is not None and softmax_scale != q.shape[-1] ** -0.5)
             ):
                 raise ValueError(
-                    "SM89 varlen attention does not support custom softmax_scale, windows, sinks or non-flash arithmetic"
+                    "SM89 varlen attention does not support windows, sinks or non-flash arithmetic"
                 )
             self.plan = None
             self.scratch = None
@@ -104,11 +103,14 @@ class PreparedVarlenAttention:
                 q, k, v, cu, output = self.q, self.k, self.v, self.cu, self.out
                 output.zero_()
             # Inactive rows lie outside the cumulative lengths and need defined output.
+            scale_kwargs = (
+                {} if self.softmax_scale == q.shape[-1] ** -0.5 else {"scale": self.softmax_scale}
+            )
             if output.is_contiguous():
-                varlen_attn_out(output, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen)
+                varlen_attn_out(output, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen, **scale_kwargs)
             else:
                 contiguous = torch.zeros_like(q, memory_format=torch.contiguous_format)
-                varlen_attn_out(contiguous, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen)
+                varlen_attn_out(contiguous, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen, **scale_kwargs)
                 output.copy_(contiguous)
             return output
         if self.out is None:
