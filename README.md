@@ -42,7 +42,8 @@ qualification drivers for preparing runtime cores served by
 - `qualify/`, `tests/`, `scripts/`, `tools/` — model qualification drivers,
   benchmarks, and recipe test suites.
 - `docs/` — [model preparation and catalog](docs/model-preparation.md),
-  per-family notes in `docs/models/`,
+  per-family notes in `docs/models/` (including the
+  [`DeepSeek-V4.1-Flash-1214` SM89 & SM121 build, replication & attribution guide](docs/models/deepseek41-sm89-sm121-replication.md)),
   [recipe development](docs/model-development.md), and
   [commit design review](docs/design-review.md). Shared engine, CLI, runtime,
   and performance documentation lives in

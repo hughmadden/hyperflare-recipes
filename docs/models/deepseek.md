@@ -1,5 +1,10 @@
 # DeepSeek V4 and V4.1 recipes
 
+> For full end-to-end build, export, serving, verification, and external
+> attribution instructions for the `ds41-1214-sm89-sm121-v2` release on 8× RTX
+> 4090 D (`SM89 TP8`) and 4× DGX Spark (`SM121 TP4`), see
+> [deepseek41-sm89-sm121-replication.md](deepseek41-sm89-sm121-replication.md).
+
 Both recipes use native programmatic Rust prompt encoders (`deepseek-recipe` in
 Helios, tokenizer asset only, atomic `<｜deepseek_image｜>` token ID `129264`),
 defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
