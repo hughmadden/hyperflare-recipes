@@ -11,6 +11,7 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.hexint import HexInt6Projection, HexInt6Weight, HexInt8Projection, HexInt8Weight
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
@@ -21,6 +22,10 @@ def prepare_projection(source, weight, output, *, session, name, workspace=None)
         return UnquantizedProjection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    if isinstance(weight, HexInt8Weight):
+        return HexInt8Projection(source, weight, output, session=session, name=name, workspace=workspace)
+    if isinstance(weight, HexInt6Weight):
+        return HexInt6Projection(source, weight, output, session=session, name=name, workspace=workspace)
     return QuantizedProjection(
         source, weight, output, activation_mode="auto", session=session, workspace=workspace, name=name
     )

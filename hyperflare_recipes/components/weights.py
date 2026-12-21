@@ -681,10 +681,10 @@ class DirectWeightLoader:
         for prefix, rows in zip(prefixes, ranges, strict=True):
             fmt = self.linear_format(prefix)
             if groups and groups[-1][0] == fmt and (
-                fmt not in ("nvfp4", "tensor_fp8", "hx8")
+                fmt not in ("nvfp4", "tensor_fp8", "hx8", "hx6")
                 or (fmt == "tensor_fp8"
                     and self._tensor_fp8_calibration(prefix) == self._tensor_fp8_calibration(groups[-1][1][0]))
-                or (fmt == "hx8"
+                or (fmt in ("hx8", "hx6")
                     and self.quantization[prefix]["rht_seed"] == self.quantization[groups[-1][1][0]]["rht_seed"])
             ):
                 groups[-1][1].append(prefix)
@@ -1030,8 +1030,8 @@ class DirectWeightLoader:
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
-        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "hx8", "bfloat16"):
-            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, HEXINT8, and BF16 linear groups")
+        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "hx8", "hx6", "bfloat16"):
+            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, HEXINT8, HEXINT6, and BF16 linear groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1165,6 +1165,91 @@ class DirectWeightLoader:
             for tensor in (w_packed, s_packed, sign_bits):
                 record_numeric_tensor(tensor)
             return HexInt8Weight(
+                w_packed=w_packed,
+                s_packed=s_packed,
+                sign_bits=sign_bits,
+                in_features=local_k,
+                out_features=padded_rows,
+            )
+        if fmt == "hx6":
+            from b12x.quantization.hexint import pack_rht_signs_u32, prepare_hx6_linear_weight
+            from hyperflare_recipes.components.hexint import HexInt6Weight
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            seeds = {self.quantization[prefix]["rht_seed"] for prefix in prefixes}
+            if len(seeds) != 1:
+                raise ValueError("fused HEXINT6 projections must share the same rht_seed")
+            rht_seed = seeds.pop()
+            weights_slices, scale_slices = [], []
+            full_k = None
+            col_slice = None
+            for prefix, row_range in zip(prefixes, row_ranges, strict=True):
+                source = self._sources[f"{prefix}.weight"]
+                scale = self._sources[f"{prefix}.{scale_name}"]
+                if source.ndim != 2 or source.dtype not in (torch.uint32, torch.int32):
+                    raise ValueError(f"{prefix}: HEXINT6 weight must be a uint32/int32 matrix")
+                n, w3 = source.shape
+                if w3 % 24:
+                    raise ValueError(f"{prefix}: HEXINT6 packed weight requires 24-aligned u32 columns (128 weights)")
+                k = (w3 // 3) * 16
+                if scale.ndim != 2 or scale.dtype != torch.float16 or scale.shape != (n, k // 128):
+                    raise ValueError(f"{prefix}: HEXINT6 scale must be float16 [{n}, {k // 128}]")
+                r0, r1 = _aligned_range(row_range, n, 1)
+                c0, c1 = _aligned_range(column_range, k, 128)
+                if full_k is None:
+                    full_k = k
+                    col_slice = (c0, c1)
+                elif k != full_k or (c0, c1) != col_slice:
+                    raise ValueError("fused HEXINT6 projections must share full input width and column slice")
+                weights_slices.append(source[r0:r1, (c0 // 16) * 3:(c1 // 16) * 3])
+                scale_slices.append(scale[r0:r1, c0 // 128:c1 // 128])
+            c0, c1 = col_slice
+            local_k = c1 - c0
+            local_w3 = (local_k // 16) * 3
+            total_rows = sum(part.shape[0] for part in weights_slices)
+            padded_rows = (
+                ((total_rows + row_alignment - 1) // row_alignment) * row_alignment
+                if row_alignment > 1
+                else total_rows
+            )
+            if padded_rows <= 0 or padded_rows % 16:
+                raise ValueError(
+                    f"HEXINT6 projection group requires 16-aligned concatenated rows; got {padded_rows}"
+                )
+            w_u32 = (
+                torch.zeros((padded_rows, local_w3), dtype=torch.uint32, device=self.device)
+                if padded_rows != total_rows
+                else torch.empty((total_rows, local_w3), dtype=torch.uint32, device=self.device)
+            )
+            s_f16 = (
+                torch.zeros((padded_rows, local_k // 128), dtype=torch.float16, device=self.device)
+                if padded_rows != total_rows
+                else torch.empty((total_rows, local_k // 128), dtype=torch.float16, device=self.device)
+            )
+            offset = 0
+            for w_part, s_part in zip(weights_slices, scale_slices, strict=True):
+                end = offset + w_part.shape[0]
+                if w_part.dtype == torch.int32:
+                    self._copy(w_u32[offset:end].view(torch.int32), w_part)
+                else:
+                    self._copy(w_u32[offset:end], w_part)
+                self._copy(s_f16[offset:end], s_part)
+                offset = end
+            self._session.flush()
+            sign_bits = pack_rht_signs_u32(
+                rht_seed,
+                full_k,
+                col_start=c0,
+                col_end=c1,
+                device=self.device,
+                allocate=allocate,
+            )
+            w_packed, s_packed, sign_bits = prepare_hx6_linear_weight(
+                w_u32, s_f16, sign_bits, allocate=allocate
+            )
+            for tensor in (w_packed, s_packed, sign_bits):
+                record_numeric_tensor(tensor)
+            return HexInt6Weight(
                 w_packed=w_packed,
                 s_packed=s_packed,
                 sign_bits=sign_bits,
