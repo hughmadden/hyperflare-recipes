@@ -80,7 +80,13 @@ from hyperflare_recipes.components.parallel_draft import (
 from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from hyperflare_recipes.components.weight_gather import BOUND_NEXT_LAYER
-from .attention import AttentionGeometry, AttentionIndices, CompressionGeometry, ShardAttentionInputs
+from .attention import (
+    AttentionGeometry,
+    AttentionIndices,
+    CompressionGeometry,
+    ShardAttentionInputs,
+    _slice_shard_page_table,
+)
 from .decoder import (
     _PacedPendingMlpB,
     _collapse_and_normalize,
@@ -840,6 +846,8 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "dedup_map_indexed", False)),
         bool(getattr(attn, "mla_uses_request_page_table", False)),
         bool(getattr(attn, "mla_fuses_mxfp8_wo", False)),
+        bool(getattr(attn, "fused_mxfp8_wo", False)),
+        bool(getattr(attn, "sm89_verify_extend", False)),
         bool(getattr(attn, "mla_fused_q_rope", False)),
         bool(getattr(attn, "external_tail", False)),
         bool(getattr(attn, "split_swa_h24", False)),
@@ -5143,11 +5151,20 @@ class _RowShardStemStage:
                     torch.index_select(metadata.requests, 0, ra).to(torch.int32).contiguous(),
                     torch.index_select(metadata.requests, 0, rb).to(torch.int32).contiguous(),
                 )
-                if not _compressed_mla_supports_request_ids():
-                    sh_pt = (
-                        torch.index_select(metadata.token_page_table, 0, ra),
-                        torch.index_select(metadata.token_page_table, 0, rb),
+                enc_layers = decoder.layers[: decoder.weights.config.decoder_start]
+                needs_token_pt = not _compressed_mla_supports_request_ids() or any(
+                    getattr(getattr(layer, "attention", None), "ratio", 0)
+                    and not getattr(getattr(layer, "attention", None), "mla_uses_request_page_table", False)
+                    for layer in enc_layers
+                )
+                if needs_token_pt:
+                    pt_a = _slice_shard_page_table(metadata.token_page_table, decoder.shard_tokens, ra)
+                    pt_b = (
+                        pt_a
+                        if pt_a.stride() == (0, 1)
+                        else _slice_shard_page_table(metadata.token_page_table, decoder.shard_tokens, rb)
                     )
+                    sh_pt = (pt_a, pt_b)
                 active_a = r2.lengths[: decoder.half_tokens].amax().view(1)
             shard_inputs = ShardAttentionInputs(
                 window_indices=_shard_pair(indices.window_indices, realized=False),
@@ -5901,8 +5918,87 @@ class _RowShardMonolithicEncoderBoundaryStage:
             cur_pending_w = start_l0(0, [source_metadata.token_ids], channel_token=weight_channel_token)
         incoming, pre_mix = _unpack_embed_incoming(decoder, source_metadata)
         indices = decoder.window_metadata(source_metadata)
+        shard_inputs = None
+        if getattr(decoder, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
+            ra, rb = decoder.shard_rows_a, decoder.shard_rows_b
+            rank_slot = getattr(decoder, "_shard_rank", None)
+            if getattr(decoder, "is_asym_row_shard", False):
+                h_s = decoder.half_tokens
+                s0_s = decoder._rank_row_offset
+                st_s = decoder.shard_tokens
+
+                def _shard_pair(tensor, *, realized=False):
+                    base = tensor if realized else torch.ops.flare.snapshot(tensor)
+                    return base[s0_s : s0_s + st_s], base[h_s + s0_s : h_s + s0_s + st_s]
+
+            elif rank_slot is not None:
+                rank_h = rank_slot.handle
+                world_s = decoder.world_size
+                st_s = decoder.shard_tokens
+
+                def _shard_pair(tensor, *, realized=False):
+                    base = tensor if realized else torch.ops.flare.snapshot(tensor)
+                    v = base.view(2, world_s, st_s, *tensor.shape[1:])
+                    return v[0].select(0, rank_h), v[1].select(0, rank_h)
+
+            else:
+
+                def _shard_pair(tensor, *, realized=False):
+                    return torch.index_select(tensor, 0, ra), torch.index_select(tensor, 0, rb)
+
+            angles_realized = bool(getattr(indices, "angles_realized", False))
+            sh_angles = {
+                key: _shard_pair(val, realized=angles_realized)
+                for key, val in (indices.angles or {}).items()
+                if key[1] == 0
+            }
+            sh_idx_len = sh_comp_len = sh_pt = sh_req_ids = active_a = None
+            if 2 in indices.ratios:
+                from hyperflare_recipes.components.compressed_mla import (
+                    supports_request_ids as _compressed_mla_supports_request_ids,
+                )
+
+                r2 = indices.ratios[2]
+                sh_idx_len = _shard_pair(r2.index_lengths, realized=True)
+                sh_comp_len = _shard_pair(r2.lengths, realized=True)
+                sh_req_ids = (
+                    torch.index_select(source_metadata.requests, 0, ra).to(torch.int32).contiguous(),
+                    torch.index_select(source_metadata.requests, 0, rb).to(torch.int32).contiguous(),
+                )
+                needs_token_pt = not _compressed_mla_supports_request_ids() or any(
+                    getattr(getattr(layer, "attention", None), "ratio", 0)
+                    and not getattr(getattr(layer, "attention", None), "mla_uses_request_page_table", False)
+                    for layer in decoder.layers[:decoder_start]
+                )
+                if needs_token_pt:
+                    pt_a = _slice_shard_page_table(source_metadata.token_page_table, decoder.shard_tokens, ra)
+                    pt_b = (
+                        pt_a
+                        if pt_a.stride() == (0, 1)
+                        else _slice_shard_page_table(source_metadata.token_page_table, decoder.shard_tokens, rb)
+                    )
+                    sh_pt = (pt_a, pt_b)
+                active_a = r2.lengths[: decoder.half_tokens].amax().view(1)
+            shard_inputs = ShardAttentionInputs(
+                window_indices=_shard_pair(indices.window_indices, realized=False),
+                window_lengths=_shard_pair(indices.window_lengths, realized=True),
+                angles=sh_angles,
+                index_lengths=sh_idx_len,
+                compressed_lengths=sh_comp_len,
+                page_table=sh_pt,
+                request_ids=sh_req_ids,
+                active_width_a=active_a,
+            )
         has_image_mask = any(layer.has_image_mask for layer in decoder.layers)
         image_mask = torch.ops.flare.snapshot(source_metadata.token_ids >= 129280) if has_image_mask else None
+        image_mask_dma = (
+            (
+                torch.index_select(image_mask, 0, decoder.shard_rows_a),
+                torch.index_select(image_mask, 0, decoder.shard_rows_b),
+            )
+            if image_mask is not None and getattr(decoder, "row_shard_dma", False)
+            else None
+        )
         selection = ((None, None), None, None) if getattr(decoder, "row_shard_attention", False) else (None, None, None)
         engram_states = {
             c: {"partial": None, "chunks": [], "proj_weight_chunks": [], "expected_chunks": decoder.engram_consumers[c][0]}
@@ -5960,13 +6056,16 @@ class _RowShardMonolithicEncoderBoundaryStage:
                     weight_channel_token=weight_channel_token,
                     weight_handoff=weight_handoff,
                 )
+            if shard_inputs is not None:
+                layer_kw["shard_inputs"] = shard_inputs
+            layer_image_mask = image_mask_dma if getattr(layer, "row_shard_dma", False) else image_mask
             incoming, pre_mix, _, selection = layer(
                 incoming,
                 pre_mix,
                 source_metadata,
                 indices,
                 selection,
-                image_mask=image_mask,
+                image_mask=layer_image_mask,
                 engram_projected=engram_projected,
                 engram_gathered=engram_gathered,
                 engram_project=engram_project,
@@ -6055,13 +6154,19 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             angles_dict = getattr(decoder.window_metadata, "angles", None) or {}
             sh_angle_keys = tuple(sorted(k for k in angles_dict if k[1] == 0))
             has_r2 = 2 in self._geom_layout.ratio_ids
+            enc_layers = decoder.layers[: decoder.weights.config.decoder_start]
+            needs_token_pt = not _compressed_mla_supports_request_ids() or any(
+                getattr(getattr(layer, "attention", None), "ratio", 0)
+                and not getattr(getattr(layer, "attention", None), "mla_uses_request_page_table", False)
+                for layer in enc_layers
+            )
             self._shard_layout = _ShardInputsLayout(
                 shard_tokens=int(decoder.shard_tokens),
                 width=int(decoder.window_metadata.width),
                 blocks=self._meta_layout.blocks,
                 angle_keys=sh_angle_keys,
                 has_r2=has_r2,
-                has_page_table=bool(has_r2 and not _compressed_mla_supports_request_ids()),
+                has_page_table=bool(has_r2 and needs_token_pt),
                 device=self._meta_layout.device,
             )
         self._has_packing = decoder.packing is not None
@@ -6085,6 +6190,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "row_shard_roce", False)
+            or getattr(decoder, "engram_overlaps", None)
         ):
             return None
         tokens = self._meta_layout.tokens
@@ -6134,6 +6240,12 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._geom_layout.has_image_mask,
                 self._suffix_meta_layout.has_steering_scale,
                 self._suffix_geom_layout.has_image_mask,
+                getattr(decoder, "embedding_a2a", None) is not None,
+                bool(getattr(decoder, "shard_host_rows", False)),
+                tuple(
+                    _attention_sig(getattr(layer, "attention", None))
+                    for layer in decoder.layers[: int(decoder.weights.config.decoder_start)]
+                ),
             )
             mono_stage = CompiledStage(
                 key=f"ds41_rs_mono_enc_c{tokens}_{_short_sig_tag(mono_sig)}",
@@ -6251,6 +6363,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             raw_hist_spec is not None,
             self._meta_layout.has_steering_scale,
             self._geom_layout.has_image_mask,
+            getattr(decoder, "embedding_a2a", None) is not None,
+            bool(getattr(decoder, "shard_host_rows", False)),
             _layer_structural_signature(
                 enc_layers[0],
                 in_mode="rs_two",

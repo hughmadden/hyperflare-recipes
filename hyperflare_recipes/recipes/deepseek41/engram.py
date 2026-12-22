@@ -38,6 +38,33 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.linear import QuantizedProjection
+from hyperflare_recipes.components.sm89 import is_sm89, sm89_env_raw
+
+
+def engram_allgather_min_tokens(device=None, *, world_size: int, sm89: bool | None = None) -> int:
+    """Return the minimum token count for Engram AllGather + full projection.
+
+    On SM89 TP8, defaults to 64 (controllable via FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS;
+    set to 512 to revert decode/verify graphs to W2C chunked all-reduce behavior).
+    All other topologies keep the 512-token threshold.
+    """
+    is_ada = (device is not None and is_sm89(device)) if sm89 is None else bool(sm89)
+    if not (is_ada and world_size == 8):
+        return 512
+    raw = sm89_env_raw("FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS")
+    if not raw or raw == "auto":
+        return 64
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS must be a positive integer or 'auto', got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"FLARE_SM89_ENGRAM_ALLGATHER_MIN_TOKENS must be a positive integer or 'auto', got {raw!r}"
+        )
+    return value
 from ignition.components.engram import (
     EngramInputs,
     PreparedEngramLookup,
@@ -2806,6 +2833,7 @@ class PreparedEngram:
         self.pool = pool
         self.policy = policy
         tokens, device = metadata.token_ids.numel(), source.device
+        self.tokens = tokens
         mask, gathered, projected = scratch.mask, scratch.gathered, scratch.projected
         local, partial = scratch.local, scratch.partial
         chunk = local.shape[0]
@@ -2835,12 +2863,13 @@ class PreparedEngram:
             else (gather_runtime if isinstance(gather_runtime, pcie.DmaAllReduce) else None)
         )
         is_dma = dma_ag_runtime is not None
+        min_gather_tokens = engram_allgather_min_tokens(device, world_size=tables.shard.world_size)
         self.use_projection_gather = bool(
             self.sharded
             and is_dma
             and weights.get("projection_gather", False)
             and "projection_full" not in weights
-            and tokens >= 512
+            and tokens >= min_gather_tokens
             and not self.chunked
         )
         use_roce_gather = (
@@ -2849,14 +2878,22 @@ class PreparedEngram:
             and row_shard is not None
             and row_shard_surfaces(runtime)
             and "projection_full" in weights
-            and tokens >= 512
+            and tokens >= min_gather_tokens
+        )
+        dma_ag_ok = (
+            is_dma
+            and (
+                dma_ag_runtime.should_all_gather(local[:1])
+                if hasattr(dma_ag_runtime, "should_all_gather")
+                else True
+            )
         )
         self.use_all_gather = (
             self.sharded
             and ("projection_full" in weights or self.use_projection_gather)
-            and tokens >= 512
+            and tokens >= min_gather_tokens
             and not self.chunked
-            and (is_dma or use_roce_gather)
+            and (dma_ag_ok or use_roce_gather)
         )
         ag_runtime = dma_ag_runtime if (self.use_all_gather and is_dma) else runtime
         self.ag_is_dcp = False
@@ -2899,7 +2936,11 @@ class PreparedEngram:
 
         self.world_size = tables.shard.world_size
         self.local_cols = local_cols
-        self.row_shard = True if (row_shard is not None and self.use_all_gather) else None
+        self.row_shard = (
+            True
+            if (row_shard is not None and (self.use_all_gather or (self.sharded and is_dma and tokens >= 512)))
+            else None
+        )
         self.use_all_to_all = False
         self.half_tokens = 0
         self.shard_rows = 0
@@ -4395,6 +4436,13 @@ class PreparedEngram:
         local = self.lookup_local(source, metadata)
         return self.projection(local)
 
+    def reduced_rows(self, reduced):
+        """Select both owner half-shards after all five vectors per token have been reduced."""
+        projected = reduced.view(self.tokens, 25600)
+        if self.row_shard_indices is not None:
+            projected = torch.index_select(projected, 0, self.row_shard_indices)
+        return projected
+
     def mix(self, source, projected, metadata):
         mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
         if self.row_shard_indices is not None:
@@ -4509,5 +4557,5 @@ class PreparedEngram:
             return torch.cat(parts, dim=0)
         projected = self.project(source, metadata)
         if self.sharded:
-            projected = self.reduce(projected.view(-1, 5120)).view(source.shape[0], 25600)
+            projected = self.reduced_rows(self.reduce(projected.view(-1, 5120)))
         return self.mix(source, projected, metadata)

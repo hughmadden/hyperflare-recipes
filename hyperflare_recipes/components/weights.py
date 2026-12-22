@@ -210,19 +210,142 @@ def _plan_uses_w4a8_qmma(plan) -> bool:
         return False
 
 
+def _expert_weights_device_and_tensor(weights, explicit_device=None):
+    """Resolve authoritative weight ``(device, tensor)`` in strict FIFO priority order.
+
+    Authoritative weight tensors (``w13``, ``w2``, ``w1_fp4``, ``w2_fp4``,
+    ``w13_weight``, ``w2_weight``, ``w13_rp``, ``w2_rp``, ``w13_seeds``,
+    ``w2_seeds``, ``codes``, or nested ``packed`` / ``_impl``) are always
+    inspected before scale tensors, scratch buffers, or container ``.device``
+    metadata so CPU/mismatched scale buffers never shadow GPU weight tensors.
+    """
+    from collections import deque
+    import torch
+
+    primary_attrs = (
+        "w13",
+        "w2",
+        "w1_fp4",
+        "w2_fp4",
+        "w13_weight",
+        "w2_weight",
+        "w13_rp",
+        "w2_rp",
+        "w13_seeds",
+        "w2_seeds",
+        "codes",
+        "packed",
+        "_impl",
+    )
+    primary_dict_keys = primary_attrs
+    fallback_attrs = (
+        "w13_block_scales",
+        "w2_block_scales",
+        "w13_scales",
+        "w2_scales",
+        "w13_scale_scratch",
+        "w2_scale_scratch",
+    )
+
+    def _scan(root, *, include_fallback: bool):
+        visited: set[int] = set()
+        queue = deque([root])
+        leaf_device = None
+        container_device = None
+        while queue:
+            item = queue.popleft()
+            if item is None or isinstance(item, (str, bytes, int, float, bool)):
+                continue
+            obj_id = id(item)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            if isinstance(item, torch.Tensor):
+                return item.device, None, item
+            if isinstance(item, (tuple, list)):
+                queue.extend(item)
+                continue
+            if isinstance(item, dict):
+                for key in primary_dict_keys:
+                    val = item.get(key)
+                    if val is not None:
+                        queue.append(val)
+                if include_fallback:
+                    for key, val in item.items():
+                        if key not in primary_dict_keys and val is not None:
+                            queue.append(val)
+                continue
+            pushed_primary = False
+            for attr in primary_attrs:
+                val = getattr(item, attr, None)
+                if val is not None:
+                    queue.append(val)
+                    pushed_primary = True
+            has_fallback = False
+            for attr in fallback_attrs:
+                val = getattr(item, attr, None)
+                if val is not None:
+                    has_fallback = True
+                    if include_fallback:
+                        queue.append(val)
+            dev = getattr(item, "device", None)
+            if dev is not None:
+                try:
+                    parsed = torch.device(dev)
+                except (TypeError, ValueError):
+                    parsed = None
+                if parsed is not None:
+                    if not pushed_primary and not has_fallback and leaf_device is None:
+                        leaf_device = parsed
+                    elif container_device is None:
+                        container_device = parsed
+        return leaf_device, container_device, None
+
+    dev, container_dev, tensor = _scan(weights, include_fallback=False)
+    if dev is None and tensor is None:
+        fb_dev, fb_container_dev, tensor = _scan(weights, include_fallback=True)
+        dev = fb_dev if fb_dev is not None else (container_dev if container_dev is not None else fb_container_dev)
+    if explicit_device is not None:
+        explicit = torch.device(explicit_device)
+        matched_tensor = (
+            tensor
+            if tensor is not None
+            and (
+                tensor.device == explicit
+                or (explicit.index is None and tensor.device.type == explicit.type)
+            )
+            else None
+        )
+        return explicit, matched_tensor
+    return dev, tensor
+
+
+def _expert_weights_device(weights, explicit_device=None):
+    """Best-effort authoritative device resolution from a b12x expert weight container."""
+    dev, _ = _expert_weights_device_and_tensor(weights, explicit_device)
+    return dev
+
+
 def prepare_experts_weights(*, plan, weights, w4a8_weight_pack: str | None = None, **kwargs):
     """Prepare b12x MoE weights and route any retained CUDA launch workspaces into retained storage."""
     from b12x.moe import fused_moe as moe
+    from .sm89 import is_sm89_safe
 
+    weight_device, weight_tensor = _expert_weights_device_and_tensor(weights, kwargs.get("device"))
+    sm89 = is_sm89_safe(weight_device, tensor=weight_tensor)
     if w4a8_weight_pack is None:
         resolved_pack = (
             W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
-            if (_plan_uses_w4a8_qmma(plan) and supports_w4a8_canonical_presplit())
+            if (_plan_uses_w4a8_qmma(plan) and supports_w4a8_canonical_presplit() and not sm89)
             else W4A8_WEIGHT_PACK_STANDARD
         )
     else:
         resolved_pack = normalize_w4a8_weight_pack(w4a8_weight_pack)
     if resolved_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+        if sm89:
+            raise ValueError(
+                "SM89 W4A8 experts do not support w4a8_weight_pack='canonical_presplit'"
+            )
         if not supports_w4a8_canonical_presplit():
             raise ValueError(
                 "W4A8 weight_pack='canonical_presplit' requires FlashInfer/b12x with "
@@ -2031,14 +2154,18 @@ class DirectWeightLoader:
         from b12x.moe import fused_moe as moe
         from b12x.quantization import swizzle_block_scale
         from .sm103 import is_sm103
+        from .sm89 import is_sm89
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
         resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
         prefixes = tuple(prefixes)
         sm103 = is_sm103(self.device)
+        sm89 = is_sm89(self.device)
         if sm103 and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
             raise ValueError("SM103 FP4 experts do not support W4A8 canonical_presplit weight packing")
+        if sm89 and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM89 FP4 experts do not support W4A8 canonical_presplit weight packing")
         if type(a16_max_tokens) is not int or a16_max_tokens < 0:
             raise ValueError("a16_max_tokens must be a nonnegative integer")
         if a16_max_tokens and sm103:
@@ -2096,9 +2223,9 @@ class DirectWeightLoader:
         if format == "mxfp4" and not sm103:
             packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
             reuse13 = _mxfp4_source_reuse(w1_rows, hidden_size, activation_mode=activation_mode,
-                                         packing=packing, n64_repack=local % 128 == 64)
+                                         packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
             reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
-                                        packing=packing, n64_repack=local % 128 == 64)
+                                        packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
         alloc13 = (persistent_zeros if padded_local != local else persistent_empty) if reuse13[0] else (
             torch.zeros if padded_local != local else torch.empty)
         alloc2 = (persistent_zeros if padded_local != local else persistent_empty) if reuse2[0] else (
@@ -2370,11 +2497,14 @@ class DirectWeightLoader:
         import torch
         from b12x.moe import fused_moe as moe
         from .sm103 import is_sm103
+        from .sm89 import is_sm89
 
         self._require_open()
         resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
         if is_sm103(self.device) and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
             raise ValueError("SM103 MXFP4-CSF experts do not support W4A8 canonical_presplit weight packing")
+        if is_sm89(self.device) and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM89 MXFP4-CSF experts do not support W4A8 canonical_presplit weight packing")
         pack_kwargs = {} if resolved_weight_pack is None else {"w4a8_weight_pack": resolved_weight_pack}
         prefixes = tuple(prefixes)
         if not prefixes or hidden_size <= 0 or hidden_size % 128:
@@ -2390,6 +2520,9 @@ class DirectWeightLoader:
                 if (scratch.device != torch.device(self.device) or scratch.dtype != torch.uint8
                         or scratch.numel() < prod(shape) or not scratch.is_contiguous()):
                     raise ValueError("MXFP4-CSF scale scratch shape, dtype, device, or layout mismatch")
+        from .sm89 import is_sm89
+
+        sm89 = is_sm89(self.device)
         gate, up, down = projection_names
         plan = moe.plan_weights(
             source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
@@ -2398,9 +2531,9 @@ class DirectWeightLoader:
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
         packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
         reuse13 = _mxfp4_source_reuse(2 * local, hidden_size, activation_mode=activation_mode,
-                                      packing=packing, n64_repack=local % 128 == 64)
+                                      packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
         reuse2 = _mxfp4_source_reuse(hidden_size, local, activation_mode=activation_mode,
-                                     packing=packing, n64_repack=local % 128 == 64)
+                                     packing=packing, n64_repack=local % 128 == 64, sm89=sm89)
         w13 = (persistent_empty if reuse13[0] else torch.empty)(
             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
         w2 = (persistent_empty if reuse2[0] else torch.empty)(
@@ -2623,9 +2756,14 @@ class DirectWeightLoader:
         return result
 
 
-def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):
+def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack, sm89=False):
     if activation_mode == "a16":
         return True, packing == "mma_packed"
+    if sm89:
+        # Ada reuses native nibbles and linear UE8M0 scales, including TP8 K=288.
+        if rows % 32 or columns % 32:
+            raise ValueError("SM89 MXFP4 expert rows and columns must be 32-aligned")
+        return True, True
     if n64_repack:
         return True, True
     from b12x.moe.fused_moe import (
