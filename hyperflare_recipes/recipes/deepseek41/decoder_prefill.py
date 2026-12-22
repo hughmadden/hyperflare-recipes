@@ -31,12 +31,22 @@ class DecoderSuffix:
 
 class PreparedDecoderSuffix:
     def __init__(self, metadata, *, window=128):
-        if metadata.starts.numel() != 1 or metadata.positions.numel() <= window or window <= 0:
+        batch = int(metadata.starts.numel())
+        suffix_tokens = batch * window
+        if batch < 1 or window <= 0 or metadata.positions.numel() <= suffix_tokens:
             raise ValueError("decoder suffix packing requires one prefill chunk larger than its window")
         self.window = window
-        self.metadata = Metadata.allocate(window, 1, metadata.page_table.shape[1], metadata.positions.device,
-                                          samples=metadata.sample_indices.numel(),
-                                          steering=getattr(metadata, "steering_scale", None) is not None)
+        self.batch = batch
+        self.suffix_tokens = suffix_tokens
+        self.metadata = Metadata.allocate(
+            suffix_tokens,
+            batch,
+            metadata.page_table.shape[1],
+            metadata.positions.device,
+            samples=metadata.sample_indices.numel(),
+            max_query_tokens=window,
+            steering=getattr(metadata, "steering_scale", None) is not None,
+        )
         self.replay_start = torch.zeros_like(metadata.starts)
 
     def functional(self):
@@ -44,26 +54,78 @@ class PreparedDecoderSuffix:
         return self
 
     def begin(self, source):
-        offsets = torch.arange(self.window, device=source.positions.device)
-        count = source.lengths[0].long()
-        kept = count.clamp(max=self.window)
-        skipped = count - kept
-        indices = (source.query_start_loc[0] + skipped + offsets).clamp(0, source.positions.numel() - 1)
-        live = (offsets < kept) & (source.positions[indices] >= 0)
+        device = source.positions.device
+        batch = int(source.starts.numel())
+        total_out = batch * self.window
+        t_in = int(source.positions.numel())
+        counts = source.lengths.long()
+        kept = counts.clamp(min=0, max=self.window)
+        skipped = counts - kept
         starts = source.starts + skipped
-        pages = source.page_table
+        replay_start = torch.where(skipped > 0, starts, torch.zeros_like(starts))
+        qsl_long = torch.cat(
+            (torch.zeros(1, dtype=torch.int64, device=device), kept.cumsum(0))
+        )
+        total_kept = qsl_long[-1]
+        if batch == 1:
+            offsets = torch.arange(self.window, dtype=torch.int64, device=device)
+            indices = (
+                source.query_start_loc[0].long() + skipped[0] + offsets
+            ).clamp(0, t_in - 1)
+            live = (offsets < kept[0]) & (source.positions[indices] >= 0)
+            requests_out = torch.zeros(self.window, dtype=torch.int64, device=device)
+            token_page_table = source.page_table.expand(self.window, -1)
+            sample_indices = (source.sample_indices - skipped[0]).clamp(0, self.window - 1)
+        else:
+            tokens = torch.arange(total_out, dtype=torch.int64, device=device)
+            in_req = (tokens[:, None] >= qsl_long[:-1][None, :]) & (
+                tokens[:, None] < qsl_long[1:][None, :]
+            )
+            in_any = in_req.any(dim=1)
+            req_idx = in_req.to(torch.int64).argmax(dim=1)
+            local_off = tokens - qsl_long[:-1][req_idx]
+            indices = (
+                source.query_start_loc[:-1].long()[req_idx]
+                + skipped[req_idx]
+                + local_off
+            ).clamp(0, t_in - 1)
+            live = in_any & (source.positions[indices] >= 0)
+            requests_out = torch.where(live, req_idx, torch.zeros_like(req_idx))
+            token_page_table = source.page_table[requests_out]
+            if int(source.sample_indices.numel()) == batch:
+                sample_indices = (
+                    qsl_long[:-1]
+                    + (
+                        source.sample_indices.long()
+                        - source.query_start_loc[:-1].long()
+                        - skipped
+                    )
+                ).clamp(0, total_out - 1)
+            else:
+                src = source.sample_indices.long()
+                safe_src = src.clamp(0, t_in - 1)
+                ends = source.query_start_loc[1:].long()
+                row = (safe_src[:, None] >= ends[None, :]).sum(dim=1).clamp(0, batch - 1)
+                local = (
+                    src
+                    - source.query_start_loc[:-1].long()[row]
+                    - skipped[row]
+                )
+                sample_indices = (qsl_long[:-1][row] + local).clamp(0, total_out - 1)
         metadata = Metadata(
             token_ids=torch.where(live, source.token_ids[indices], 0),
-            sample_indices=(source.sample_indices - skipped).clamp(0, self.window - 1),
-            query_start_loc=torch.cat((torch.zeros(1, dtype=torch.int32, device=offsets.device), kept.view(1).int())),
+            sample_indices=sample_indices,
+            query_start_loc=qsl_long.int(),
             state_rows=source.state_rows,
             starts=starts,
-            lengths=kept.view(1).int(),
-            requests=torch.zeros(self.window, dtype=torch.int64, device=offsets.device),
+            lengths=kept.int(),
+            requests=requests_out,
             positions=torch.where(live, source.positions[indices], -1),
-            page_table=pages,
-            token_page_table=pages.expand(self.window, -1),
-            live_counts=torch.cat((kept.view(1).int(), source.live_counts[1:])),
+            page_table=source.page_table,
+            token_page_table=token_page_table,
+            live_counts=torch.cat(
+                (total_kept.view(1).int(), source.live_counts[1:])
+            ),
             max_query_tokens=self.window,
             steering_scale=(
                 None
@@ -71,7 +133,7 @@ class PreparedDecoderSuffix:
                 else torch.where(live[:, None], source.steering_scale[indices], 0.0)
             ),
         )
-        return DecoderSuffix(metadata, indices, live, torch.where(skipped > 0, starts, 0))
+        return DecoderSuffix(metadata, indices, live, replay_start)
 
 
 def encoder_capacities(requested, prefill_capacities, *, chunk):

@@ -6,13 +6,22 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 import inspect
+import itertools
+import threading
+import weakref
 
 import torch
 from b12x.moe import fused_moe
 from b12x.moe.fused_moe.workloads import TUNING_WORKLOAD_VERSION
+try:
+    from b12x.moe import _fused_router_topk
+except Exception:
+    _fused_router_topk = None
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.fixtures import fused_moe as moe_fixtures
@@ -21,6 +30,209 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, declare, register_finalizer
 
 _ASYNC_CSF_PERSISTENT_CTAS = 376
+_FUSED_ROUTER_TOPK_RUNNERS: dict[int, object] = {}
+_FUSED_ROUTER_TOPK_HANDLES = itertools.count(1)
+_FUSED_ROUTER_TOPK_LOCK = threading.RLock()
+_FUSED_ROUTER_TOPK_COND = threading.Condition(_FUSED_ROUTER_TOPK_LOCK)
+_FUSED_ROUTER_TOPK_INFLIGHT: dict[int, int] = {}
+_FUSED_ROUTER_TOPK_CLOSING: set[int] = set()
+_SESSION_FUSED_ROUTER_HANDLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SESSION_FUSED_ROUTER_HANDLES_STRONG: dict[int, tuple[object, set[int]]] = {}
+
+
+def _session_fused_router_handles_locked(session, *, create: bool):
+    """Return the mutable handle set owned by ``session`` while holding the router lock."""
+    try:
+        handles = _SESSION_FUSED_ROUTER_HANDLES.get(session)
+        if handles is None:
+            if not create:
+                return None
+            handles = set()
+            _SESSION_FUSED_ROUTER_HANDLES[session] = handles
+        return handles
+    except TypeError:
+        pass
+    key = id(session)
+    entry = _SESSION_FUSED_ROUTER_HANDLES_STRONG.get(key)
+    if entry is None or entry[0] is not session:
+        if not create:
+            return None
+        handles = set()
+        _SESSION_FUSED_ROUTER_HANDLES_STRONG[key] = (session, handles)
+        return handles
+    return entry[1]
+
+
+def _register_session_fused_router_handle_locked(session, handle: int) -> None:
+    handles = _session_fused_router_handles_locked(session, create=True)
+    handles.add(int(handle))
+
+
+def _unregister_session_fused_router_handle_locked(session, handle: int) -> None:
+    handles = _session_fused_router_handles_locked(session, create=False)
+    if handles is not None:
+        handles.discard(int(handle))
+        if not handles:
+            try:
+                _SESSION_FUSED_ROUTER_HANDLES.pop(session, None)
+            except TypeError:
+                pass
+            key = id(session)
+            entry = _SESSION_FUSED_ROUTER_HANDLES_STRONG.get(key)
+            if entry is not None and entry[0] is session and not entry[1]:
+                _SESSION_FUSED_ROUTER_HANDLES_STRONG.pop(key, None)
+
+
+def _remove_fused_router_handle_from_sessions_locked(handle: int) -> None:
+    handle = int(handle)
+    empty_weak = []
+    for session, handles in list(_SESSION_FUSED_ROUTER_HANDLES.items()):
+        handles.discard(handle)
+        if not handles:
+            empty_weak.append(session)
+    for session in empty_weak:
+        _SESSION_FUSED_ROUTER_HANDLES.pop(session, None)
+    empty_strong = []
+    for key, (session, handles) in list(_SESSION_FUSED_ROUTER_HANDLES_STRONG.items()):
+        handles.discard(handle)
+        if not handles:
+            empty_strong.append(key)
+    for key in empty_strong:
+        _SESSION_FUSED_ROUTER_HANDLES_STRONG.pop(key, None)
+
+
+def _close_fused_router_handle(handle: int) -> None:
+    """Deregister one runner handle after all in-flight invocations complete."""
+    handle = int(handle)
+    with _FUSED_ROUTER_TOPK_COND:
+        _FUSED_ROUTER_TOPK_CLOSING.add(handle)
+        try:
+            while _FUSED_ROUTER_TOPK_INFLIGHT.get(handle, 0) > 0:
+                _FUSED_ROUTER_TOPK_COND.wait()
+        finally:
+            _FUSED_ROUTER_TOPK_RUNNERS.pop(handle, None)
+            _FUSED_ROUTER_TOPK_INFLIGHT.pop(handle, None)
+            _FUSED_ROUTER_TOPK_CLOSING.discard(handle)
+            _remove_fused_router_handle_from_sessions_locked(handle)
+
+
+def supports_fused_router_topk(device, max_rows=None, hidden=None, experts=None, top_k=None) -> bool:
+    """Return True only for SM120/SM121 CUDA devices within fused router geometry bounds."""
+    try:
+        dev = torch.device(device)
+    except (TypeError, RuntimeError, ValueError):
+        return False
+    if dev.type != "cuda":
+        return False
+    try:
+        cap = torch.cuda.get_device_capability(dev)
+    except Exception:
+        return False
+    try:
+        cap = (int(cap[0]), int(cap[1]))
+    except (TypeError, ValueError, IndexError):
+        return False
+    if cap not in ((12, 0), (12, 1)):
+        return False
+    if max_rows is not None and not (1 <= int(max_rows) <= 32):
+        return False
+    if hidden is not None and (int(hidden) < 64 or int(hidden) % 64 != 0):
+        return False
+    if experts is not None and not (1 <= int(experts) <= 1024):
+        return False
+    if top_k is not None:
+        if not (1 <= int(top_k) <= 32):
+            return False
+        if experts is not None and int(top_k) > int(experts):
+            return False
+    return True
+
+
+@torch.library.custom_op(
+    "flare::fused_router_topk",
+    mutates_args=("router_logits", "selected_logits", "ids", "weights", "partials", "arrive_counter"),
+)
+def _fused_router_topk_op(
+    normalized: torch.Tensor,
+    weight: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+    image_correction_bias: torch.Tensor | None,
+    image_mask: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    router_logits: torch.Tensor,
+    selected_logits: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    partials: torch.Tensor,
+    arrive_counter: torch.Tensor,
+    routed_scaling_factor: float,
+    handle: int,
+) -> None:
+    handle = int(handle)
+    with _FUSED_ROUTER_TOPK_COND:
+        if handle in _FUSED_ROUTER_TOPK_CLOSING or handle not in _FUSED_ROUTER_TOPK_RUNNERS:
+            raise RuntimeError(f"fused router top-k runner handle {handle} is not registered")
+        runner = _FUSED_ROUTER_TOPK_RUNNERS[handle]
+        _FUSED_ROUTER_TOPK_INFLIGHT[handle] = _FUSED_ROUTER_TOPK_INFLIGHT.get(handle, 0) + 1
+    try:
+        runner(
+            normalized,
+            weight,
+            partials,
+            arrive_counter,
+            selected_logits,
+            ids,
+            weights,
+            router_logits=router_logits,
+            correction_bias=correction_bias,
+            image_correction_bias=image_correction_bias,
+            image_mask=image_mask,
+            num_valid_tokens=num_valid_tokens,
+            routed_scaling_factor=float(routed_scaling_factor),
+        )
+    finally:
+        with _FUSED_ROUTER_TOPK_COND:
+            remaining = _FUSED_ROUTER_TOPK_INFLIGHT.get(handle, 0) - 1
+            if remaining > 0:
+                _FUSED_ROUTER_TOPK_INFLIGHT[handle] = remaining
+            else:
+                _FUSED_ROUTER_TOPK_INFLIGHT.pop(handle, None)
+            _FUSED_ROUTER_TOPK_COND.notify_all()
+
+
+@_fused_router_topk_op.register_fake
+def _fused_router_topk_op_fake(
+    normalized,
+    weight,
+    correction_bias,
+    image_correction_bias,
+    image_mask,
+    num_valid_tokens,
+    router_logits,
+    selected_logits,
+    ids,
+    weights,
+    partials,
+    arrive_counter,
+    routed_scaling_factor,
+    handle,
+) -> None:
+    del (
+        normalized,
+        weight,
+        correction_bias,
+        image_correction_bias,
+        image_mask,
+        num_valid_tokens,
+        router_logits,
+        selected_logits,
+        ids,
+        weights,
+        partials,
+        arrive_counter,
+        routed_scaling_factor,
+        handle,
+    )
 
 
 def _probe_csf_decode_cta_cap(decoder_obj) -> tuple[str, int] | None:
@@ -403,6 +615,632 @@ class PreparedRouter:
                              scratch.ids, scratch.weights, **options)
         if self.scratch is None:
             return scratch
+
+
+def _is_router_scratch_like(value) -> bool:
+    return isinstance(value, RouterScratch) or (
+        hasattr(value, "selected_logits")
+        and hasattr(value, "ids")
+        and hasattr(value, "weights")
+        and all(
+            isinstance(getattr(value, attr, None), torch.Tensor)
+            for attr in ("selected_logits", "ids", "weights")
+        )
+    )
+
+
+class PreparedFusedRouterTopK:
+    """Single-launch SM121 fused BF16 router GEMV and Top-K with caller-owned outputs."""
+
+    def __init__(
+        self,
+        *args,
+        weight=None,
+        normalized=None,
+        logits=None,
+        scratch=None,
+        session,
+        name,
+        score_func="softmax",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        correction_bias=None,
+        image_correction_bias=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        max_rows=None,
+        top_k=None,
+    ):
+        del name
+        positional_tensors = []
+        positional_scratch = scratch
+        for item in args:
+            if item is None:
+                continue
+            if _is_router_scratch_like(item):
+                if positional_scratch is not None:
+                    raise TypeError("fused router received more than one RouterScratch")
+                positional_scratch = item
+            elif isinstance(item, torch.Tensor):
+                positional_tensors.append(item)
+            else:
+                raise TypeError(f"unsupported fused router positional argument {type(item).__name__}")
+        float_tensors = [t for t in positional_tensors if t.dtype == torch.float32]
+        other_tensors = [t for t in positional_tensors if t.dtype != torch.float32]
+        if logits is None and float_tensors:
+            if len(float_tensors) != 1:
+                raise ValueError("fused router accepts at most one logits template tensor")
+            logits = float_tensors[0]
+        elif logits is not None and float_tensors:
+            raise ValueError("fused router received duplicate logits tensors")
+        if weight is None and normalized is None:
+            if len(other_tensors) == 2:
+                first, second = other_tensors
+                scratch_rows = None
+                if positional_scratch is not None:
+                    scratch_rows = int(positional_scratch.ids.shape[0])
+                if (
+                    scratch_rows is not None
+                    and int(first.shape[0]) == scratch_rows
+                    and int(second.shape[0]) != scratch_rows
+                ):
+                    normalized, weight = first, second
+                elif (
+                    scratch_rows is not None
+                    and int(second.shape[0]) == scratch_rows
+                    and int(first.shape[0]) != scratch_rows
+                ):
+                    normalized, weight = second, first
+                else:
+                    normalized, weight = first, second
+            elif len(other_tensors) == 1:
+                weight = other_tensors[0]
+            elif len(other_tensors) > 1:
+                raise ValueError("fused router received too many tensor arguments")
+        elif weight is None:
+            if len(other_tensors) > 1:
+                raise ValueError("fused router received too many tensor arguments")
+            if other_tensors:
+                weight = other_tensors[0]
+        elif normalized is None:
+            if len(other_tensors) > 1:
+                raise ValueError("fused router received too many tensor arguments")
+            if other_tensors:
+                normalized = other_tensors[0]
+        elif other_tensors:
+            raise ValueError("fused router received unexpected extra tensor arguments")
+        if not isinstance(weight, torch.Tensor):
+            raise ValueError("fused router top-k requires a BF16 router weight tensor")
+        if (
+            weight.ndim != 2
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+        ):
+            raise ValueError("fused router weight must be contiguous BF16 [experts, hidden]")
+        experts, hidden = map(int, weight.shape)
+        device = weight.device
+        if device.type != "cuda":
+            raise ValueError("fused router top-k requires CUDA tensors")
+        if positional_scratch is not None and not _is_router_scratch_like(positional_scratch):
+            raise ValueError("fused router scratch must provide selected_logits, ids, and weights")
+        scratch_obj = positional_scratch
+        if scratch_obj is None:
+            if top_k is None or type(top_k) is not int:
+                raise ValueError("fused router top-k requires top_k when no RouterScratch is supplied")
+            top_k_value = top_k
+        else:
+            scratch_ids = scratch_obj.ids
+            if not isinstance(scratch_ids, torch.Tensor) or scratch_ids.ndim != 2:
+                raise ValueError("fused router scratch ids must be a 2D int32 tensor")
+            top_k_value = int(scratch_ids.shape[1])
+            if top_k is not None and int(top_k) != top_k_value:
+                raise ValueError("fused router top_k disagrees with RouterScratch")
+        token_hints = []
+        if normalized is not None:
+            if not isinstance(normalized, torch.Tensor) or normalized.ndim != 2:
+                raise ValueError("fused router normalized template must be a 2D BF16 tensor")
+            if normalized.dtype != torch.bfloat16 or normalized.device != device:
+                raise ValueError("fused router normalized template must be BF16 on the weight device")
+            if int(normalized.shape[1]) != hidden:
+                raise ValueError("fused router normalized template width disagrees with weight")
+            token_hints.append(int(normalized.shape[0]))
+        if logits is not None:
+            if not isinstance(logits, torch.Tensor) or logits.ndim != 2:
+                raise ValueError("fused router logits template must be a 2D FP32 tensor")
+            if (
+                logits.dtype != torch.float32
+                or logits.device != device
+                or not logits.is_contiguous()
+                or int(logits.shape[1]) != experts
+            ):
+                raise ValueError(
+                    "fused router logits template must be contiguous FP32 [tokens, experts] on the weight device"
+                )
+            token_hints.append(int(logits.shape[0]))
+        if max_rows is not None:
+            if type(max_rows) is not int or max_rows < 1:
+                raise ValueError("fused router max_rows must be a positive integer")
+            token_hints.append(int(max_rows))
+        if scratch_obj is not None:
+            token_hints.append(int(scratch_obj.ids.shape[0]))
+        if not token_hints:
+            raise ValueError("fused router top-k requires tokens from normalized, logits, scratch, or max_rows")
+        tokens = token_hints[0]
+        if tokens < 1 or any(hint != tokens for hint in token_hints):
+            raise ValueError(f"fused router token geometry must agree and be positive, got {token_hints}")
+        if tokens > 32:
+            raise ValueError(f"fused router top-k supports at most 32 rows, got {tokens}")
+        if not (
+            1 <= experts <= 1024
+            and hidden >= 64
+            and hidden % 64 == 0
+            and 1 <= top_k_value <= min(32, experts)
+        ):
+            raise ValueError(
+                f"unsupported fused router geometry hidden={hidden}, experts={experts}, top_k={top_k_value}"
+            )
+        if not supports_fused_router_topk(device):
+            raise ValueError(
+                "fused router top-k requires SM120 or SM121 GPUs within supported geometry"
+            )
+        if normalized is not None and tuple(normalized.shape) != (tokens, hidden):
+            raise ValueError("fused router normalized template shape disagrees with tokens/hidden")
+        if logits is not None and tuple(logits.shape) != (tokens, experts):
+            raise ValueError("fused router logits template shape disagrees with tokens/experts")
+        if scratch_obj is None:
+            scratch_obj = RouterScratch.allocate(
+                tokens, device, experts=experts, top_k=top_k_value
+            )
+        expected = (tokens, top_k_value)
+        for label, tensor, dtype in (
+            ("selected_logits", scratch_obj.selected_logits, torch.float32),
+            ("ids", scratch_obj.ids, torch.int32),
+            ("weights", scratch_obj.weights, torch.float32),
+        ):
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tuple(tensor.shape) != expected
+                or tensor.dtype != dtype
+                or tensor.device != device
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(
+                    f"fused router scratch {label} must be contiguous {dtype} {expected} on {device}"
+                )
+        bias_dtype = correction_bias.dtype if correction_bias is not None else torch.float32
+        if bias_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(
+                f"fused router correction bias dtype must be float32 or bfloat16, got {bias_dtype}"
+            )
+        for label, bias in (
+            ("correction_bias", correction_bias),
+            ("image_correction_bias", image_correction_bias),
+        ):
+            if bias is None:
+                continue
+            if not isinstance(bias, torch.Tensor):
+                raise ValueError(f"fused router {label} must be a torch.Tensor")
+            if bias.device != device or bias.dtype != bias_dtype or not bias.is_contiguous():
+                raise ValueError(
+                    f"fused router {label} must be contiguous {bias_dtype} on {device}"
+                )
+            if bias.ndim != 1 or int(bias.shape[0]) < experts:
+                raise ValueError(
+                    f"fused router {label} must be 1D with at least {experts} elements, got {tuple(bias.shape)}"
+                )
+        if image_mask is not None:
+            if (
+                not isinstance(image_mask, torch.Tensor)
+                or image_mask.device != device
+                or image_mask.dtype not in (torch.bool, torch.uint8)
+                or not image_mask.is_contiguous()
+                or image_mask.numel() < tokens
+            ):
+                raise ValueError(
+                    "fused router image_mask must be contiguous bool/uint8 on the weight device with at least tokens elements"
+                )
+        if num_valid_tokens is not None:
+            if (
+                not isinstance(num_valid_tokens, torch.Tensor)
+                or num_valid_tokens.device != device
+                or num_valid_tokens.dtype != torch.int32
+                or not num_valid_tokens.is_contiguous()
+                or num_valid_tokens.numel() < 1
+            ):
+                raise ValueError(
+                    "fused router num_valid_tokens must be contiguous int32 on the weight device"
+                )
+        if logits is None:
+            if device.type == "cuda":
+                from ignition.preparation.persistent import persistent_empty
+
+                logits = persistent_empty((tokens, experts), torch.float32, device)
+            else:
+                logits = torch.empty((tokens, experts), dtype=torch.float32, device=device)
+        from b12x.moe import _fused_router_topk as router_module
+
+        if _fused_router_topk is not None:
+            router_module = _fused_router_topk
+        try:
+            ordinal = int(device.index) if device.index is not None else int(torch.cuda.current_device())
+        except Exception:
+            ordinal = 0 if device.index is None else int(device.index)
+        has_image_bias = image_correction_bias is not None and image_mask is not None
+        runner = router_module.compile_fused_router_topk(
+            ordinal,
+            hidden,
+            experts,
+            top_k_value,
+            max_rows=tokens,
+            score_func=str(score_func),
+            renormalize=bool(renormalize),
+            has_correction_bias=correction_bias is not None,
+            has_image_bias=has_image_bias,
+            has_valid_tokens=num_valid_tokens is not None,
+            bias_dtype=bias_dtype,
+            use_pdl=True,
+        )
+        split_k = int(getattr(runner, "split_k", 1))
+        n_blocks = int(getattr(runner, "n_blocks", (experts + 15) // 16))
+        if split_k < 1 or n_blocks < 1:
+            raise ValueError("compiled fused router runner reports invalid split_k/n_blocks")
+        partials_shape = (n_blocks, split_k, tokens, 16)
+        if device.type == "cuda":
+            from ignition.preparation.persistent import persistent_empty, persistent_zeros
+
+            partials = persistent_empty(partials_shape, torch.float32, device)
+            arrive_counter = persistent_zeros((n_blocks + 1,), torch.int32, device)
+        else:
+            partials = torch.empty(partials_shape, dtype=torch.float32, device=device)
+            arrive_counter = torch.zeros((n_blocks + 1,), dtype=torch.int32, device=device)
+        self.weight = weight
+        self.logits = logits
+        self.scratch = scratch_obj
+        self.device = device
+        self.tokens = tokens
+        self.hidden = hidden
+        self.experts = experts
+        self.top_k = top_k_value
+        self.score_func = str(score_func)
+        self.renormalize = bool(renormalize)
+        self.routed_scaling_factor = float(routed_scaling_factor)
+        self.correction_bias = correction_bias
+        self.image_correction_bias = image_correction_bias
+        self.has_image_bias = bool(has_image_bias)
+        self.has_valid_tokens = num_valid_tokens is not None
+        self._bound_image_mask = image_mask if has_image_bias else None
+        self._bound_num_valid_tokens = num_valid_tokens
+        self.partials = partials
+        self.arrive_counter = arrive_counter
+        self.right_hand_side = runner
+        self._handle = None
+        self.dynamic_options = ()
+        self._functional = False
+        self._closed = False
+        self._logits_layout = (tuple(logits.shape), logits.stride(), logits.dtype)
+        self._scratch_layouts = tuple(
+            (tuple(t.shape), t.stride(), t.dtype)
+            for t in (
+                scratch_obj.selected_logits,
+                scratch_obj.ids,
+                scratch_obj.weights,
+            )
+        )
+        record_numeric_tensor(weight)
+        if correction_bias is not None:
+            record_numeric_tensor(correction_bias)
+        if image_correction_bias is not None:
+            record_numeric_tensor(image_correction_bias)
+        with _FUSED_ROUTER_TOPK_LOCK:
+            handle = next(_FUSED_ROUTER_TOPK_HANDLES)
+            try:
+                _FUSED_ROUTER_TOPK_RUNNERS[handle] = runner
+                if session is not None:
+                    _register_session_fused_router_handle_locked(session, handle)
+            except BaseException:
+                _FUSED_ROUTER_TOPK_RUNNERS.pop(handle, None)
+                if session is not None:
+                    try:
+                        _unregister_session_fused_router_handle_locked(session, handle)
+                    except Exception:
+                        pass
+                raise
+            self._handle = handle
+
+    def close(self) -> None:
+        """Deregister the runner handle idempotently after in-flight calls finish."""
+        handle = getattr(self, "_handle", None)
+        if getattr(self, "_closed", False) and handle is None:
+            return
+        self._closed = True
+        if handle is not None:
+            _close_fused_router_handle(int(handle))
+        self._handle = None
+        self.right_hand_side = None
+
+    def functional(self, *, session):
+        """Allocate router logits and route outputs inside each traced forward."""
+        del session
+        if self._functional:
+            return self
+        if self._closed:
+            raise RuntimeError("fused router top-k has been closed")
+        self.dynamic_options = tuple(
+            name
+            for name, value in (
+                ("image_mask", self._bound_image_mask),
+                ("num_valid_tokens", self._bound_num_valid_tokens),
+            )
+            if value is not None
+        )
+        self._bound_image_mask = None
+        self._bound_num_valid_tokens = None
+        self.logits = None
+        self.scratch = None
+        self._functional = True
+        return self
+
+    def _allocate_outputs(self):
+        logits_shape, logits_stride, logits_dtype = self._logits_layout
+        logits = torch.empty_strided(
+            logits_shape, logits_stride, dtype=logits_dtype, device=self.device
+        )
+        scratch_tensors = tuple(
+            torch.empty_strided(shape, stride, dtype=dtype, device=self.device)
+            for shape, stride, dtype in self._scratch_layouts
+        )
+        return logits, RouterScratch(*scratch_tensors)
+
+    def _validate_image_mask(self, image_mask) -> torch.Tensor:
+        if (
+            not isinstance(image_mask, torch.Tensor)
+            or image_mask.device != self.device
+            or image_mask.dtype not in (torch.bool, torch.uint8)
+            or not image_mask.is_contiguous()
+            or image_mask.numel() < self.tokens
+        ):
+            raise ValueError(
+                "fused router image_mask must be contiguous bool/uint8 on the device with at least tokens elements"
+            )
+        return image_mask
+
+    def _validate_num_valid_tokens(self, num_valid_tokens) -> torch.Tensor:
+        if (
+            not isinstance(num_valid_tokens, torch.Tensor)
+            or num_valid_tokens.device != self.device
+            or num_valid_tokens.dtype != torch.int32
+            or not num_valid_tokens.is_contiguous()
+            or num_valid_tokens.numel() < 1
+        ):
+            raise ValueError("fused router num_valid_tokens must be contiguous int32 on the device")
+        return num_valid_tokens
+
+    def runtime_options(self, *, image_mask=None, num_valid_tokens=None):
+        options = {}
+        for name, value, allowed, bound, dynamic in (
+            (
+                "image_mask",
+                image_mask,
+                self.has_image_bias,
+                self._bound_image_mask,
+                "image_mask" in self.dynamic_options,
+            ),
+            (
+                "num_valid_tokens",
+                num_valid_tokens,
+                self.has_valid_tokens,
+                self._bound_num_valid_tokens,
+                "num_valid_tokens" in self.dynamic_options,
+            ),
+        ):
+            if value is not None:
+                if not allowed:
+                    raise ValueError(f"fused router was prepared without {name}")
+                options[name] = (
+                    self._validate_image_mask(value)
+                    if name == "image_mask"
+                    else self._validate_num_valid_tokens(value)
+                )
+            elif dynamic:
+                raise ValueError(f"functional fused router requires {name}")
+            elif bound is not None:
+                options[name] = bound
+            elif allowed:
+                raise ValueError(f"fused router requires {name}")
+        return options
+
+    def __call__(self, normalized: torch.Tensor, *, image_mask=None, num_valid_tokens=None):
+        if self._closed or self._handle is None:
+            raise RuntimeError("fused router top-k has been closed")
+        if (
+            not isinstance(normalized, torch.Tensor)
+            or normalized.ndim != 2
+            or normalized.dtype != torch.bfloat16
+            or not normalized.is_contiguous()
+            or tuple(normalized.shape) != (self.tokens, self.hidden)
+            or normalized.device != self.device
+        ):
+            raise ValueError(
+                f"fused router normalized input must be contiguous BF16 "
+                f"{(self.tokens, self.hidden)} on {self.device}"
+            )
+        options = self.runtime_options(image_mask=image_mask, num_valid_tokens=num_valid_tokens)
+        if self._functional:
+            logits, route = self._allocate_outputs()
+        else:
+            logits, route = self.logits, self.scratch
+        _fused_router_topk_op(
+            normalized,
+            self.weight,
+            self.correction_bias,
+            self.image_correction_bias,
+            options.get("image_mask"),
+            options.get("num_valid_tokens"),
+            logits,
+            route.selected_logits,
+            route.ids,
+            route.weights,
+            self.partials,
+            self.arrive_counter,
+            float(self.routed_scaling_factor),
+            int(self._handle),
+        )
+        return logits, route
+
+
+def close_session_fused_routers(session) -> None:
+    """Close every live fused router top-k runner registered for ``session`` idempotently."""
+    if session is None:
+        return
+    handles = None
+    with _FUSED_ROUTER_TOPK_LOCK:
+        try:
+            handles = _SESSION_FUSED_ROUTER_HANDLES.pop(session, None)
+        except TypeError:
+            handles = None
+        key = id(session)
+        entry = _SESSION_FUSED_ROUTER_HANDLES_STRONG.get(key)
+        if entry is not None and entry[0] is session:
+            strong_handles = _SESSION_FUSED_ROUTER_HANDLES_STRONG.pop(key)[1]
+            handles = strong_handles if handles is None else (handles | strong_handles)
+    if not handles:
+        return
+    first_error = None
+    for handle in sorted(handles):
+        try:
+            _close_fused_router_handle(handle)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+
+
+_FUSED_ROUTER_TRAVERSAL_ATTRS = (
+    "forward",
+    "decoder",
+    "target",
+    "source",
+    "draft",
+    "layers",
+    "layer",
+    "attention",
+    "experts",
+    "router",
+    "router_projection",
+    "fused_router_topk",
+    "router_topk",
+    "fused_router",
+    "head",
+    "module",
+    "modules",
+)
+
+
+def collect_fused_router_resources(*roots) -> tuple[PreparedFusedRouterTopK, ...]:
+    """Walk prepared graphs and return deduplicated fused router top-k runners."""
+    collected: list[PreparedFusedRouterTopK] = []
+    seen_objects: set[int] = set()
+    seen_resources: set[int] = set()
+    queue: deque[object] = deque(roots)
+    while queue:
+        obj = queue.popleft()
+        if obj is None:
+            continue
+        oid = id(obj)
+        if oid in seen_objects:
+            continue
+        seen_objects.add(oid)
+        if isinstance(obj, PreparedFusedRouterTopK):
+            if oid not in seen_resources:
+                seen_resources.add(oid)
+                collected.append(obj)
+            continue
+        if isinstance(obj, Mapping):
+            queue.extend(obj.values())
+            continue
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            queue.extend(obj)
+            continue
+        if isinstance(obj, (str, bytes, bool, int, float, torch.Tensor)):
+            continue
+        resolver = getattr(obj, "fused_router_resources", None)
+        if callable(resolver):
+            try:
+                resources = resolver()
+            except Exception:
+                resources = ()
+            if isinstance(resources, PreparedFusedRouterTopK):
+                queue.append(resources)
+            elif resources is not None:
+                try:
+                    queue.extend(resources)
+                except TypeError:
+                    pass
+        for attr in _FUSED_ROUTER_TRAVERSAL_ATTRS:
+            try:
+                value = getattr(obj, attr, None)
+            except Exception:
+                continue
+            if value is not None:
+                queue.append(value)
+    return tuple(collected)
+
+
+class FusedRouterCloser:
+    """Idempotently close collected fused router runners and session registrations."""
+
+    def __init__(self, session=None, resources=()):
+        self._closed = False
+        self._session_ref = None
+        self._session_strong = None
+        if session is not None:
+            try:
+                self._session_ref = weakref.ref(session)
+            except TypeError:
+                self._session_strong = session
+        dedup: list[PreparedFusedRouterTopK] = []
+        seen: set[int] = set()
+        for router in resources:
+            if router is not None and id(router) not in seen:
+                seen.add(id(router))
+                dedup.append(router)
+        self._resources = tuple(dedup)
+
+    def _resolve_session(self):
+        if self._session_ref is not None:
+            return self._session_ref()
+        return self._session_strong
+
+    def fused_router_resources(self) -> tuple:
+        return self._resources
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        resources = self._resources
+        session = self._resolve_session()
+        remaining = []
+        first_error = None
+        for router in resources:
+            try:
+                router.close()
+            except BaseException as error:
+                remaining.append(router)
+                if first_error is None:
+                    first_error = error
+        try:
+            close_session_fused_routers(session)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+        self._resources = tuple(remaining)
+        if first_error is None:
+            self._session_ref = None
+            self._session_strong = None
+            self._closed = True
+        else:
+            raise first_error
 
 
 def validate_a4_prefill_terms(a4_prefill_terms: int | None, *, a4_prefill: bool) -> None:
