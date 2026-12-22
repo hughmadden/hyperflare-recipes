@@ -721,7 +721,11 @@ class PreparedRoutedExperts:
                 if "num_valid_tokens" in route_inputs:
                     route_inputs["num_valid_tokens"] = torch.full_like(route_inputs["num_valid_tokens"], source.shape[0])
             prequant_inputs = {}
-            if prequant_mxfp8_tuning:
+            if prequant_mxfp8_tuning and moe_fixtures.state_accepts_prequant_mxfp8_sidecars(
+                state,
+                source.shape[0],
+                has_router_logits="router_logits" in route_inputs,
+            ):
                 prequant_values, prequant_scales = moe_fixtures.prequant_mxfp8_placeholders(source)
                 prequant_inputs = {
                     "prequant_a_values": prequant_values,

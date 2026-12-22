@@ -6,6 +6,7 @@
 
 import itertools
 import weakref
+from contextlib import contextmanager
 
 import torch
 from b12x.gemm import blockscaled
@@ -23,6 +24,12 @@ from hyperflare_recipes.components.linear import (
     pack_persistent_flags,
 )
 from hyperflare_recipes.components.rotary import _rotate_grouped
+from hyperflare_recipes.components.stream_fork import (
+    StreamFork,
+    check_cuda_work,
+    quarantine_cuda_work,
+    retire_forward_abort,
+)
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
@@ -167,6 +174,7 @@ def _run_projection_chain(
 ) -> None:
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
+    check_cuda_work()
     auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
@@ -264,6 +272,7 @@ def _start_encoded(source: torch.Tensor, weight_values: torch.Tensor, weight_mma
     from b12x.preparation.types import plan_from_handle
     from b12x.quantization import mxfp8
 
+    check_cuda_work()
     auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
@@ -286,6 +295,7 @@ def _start_preencoded(source: torch.Tensor, weight_values: torch.Tensor, weight_
     from b12x import gemm
     from b12x.preparation.types import plan_from_handle
 
+    check_cuda_work()
     auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
@@ -560,17 +570,16 @@ def _start_attn_q_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s: torch.Te
                        q_gain: torch.Tensor | None, q_act_scale: torch.Tensor | None,
                        q_scale_kind: int, q_out: torch.Tensor, layer_angles: torch.Tensor | None,
                        workspace: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
-                       stream: int) -> None:
-    auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
-    auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
-    with torch.cuda.stream(auxiliary):
+                       stream: int, handle: int) -> None:
+    with _query_fork(handle, query_low.device, stream, query_low, q_w, q_s, q_gain,
+                     q_act_scale, q_out, layer_angles, workspace) as (auxiliary, _):
         _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
                              q_out, workspace, q_plan, layer_angles, head_dim, rope_dim, auxiliary)
 
 
 @_start_attn_q_rope.register_fake
 def _fake_start_attn_q_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
-                            q_out, layer_angles, workspace, q_plan, head_dim, rope_dim, stream):
+                            q_out, layer_angles, workspace, q_plan, head_dim, rope_dim, stream, handle):
     pass
 
 
@@ -580,11 +589,10 @@ def _start_attn_q_rope_flags(
     q_gain: torch.Tensor | None, q_act_scale: torch.Tensor | None,
     q_scale_kind: int, q_out: torch.Tensor, layer_angles: torch.Tensor | None,
     workspace: torch.Tensor, q_flags: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
-    stream: int,
+    stream: int, handle: int,
 ) -> None:
-    auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
-    auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
-    with torch.cuda.stream(auxiliary):
+    with _query_fork(handle, query_low.device, stream, query_low, q_w, q_s, q_gain,
+                     q_act_scale, q_out, layer_angles, workspace, q_flags) as (auxiliary, _):
         _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
                              q_out, workspace, q_plan, layer_angles, head_dim, rope_dim, auxiliary,
                              flags=q_flags)
@@ -593,7 +601,7 @@ def _start_attn_q_rope_flags(
 @_start_attn_q_rope_flags.register_fake
 def _fake_start_attn_q_rope_flags(
     query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
-    q_out, layer_angles, workspace, q_flags, q_plan, head_dim, rope_dim, stream,
+    q_out, layer_angles, workspace, q_flags, q_plan, head_dim, rope_dim, stream, handle,
 ):
     pass
 
@@ -603,30 +611,28 @@ def _start_attn_preencoded_rope(query_low: torch.Tensor, q_w: torch.Tensor, q_s:
                                 q_out: torch.Tensor, values_base: torch.Tensor, row_base: torch.Tensor,
                                 mma_base: torch.Tensor, layer_angles: torch.Tensor | None,
                                 workspace: torch.Tensor, q_plan: int, head_dim: int, rope_dim: int,
-                                stream: int) -> None:
-    auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
-    auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
-    with torch.cuda.stream(auxiliary):
+                                stream: int, handle: int) -> None:
+    with _query_fork(handle, query_low.device, stream, query_low, q_w, q_s, q_out,
+                     values_base, row_base, mma_base, layer_angles, workspace) as (auxiliary, _):
         _run_encoded_with_rope(values_base, mma_base, q_w, q_s, q_out, workspace,
                                q_plan, layer_angles, head_dim, rope_dim, stream=auxiliary)
 
 
 @_start_attn_preencoded_rope.register_fake
 def _fake_start_attn_preencoded_rope(query_low, q_w, q_s, q_out, values_base, row_base, mma_base,
-                                     layer_angles, workspace, q_plan, head_dim, rope_dim, stream):
+                                     layer_angles, workspace, q_plan, head_dim, rope_dim, stream, handle):
     pass
 
 
 @torch.library.custom_op("flare::join_attention_query_rope", mutates_args=("q_out", "workspace"))
 def _join_attn_q_rope(query_low: torch.Tensor, layer_angles: torch.Tensor | None,
                       dependency: torch.Tensor, q_out: torch.Tensor,
-                      workspace: torch.Tensor, stream: int) -> None:
-    torch.cuda.current_stream(query_low.device).wait_stream(
-        torch.cuda.ExternalStream(stream, device=query_low.device))
+                      workspace: torch.Tensor, stream: int, handle: int) -> None:
+    _join_query(handle, query_low.device, stream)
 
 
 @_join_attn_q_rope.register_fake
-def _fake_join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace, stream):
+def _fake_join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace, stream, handle):
     pass
 
 
@@ -634,14 +640,13 @@ def _fake_join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace
 def _join_attn_q_rope_flags(
     query_low: torch.Tensor, layer_angles: torch.Tensor | None,
     dependency: torch.Tensor, q_out: torch.Tensor,
-    workspace: torch.Tensor, q_flags: torch.Tensor, stream: int,
+    workspace: torch.Tensor, q_flags: torch.Tensor, stream: int, handle: int,
 ) -> None:
-    torch.cuda.current_stream(query_low.device).wait_stream(
-        torch.cuda.ExternalStream(stream, device=query_low.device))
+    _join_query(handle, query_low.device, stream)
 
 
 @_join_attn_q_rope_flags.register_fake
-def _fake_join_attn_q_rope_flags(query_low, layer_angles, dependency, q_out, workspace, q_flags, stream):
+def _fake_join_attn_q_rope_flags(query_low, layer_angles, dependency, q_out, workspace, q_flags, stream, handle):
     pass
 
 
@@ -649,14 +654,13 @@ def _fake_join_attn_q_rope_flags(query_low, layer_angles, dependency, q_out, wor
 def _join_attn_preencoded_rope(query_low: torch.Tensor, layer_angles: torch.Tensor | None,
                                dependency: torch.Tensor, q_out: torch.Tensor,
                                values_base: torch.Tensor, row_base: torch.Tensor,
-                               mma_base: torch.Tensor, workspace: torch.Tensor, stream: int) -> None:
-    torch.cuda.current_stream(query_low.device).wait_stream(
-        torch.cuda.ExternalStream(stream, device=query_low.device))
+                               mma_base: torch.Tensor, workspace: torch.Tensor, stream: int, handle: int) -> None:
+    _join_query(handle, query_low.device, stream)
 
 
 @_join_attn_preencoded_rope.register_fake
 def _fake_join_attn_preencoded_rope(query_low, layer_angles, dependency, q_out,
-                                    values_base, row_base, mma_base, workspace, stream):
+                                    values_base, row_base, mma_base, workspace, stream, handle):
     pass
 
 
@@ -665,6 +669,58 @@ _AUX_INDEXED_OWNERS: weakref.WeakValueDictionary[int, "ConcurrentAttentionAux"] 
 )
 _AUX_INDEXED_HANDLES = itertools.count(1)
 _PENDING_INDEX_EVENTS: dict[int, object] = {}
+# Both query-only and indexed forks own their operands and scratch through
+# the full join. Early readiness covers the indexer only.
+_PENDING_INDEX_WORK: dict[int, StreamFork] = {}
+
+
+def _retire_query(handle):
+    retire_forward_abort(_abort_query, handle)
+    _PENDING_INDEX_EVENTS.pop(handle, None)
+    _PENDING_INDEX_WORK.pop(handle, None)
+
+
+def _abort_query(handle, error):
+    retire_forward_abort(_abort_query, handle)
+    work = _PENDING_INDEX_WORK.get(handle)
+    if work is not None and work.drain_after_abort(error, "projection"):
+        _retire_query(handle)
+
+
+@contextmanager
+def _query_fork(handle, device, stream, *owners, indexed=False):
+    check_cuda_work()
+    owner = _AUX_INDEXED_OWNERS.get(handle)
+    event = None if owner is None else owner.index_ready_event
+    if indexed and event is None and device.type == "cuda":
+        with torch.cuda.device(device):
+            event = torch.cuda.Event()
+    work = StreamFork(device, stream, owner, event, owners)
+    if _PENDING_INDEX_WORK.setdefault(handle, work) is not work:
+        raise RuntimeError("attention projection already has pending work")
+    with work.submit(_abort_query, handle) as auxiliary:
+        yield auxiliary, event
+
+
+def _query_streams(handle, device, stream):
+    check_cuda_work()
+    work = _PENDING_INDEX_WORK.get(handle)
+    if work is None:
+        raise RuntimeError("attention projection has no pending work")
+    return work.streams(device, stream)
+
+
+def _join_query(handle, device, stream):
+    try:
+        current, auxiliary = _query_streams(handle, device, stream)
+        current.wait_stream(auxiliary)
+    except BaseException as error:
+        if handle in _PENDING_INDEX_WORK:
+            quarantine_cuda_work(_PENDING_INDEX_WORK[handle])
+            retire_forward_abort(_abort_query, handle)
+            error.add_note("projection join failed; process quarantined until exit")
+        raise
+    _retire_query(handle)
 
 
 def _run_attn_aux_indexed(
@@ -684,9 +740,12 @@ def _run_attn_aux_indexed(
     iq_flags = None if not flag_indices or flag_indices[1] < 0 else flags[flag_indices[1]]
     iw_flags = None if not flag_indices or flag_indices[2] < 0 else flags[flag_indices[2]]
     _PENDING_INDEX_EVENTS.pop(handle, None)
-    auxiliary = torch.cuda.ExternalStream(stream, device=query_low.device)
-    auxiliary.wait_stream(torch.cuda.current_stream(query_low.device))
-    with torch.cuda.stream(auxiliary):
+    with _query_fork(
+        handle, query_low.device, stream, query_low, source, layer_angles, index_angles,
+        q_w, q_s, q_gain, q_act_scale, q_values_base, q_mma_base,
+        iq_w, iq_s, iq_gain, iq_act_scale, iw_w, q_out, iq_out, iw_out,
+        packed_list, scales_list, workspace, indexed=True,
+    ) as (auxiliary, event):
         # Run indexer preparation first and record an internal event before q_b so the
         # main stream can overlap MXFP4 selection with q_b (+ RoPE) on the auxiliary stream.
         _run_mxfp8_with_rope(query_low, iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind,
@@ -700,25 +759,16 @@ def _run_attn_aux_indexed(
                 selector_handles, selector_starts, selector_ends, packed_list, scales_list, strict=True):
             dsa.quantize_q_mxfp4(plan_from_handle(sel_handle), iq_view[first:last],
                                  q_mxfp4=packed, q_scales=scales)
-        owner = _AUX_INDEXED_OWNERS.get(handle)
-        event = None if owner is None else owner.index_ready_event
-        if event is None and query_low.device.type == "cuda":
-            with torch.cuda.device(query_low.device):
-                event = torch.cuda.Event()
         if event is not None:
             event.record(auxiliary)
             _PENDING_INDEX_EVENTS[handle] = event
-        try:
-            if q_values_base is not None:
-                _run_encoded_with_rope(q_values_base, q_mma_base, q_w, q_s, q_out, workspace,
-                                       q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary)
-            else:
-                _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
-                                     q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary,
-                                     flags=q_flags)
-        except Exception:
-            _PENDING_INDEX_EVENTS.pop(handle, None)
-            raise
+        if q_values_base is not None:
+            _run_encoded_with_rope(q_values_base, q_mma_base, q_w, q_s, q_out, workspace,
+                                   q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary)
+        else:
+            _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
+                                 q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary,
+                                 flags=q_flags)
 
 
 @torch.library.custom_op(
@@ -816,12 +866,18 @@ def _join_attn_aux_indexer(
     packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
     stream: int, handle: int,
 ) -> None:
-    current = torch.cuda.current_stream(query_low.device)
-    event = _PENDING_INDEX_EVENTS.pop(handle, None)
-    if event is not None:
-        current.wait_event(event)
-    else:
-        current.wait_stream(torch.cuda.ExternalStream(stream, device=query_low.device))
+    try:
+        current, auxiliary = _query_streams(handle, query_low.device, stream)
+        event = _PENDING_INDEX_EVENTS.get(handle)
+        if event is not None:
+            current.wait_event(event)
+        else:
+            current.wait_stream(auxiliary)
+    except BaseException as error:
+        if handle in _PENDING_INDEX_WORK:
+            _abort_query(handle, error)
+        raise
+    _PENDING_INDEX_EVENTS.pop(handle, None)
 
 
 @_join_attn_aux_indexer.register_fake
@@ -842,9 +898,7 @@ def _join_attn_aux_indexed(
     q_values_base: torch.Tensor | None, q_row_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
     q_out: torch.Tensor, workspace: torch.Tensor, stream: int, handle: int,
 ) -> None:
-    _PENDING_INDEX_EVENTS.pop(handle, None)
-    torch.cuda.current_stream(query_low.device).wait_stream(
-        torch.cuda.ExternalStream(stream, device=query_low.device))
+    _join_query(handle, query_low.device, stream)
 
 
 @_join_attn_aux_indexed.register_fake
@@ -865,9 +919,7 @@ def _join_attn_aux_indexed_flags(
     q_values_base: torch.Tensor | None, q_row_base: torch.Tensor | None, q_mma_base: torch.Tensor | None,
     q_out: torch.Tensor, workspace: torch.Tensor, flags: list[torch.Tensor], stream: int, handle: int,
 ) -> None:
-    _PENDING_INDEX_EVENTS.pop(handle, None)
-    torch.cuda.current_stream(query_low.device).wait_stream(
-        torch.cuda.ExternalStream(stream, device=query_low.device))
+    _join_query(handle, query_low.device, stream)
 
 
 @_join_attn_aux_indexed_flags.register_fake
@@ -924,7 +976,8 @@ class ConcurrentAttentionAux:
         self.selectors = tuple(selectors)
         self.selector_plans = ()
         self.selector_rows = int(selector_rows)
-        self.handle = None
+        self.handle = next(_AUX_INDEXED_HANDLES)
+        _AUX_INDEXED_OWNERS[self.handle] = self
         self.index_ready_event = None
         self._functional = False
         self.workspace = None
@@ -948,9 +1001,6 @@ class ConcurrentAttentionAux:
                 ))
             self.iw_weight = index_weight.weight
             side_plans.extend((index_query.plan, index_weight.plan))
-            self.handle = next(_AUX_INDEXED_HANDLES)
-            _AUX_INDEXED_OWNERS[self.handle] = self
-            weakref.finalize(self, _PENDING_INDEX_EVENTS.pop, self.handle, None)
             if q_b.output.device.type == "cuda":
                 with torch.cuda.device(q_b.output.device):
                     self.index_ready_event = torch.cuda.Event()
@@ -1080,18 +1130,20 @@ class ConcurrentAttentionAux:
                 raise ValueError("preencoded attention overlap requires runtime encoded bases")
             _start_attn_preencoded_rope(query_low, self.q_weights[0], self.q_weights[1], q_out,
                                         *encoded_bases, layer_angles, workspace, self.q_handle,
-                                        self.q_head_dim, self.rope_dim, self.stream_handle)
+                                        self.q_head_dim, self.rope_dim, self.stream_handle, self.handle)
         else:
             q_flags = getattr(self, "q_flags", None)
             if q_flags is not None:
                 _start_attn_q_rope_flags(
                     query_low, self.q_weights[0], self.q_weights[1], self.q_gain,
                     self.q_act_scale, self.q_scale_kind, q_out, layer_angles,
-                    workspace, q_flags, self.q_handle, self.q_head_dim, self.rope_dim, self.stream_handle)
+                    workspace, q_flags, self.q_handle, self.q_head_dim, self.rope_dim,
+                    self.stream_handle, self.handle)
             else:
                 _start_attn_q_rope(query_low, self.q_weights[0], self.q_weights[1], self.q_gain,
                                    self.q_act_scale, self.q_scale_kind, q_out, layer_angles,
-                                   workspace, self.q_handle, self.q_head_dim, self.rope_dim, self.stream_handle)
+                                   workspace, self.q_handle, self.q_head_dim, self.rope_dim,
+                                   self.stream_handle, self.handle)
         order_barrier(query_low, [q_out])
         if source is not None:
             order_barrier(source, [q_out])
@@ -1131,12 +1183,15 @@ class ConcurrentAttentionAux:
         query_low, layer_angles, encoded_bases, q_out, workspace = pending
         if self.q_preencoded:
             _join_attn_preencoded_rope(query_low, layer_angles, dependency, q_out,
-                                       *encoded_bases, workspace, self.stream_handle)
+                                       *encoded_bases, workspace, self.stream_handle, self.handle)
         else:
             q_flags = getattr(self, "q_flags", None)
             if q_flags is not None:
                 _join_attn_q_rope_flags(
-                    query_low, layer_angles, dependency, q_out, workspace, q_flags, self.stream_handle)
+                    query_low, layer_angles, dependency, q_out, workspace, q_flags,
+                    self.stream_handle, self.handle)
             else:
-                _join_attn_q_rope(query_low, layer_angles, dependency, q_out, workspace, self.stream_handle)
+                _join_attn_q_rope(
+                    query_low, layer_angles, dependency, q_out, workspace,
+                    self.stream_handle, self.handle)
         return q_out

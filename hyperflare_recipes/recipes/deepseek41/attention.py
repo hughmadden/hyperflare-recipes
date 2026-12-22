@@ -20,6 +20,7 @@ from b12x.attention import mla_compress
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 from b12x.quantization import mla_norm_mxfp8, mxfp8
+from hyperflare_recipes.components.stream_fork import forward_execution
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.attention_output import (
@@ -2247,6 +2248,16 @@ class PreparedCompressor:
                 state_ids, slots, m.live_counts, output, emitted, emitted_slots,
             )
         return output, emitted_slots, (values, gates)
+
+    def l2_prefetch_resources(self) -> tuple:
+        pf = getattr(self, "wo_l2_prefetch", None)
+        return (pf,) if pf is not None else ()
+
+    def close(self) -> None:
+        pf = getattr(self, "wo_l2_prefetch", None)
+        if pf is not None:
+            pf.close()
+            self.wo_l2_prefetch = None
 
     def commit(self, counts, records, metadata):
         if self.ratio != 2:
@@ -4633,18 +4644,30 @@ class PreparedAttention:
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                 prequant_qkv_bases=None, shard_inputs=None):
+                 prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
+            wo_l2_prefetch=wo_l2_prefetch,
         )
         return output, records, selection
 
-    def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-             mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-             prequant_qkv_bases=None, shard_inputs=None):
+    def _run(self, *args, **kwargs):
+        # The compiled artifact owns its execution scope, not the trace.
+        if torch.compiler.is_compiling() or (
+            getattr(self, "concurrent_query", None) is None
+            and getattr(self, "wo_l2_prefetch", None) is None
+            and kwargs.get("wo_l2_prefetch") is None
+        ):
+            return self._run_attention(*args, **kwargs)
+        with forward_execution(self, args, kwargs):
+            return self._run_attention(*args, **kwargs)
+
+    def _run_attention(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+                       mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
+                       prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None):
         if prequant_qkv_bases is None:
             prequant_qkv_bases = qkv_encoded_bases
         m = metadata
@@ -5032,7 +5055,7 @@ class PreparedAttention:
             if self.split_swa_h24
             else {}
         )
-        wo_pf = getattr(self, "wo_l2_prefetch", None)
+        wo_pf = wo_l2_prefetch if wo_l2_prefetch is not None else getattr(self, "wo_l2_prefetch", None)
         if self.dfly_indexed:
             wo_pf_token = None if wo_pf is None else wo_pf.start(query)
             attended = self.attention(

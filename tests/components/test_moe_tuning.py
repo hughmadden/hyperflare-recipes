@@ -567,6 +567,91 @@ def test_prequant_mxfp8_tuning_ignores_non_w4a8_contracts(monkeypatch, source_fo
         )
 
 
+def test_prequant_mxfp8_tuning_omits_sidecars_for_dynamic_and_fused_compact_candidates(monkeypatch):
+    """Regression: backend='dynamic' and compact_fuse_input_quantization=True candidates must omit MXFP8 sidecars."""
+    from b12x.moe.fused_moe import workloads as moe_workloads
+
+    source = torch.zeros((256, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((256, 3), dtype=torch.int32)
+    weights = torch.zeros((256, 3), dtype=torch.float32)
+    output = torch.zeros_like(source)
+    planes = {name: torch.zeros(16, dtype=torch.uint8) for name in
+              ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
+               "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale")}
+    experts = SimpleNamespace(
+        num_experts=128,
+        has_csf_blocks=False,
+        plan=SimpleNamespace(
+            source=SimpleNamespace(format="fp4_e8m0_k32"),
+            activation=SimpleNamespace(mode="a8", outer_scale="expert"),
+        ),
+        **planes,
+        representation=None,
+        nvfp4_csf=None,
+        _impl=SimpleNamespace(**planes, representation=None, nvfp4_csf=None),
+    )
+    arena = ScratchArena("cpu")
+    specs = (ScratchBufferSpec(name="workspace", shape=(16,), dtype=torch.uint8, device=torch.device("cpu")),)
+    declarations = []
+    session = SimpleNamespace(prepare=lambda reqs: declarations.extend(reqs), _resources={})
+    monkeypatch.setattr(moe.fused_moe, "materialize_scale_templates", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        moe.fused_moe,
+        "plan_execution",
+        lambda **kwargs: SimpleNamespace(
+            scratch_specs=lambda: specs,
+            request=lambda **kw: SimpleNamespace(**kw),
+        ),
+    )
+    monkeypatch.setattr(moe, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        moe_workloads,
+        "make_tuning_routes",
+        lambda tokens, top_k, num_experts, device=None: (torch.zeros((tokens, top_k), dtype=torch.int32, device=device),),
+    )
+
+    op = moe.PreparedRoutedExperts(
+        source, experts, ids, weights, output,
+        session=session, name="proposal32x8.draft.layer0.experts", workspace=arena,
+        prequant_mxfp8=True,
+    )
+    assert op.prequant_mxfp8_tuning is True
+    exec_req = declarations[-1]
+
+    cases = (
+        ("dynamic", SimpleNamespace(sm89_launches=None, compact_launches=None, config=SimpleNamespace(compact_fuse_input_quantization=False)), False),
+        ("compact_fused", SimpleNamespace(sm89_launches=None, compact_launches=(object(),), config=SimpleNamespace(compact_fuse_input_quantization=True)), False),
+        ("compact_unfused", SimpleNamespace(sm89_launches=None, compact_launches=(object(),), config=SimpleNamespace(compact_fuse_input_quantization=False)), True),
+        ("sm89", SimpleNamespace(sm89_launches=(object(),), compact_launches=None, config=SimpleNamespace(compact_fuse_input_quantization=True)), True),
+    )
+    for label, variant, expect_sidecars in cases:
+        assert moe_fixtures.state_accepts_prequant_mxfp8_sidecars(variant, 256) is expect_sidecars, label
+        assert moe_fixtures.state_accepts_prequant_mxfp8_sidecars(variant, 256, has_router_logits=True) is False, label
+
+        prep_bound = []
+        bench_bound = []
+        state = SimpleNamespace(
+            scratch=SimpleNamespace(scratch_specs=lambda: specs),
+            for_tokens=lambda _tok, _v=variant: _v,
+            bind=lambda **kw: prep_bound.append(kw) or SimpleNamespace(**kw),
+            run=lambda binding: None,
+        )
+        exec_req.prepare_call(state)
+        assert ("prequant_a_values" in prep_bound[-1]) is expect_sidecars, label
+        assert ("prequant_a_scales" in prep_bound[-1]) is expect_sidecars, label
+
+        bench_state = SimpleNamespace(
+            scratch=SimpleNamespace(scratch_specs=lambda: specs),
+            for_tokens=lambda _tok, _v=variant: _v,
+            bind=lambda **kw: bench_bound.append(kw) or SimpleNamespace(**kw),
+            run=lambda binding: None,
+        )
+        exec_req.benchmark_call(bench_state)
+        assert ("prequant_a_values" in bench_bound[-1]) is expect_sidecars, label
+        assert ("prequant_a_scales" in bench_bound[-1]) is expect_sidecars, label
+
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not moe.fused_moe.is_supported(),
     reason="requires an explicitly assigned CUDA device and fused_moe support",

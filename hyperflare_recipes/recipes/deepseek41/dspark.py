@@ -4,6 +4,7 @@
 
 """Block drafts conditioned on accepted target states, with sequential Markov logits."""
 
+from collections.abc import Mapping
 import dataclasses
 from weakref import WeakKeyDictionary
 
@@ -11,6 +12,7 @@ import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
+from hyperflare_recipes.components.stream_fork import forward_execution
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -61,16 +63,43 @@ class PreparedDraft:
     draft_columns = None
     logit_slice = None
     logit_pre_sliced = False
+    entry_l2_prefetch = None
+    head_l2_prefetch = None
+    layer_wo_l2_prefetches = ()
+    _owns_backbone = True
 
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
                  policy: DeepSeek41TP3Policy | None = None):
+        self._owns_backbone = backbone is None
+        self.entry_l2_prefetch = None
+        self.head_l2_prefetch = None
+        self.layer_wo_l2_prefetches = ()
+        self.layers = ()
+        try:
+            self._initialize(
+                weights, scratch, metadata, pool,
+                runtime=runtime, vocabulary_runtime=vocabulary_runtime,
+                coordinator=coordinator, session=session, name=name, workspace=workspace,
+                mla_compute_mode=mla_compute_mode, vocabulary_parallel=vocabulary_parallel,
+                examples=examples, logit_slice=logit_slice, backbone=backbone,
+                policy=policy,
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _initialize(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
+                    coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
+                    examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
+                    policy: DeepSeek41TP3Policy | None = None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         self.policy = policy
         self.head_hidden_shape = tuple(scratch.hidden.shape)
+        self.head_l2_prefetch = None
         if backbone is not None:
             if (not isinstance(backbone, PreparedDraft)
                     or getattr(backbone, "head_hidden_shape", None) != self.head_hidden_shape
@@ -78,13 +107,28 @@ class PreparedDraft:
                 raise ValueError("draft backbone geometry must match caller scratch and weights")
             self.host_rows = backbone.host_rows
             self.embedding = backbone.embedding
+            backbone_entry = getattr(backbone, "entry_l2_prefetch", None)
+            if backbone_entry is not None and getattr(backbone_entry, "active", False):
+                self.entry_l2_prefetch = backbone_entry.clone(session=session)
             self.split_swa_h24 = bool(getattr(backbone, "split_swa_h24", False))
             self.glue_pass2 = backbone.glue_pass2
             self.window_metadata = backbone.window_metadata
             self.layers = backbone.layers
+            cloned_wo = []
+            for layer in self.layers:
+                wo_pf = getattr(getattr(layer, "attention", None), "wo_l2_prefetch", None)
+                cloned_wo.append(
+                    wo_pf.clone(session=session)
+                    if (wo_pf is not None and getattr(wo_pf, "active", False))
+                    else None
+                )
+            self.layer_wo_l2_prefetches = (
+                tuple(cloned_wo) if any(x is not None for x in cloned_wo) else ()
+            )
             self.mma_pad_layouts = backbone.mma_pad_layouts
             self._mma_pads = backbone._mma_pads
         else:
+            self.entry_l2_prefetch = None
             self.host_rows = (
                 HostRowGather(
                     weights.embedding,
@@ -200,14 +244,167 @@ class PreparedDraft:
         self.head = PreparedVocabularyProjection(head_scratch_in, head, local_logits, head_out,
             runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
             workspace=workspace, gather=not vocabulary_parallel, **head_kwargs).functional(session=session)
+        tokens = metadata.positions.numel()
+        draft_l2pf = bool(
+            policy is not None
+            and getattr(policy.decode, "roce_l2_prefetch", False)
+            and 1 <= tokens <= 16
+        )
+        if draft_l2pf:
+            from hyperflare_recipes.components._l2_prefetch_cute import (
+                PreparedL2Prefetch,
+                extract_linear_prefetch_tensors,
+            )
+
+            def _is_mxfp4_weight(weight) -> bool:
+                from hyperflare_recipes.components.vocabulary import MXFP4GroupedOutputWeight
+                if isinstance(weight, MXFP4GroupedOutputWeight):
+                    return True
+                if not isinstance(weight, torch.Tensor) and isinstance(getattr(weight, "wo_a", None), tuple):
+                    return True
+                try:
+                    from b12x.gemm.blockscaled import MXFP4LinearWeight
+                except Exception:
+                    try:
+                        from b12x.gemm.blockscaled._a16 import MXFP4LinearWeight
+                    except Exception:
+                        return False
+                return isinstance(weight, MXFP4LinearWeight)
+
+            head_t = extract_linear_prefetch_tensors(head)
+            if backbone is None and self.layers:
+                last_ffn_fused = getattr(self.layers[-1], "ffn_fused_mhc", None)
+                if (
+                    last_ffn_fused is not None
+                    and getattr(last_ffn_fused, "_is_roce", False)
+                    and head_t
+                ):
+                    last_sh_t = extract_linear_prefetch_tensors(
+                        getattr(
+                            getattr(
+                                getattr(weights.draft.layers[-1], "experts", None),
+                                "shared",
+                                None,
+                            ),
+                            "gate_up",
+                            None,
+                        )
+                    )
+                    last_ffn_fused.set_l2_prefetch_tensors((*head_t[:2], *last_sh_t[:1]))
+                if head_scratch_in.device.type == "cuda":
+                    first_attn = getattr(weights.draft.layers[0], "attention", None)
+                    if isinstance(first_attn, Mapping):
+                        qkv_a_t = extract_linear_prefetch_tensors(first_attn.get("qkv_a"))
+                        q_b_t = extract_linear_prefetch_tensors(first_attn.get("q_b"))
+                        entry_mxfp4 = _is_mxfp4_weight(first_attn.get("qkv_a")) or _is_mxfp4_weight(
+                            first_attn.get("q_b")
+                        )
+                        entry_pf = PreparedL2Prefetch(
+                            (*qkv_a_t[:2], *q_b_t[:1]),
+                            device=head_scratch_in.device,
+                            max_ns=4_000 if entry_mxfp4 else 8_000,
+                            purpose="ds41-l2-prefetch",
+                            session=session,
+                        )
+                        if entry_pf.active:
+                            self.entry_l2_prefetch = entry_pf
+            if head_t and head_scratch_in.device.type == "cuda":
+                head_pf = PreparedL2Prefetch(
+                    head_t,
+                    device=head_scratch_in.device,
+                    max_ns=4_000 if _is_mxfp4_weight(head) else 8_000,
+                    purpose="ds41-l2-prefetch",
+                    session=session,
+                )
+                if head_pf.active:
+                    self.head_l2_prefetch = head_pf
         if backbone is None:
             self.window_metadata.functional()
         register_finalizer(session, self.release_outputs)
+
+    def l2_prefetch_resources(self) -> tuple:
+        out: list[object] = []
+        seen: set[int] = set()
+
+        def add(pf) -> None:
+            if pf is not None and id(pf) not in seen:
+                seen.add(id(pf))
+                out.append(pf)
+
+        add(getattr(self, "entry_l2_prefetch", None))
+        add(getattr(self, "head_l2_prefetch", None))
+        for pf in getattr(self, "layer_wo_l2_prefetches", ()) or ():
+            add(pf)
+        if getattr(self, "_owns_backbone", True):
+            for layer in getattr(self, "layers", ()) or ():
+                add(getattr(getattr(layer, "attention", None), "wo_l2_prefetch", None))
+        return tuple(out)
+
+    def close(self) -> None:
+        first_error = None
+        failed_ids: set[int] = set()
+        for pf in self.l2_prefetch_resources():
+            try:
+                pf.close()
+            except BaseException as error:
+                failed_ids.add(id(pf))
+                if first_error is None:
+                    first_error = error
+        if id(getattr(self, "entry_l2_prefetch", None)) not in failed_ids:
+            self.entry_l2_prefetch = None
+        if id(getattr(self, "head_l2_prefetch", None)) not in failed_ids:
+            self.head_l2_prefetch = None
+        remaining_wo = tuple(
+            pf if (pf is not None and id(pf) in failed_ids) else None
+            for pf in (getattr(self, "layer_wo_l2_prefetches", ()) or ())
+        )
+        self.layer_wo_l2_prefetches = (
+            remaining_wo if any(pf is not None for pf in remaining_wo) else ()
+        )
+        if getattr(self, "_owns_backbone", True):
+            for layer in getattr(self, "layers", ()) or ():
+                attn = getattr(layer, "attention", None)
+                if attn is None:
+                    continue
+                wo_pf = getattr(attn, "wo_l2_prefetch", None)
+                if wo_pf is not None and id(wo_pf) in failed_ids:
+                    continue
+                try:
+                    closer = getattr(layer, "close", None)
+                    if callable(closer):
+                        closer()
+                        if getattr(attn, "wo_l2_prefetch", None) is not None:
+                            attn.wo_l2_prefetch = None
+                    else:
+                        closer = getattr(attn, "close", None)
+                        if callable(closer):
+                            closer()
+                            if getattr(attn, "wo_l2_prefetch", None) is not None:
+                                attn.wo_l2_prefetch = None
+                        elif wo_pf is not None:
+                            wo_pf.close()
+                            attn.wo_l2_prefetch = None
+                except BaseException as error:
+                    if first_error is None:
+                        first_error = error
+        if first_error is not None:
+            raise first_error
 
     def release_outputs(self):
         self.scratch = self.metadata = self.head_hidden = None
 
     def __call__(self, metadata):
+        has_pf = (
+            getattr(self, "entry_l2_prefetch", None) is not None
+            or getattr(self, "head_l2_prefetch", None) is not None
+            or bool(getattr(self, "layer_wo_l2_prefetches", ()))
+        )
+        if torch.compiler.is_compiling() or not has_pf:
+            return self._run_draft(metadata)
+        with forward_execution(self, metadata):
+            return self._run_draft(metadata)
+
+    def _run_draft(self, metadata):
         if self.glue_pass2:
             metadata = dataclasses.replace(metadata, state_rows=torch.ops.flare.snapshot(metadata.state_rows))
         embedding = (
@@ -215,6 +412,8 @@ class PreparedDraft:
             if self.host_rows is None
             else self.host_rows(metadata.token_ids, metadata.live_counts[:1])
         )
+        entry_pf = getattr(self, "entry_l2_prefetch", None)
+        entry_pf_token = None if entry_pf is None else entry_pf.start(embedding)
         incoming = (embedding[:, None, :].expand(-1, 4, -1).contiguous(),)
         indices = (
             self.window_metadata(metadata, emit_pre_mix=True)
@@ -226,16 +425,22 @@ class PreparedDraft:
             if (isinstance(indices, AttentionGeometry) and indices.pre_mix is not None)
             else initial_mix(embedding.shape[0], embedding.device, functional=self.glue_pass2)
         )
+        if entry_pf_token is not None:
+            entry_pf.finish(entry_pf_token, embedding, (incoming[0], pre_mix))
         selection = (None, None, None)
         mma_pads = (
             self._mma_pads
             if self._mma_pads is not None
             else allocate_mma_pads(self.mma_pad_layouts, embedding.device)
         )
-        for layer in self.layers:
+        layer_wo_pfs = getattr(self, "layer_wo_l2_prefetches", ())
+        for idx, layer in enumerate(self.layers):
+            layer_kwargs = {} if mma_pads is None else {"mma_pads": mma_pads}
+            if idx < len(layer_wo_pfs) and layer_wo_pfs[idx] is not None:
+                layer_kwargs["wo_l2_prefetch"] = layer_wo_pfs[idx]
             incoming, pre_mix, _, selection = layer(
                 incoming, pre_mix, metadata, indices, selection,
-                **({} if mma_pads is None else {"mma_pads": mma_pads}),
+                **layer_kwargs,
             )
         residual, = incoming
         rows = metadata.starts.numel()
@@ -249,6 +454,8 @@ class PreparedDraft:
                 )
             block = metadata.sample_indices.numel() // rows
             slice_range = (start, stop, block)
+        head_pf = getattr(self, "head_l2_prefetch", None)
+        head_pf_token = None if head_pf is None else head_pf.start(residual)
         head_hidden, hidden = collapse_rmsnorm(
             residual,
             pre_mix,
@@ -258,6 +465,8 @@ class PreparedDraft:
             write_unnormed=True,
             slice_range=slice_range,
         )
+        if head_pf_token is not None:
+            head_pf.finish(head_pf_token, residual, (hidden,))
         features = {"head_hidden": head_hidden.view(rows, -1, head_hidden.shape[-1])}
         logits = self.head(hidden)
         if self.draft_columns is not None:

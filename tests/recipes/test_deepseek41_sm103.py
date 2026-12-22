@@ -1196,3 +1196,29 @@ def test_sm103_inline_csf_and_host_embed_config_and_numpy_packer(options, snapsh
         interleaved = np.stack([w1_exp[e].reshape(inter // 8, 8, l1_cols), w3_exp[e].reshape(inter // 8, 8, l1_cols)], axis=1).reshape(2 * inter, l1_cols)
         assert np.array_equal(got_l1[e], utccp(interleaved))
         assert np.array_equal(got_l2[e], utccp(w2_exp[e]))
+
+def test_live_device_sm103_guard_rejects_restricted_flags_and_skips_query_when_off(monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
+    import hyperflare_recipes.components.sm103 as sm103_mod
+
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(sm103_mod, "is_sm103", lambda _dev: True)
+    for attr, message in (
+        ("copy_drafting", "--copy-drafting"),
+        ("coupled_gumbel_speculation", "--coupled-gumbel-speculation"),
+        ("confidence_mlp_path", "--confidence-mlp-path"),
+        ("certified_lm_head", "--certified-lm-head"),
+    ):
+        value = "/tmp/sidecar" if attr == "confidence_mlp_path" else True
+        with pytest.raises(ValueError, match=message):
+            bootstrap._validate_live_device_sm103_flags(SimpleNamespace(**{attr: value}), device)
+    monkeypatch.setattr(sm103_mod, "is_sm103", lambda _dev: False)
+    bootstrap._validate_live_device_sm103_flags(SimpleNamespace(copy_drafting=True), device)
+
+    def _must_not_query(_dev):
+        raise AssertionError("is_sm103 must not be queried when restricted flags are off")
+
+    monkeypatch.setattr(sm103_mod, "is_sm103", _must_not_query)
+    bootstrap._validate_live_device_sm103_flags(SimpleNamespace(), device)
