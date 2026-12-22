@@ -6688,6 +6688,8 @@ def wrap_staged_forward(
             decoder is None
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(decoder, "global_kv_index_layer", None) is not None
+            or getattr(decoder, "global_kv_index_state", None) is not None
             or getattr(forward, "_can_defer_early_prefetch", False)
         ):
             return forward
@@ -6700,17 +6702,30 @@ def wrap_staged_forward(
             or getattr(forward, "sparse_verification", False)
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(decoder, "global_kv_index_layer", None) is not None
+            or getattr(decoder, "global_kv_index_state", None) is not None
         ):
             return forward
         return StagedParallelDraftForward(forward, name=name, policy=resolved)
     if kind in ("decode", "prefill", "terminal_prefill") and isinstance(forward, PreparedGeneration):
         decoder = getattr(forward, "decoder", None)
+        packing = getattr(decoder, "packing", None)
         if (
             decoder is None
             or getattr(decoder, "scoring", None) is not None
             or getattr(decoder, "_offload_runtime", None) is not None
             or getattr(decoder, "dfly2_indices", False)
+            or getattr(decoder, "global_kv_index_layer", None) is not None
+            or getattr(decoder, "global_kv_index_state", None) is not None
             or getattr(decoder, "row_shard_roce", False)
+            or (
+                packing is not None
+                and (
+                    getattr(decoder, "suffix_batch_rows", 1) > 1
+                    or getattr(packing, "batch", 1) > 1
+                    or getattr(getattr(forward, "batch", None), "rows", 1) > 1
+                )
+            )
         ):
             return forward
         if getattr(decoder, "row_shard_dma", False):

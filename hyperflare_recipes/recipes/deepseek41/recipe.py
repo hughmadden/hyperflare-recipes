@@ -9,11 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+import weakref
 
 from ignition import planning
+from ignition.components.capacity import request_capacity
 from ignition.declaration import (
     Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod,
 )
@@ -37,7 +40,154 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .solospec_weights import (
+    GLOBAL_KV_INDEX_ROW_BYTES,
+    GLOBAL_KV_TAP_DEVICE_BYTES,
+    global_kv_tap_graph_overhead_bytes,
+    inspect_global_kv_tap_checkpoint,
+)
 from .tp3_policy import DeepSeek41TP3Policy
+
+
+_PREPARED_GLOBAL_KV_TAP_DIGESTS: dict[int, dict[str, str]] = {}
+_PREPARED_GLOBAL_KV_TAP_FINALIZERS: dict[int, weakref.finalize] = {}
+
+
+def _logical_global_kv_tap_path(path: str | Path) -> str:
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _global_kv_tap_recipe_key(recipe) -> tuple[int, object]:
+    target = RECIPE if recipe is None else recipe
+    return id(target), target
+
+
+def record_prepared_global_kv_tap_digest(
+    path: str | Path, digest: str, *, recipe=None
+) -> None:
+    """Record the composite SHA-256 digest of the GlobalKVTap checkpoint loaded by preparation."""
+    logical = _logical_global_kv_tap_path(path)
+    key, target = _global_kv_tap_recipe_key(recipe)
+    bucket = _PREPARED_GLOBAL_KV_TAP_DIGESTS.get(key)
+    if bucket is None:
+        bucket = {}
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS[key] = bucket
+        if target is not RECIPE:
+            try:
+                _PREPARED_GLOBAL_KV_TAP_FINALIZERS[key] = weakref.finalize(
+                    target,
+                    lambda k=key: (
+                        _PREPARED_GLOBAL_KV_TAP_DIGESTS.pop(k, None),
+                        _PREPARED_GLOBAL_KV_TAP_FINALIZERS.pop(k, None),
+                    ),
+                )
+            except TypeError:
+                pass
+    bucket[logical] = digest
+
+
+def clear_prepared_global_kv_tap_digest(
+    path: str | Path | None = None, *, recipe=None
+) -> None:
+    """Clear cached loaded GlobalKVTap digests for a recipe instance."""
+    if recipe is None and path is None:
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS.clear()
+        for finalizer in _PREPARED_GLOBAL_KV_TAP_FINALIZERS.values():
+            finalizer.detach()
+        _PREPARED_GLOBAL_KV_TAP_FINALIZERS.clear()
+        return
+    key, _ = _global_kv_tap_recipe_key(recipe)
+    bucket = _PREPARED_GLOBAL_KV_TAP_DIGESTS.get(key)
+    if bucket is None:
+        return
+    if path is None:
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS.pop(key, None)
+        finalizer = _PREPARED_GLOBAL_KV_TAP_FINALIZERS.pop(key, None)
+        if finalizer is not None:
+            finalizer.detach()
+        return
+    bucket.pop(_logical_global_kv_tap_path(path), None)
+    if not bucket:
+        _PREPARED_GLOBAL_KV_TAP_DIGESTS.pop(key, None)
+        finalizer = _PREPARED_GLOBAL_KV_TAP_FINALIZERS.pop(key, None)
+        if finalizer is not None:
+            finalizer.detach()
+
+
+def _lookup_prepared_global_kv_tap_digest(
+    path: str | Path, *, recipe=None
+) -> str | None:
+    logical = _logical_global_kv_tap_path(path)
+    key, _ = _global_kv_tap_recipe_key(recipe)
+    bucket = _PREPARED_GLOBAL_KV_TAP_DIGESTS.get(key)
+    return None if bucket is None else bucket.get(logical)
+
+
+def _prepared_global_kv_tap_digest(prepared) -> str | None:
+    def _mapping_digest(value):
+        getter = getattr(value, "get", None)
+        if getter is None:
+            return None
+        digest = getter("global_kv_tap_sha256")
+        return digest if isinstance(digest, str) and digest else None
+
+    def _rank_digest(entry):
+        digest = _mapping_digest(entry)
+        if digest is not None:
+            return digest
+        found = [
+            d
+            for attribute in ("memory_report", "server_config")
+            if (d := _mapping_digest(getattr(entry, attribute, None))) is not None
+        ]
+        if len(set(found)) > 1:
+            raise RuntimeError(
+                "GlobalKVTap checkpoint digest mismatch between memory_report and server_config: "
+                f"{found!r}"
+            )
+        return found[0] if found else None
+
+    observed: list[tuple[str, str | None]] = []
+    ranks = getattr(prepared, "ranks", None)
+    if ranks:
+        for idx, rank_obj in enumerate(ranks):
+            observed.append((f"ranks[{idx}]", _rank_digest(rank_obj)))
+    memory_report = getattr(prepared, "memory_report", None)
+    getter = getattr(memory_report, "get", None)
+    ranks_report = None if getter is None else getter("ranks")
+    if ranks_report:
+        for idx, rank_rep in enumerate(ranks_report):
+            observed.append((f"memory_report.ranks[{idx}]", _rank_digest(rank_rep)))
+
+    if observed:
+        non_empty = {d for _, d in observed if d is not None}
+        if not non_empty:
+            return None
+        missing = [label for label, d in observed if d is None]
+        if len(non_empty) > 1 or missing:
+            raise RuntimeError(
+                f"GlobalKVTap checkpoint digest mismatch across prepared ranks: {observed!r}"
+            )
+        return next(iter(non_empty))
+
+    top_digests = [
+        d
+        for attribute in ("memory_report", "server_config")
+        if (d := _mapping_digest(getattr(prepared, attribute, None))) is not None
+    ]
+    model = getattr(prepared, "model", None)
+    if model is not None:
+        top_digests.extend(
+            d
+            for attribute in ("memory_report", "server_config")
+            if (d := _mapping_digest(getattr(model, attribute, None))) is not None
+        )
+    if len(set(top_digests)) > 1:
+        raise RuntimeError(
+            "GlobalKVTap checkpoint digest mismatch between memory_report and server_config: "
+            f"{top_digests!r}"
+        )
+    return top_digests[0] if top_digests else None
 
 
 def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
@@ -225,6 +375,17 @@ class DeepSeek41Parameters(RecipeParameters):
         help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
+    )
+    global_kv_tap_checkpoint: str | None = param(
+        None,
+        flag="--global-kv-tap-checkpoint",
+        metavar="DIR",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a Stage-1 GlobalKVTap + distilled MTP checkpoint directory "
+             "(mtp_merged.safetensors + global_kv_tap.safetensors + global_kv_tap_config.json)",
+        status_label=lambda v: f"global KV tap ({Path(v).name})" if v else None,
     )
     resident_max_concurrency: int | None = param(
         None,
@@ -480,6 +641,26 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if self.global_kv_tap_checkpoint is not None:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "--global-kv-tap-checkpoint is not supported on SM103; "
+                    "select SM120, SM121, or SM89 GPUs"
+                )
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError(
+                    "--global-kv-tap-checkpoint requires positive DSpark draft depth"
+                )
+            if self.speculation.method == "dfly2":
+                raise UsageError(
+                    "--global-kv-tap-checkpoint does not support --speculative-method dfly2"
+                )
+            try:
+                inspect_global_kv_tap_checkpoint(
+                    Path(self.global_kv_tap_checkpoint).expanduser(), verify_sha256=True
+                )
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                raise UsageError(f"--global-kv-tap-checkpoint: {exc}") from exc
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -651,11 +832,25 @@ class DeepSeek41Parameters(RecipeParameters):
             # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
             costs = context.checkpoint.ranks[context.world_size]
         costs = super().adjust_rank_costs(costs, context)
-        if context.world_size is None or _is_exl3_checkpoint(context.checkpoint):
+        if context.world_size is None:
             return costs
-        policy = self.resolve_policy(context)
-        if policy.memory.graph_overhead_bytes is not None:
-            return replace(costs, graph_bytes=min(costs.graph_bytes, policy.memory.graph_overhead_bytes))
+        if not _is_exl3_checkpoint(context.checkpoint):
+            policy = self.resolve_policy(context)
+            if policy.memory.graph_overhead_bytes is not None:
+                costs = replace(costs, graph_bytes=min(costs.graph_bytes, policy.memory.graph_overhead_bytes))
+        method = self.draft_quantization.effective_method(self.speculation)
+        include_dspark = self.speculation is not None and method in (None, "dspark")
+        if include_dspark and self.global_kv_tap_checkpoint is not None:
+            costs = replace(
+                costs,
+                state_row_bytes=costs.state_row_bytes + GLOBAL_KV_INDEX_ROW_BYTES,
+                graph_bytes=costs.graph_bytes
+                + global_kv_tap_graph_overhead_bytes(
+                    request_capacity=request_capacity(self.max_concurrency),
+                    world_size=context.world_size,
+                    multi_host=bool(self.multi_host),
+                ),
+            )
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -716,6 +911,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
+        method = self.draft_quantization.effective_method(self.speculation)
+        include_dspark = self.speculation is not None and method in (None, "dspark")
+        if include_dspark and self.global_kv_tap_checkpoint is not None:
+            weights_bytes += GLOBAL_KV_TAP_DEVICE_BYTES
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
@@ -734,6 +933,22 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
+        if self.global_kv_tap_checkpoint is not None:
+            tap_digest = _lookup_prepared_global_kv_tap_digest(
+                self.global_kv_tap_checkpoint, recipe=getattr(context, "recipe", None)
+            )
+            if tap_digest is None:
+                try:
+                    tap_digest = inspect_global_kv_tap_checkpoint(
+                        Path(self.global_kv_tap_checkpoint).expanduser(), verify_sha256=True
+                    )["checkpoint_sha256"]
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise UsageError(
+                        f"failed to read --global-kv-tap-checkpoint {self.global_kv_tap_checkpoint}: {exc}"
+                    ) from exc
+            entries.append(
+                ("deepseek41.global_kv_tap_sha256", ParameterScope.DRAFT_WEIGHT, tap_digest)
+            )
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest
@@ -773,6 +988,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 **result["speculation"],
                 "vocabulary_parallel_sampling": self.vocabulary_parallel_sampling,
             }
+        if self.global_kv_tap_checkpoint is None:
+            result.pop("global_kv_tap_checkpoint", None)
         return result
 
 
@@ -781,6 +998,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
+    global_kv_tap_checkpoint = plan.parameters.global_kv_tap_checkpoint
+    if global_kv_tap_checkpoint is not None:
+        clear_prepared_global_kv_tap_digest(
+            global_kv_tap_checkpoint, recipe=getattr(plan, "recipe", None)
+        )
     if plan.speculation is not None and plan.speculation.method == "dfly2":
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
     else:
@@ -867,9 +1089,30 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         **extra_config,
     )
     if plan.world_size == 1:
-        return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
-    return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
-                         ranks=ranks, checkpoint=plan.checkpoint)
+        prepared = prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    else:
+        prepared = prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
+                                 ranks=ranks, checkpoint=plan.checkpoint)
+    try:
+        if global_kv_tap_checkpoint is not None:
+            loaded_tap_digest = _prepared_global_kv_tap_digest(prepared)
+            if loaded_tap_digest is None:
+                raise RuntimeError(
+                    f"GlobalKVTap preparation completed for {global_kv_tap_checkpoint} "
+                    "without a verified loaded checkpoint digest"
+                )
+            record_prepared_global_kv_tap_digest(
+                global_kv_tap_checkpoint, loaded_tap_digest, recipe=getattr(plan, "recipe", None)
+            )
+    except BaseException:
+        close = getattr(prepared, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+        raise
+    return prepared
 
 
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:

@@ -97,12 +97,18 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_recipes.components.packed_prefill import (
+    MEDIUM_PACKED_PREFILL_CANDIDATES,
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     has_terminal_prefill_op,
     packed_prefill_graph_name,
     packed_prefill_max_batch,
     packed_prefill_max_tokens,
     packed_prefill_shapes as _packed_prefill_shapes,
+)
+from hyperflare_recipes.components.moe import (
+    FusedRouterCloser,
+    close_session_fused_routers,
+    collect_fused_router_resources,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
@@ -115,7 +121,12 @@ from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
-from .dspark import PreparedDraft
+from .dspark import GlobalKVIndexState, PreparedDraft
+from .solospec_weights import (
+    GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK,
+    inspect_global_kv_tap_checkpoint,
+    pcie_dcp_staging_bytes,
+)
 from .engram import LookaheadInputs, Tables
 from hyperflare_recipes.components.grammar_delivery import (
     attach_recipe_grammar_delivery,
@@ -356,29 +367,66 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
 
 
 def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
-                   logit_slice=None, backbone=None, **kwargs):
+                   logit_slice=None, backbone=None,
+                   use_global_kv_tap=None, global_kv_index_state=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
+    if use_global_kv_tap is None:
+        metadata = args[2] if len(args) >= 3 else kwargs.get("metadata")
+        batch = int(metadata.starts.numel()) if metadata is not None else 0
+        use_global_kv_tap = global_kv_index_state is not None and 0 < batch < 16
     return PreparedDraft(*args, vocabulary_runtime=runtime,
-                         logit_slice=logit_slice, backbone=backbone, **kwargs)
+                         logit_slice=logit_slice, backbone=backbone,
+                         use_global_kv_tap=bool(use_global_kv_tap),
+                         global_kv_index_state=global_kv_index_state, **kwargs)
 
 
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
-                       policy: DeepSeek41TP3Policy | None = None):
+                       policy: DeepSeek41TP3Policy | None = None,
+                       global_kv_index_state=None,
+                       global_kv_sync_runtime=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     draft_factory = (
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
-                mla_compute_mode=mla_compute_mode, examples=examples, policy=policy)
+                mla_compute_mode=mla_compute_mode, examples=examples, policy=policy,
+                global_kv_index_state=global_kv_index_state)
     )
     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
                     kv_runtime=kv_runtime, engram_gather_runtime=engram_gather_runtime,
                     examples=examples, row_shard_prefill=row_shard_prefill,
-                    row_shard_attention=row_shard_attention, policy=policy),
+                    row_shard_attention=row_shard_attention, policy=policy,
+                    global_kv_index_state=global_kv_index_state,
+                    global_kv_sync_runtime=global_kv_sync_runtime),
             draft_factory)
+
+
+class _MaintenanceWithGlobalKVReset:
+    """Wrap init/restore PreparedMaintenance to clear admitted/restored slots in GlobalKVIndexState."""
+
+    def __init__(self, forward, global_kv_index_state, *, admission_buffers, commands, inputs, capacity: int):
+        self.forward = forward
+        self.global_kv_index_state = global_kv_index_state
+        self.admission_buffers = admission_buffers
+        self.commands = commands
+        self.inputs = inputs
+        self.capacity = int(capacity)
+
+    def __call__(self):
+        validation, admission_errors = self.forward.state.validate()
+        totals = self.forward.validation(validation)
+        self.forward.state.apply(totals, admission_errors=admission_errors)
+        self.global_kv_index_state.clear_admitted_rows(
+            self.admission_buffers.admission_slots,
+            self.admission_buffers.admission_count,
+            self.inputs.request_state_rows,
+            self.commands.errors,
+            admission_errors,
+            capacity=self.capacity,
+        )
 
 
 def _devices_are_sm121(devices: tuple[int, ...]) -> bool:
@@ -478,6 +526,10 @@ class PreparationConfig(BasePreparationConfig):
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
 
+    @property
+    def global_kv_tap_checkpoint(self) -> str | None:
+        return self.parameters.global_kv_tap_checkpoint
+
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
         ar_capable = (
@@ -489,18 +541,31 @@ class PreparationConfig(BasePreparationConfig):
         max_tokens = (
             None
             if ar_capable
-            else (
+            else min(
+                NON_AR_PACKED_PREFILL_MAX_TOKENS,
                 policy.prefill.non_ar_packed_prefill_max_tokens
                 if policy is not None
-                else NON_AR_PACKED_PREFILL_MAX_TOKENS
+                else NON_AR_PACKED_PREFILL_MAX_TOKENS,
             )
         )
+        policy_cap = (
+            policy.prefill.packed_prefill_max_tokens
+            if policy is not None
+            else None
+        )
+        if policy_cap is not None:
+            max_tokens = (
+                int(policy_cap)
+                if max_tokens is None
+                else min(int(max_tokens), int(policy_cap))
+            )
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
             max_tokens=max_tokens,
+            candidates=MEDIUM_PACKED_PREFILL_CANDIDATES,
         )
 
     @property
@@ -584,6 +649,25 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("packed GPU speculation requires positive DSpark draft depth")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        if self.global_kv_tap_checkpoint is not None:
+            if self.sm103 is not None or (
+                bool(self.preparation_capabilities)
+                and all(cap == (10, 3) for cap in self.preparation_capabilities)
+            ):
+                raise ValueError(
+                    "reference SM103 preparation does not support --global-kv-tap-checkpoint"
+                )
+            if not self.dspark or self.is_dfly2 or self.draft_tokens < 1:
+                raise ValueError(
+                    "--global-kv-tap-checkpoint requires positive DSpark draft depth "
+                    "and does not support DFly2"
+                )
+            try:
+                inspect_global_kv_tap_checkpoint(
+                    Path(self.global_kv_tap_checkpoint).expanduser(), verify_sha256=True
+                )
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                raise ValueError(f"--global-kv-tap-checkpoint: {exc}") from exc
         if type(self.stream_overlap) is not bool:
             raise TypeError("stream_overlap must be a boolean")
         if self.row_shard_attention and not self.row_shard_prefill:
@@ -1072,10 +1156,40 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
         if max_kv_shard_rows > 0:
             shard_bytes = _align256(max_kv_shard_rows * 512 * 2)
             total += _align256((world - 1) * shard_bytes + 272 * 128 + 4096)
+    if config.dspark and getattr(config, "global_kv_tap_checkpoint", None) is not None:
+        total += pcie_dcp_staging_bytes(
+            rows=max(16, config.request_capacity),
+            cols=GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * world,
+            world_size=world,
+        )
     if total <= 0:
         return 2 << 20
     gran = 2 << 20
     return ((total + gran - 1) // gran) * gran
+
+
+def _global_kv_index_sync_runtime(
+    config, group, device, *, coordinator, core_storage, collective, small_ipc=None
+):
+    """Allocate a compact 2048 B/req (1024 BF16 cols/rank) PCIe sync channel for GlobalKVTap."""
+    if (
+        getattr(config, "global_kv_tap_checkpoint", None) is None
+        or not config.dspark
+        or len(config.devices) < 2
+    ):
+        return None
+    if coordinator is not None and coordinator.spans_hosts:
+        return collective
+    world = len(config.devices)
+    sync_rows = max(16, config.request_capacity)
+    ipc = core_storage.peer_storage if small_ipc is None else small_ipc
+    return create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sync_rows,
+        columns=GLOBAL_KV_TAP_PCIE_SYNC_COLS_PER_RANK * world,
+        ipc=ipc,
+    )
 
 
 def _collective_runtimes(config, group, device, *, coordinator, core_storage, verification_samples,
@@ -2194,6 +2308,7 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    global_kv_tap_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2211,6 +2326,8 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if global_kv_tap_sha256 is not None:
+        payload["global_kv_tap_sha256"] = global_kv_tap_sha256
     return payload
 
 
@@ -2518,7 +2635,7 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
 
 
 def _validate_live_device_sm103_flags(config: "PreparationConfig", device: torch.device) -> None:
-    """Fail closed when live rank preparation targets an SM103 GPU with flags absent from SM103."""
+    """Fail closed when live rank preparation targets an SM103 GPU with unsupported features."""
     restricted = (
         ("copy_drafting", "--copy-drafting"),
         ("coupled_gumbel_speculation", "--coupled-gumbel-speculation"),
@@ -2533,6 +2650,8 @@ def _validate_live_device_sm103_flags(config: "PreparationConfig", device: torch
             or (message != "--confidence-mlp-path" and bool(getattr(config, name, False)))
         )
     ]
+    if getattr(config, "global_kv_tap_checkpoint", None) is not None:
+        active.append("--global-kv-tap-checkpoint")
     if not active:
         return
     from hyperflare_recipes.components.sm103 import is_sm103
@@ -2644,6 +2763,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    _validate_live_device_sm103_flags(config, device)
     policy = config.policy
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
@@ -2755,7 +2875,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                                     trellismx_source=tmx_source,
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
                                     policy=policy,
-                                    peers=peers)
+                                    peers=peers,
+                                    global_kv_tap_checkpoint=getattr(config, "global_kv_tap_checkpoint", None))
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -2819,6 +2940,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         and not config.tiered_moe_offload.enabled
     )
     primary_exc: BaseException | None = None
+    session = None
     if progress is not None:
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
         if getattr(weights, "embedding_host_region", None) is not None:
@@ -2843,7 +2965,17 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
     )
     with phase(progress, "Allocate model state and collectives"):
-        layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+        tap_enabled = (
+            getattr(config, "global_kv_tap_checkpoint", None) is not None
+            and config.dspark
+            and not config.is_dfly2
+        )
+        layout = continuation_layout(
+            weights.config,
+            dspark=config.dspark and not config.is_dfly2,
+            dfly2=config.is_dfly2,
+            global_kv_tap=tap_enabled,
+        )
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
@@ -2860,7 +2992,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
-            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2,
+            global_kv_tap=tap_enabled)
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
         has_steering = getattr(weights, "steering", None) is not None
@@ -2925,6 +3058,9 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         context_collective = _context_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             collective=collective, small_ipc=small_ipc)
+        global_kv_sync_collective = _global_kv_index_sync_runtime(
+            config, group, device, coordinator=coordinator, core_storage=core_storage,
+            collective=collective, small_ipc=small_ipc)
         prefill_ar_capable = bool(getattr(prefill_collective, "all_reduce_capable", True))
         prefill_half_slot_ar = bool(
             (policy is None or policy.prefill.half_slot_prefill_ar)
@@ -2964,6 +3100,15 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             lcm_shards=lcm_shards,
             trellismx=tmx_source is not None,
         )
+        global_kv_tap_sha256 = (
+            getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
+            if tap_enabled
+            else None
+        )
+        if tap_enabled and (not isinstance(global_kv_tap_sha256, str) or not global_kv_tap_sha256):
+            raise RuntimeError(
+                "global_kv_tap_checkpoint is configured but weights.draft.global_kv_tap_sha256 is missing"
+            )
         tuning_payload = _preparation_identity_payload(
             json.loads((metadata_path / "config.json").read_text()),
             [s.header_sha256 for s in manifest.shards],
@@ -2972,6 +3117,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            global_kv_tap_sha256=global_kv_tap_sha256,
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
@@ -3104,6 +3250,20 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        tap_weights = (
+            None
+            if (weights.draft is None or not tap_enabled)
+            else getattr(weights.draft, "global_kv_tap", None)
+        )
+        if tap_enabled and tap_weights is None:
+            raise RuntimeError(
+                "global_kv_tap_checkpoint is configured but weights.draft.global_kv_tap was not loaded"
+            )
+        global_kv_index_state = (
+            GlobalKVIndexState.from_pool(pool, reset=not bool(unbacked_dynamic))
+            if tap_weights is not None
+            else None
+        )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -3113,7 +3273,9 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
-            policy=policy)
+            policy=policy,
+            global_kv_index_state=global_kv_index_state,
+            global_kv_sync_runtime=global_kv_sync_collective)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -3205,7 +3367,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
-    if policy is not None and policy.prefill.staged_compile:
+    if policy is not None and policy.prefill.staged_compile and global_kv_index_state is None:
         from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
@@ -3354,6 +3516,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                     coordinator=coordinator, session=session, name=name, workspace=arena,
                     encoder_only=False,
                     lookahead_inputs=None,
+                    vision=None,
                 )
                 batch = PreparedBatch(
                     inputs, requests, metadata[name], mode="prefill", shard=shard, pool=pool,
@@ -3424,6 +3587,15 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name,
                         capacity=capacity, admission_buffers=admission, draft_state=enabled)
+                    if global_kv_index_state is not None and mode in ("init", "restore"):
+                        forward = _MaintenanceWithGlobalKVReset(
+                            forward,
+                            global_kv_index_state,
+                            admission_buffers=admission,
+                            commands=commands,
+                            inputs=inputs,
+                            capacity=capacity,
+                        )
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     h24_split_arrive = None
@@ -3459,6 +3631,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             if _sp is not None and _sp.pool is not None:
                 _sp.materialize()
         pool.clear_for_preparation()
+        if global_kv_index_state is not None:
+            global_kv_index_state.reset()
 
     try:
         if feature_pool is not None:
@@ -3594,6 +3768,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         )
     except BaseException as exc:
         primary_exc = exc
+        if session is not None:
+            close_session_fused_routers(session)
         if grammar_delivery is not None:
             grammar_delivery.close()
         tiered.close()
@@ -3605,8 +3781,147 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             (feature_pool, vision_scratch_pool, *prefill_scratch_pools, *scored_scratch_pools, *examples_pools),
             primary_exc=primary_exc,
         )
+    return _finalize_prepared_rank_model(
+        config=config,
+        rank=rank,
+        shard=shard,
+        group=group,
+        device=device,
+        snapshot=snapshot,
+        metadata_path=metadata_path,
+        session=session,
+        pool=pool,
+        graphs=graphs,
+        compiled=compiled,
+        tiered_export=tiered_export,
+        repack_resources=repack_resources,
+        repack_scratch=repack_scratch,
+        buffers=buffers,
+        signatures=signatures,
+        forwards=forwards,
+        requests=requests,
+        identity=identity,
+        pages=pages,
+        state_rows=state_rows,
+        snapshots=snapshots,
+        vision_state=vision_state,
+        vision_inputs=vision_inputs,
+        vision_prefill=vision_prefill,
+        feature_pool=feature_pool,
+        extra_host_regions=extra_host_regions,
+        tables=tables,
+        has_steering=has_steering,
+        weights=weights,
+        catalog_bytes=catalog_bytes,
+        use_vp_sampling=use_vp_sampling,
+        layout=layout,
+        bytes_per_page=bytes_per_page,
+        completion=completion,
+        arena=arena,
+        tuning=tuning,
+        scoring=scoring,
+        policy=policy,
+        admission=admission,
+        commands=commands,
+        inputs=inputs,
+        collective=collective,
+        prefill_collective=prefill_collective,
+        vocabulary_collective=vocabulary_collective,
+        draft_vocabulary_collective=draft_vocabulary_collective,
+        result_collective=result_collective,
+        sampling_collective=sampling_collective,
+        logprob_collective=logprob_collective,
+        kv_collective=kv_collective,
+        context_collective=context_collective,
+        global_kv_sync_collective=global_kv_sync_collective,
+        small_peer_slab=small_peer_slab,
+        coordinator=coordinator,
+        speculation=speculation,
+        confidence=confidence,
+        grammar_delivery=grammar_delivery,
+        h24_split_arrive=h24_split_arrive,
+        packed_shapes=packed_shapes,
+        stream=stream,
+        graph_pool=graph_pool,
+        tiered=tiered,
+        global_kv_tap_sha256=global_kv_tap_sha256,
+        global_kv_index_state=global_kv_index_state,
+        l2_prefetch_guard=l2_prefetch_guard,
+    )
+
+
+def _finalize_prepared_rank_model(
+    *,
+    config,
+    rank,
+    shard,
+    group,
+    device,
+    snapshot,
+    metadata_path,
+    session,
+    pool,
+    graphs,
+    compiled,
+    tiered_export,
+    repack_resources,
+    repack_scratch,
+    buffers,
+    signatures,
+    forwards,
+    requests,
+    identity,
+    pages,
+    state_rows,
+    snapshots,
+    vision_state,
+    vision_inputs,
+    vision_prefill,
+    feature_pool,
+    extra_host_regions,
+    tables,
+    has_steering,
+    weights,
+    catalog_bytes,
+    use_vp_sampling,
+    layout,
+    bytes_per_page,
+    completion,
+    arena,
+    tuning,
+    scoring,
+    policy,
+    admission,
+    commands,
+    inputs,
+    collective,
+    prefill_collective,
+    vocabulary_collective,
+    draft_vocabulary_collective,
+    result_collective,
+    sampling_collective,
+    logprob_collective,
+    kv_collective,
+    context_collective,
+    small_peer_slab,
+    coordinator,
+    speculation,
+    confidence,
+    grammar_delivery,
+    h24_split_arrive,
+    packed_shapes,
+    stream,
+    graph_pool,
+    tiered,
+    global_kv_tap_sha256: str | None = None,
+    global_kv_index_state=None,
+    global_kv_sync_collective=None,
+    l2_prefetch_guard=None,
+):
     session.freeze()
     pool.clear_for_preparation()
+    if global_kv_index_state is not None:
+        global_kv_index_state.reset()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
@@ -3626,6 +3941,36 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
             steering=has_steering)}
+    tap_enabled = (
+        getattr(config, "global_kv_tap_checkpoint", None) is not None
+        and config.dspark
+        and not config.is_dfly2
+    )
+    tap_report_fields: dict[str, object] = {}
+    if tap_enabled:
+        resolved_tap_sha = (
+            global_kv_tap_sha256
+            if global_kv_tap_sha256 is not None
+            else getattr(getattr(weights, "draft", None), "global_kv_tap_sha256", None)
+        )
+        tap_weights = getattr(getattr(weights, "draft", None), "global_kv_tap", None)
+        if not isinstance(resolved_tap_sha, str) or not resolved_tap_sha or tap_weights is None:
+            raise RuntimeError(
+                "GlobalKVTap preparation finalized without verified checkpoint digest and tap weights"
+            )
+        tap_report_fields = {
+            "global_kv_tap_sha256": resolved_tap_sha,
+            "global_kv_tap": {
+                "kv_source_layer": int(tap_weights.kv_source_layer),
+                "index_source_layer": int(tap_weights.index_source_layer),
+                "k_sel": int(tap_weights.k_sel),
+                "num_heads": int(tap_weights.num_heads),
+                "head_dim": int(tap_weights.head_dim),
+                "q_rank": int(tap_weights.q_rank),
+                "o_rank": int(tap_weights.o_rank),
+                "parameter_count": int(tap_weights.parameter_count),
+            },
+        }
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)
@@ -3641,6 +3986,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         "row_shard_attention": config.row_shard_attention,
         "packed_prefill": config.packed_prefill,
         "packed_prefill_shapes": packed_shapes,
+        **tap_report_fields,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -3691,7 +4037,17 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
-    l2_prefetch_closer = l2_prefetch_guard.build_closer()
+    if l2_prefetch_guard is not None:
+        l2_prefetch_closer = l2_prefetch_guard.build_closer()
+    else:
+        l2_prefetch_closer = L2PrefetchCloser(
+            session=session,
+            resources=collect_l2_prefetch_resources(forwards, speculation, weights),
+        )
+    router_closer = FusedRouterCloser(
+        session=session,
+        resources=collect_fused_router_resources(forwards, compiled, speculation),
+    )
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -3704,12 +4060,12 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         grammar_delivery=grammar_delivery,
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
-        resources=(l2_prefetch_closer, scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
+        resources=(l2_prefetch_closer, router_closer, scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
-            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, coordinator, speculation, confidence,
-            vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
+            collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, global_kv_sync_collective, small_peer_slab, coordinator, speculation, confidence,
+            vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), global_kv_index_state, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (l2_prefetch_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, global_kv_sync_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:

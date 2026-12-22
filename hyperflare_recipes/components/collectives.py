@@ -339,9 +339,15 @@ def packed_broadcast_layout(fields):
 
 def _roce(runtime):
     """True for a RoCEnante runtime joining ranks on separate hosts."""
-    from ignition.components import roce
+    if runtime is None:
+        return False
+    try:
+        from ignition.components import roce
 
-    return isinstance(runtime, roce.AllReduce)
+        all_reduce_cls = roce.AllReduce
+    except ImportError:
+        return False
+    return isinstance(runtime, all_reduce_cls)
 
 
 def _roce_reserve_sms(runtime) -> int:

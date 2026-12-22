@@ -59,10 +59,12 @@ from hyperflare_recipes.components.mhc_overlap import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import (
+    PreparedFusedRouterTopK,
     PreparedRoutedExperts,
     PreparedRouter,
     RouteRecord,
     RouterScratch,
+    supports_fused_router_topk,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
@@ -1122,6 +1124,11 @@ class DraftScratch(Scratch):
 # ---------------------------------------------------------------------------
 # Runtime predicates, DMA padding & concurrent collective helpers
 # ---------------------------------------------------------------------------
+
+
+def _row_shard_dma_alignment(world: int) -> int:
+    """Token alignment quantum for two-half row-sharded DMA prefill."""
+    return 2 * world * 128
 
 
 def _is_dma_runtime(runtime) -> bool:
@@ -2498,6 +2505,7 @@ class PreparedDecoderBoundary:
         policy: DeepSeek41TP3Policy | None = None,
     ):
         self.packing = packing
+        self.suffix_tokens = 0 if packing is None else int(packing.metadata.positions.numel())
         prefill_pol = policy.prefill if policy is not None else None
         self.boundary_unblock_val_gather = bool(prefill_pol.boundary_unblock_val_gather) if prefill_pol is not None else False
         self.boundary_overlap_cr_mlp1b = bool(prefill_pol.boundary_overlap_cr_mlp1b) if prefill_pol is not None else False
@@ -2623,9 +2631,16 @@ class PreparedDecoderBoundary:
                         name=name + ".boundary_norm_gather.1",
                     ).functional(session=session)
             if packing is not None:
-                suffix_in = declaration_tensor(examples, "row_shard.boundary_suffix_in", (128, 25648), torch.bfloat16, dev)
+                n = self.suffix_tokens
+                if n == 128:
+                    suffix_in_name = "row_shard.boundary_suffix_in"
+                    suffix_out_name = "row_shard.boundary_suffix_out"
+                else:
+                    suffix_in_name = f"row_shard.boundary_suffix_in_{n}"
+                    suffix_out_name = f"row_shard.boundary_suffix_out_{n}"
+                suffix_in = declaration_tensor(examples, suffix_in_name, (n, 25648), torch.bfloat16, dev)
                 suffix_out = declaration_tensor(
-                    examples, "row_shard.boundary_suffix_out", (shard.world_size * 128, 25648), torch.bfloat16, dev
+                    examples, suffix_out_name, (shard.world_size * n, 25648), torch.bfloat16, dev
                 )
                 self.suffix_gather = PreparedChunkedGatherShards(
                     suffix_in,
@@ -3039,12 +3054,13 @@ class PreparedDecoderBoundary:
 
             st_a = torch.cat((p_a, c_a.view(s, 16), attn_mix_a), dim=1)
             st_b = torch.cat((p_b, c_b.view(s, 16), attn_mix_b), dim=1)
-            local_128 = torch.cat(
+            local_suffix = torch.cat(
                 (_select_local_i16(r_a, r_b), _select_local_i16(norm_a_sh, norm_b_sh), _select_local_i16(st_a, st_b)),
                 dim=1,
             ).view(torch.bfloat16)
-            gathered_i16 = self.suffix_gather(local_128, dependencies=(kv_dep,)).view(
-                self.world_size, 128, 25648
+            n = self.suffix_tokens
+            gathered_i16 = self.suffix_gather(local_suffix, dependencies=(kv_dep,)).view(
+                self.world_size, n, 25648
             ).view(torch.int16)
             if getattr(self, "is_asym_row_shard", False):
                 in_half = torch.where(idx < h, idx, idx - h)
@@ -3054,16 +3070,16 @@ class PreparedDecoderBoundary:
                 owner = owner.clamp(0, self.world_size - 1)
             else:
                 owner = torch.where(idx < h, idx // s, (idx - h) // s).clamp(0, self.world_size - 1)
-            selected_i16 = gathered_i16[owner, torch.arange(128, device=idx.device)]
+            selected_i16 = gathered_i16[owner, torch.arange(n, device=idx.device)]
             selected_i16 = torch.where(suffix.live[:, None], selected_i16, 0)
-            selected_128 = selected_i16.view(torch.bfloat16)
-            residual_128 = selected_128[:, :20480].contiguous().view(128, 4, 5120)
-            norm_128 = selected_128[:, 20480:25600].contiguous()
+            selected_suffix = selected_i16.view(torch.bfloat16)
+            residual_suffix = selected_suffix[:, :20480].contiguous().view(n, 4, 5120)
+            norm_suffix = selected_suffix[:, 20480:25600].contiguous()
             state_f32 = selected_i16[:, 25600:].contiguous().view(torch.float32)
-            post_128 = state_f32[:, :4].contiguous()
-            comb_128 = state_f32[:, 4:20].contiguous().view(128, 4, 4)
-            attn_mix_128 = state_f32[:, 20:24].contiguous()
-            return suffix, (residual_128, post_128, comb_128, norm_128), attn_mix_128
+            post_suffix = state_f32[:, :4].contiguous()
+            comb_suffix = state_f32[:, 4:20].contiguous().view(n, 4, 4)
+            attn_mix_suffix = state_f32[:, 20:24].contiguous()
+            return suffix, (residual_suffix, post_suffix, comb_suffix, norm_suffix), attn_mix_suffix
         if getattr(self, "row_shard_roce", False):
             attn_mix_sh = torch.empty_like(pre_mix)
             r_sh, p_sh, c_sh, norm_sh = self.mhc(*incoming, pre_mix=pre_mix, pre_out=attn_mix_sh)
@@ -3185,8 +3201,30 @@ def _row_shard_roce_engram_overlap_targets(
     return targets
 
 
+def _can_use_fused_router_topk(
+    *,
+    policy,
+    use_ffn_fused_mhc,
+    tokens,
+    device,
+    experts,
+    top_k,
+    weights_experts,
+) -> bool:
+    del experts, top_k
+    return bool(
+        policy is not None
+        and getattr(getattr(policy, "decode", None), "fused_router_topk", False)
+        and use_ffn_fused_mhc
+        and 1 <= tokens <= 16
+        and isinstance(getattr(weights_experts, "router", None), torch.Tensor)
+        and supports_fused_router_topk(device)
+    )
+
+
 class PreparedLayer:
     hot_map = None
+    fused_router_topk = None
     steering = None
     has_valid_tokens = False
     incoming_post = None
@@ -3309,6 +3347,7 @@ class PreparedLayer:
         )
         prefill_pol = self.policy.prefill
         decode_pol = self.policy.decode
+        self.fused_router_topk = None
         self.scratch, self.carry = s, carry
         self.index = int(index)
         self.mode = mode
@@ -5263,22 +5302,51 @@ class PreparedLayer:
                 )
                 if getattr(self.attention_reduce, "dynamic_live_rows", False):
                     self.dynamic_live_rows = True
-            self.router_projection = UnquantizedProjection(
-                s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
-            )
-            self.router = PreparedRouter(
-                s.router_logits,
-                s.router,
-                session=session,
-                name=name + ".topk",
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                routed_scaling_factor=text["routed_scaling_factor"],
-                correction_bias=weights.experts.correction,
-                image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
-                image_mask=self.image_mask,
-                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
-            )
+            if _can_use_fused_router_topk(
+                policy=policy,
+                use_ffn_fused_mhc=use_ffn_fused_mhc,
+                tokens=tokens,
+                device=source.device,
+                experts=int(text.get("n_routed_experts", 0)),
+                top_k=int(s.router.ids.shape[1]),
+                weights_experts=weights.experts,
+            ):
+                self.fused_router_topk = PreparedFusedRouterTopK(
+                    s.ffn_hc.normalized,
+                    weights.experts.router,
+                    s.router_logits,
+                    s.router,
+                    session=session,
+                    name=name + ".topk",
+                    score_func=text["scoring_func"],
+                    renormalize=text["norm_topk_prob"],
+                    routed_scaling_factor=text["routed_scaling_factor"],
+                    correction_bias=weights.experts.correction,
+                    image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                    image_mask=self.image_mask,
+                    num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                )
+                self.router_projection = None
+                self.router = None
+                router_plan = None
+            else:
+                self.router_projection = UnquantizedProjection(
+                    s.ffn_hc.normalized, weights.experts.router, s.router_logits, session=session, name=name + ".router"
+                )
+                self.router = PreparedRouter(
+                    s.router_logits,
+                    s.router,
+                    session=session,
+                    name=name + ".topk",
+                    score_func=text["scoring_func"],
+                    renormalize=text["norm_topk_prob"],
+                    routed_scaling_factor=text["routed_scaling_factor"],
+                    correction_bias=weights.experts.correction,
+                    image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
+                    image_mask=self.image_mask,
+                    num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                )
+                router_plan = self.router.plan
             self.experts = PreparedRoutedExperts(
                 s.ffn_hc.normalized,
                 weights.experts.experts,
@@ -5288,7 +5356,7 @@ class PreparedLayer:
                 session=session,
                 name=name + ".experts",
                 workspace=workspace,
-                router_plan=self.router.plan,
+                router_plan=router_plan,
                 reserve_sms=0 if reserve_sms is None else reserve_sms,
                 prequant_mxfp8=self.split_mhc,
             )
@@ -5402,9 +5470,17 @@ class PreparedLayer:
                     decode_shared_stream = side_streams.side_stream(
                         cuda_dev, "ds41-decode-shared", low_priority=True
                     )
+                decode_parallel = tuple(
+                    p
+                    for p in (
+                        getattr(self.router, "plan", None),
+                        getattr(self.experts, "plan", None),
+                    )
+                    if p is not None
+                )
                 self.concurrent_shared = ConcurrentSharedExpert(
                     self.shared,
-                    parallel_plans=(self.router.plan, self.experts.plan),
+                    parallel_plans=decode_parallel,
                     session=session,
                     workspace=workspace,
                     defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
@@ -5424,8 +5500,8 @@ class PreparedLayer:
                     p
                     for p in (
                         getattr(self.ffn_hc, "plan", None),
-                        self.router_projection.plan,
-                        self.router.plan,
+                        getattr(self.router_projection, "plan", None),
+                        getattr(self.router, "plan", None),
                         self.experts.plan,
                         getattr(self.experts, "scale_plan", None),
                     )
@@ -5547,6 +5623,8 @@ class PreparedLayer:
             self.router_projection.functional(session=session)
         if self.router is not None:
             self.router.functional(session=session)
+        if getattr(self, "fused_router_topk", None) is not None:
+            self.fused_router_topk.functional(session=session)
         if self.experts is not None:
             self.experts.functional(session=session)
         if self.concurrent_shared is None:
@@ -5615,8 +5693,21 @@ class PreparedLayer:
         pf = getattr(attn, "wo_l2_prefetch", None)
         return (pf,) if pf is not None else ()
 
+    def fused_router_resources(self) -> tuple:
+        fused = getattr(self, "fused_router_topk", None)
+        return (fused,) if fused is not None else ()
+
     def close(self) -> None:
         first_error = None
+        fused_router = getattr(self, "fused_router_topk", None)
+        if fused_router is not None:
+            try:
+                closer = getattr(fused_router, "close", None)
+                if callable(closer):
+                    closer()
+                self.fused_router_topk = None
+            except BaseException as error:
+                first_error = error
         attn = getattr(self, "attention", None)
         if attn is not None:
             try:
@@ -5631,7 +5722,8 @@ class PreparedLayer:
                         pf.close()
                         attn.wo_l2_prefetch = None
             except BaseException as error:
-                first_error = error
+                if first_error is None:
+                    first_error = error
         if first_error is not None:
             raise first_error
 
@@ -5679,6 +5771,7 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
         wo_l2_prefetch=None,
+        committed_selected_capture=None,
     ):
         run_fn = getattr(self, "_run", None)
         exec_fn = (
@@ -5742,6 +5835,11 @@ class PreparedLayer:
             has_draft_ctx=has_draft_ctx,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
             **wo_pf_kw,
+            **(
+                {}
+                if committed_selected_capture is None
+                else {"committed_selected_capture": committed_selected_capture}
+            ),
         )
         return incoming, next_mix, records, selection
 
@@ -6038,6 +6136,7 @@ class PreparedLayer:
         ffn_engram_overlaps=None,
         shard_inputs=None,
         wo_l2_prefetch=None,
+        committed_selected_capture=None,
     ):
         s_tok = self.shard_tokens
         steering = getattr(self, "steering", None)
@@ -6054,15 +6153,21 @@ class PreparedLayer:
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
         attn_pf_kw = {} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}
+        cap_kw = (
+            {}
+            if committed_selected_capture is None
+            else {"committed_selected_capture": committed_selected_capture}
+        )
         if self.row_shard_attn:
             attn_kw = {**({} if shard_inputs is None else {"shard_inputs": shard_inputs}), **attn_pf_kw}
             attention_output, records, selection = self.attention(
-                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw
+                norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw, **cap_kw
             )
         else:
             norm_full = self.attn_gather(norm_sh)
             attended, records, selection = self.attention(
-                norm_full, metadata, selection, indices=indices, window_cache=window_cache, **attn_pf_kw
+                norm_full, metadata, selection, indices=indices, window_cache=window_cache,
+                **attn_pf_kw, **cap_kw
             )
             attention_output = self.attention_reduce(attended)
         if steering is not None:
@@ -6181,6 +6286,7 @@ class PreparedLayer:
         out_mlp_b_dst=None,
         deferred_src_b=None,
         wo_l2_prefetch=None,
+        committed_selected_capture=None,
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
@@ -6797,6 +6903,8 @@ class PreparedLayer:
             sh_kw_a = {"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
             sh_kw_b = {"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
             mla_kw = {"shard_inputs": shard_inputs} if shard_inputs is not None else {}
+            if committed_selected_capture is not None:
+                mla_kw["committed_selected_capture"] = committed_selected_capture
             phased_cur_qb = attn_weights if isinstance(attn_weights, PhasedDS41Qb) else None
             cur_weights = None if phased_cur_qb is not None else attn_weights
 
@@ -8808,7 +8916,14 @@ class PreparedLayer:
                         else engram_state["partial"][begin:end]
                     )
                     pending_engram = _start_concurrent(cr_engram, eng_src, dependencies=(normalized,), copy_input=False)
-                prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
+                prefix_state = self.attention.run_prefix(
+                    normalized,
+                    metadata,
+                    selection,
+                    indices=indices,
+                    window_cache=window_cache,
+                    committed_selected_capture=committed_selected_capture,
+                )
                 _, wc, kv_records, selection, _, _ = prefix_state
                 out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0)
                 att0_deps = ()
@@ -9546,6 +9661,7 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
         wo_l2_prefetch=None,
+        committed_selected_capture=None,
     ):
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
@@ -9581,6 +9697,7 @@ class PreparedLayer:
                 out_mlp_b_dst=out_mlp_b_dst,
                 deferred_src_b=deferred_src_b,
                 **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
+                committed_selected_capture=committed_selected_capture,
             )
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
@@ -9597,6 +9714,7 @@ class PreparedLayer:
                 ffn_engram_overlaps=ffn_engram_overlaps,
                 shard_inputs=shard_inputs,
                 **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
+                committed_selected_capture=committed_selected_capture,
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
@@ -9757,7 +9875,14 @@ class PreparedLayer:
                 pending_engram = _start_concurrent(
                     cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
                 )
-            prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
+            prefix_state = self.attention.run_prefix(
+                normalized,
+                metadata,
+                selection,
+                indices=indices,
+                window_cache=window_cache,
+                committed_selected_capture=committed_selected_capture,
+            )
             _, wc, kv_records, selection, _, _ = prefix_state
             out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0, pad_rows=wo_pad)
             att0_deps = ()
@@ -9897,6 +10022,11 @@ class PreparedLayer:
                 _full_pad = getattr(self, "full_pad_tokens", _tokens)
                 if _full_pad > _tokens:
                     full_wo_pad = _full_pad
+            cap_kw = (
+                {}
+                if committed_selected_capture is None
+                else {"committed_selected_capture": committed_selected_capture}
+            )
             if hasattr(self.attention, "_run"):
                 after_q_b = _launch_engram_side if defer_engram_side else None
                 attended, records, selection, observations = self.attention._run(
@@ -9910,6 +10040,7 @@ class PreparedLayer:
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
                     **({} if after_q_b is None else {"after_q_b": after_q_b}),
                     **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
+                    **cap_kw,
                 )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
@@ -9921,6 +10052,7 @@ class PreparedLayer:
                     indices=indices,
                     window_cache=window_cache,
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
+                    **cap_kw,
                 )
                 observations = {}
             att_reduce_deps = ()
@@ -10166,24 +10298,34 @@ class PreparedLayer:
                 dependencies=(normalized,),
                 dma_only=bool(getattr(p_eng_b0, "has_stream_dual_k6144_seg", False)),
             )
-        router_logits = self.router_projection(normalized)
-        split_shared_after_route = (
-            self.concurrent_shared is not None
-            and bool(getattr(self, "_split_shared_after_route", False))
-        )
-        pending = (
-            None
-            if (self.concurrent_shared is None or split_shared_after_route)
-            else self.concurrent_shared.start(normalized, anchors=(router_logits,))
-        )
         router_kwargs = {"image_mask": image_mask}
         if getattr(self, "has_valid_tokens", False):
             router_kwargs["num_valid_tokens"] = metadata.live_counts[:1]
-        route = self.router(router_logits, **router_kwargs)
-        if split_shared_after_route:
-            pending = self.concurrent_shared.start(
-                normalized, anchors=(router_logits, route.ids)
+        if getattr(self, "fused_router_topk", None) is not None:
+            router_logits, route = self.fused_router_topk(normalized, **router_kwargs)
+            pending = (
+                None
+                if self.concurrent_shared is None
+                else self.concurrent_shared.start(
+                    normalized, anchors=(router_logits, route.ids)
+                )
             )
+        else:
+            router_logits = self.router_projection(normalized)
+            split_shared_after_route = (
+                self.concurrent_shared is not None
+                and bool(getattr(self, "_split_shared_after_route", False))
+            )
+            pending = (
+                None
+                if (self.concurrent_shared is None or split_shared_after_route)
+                else self.concurrent_shared.start(normalized, anchors=(router_logits,))
+            )
+            route = self.router(router_logits, **router_kwargs)
+            if split_shared_after_route:
+                pending = self.concurrent_shared.start(
+                    normalized, anchors=(router_logits, route.ids)
+                )
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
             safe = ids.clamp_min(0)
@@ -10472,6 +10614,8 @@ class PreparedDecoder:
         compact_logits=False,
         engram_gather_runtime=None,
         policy: DeepSeek41TP3Policy | None = None,
+        global_kv_index_state=None,
+        global_kv_sync_runtime=None,
     ):
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
@@ -10497,6 +10641,19 @@ class PreparedDecoder:
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
         self.mode = mode
         self.encoder_only = bool(encoder_only)
+        self.global_kv_index_state = global_kv_index_state
+        tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
+        self.global_kv_index_layer = (
+            int(tap_weights.index_source_layer)
+            if (global_kv_index_state is not None and tap_weights is not None and not self.encoder_only)
+            else None
+        )
+        if self.global_kv_index_layer is not None:
+            from .solospec_weights import validate_target_global_kv_geometry
+
+            validate_target_global_kv_geometry(weights.config, tap_weights)
+        self._global_kv_to_local_row = None
+        self.global_kv_index_sync = None
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
         self._offload_runtime = None
@@ -10544,34 +10701,62 @@ class PreparedDecoder:
         if (
             not self.encoder_only
             and mode == "prefill"
-            and metadata.starts.numel() > 1
-            and metadata.max_query_tokens > 128
             and decoder_start is not None
             and scoring is None
         ):
-            raise ValueError(
-                "packed multi-request prefill requires max_query_tokens <= 128 until per-request suffix replay is implemented"
-            )
-        if (
-            not self.encoder_only
-            and mode == "prefill"
-            and metadata.starts.numel() == 1
-            and metadata.positions.numel() > 128
-            and decoder_start is not None
-            and scoring is None
-        ):
-            if any(layer.engram is not None for layer in weights.layers[decoder_start:]) or any(
-                source.layer > decoder_start for source in weights.config.sources
-            ):
-                raise ValueError("decoder suffix replay requires Engram and compressed KV sources before its boundary")
-            self.packing = PreparedDecoderSuffix(metadata)
+            batch = int(metadata.starts.numel())
+            if batch > 1 and metadata.max_query_tokens > 128:
+                if vision is not None or self.vision is not None:
+                    raise ValueError("packed multi-request prefill with vision is not supported")
+                if metadata.positions.numel() <= batch * 128:
+                    raise ValueError(
+                        "packed multi-request prefill with max_query_tokens > 128 requires "
+                        "packed tokens > batch * 128"
+                    )
+                if any(layer.engram is not None for layer in weights.layers[decoder_start:]) or any(
+                    source.layer > decoder_start for source in weights.config.sources
+                ):
+                    raise ValueError(
+                        "decoder suffix replay requires Engram and compressed KV sources before its boundary"
+                    )
+                self.packing = PreparedDecoderSuffix(metadata)
+            elif batch == 1 and metadata.positions.numel() > 128:
+                if any(layer.engram is not None for layer in weights.layers[decoder_start:]) or any(
+                    source.layer > decoder_start for source in weights.config.sources
+                ):
+                    raise ValueError(
+                        "decoder suffix replay requires Engram and compressed KV sources before its boundary"
+                    )
+                self.packing = PreparedDecoderSuffix(metadata)
         self.output_metadata = metadata if self.packing is None else self.packing.metadata
+        packing_batch = int(getattr(self.packing, "batch", 1)) if self.packing is not None else 1
+        self.suffix_batch_rows = packing_batch
+        self.context_metadata = (
+            self.output_metadata
+            if (self.packing is not None and packing_batch > 1)
+            else None
+        )
         self.output_scratch = scratch
         if self.packing is not None:
-            key = ("decoder.suffix_scratch", scratch.hidden.shape[0], weights.shard.world_size, scratch.embedding.device)
+            suffix_tokens = int(self.packing.metadata.positions.numel())
+            key = (
+                "decoder.suffix_scratch",
+                suffix_tokens,
+                scratch.hidden.shape[0],
+                weights.shard.world_size,
+                scratch.embedding.device,
+            )
             self.output_scratch = None if examples is None else examples.get(key)
+            if self.output_scratch is None and examples is not None and suffix_tokens == 128:
+                legacy_key = (
+                    "decoder.suffix_scratch",
+                    scratch.hidden.shape[0],
+                    weights.shard.world_size,
+                    scratch.embedding.device,
+                )
+                self.output_scratch = examples.get(legacy_key)
             if self.output_scratch is None:
-                self.output_scratch = Scratch.allocate(128, *key[1:])
+                self.output_scratch = Scratch.allocate(suffix_tokens, *key[2:])
                 if examples is not None:
                     examples[key] = self.output_scratch
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
@@ -10714,6 +10899,8 @@ class PreparedDecoder:
             and (self.encoder_only or self.packing is not None)
             and scoring is None
             and can_overlap
+            and self._offload_runtime is None
+            and metadata.starts.numel() == 1
             and (_is_dma_runtime(runtime) or roce_overlap)
             and row_shard_surfaces(runtime)
             and world > 1
@@ -10721,8 +10908,20 @@ class PreparedDecoder:
             and encoder_tokens >= 768
             and (not roce_overlap or encoder_tokens >= _min_roce_overlap_tokens(scratch.residual.device))
             and (not roce_overlap or engram_all_full)
-            and encoder_tokens % (2 * world) == 0
-            and (encoder_tokens // (2 * world)) % 128 == 0
+            and encoder_tokens % _row_shard_dma_alignment(world) == 0
+            and (
+                not _is_dma_runtime(runtime)
+                or (
+                    (
+                        (encoder_tokens // 2 + _dma_row_align(runtime, 5120) - 1)
+                        // _dma_row_align(runtime, 5120)
+                    )
+                    * _dma_row_align(runtime, 5120)
+                    * 5120
+                    * 2
+                    <= runtime.max_bytes
+                )
+            )
             and PreparedReduceScatter.fits(
                 runtime, scratch.attention.output[: encoder_tokens // 2], scratch.attention_output[: encoder_tokens // (2 * world)]
             )
@@ -11791,6 +11990,54 @@ class PreparedDecoder:
             else (self._first_engram_layer if defer_l15_after_first else None)
         )
         self.defer_l15_engram_publish = self._defer_l15_publish_layer is not None
+        if (
+            self.global_kv_index_layer is not None
+            and self.global_kv_index_state is not None
+            and 0 <= self.global_kv_index_layer < len(self.layers)
+        ):
+            from .global_kv_tap import PreparedGlobalKVIndexSync, build_global_to_local_row_map
+
+            idx_layer = self.layers[self.global_kv_index_layer]
+            idx_meta = (
+                self.output_metadata
+                if (
+                    self.packing is not None
+                    and self.weights.config.decoder_start is not None
+                    and self.global_kv_index_layer >= self.weights.config.decoder_start
+                )
+                else metadata
+            )
+            total_tokens = int(idx_meta.positions.numel())
+            dev = scratch.embedding.device
+            if getattr(idx_layer, "row_shard_dma", False) and getattr(idx_layer, "row_shard_attention", False):
+                self._global_kv_to_local_row = build_global_to_local_row_map(
+                    (idx_layer.shard_rows_a, idx_layer.shard_rows_b), total_tokens, dev
+                )
+            elif getattr(idx_layer, "row_shard_roce", False) and getattr(idx_layer, "row_shard_attn", False):
+                self._global_kv_to_local_row = build_global_to_local_row_map(
+                    (idx_layer.shard_rows,), total_tokens, dev
+                )
+            sync_rt = (
+                global_kv_sync_runtime
+                if global_kv_sync_runtime is not None
+                else (
+                    vocabulary_runtime
+                    if vocabulary_runtime is not None
+                    else (kv_runtime if kv_runtime is not None else runtime)
+                )
+            )
+            batch_cap = int(idx_meta.starts.numel())
+            topk_cap = int(self.global_kv_index_state.indices.shape[1])
+            if sync_rt is not None and getattr(sync_rt, "world_size", 1) > 1 and batch_cap > 0:
+                self.global_kv_index_sync = PreparedGlobalKVIndexSync(
+                    batch_cap,
+                    topk_cap,
+                    dev,
+                    runtime=sync_rt,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.global_kv_index_sync",
+                )
         register_finalizer(session, self.release_outputs)
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
@@ -11879,7 +12126,26 @@ class PreparedDecoder:
 
     def release_outputs(self):
         self.scratch = self.metadata = self.output_scratch = self.output_metadata = None
+        self.context_metadata = None
         self.auxiliary = self.safe_tokens = self.head_hidden = self.local_logits = None
+
+    def resolve_context_metadata(self, metadata):
+        if self.packing is not None and int(getattr(self.packing, "batch", 1)) > 1:
+            return self.packing.begin(metadata).metadata
+        return metadata
+
+    def fused_router_resources(self) -> tuple:
+        out = []
+        seen = set()
+        for layer in getattr(self, "layers", ()):
+            getter = getattr(layer, "fused_router_resources", None)
+            if callable(getter):
+                for item in getter():
+                    if item is not None and id(item) not in seen:
+                        seen.add(id(item))
+                        out.append(item)
+        return tuple(out)
+
 
     @property
     def accepts_draft_ctx(self) -> bool:
@@ -12231,6 +12497,10 @@ class PreparedDecoder:
             )(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=dev)
         feedbacks = {}
         suffix, records = None, []
+        global_kv_index_layer = getattr(self, "global_kv_index_layer", None)
+        global_kv_index_state = getattr(self, "global_kv_index_state", None)
+        committed_selected_buf = None
+        committed_selected_metadata = None
         image_mask = (
             indices.image_mask
             if (isinstance(indices, AttentionGeometry) and indices.image_mask is not None)
@@ -12404,6 +12674,10 @@ class PreparedDecoder:
                 layer_image_mask = image_mask_sh
             else:
                 layer_image_mask = image_mask
+            committed_selected_slot = None
+            if global_kv_index_layer is not None and index == global_kv_index_layer:
+                committed_selected_slot = []
+                layer_kw["committed_selected_capture"] = committed_selected_slot
             incoming, pre_mix, record, selection = layer(
                 incoming,
                 pre_mix,
@@ -12424,6 +12698,17 @@ class PreparedDecoder:
                 **layer_kw,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
+            if committed_selected_slot is not None:
+                committed_selected_metadata = metadata
+                if len(committed_selected_slot) == 1:
+                    committed_selected_buf = committed_selected_slot[0][0]
+                elif len(committed_selected_slot) > 1:
+                    committed_selected_buf = torch.cat([item[0] for item in committed_selected_slot], dim=0)
+                elif global_kv_index_state is not None:
+                    raise RuntimeError(
+                        f"GlobalKVTap layer {index} did not capture sparse selector indices; "
+                        "refusing to commit synthetic fallback indices"
+                    )
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
@@ -12495,11 +12780,33 @@ class PreparedDecoder:
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
+            if committed_selected_buf is not None and global_kv_index_state is not None:
+                shard_obj = getattr(self.weights, "shard", None)
+                commit_meta = (
+                    committed_selected_metadata
+                    if committed_selected_metadata is not None
+                    else source_metadata
+                )
+                global_kv_index_state.commit(
+                    committed_selected_buf,
+                    commit_meta.lengths,
+                    commit_meta,
+                    sync_indices_fn=getattr(self, "global_kv_index_sync", None),
+                    global_to_local_row=getattr(self, "_global_kv_to_local_row", None),
+                    world_size=int(getattr(shard_obj, "world_size", 1)),
+                )
         context_angles = (
             indices.angles.get((False, 0))
             if self.mode == "verify" and self.packing is None and indices is not None and indices.angles
             else None
         )
+        if self.mode == "verify" and committed_selected_buf is not None:
+            return (
+                hidden,
+                logits,
+                auxiliary,
+                (staging, tuple(records), raw_history, context_angles, committed_selected_buf),
+            )
         return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles)
 
     def commit(self, counts, records, metadata, *, hidden=None, last_hidden=None, width=None):
@@ -12565,3 +12872,15 @@ class PreparedDecoder:
                 save_hidden(selected, last_hidden, metadata.state_rows, counts > 0)
         else:
             self.table_requests.commit(counts, raw_history, metadata)
+        global_kv_index_state = getattr(self, "global_kv_index_state", None)
+        committed_selected_buf = records[4] if len(records) >= 5 else None
+        if committed_selected_buf is not None and global_kv_index_state is not None:
+            shard_obj = getattr(self.weights, "shard", None)
+            global_kv_index_state.commit(
+                committed_selected_buf,
+                counts,
+                metadata,
+                sync_indices_fn=getattr(self, "global_kv_index_sync", None),
+                global_to_local_row=getattr(self, "_global_kv_to_local_row", None),
+                world_size=int(getattr(shard_obj, "world_size", 1)),
+            )
