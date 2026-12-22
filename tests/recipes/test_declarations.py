@@ -480,7 +480,15 @@ def test_deepseek41_native_checkpoint_and_scale_compression(monkeypatch, tmp_pat
     assert model.recipe.sampling_defaults.as_dict() == {
         "temperature": 1., "top_p": 1., "top_k": -1, "seed": 0, "min_p": 0.,
         "repetition_penalty": 1., "presence_penalty": 0., "frequency_penalty": 0.,
-        "ranges": {"repetition_penalty": {"min": 1., "max": 1.1}}}
+        "ranges": {
+            "temperature": {"min": 0.0, "max": 2.0},
+            "top_p": {"min": 0.01, "max": 1.0},
+            "top_k": {"min": -1, "max": 100000},
+            "min_p": {"min": 0.0, "max": 1.0},
+            "repetition_penalty": {"min": 1.0, "max": 1.1},
+            "presence_penalty": {"min": -2.0, "max": 2.0},
+            "frequency_penalty": {"min": -2.0, "max": 2.0},
+        }}
     speculation = model.recipe.speculation if drafting else None
     native = fitted(model, 4, speculation=speculation, expert_scale_compression="native")
     plan = fitted(model, 4, speculation=speculation, expert_scale_compression=compression)
