@@ -1304,7 +1304,15 @@ RECIPE = Recipe(
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=1., top_k=-1,
-        ranges={"repetition_penalty": SamplingRange(1., 1.1)},
+        ranges={
+            "temperature": SamplingRange(0.0, 2.0),
+            "top_p": SamplingRange(0.01, 1.0),
+            "top_k": SamplingRange(-1, 100000),
+            "min_p": SamplingRange(0.0, 1.0),
+            "repetition_penalty": SamplingRange(1.0, 1.1),
+            "presence_penalty": SamplingRange(-2.0, 2.0),
+            "frequency_penalty": SamplingRange(-2.0, 2.0),
+        },
     ),
     checkpoints=(
         Checkpoint(

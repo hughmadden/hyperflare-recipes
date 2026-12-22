@@ -77,7 +77,7 @@ def test_sampling_policy_uses_filters():
     from hyperflare_recipes.recipes.glm53.recipe import RECIPE as GLM53_RECIPE
 
     assert sampling_policy_uses_filters(None) is False
-    assert sampling_policy_uses_filters(DS41_RECIPE.sampling_defaults) is False
+    assert sampling_policy_uses_filters(DS41_RECIPE.sampling_defaults) is True
     assert sampling_policy_uses_filters(GLM53_RECIPE.sampling_defaults) is True
     base = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)
     assert sampling_policy_uses_filters(base) is False
@@ -279,7 +279,7 @@ def _rank(rank, world, pipe):
     grammar = torch.zeros(rows, dtype=torch.int32)
     scores = torch.empty_like(raw)
     partials = torch.empty(rows, 5, 2)
-    summary = torch.empty(rows, 32)
+    summary = torch.zeros(rows, 32)
     valid = torch.zeros(rows, dtype=torch.bool)
     masses = torch.empty(rows, 2)
     v._score_tiles[(2, rows)](

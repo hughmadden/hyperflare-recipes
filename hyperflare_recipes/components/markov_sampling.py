@@ -401,7 +401,8 @@ def _finish_markov_row(
         adjusted = tl.where(score > 0, tl.div_rn(score, repetition), score * repetition)
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
-    score = tl.div_rn(score, tl.where(temperature > 0, temperature, 1.0))
+    if temperature > 0.0:
+        score = tl.div_rn(score, temperature)
     if tl.load(GrammarEnabled + safe) != 0:
         word = tl.load(Grammar + safe * mask_stride + token // 32, inside, other=0)
         score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
@@ -414,12 +415,17 @@ def _finish_markov_row(
     tl.store(LseSum + partial, tl.sum(exponential, 0))
     tl.store(Bad + partial, tl.sum((inside & ((score != score) | (score == float("inf")))).to(tl.int32), 0) != 0)
     tl.store(Scores + (row * DEPTH + STEP) * V + token, score, inside)
-    draw = tl.load(Offsets + row) + 4 * STEP
-    noised = score + _token_noise(tl.load(Seeds + row), draw, token)
-    noised = tl.where(inside & (noised == noised), noised, -float("inf"))
-    index = tl.argmax(noised, 0, tie_break_left=True)
-    tl.store(Maximum + row * BLOCKS + block, tl.max(noised, 0))
-    tl.store(Arg + row * BLOCKS + block, block * BLOCK + index)
+    if temperature > 0.0:
+        draw = tl.load(Offsets + row) + 4 * STEP
+        noised = score + _token_noise(tl.load(Seeds + row), draw, token)
+        noised = tl.where(inside & (noised == noised), noised, -float("inf"))
+        index = tl.argmax(noised, 0, tie_break_left=True)
+        tl.store(Maximum + row * BLOCKS + block, tl.max(noised, 0))
+        tl.store(Arg + row * BLOCKS + block, block * BLOCK + index)
+    else:
+        index = tl.argmax(score, 0, tie_break_left=True)
+        tl.store(Maximum + row * BLOCKS + block, score_max)
+        tl.store(Arg + row * BLOCKS + block, block * BLOCK + index)
 
 
 @triton.jit
@@ -520,10 +526,14 @@ def _normalize_fast(
     OutTotal,
     Valid,
     TileMass,
+    Params,
+    Slots,
+    Tokens,
     V: tl.constexpr,
     DEPTH: tl.constexpr,
     ACTIVE_DEPTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr = 1,
     BLOCKS: tl.constexpr = 0,
     HAS_MASSES: tl.constexpr = False,
 ):
@@ -540,7 +550,13 @@ def _normalize_fast(
     maximum = tl.load(OutMax + row * DEPTH + step)
     total = tl.load(OutTotal + row * DEPTH + step)
     score = tl.load(Scores + (row * DEPTH + step) * V + token, inside, other=-float("inf"))
-    q = tl.exp(score - maximum) / total
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temperature = tl.load(Params + slot * 6)
+    if temperature > 0.0:
+        q = tl.exp(score - maximum) / total
+    else:
+        winner = tl.load(Tokens + row * DEPTH + step)
+        q = (token.to(tl.int64) == winner).to(tl.float32)
     final_q = tl.where(valid, q, (token == 0).to(tl.float32))
     tl.store(Scores + (row * DEPTH + step) * V + token, final_q, inside)
     if HAS_MASSES:
@@ -1032,48 +1048,12 @@ def _markov_step(
     else:
         bias = _transition_bias(Embed, Head, HeadScale, previous, token, inside,
                                 RANK, CHUNK, BLOCK, FP8)
-    score = (
-        tl.load(Base + row * base_row_stride + STEP * base_step_stride + token, inside, other=0.0).to(tl.float32) + bias
+    _finish_markov_row(
+        row, previous, bias, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
     )
-    safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
-    temperature = tl.load(Params + safe * 6)
-    repetition = tl.load(Params + safe * 6 + 3)
-    presence = tl.load(Params + safe * 6 + 4)
-    frequency = tl.load(Params + safe * 6 + 5)
-    neutral = (
-        (repetition == 1.0) & (presence.to(tl.int32, bitcast=True) == 0) & (frequency.to(tl.int32, bitcast=True) == 0)
-    )
-    if not neutral:
-        count = tl.load(Histogram + safe * hist_stride + token, inside, other=0)
-        for index in tl.static_range(STEP):
-            if index == STEP - 1:
-                candidate = previous
-            else:
-                candidate = tl.load(Tokens + row * DEPTH + index)
-            count += (token == candidate).to(tl.int32)
-        adjusted = tl.where(score > 0, tl.div_rn(score, repetition), score * repetition)
-        score = tl.where(count > 0, adjusted, score)
-        score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
-    score = tl.div_rn(score, tl.where(temperature > 0, temperature, 1.0))
-    if tl.load(GrammarEnabled + safe) != 0:
-        word = tl.load(Grammar + safe * mask_stride + token // 32, inside, other=0)
-        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
-    score = tl.where(inside, score, -float("inf"))
-    score_max = tl.max(score, 0)
-    finite_max = (score_max == score_max) & (tl.abs(score_max) < float("inf"))
-    exponential = tl.exp(score - tl.where(finite_max, score_max, 0.0))
-    partial = (row * DEPTH + STEP) * BLOCKS + block
-    tl.store(LseMax + partial, score_max)
-    tl.store(LseSum + partial, tl.sum(exponential, 0))
-    tl.store(Bad + partial, tl.sum((inside & ((score != score) | (score == float("inf")))).to(tl.int32), 0) != 0)
-    tl.store(Scores + (row * DEPTH + STEP) * V + token, score, inside)
-    draw = tl.load(Offsets + row) + 4 * STEP
-    noised = score + _token_noise(tl.load(Seeds + row), draw, token)
-    noised = tl.where(inside & (noised == noised), noised, -float("inf"))
-    index = tl.argmax(noised, 0, tie_break_left=True)
-    tl.store(Maximum + row * BLOCKS + block, tl.max(noised, 0))
-    tl.store(Arg + row * BLOCKS + block, block * BLOCK + index)
-
 
 @triton.jit
 def _normalize(
@@ -1393,12 +1373,16 @@ class PreparedMarkovProposals:
                     s["out_total"],
                     self.valid,
                     self.tile_masses,
+                    self.state.parameters,
+                    self.slots,
+                    self.tokens,
                 ),
                 (norm_blocks, b, d),
                 V=v,
                 DEPTH=d,
                 ACTIVE_DEPTH=self.active_depth,
                 BLOCK=256,
+                CAPACITY=self.state.capacity,
                 BLOCKS=norm_blocks,
                 HAS_MASSES=self.has_masses,
                 num_warps=4,
@@ -1496,7 +1480,8 @@ class PreparedMarkovProposals:
             launch_triton(
                 no.kernel,
                 no.compiled,
-                (probabilities, scratch["out_max"], scratch["out_total"], valid, tile_masses),
+                (probabilities, scratch["out_max"], scratch["out_total"], valid, tile_masses,
+                 self.state.parameters, self.slots, tokens),
                 no.grid,
                 **no.options,
             )
