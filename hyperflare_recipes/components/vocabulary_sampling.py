@@ -26,7 +26,7 @@ from ignition.preparation.scratch import bind_scratch
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .collectives import PreparedAllGather
-from .markov_sampling import RowScaledFP8MarkovWeight
+from .markov_sampling import RowScaledFP8MarkovWeight, _row_live, _token_noise
 from .speculation import SpeculativeAcceptance, TARGET_RNG_DOMAIN
 from .vocabulary_filter import filter_scores
 
@@ -60,6 +60,195 @@ def verification_summary_words(width: int) -> int:
     if type(width) is not int or width < 1:
         raise ValueError(f"verification width must be positive, got {width}")
     return max(SUMMARY_WORDS, 4 * (1 << (width - 1).bit_length()))
+
+
+def _copy_context_row(value, rows, dtype, device, *, name):
+    if isinstance(value, torch.Tensor):
+        t = value.to(device=device)
+        if t.dtype != dtype:
+            if dtype == torch.int64 and t.dtype == torch.uint64:
+                t = t.contiguous().view(torch.int64)
+            else:
+                t = t.to(dtype=dtype)
+    else:
+        t = torch.as_tensor(value, dtype=dtype, device=device)
+    if t.ndim == 0:
+        t = t.reshape(1).expand(rows)
+    elif t.ndim != 1 or int(t.shape[0]) not in (1, rows):
+        raise ValueError(f"copy verification {name} must be scalar or shape ({rows},)")
+    if int(t.shape[0]) == 1 and rows != 1:
+        t = t.expand(rows)
+    return t.contiguous()
+
+
+def _copy_token_offsets(world, local, vocab_offset_step):
+    if vocab_offset_step is None:
+        return [rank * local for rank in range(world)]
+    if isinstance(vocab_offset_step, (list, tuple)):
+        if len(vocab_offset_step) != world:
+            raise ValueError("copy verification vocabulary offsets must cover every rank")
+        return [int(v) for v in vocab_offset_step]
+    if isinstance(vocab_offset_step, torch.Tensor):
+        flat = vocab_offset_step.reshape(-1)
+        if int(flat.numel()) != world:
+            raise ValueError("copy verification vocabulary offsets must cover every rank")
+        return [int(v) for v in flat.tolist()]
+    if type(vocab_offset_step) is not int or vocab_offset_step < 1:
+        raise ValueError("copy verification vocab_offset_step must be a positive integer")
+    return [rank * vocab_offset_step for rank in range(world)]
+
+
+def _copy_winner_across_ranks(rank_scores, offsets):
+    rows = int(rank_scores[0].shape[0])
+    device = rank_scores[0].device
+    best_value = torch.full((rows,), -float("inf"), dtype=torch.float32, device=device)
+    best_id = torch.full((rows,), torch.iinfo(torch.int64).max, dtype=torch.int64, device=device)
+    for rank, scores in enumerate(rank_scores):
+        local_max = scores.max(dim=-1).values
+        local_idx = scores.argmax(dim=-1).to(torch.int64)
+        candidate_id = local_idx + offsets[rank]
+        better = (local_max > best_value) | (
+            (local_max == best_value) & (candidate_id < best_id)
+        )
+        best_value = torch.where(better, local_max, best_value)
+        best_id = torch.where(better, candidate_id, best_id)
+    return best_id
+
+
+def copy_verify_greedy_cpu(
+    target_logits_per_rank,
+    drafts,
+    *,
+    token_limits=None,
+    vocab_offset_step=None,
+    logical_vocab_size=None,
+) -> dict:
+    """Exact deterministic greedy verification reference for copy-drafting tests."""
+    if not isinstance(drafts, torch.Tensor):
+        drafts = torch.as_tensor(drafts)
+    if drafts.ndim == 1:
+        drafts = drafts.reshape(1, -1)
+    if drafts.ndim != 2:
+        raise ValueError("greedy verification drafts must be a 2D [batch, depth] tensor")
+    drafts = drafts.to(torch.int64).contiguous()
+    batch, depth = map(int, drafts.shape)
+    if batch < 1:
+        raise ValueError("greedy verification requires positive batch")
+    width = depth + 1
+    if isinstance(target_logits_per_rank, torch.Tensor):
+        tensor = target_logits_per_rank
+        if tensor.ndim == 2:
+            ranks = [tensor.reshape(batch, width, tensor.shape[1])]
+        elif tensor.ndim == 3:
+            if int(tensor.shape[0]) == batch and int(tensor.shape[1]) == width:
+                ranks = [tensor]
+            elif int(tensor.shape[1]) == batch * width:
+                ranks = [tensor[r].reshape(batch, width, tensor.shape[2])
+                         for r in range(int(tensor.shape[0]))]
+            else:
+                raise ValueError("greedy verification target logits geometry is incompatible with drafts")
+        elif tensor.ndim == 4:
+            if int(tensor.shape[1]) != batch or int(tensor.shape[2]) != width:
+                raise ValueError("greedy verification 4D target logits must be [world, batch, width, local]")
+            ranks = [tensor[r] for r in range(int(tensor.shape[0]))]
+        else:
+            raise ValueError("greedy verification target logits must be 2D/3D/4D tensor or rank list")
+    else:
+        rank_list = list(target_logits_per_rank)
+        if not rank_list:
+            raise ValueError("greedy verification requires at least one rank")
+        ranks = []
+        for value in rank_list:
+            if not isinstance(value, torch.Tensor):
+                raise ValueError("greedy verification target rank logits must be tensors")
+            if value.ndim == 3:
+                if int(value.shape[0]) != batch or int(value.shape[1]) != width:
+                    raise ValueError("greedy verification rank logits must be [batch, width, local]")
+                ranks.append(value)
+            elif value.ndim == 2:
+                if int(value.shape[0]) != batch * width:
+                    raise ValueError("greedy verification rank logits must cover batch * width rows")
+                ranks.append(value.reshape(batch, width, value.shape[1]))
+            else:
+                raise ValueError("greedy verification rank logits must be 2D or 3D")
+    if ranks and int(ranks[0].shape[0]) == 1 and batch > 1 and int(ranks[0].shape[1]) == width:
+        ranks = [r.expand(batch, width, int(r.shape[2])).contiguous() for r in ranks]
+    local = int(ranks[0].shape[2])
+    if local < 1 or any(tuple(r.shape) != (batch, width, local) for r in ranks):
+        raise ValueError("greedy verification target logits must share [batch, width, local] geometry")
+    device = ranks[0].device
+    if drafts.device != device:
+        drafts = drafts.to(device=device)
+    world = len(ranks)
+    if token_limits is None:
+        limits = torch.full((batch,), width, dtype=torch.int32, device=device)
+    else:
+        limits = _copy_context_row(token_limits, batch, torch.int32, device, name="token_limits")
+    if logical_vocab_size is not None:
+        if type(logical_vocab_size) is not int or logical_vocab_size < 1:
+            raise ValueError("greedy verification logical_vocab_size must be a positive integer")
+    offsets = _copy_token_offsets(world, local, vocab_offset_step)
+    rank_scores = []
+    for rank, logits in enumerate(ranks):
+        scores = logits.to(torch.float32)
+        token_ids = torch.arange(local, dtype=torch.int64, device=device) + offsets[rank]
+        if logical_vocab_size is not None:
+            valid_tok = token_ids < logical_vocab_size
+            scores = torch.where(
+                valid_tok[None, None, :], scores, torch.full_like(scores, -float("inf"))
+            )
+        rank_scores.append(scores)
+    rows = batch * width
+    flat_scores = [scores.reshape(rows, local) for scores in rank_scores]
+    flat_max = torch.stack([s.max(dim=-1).values for s in flat_scores], dim=0).amax(dim=0).reshape(batch, width)
+    flat_winners = _copy_winner_across_ranks(flat_scores, offsets).reshape(batch, width)
+    step_cols = torch.arange(width, dtype=torch.int32, device=device)
+    active_steps = step_cols[None, :] < limits[:, None]
+    vocab_bound = logical_vocab_size if logical_vocab_size is not None else max(offsets) + local
+    finite_steps = (
+        (flat_max > -float("inf"))
+        & torch.isfinite(flat_max)
+        & (flat_winners >= 0)
+        & (flat_winners < vocab_bound)
+    )
+    valid = (limits >= 1) & (limits <= width) & ((~active_steps) | finite_steps).all(dim=1)
+    target_winners = torch.where(valid[:, None], flat_winners, torch.full_like(flat_winners, -1))
+    offered_raw = (limits.to(torch.int64) - 1).clamp(0, depth).to(torch.int32)
+    offered = torch.where(valid, offered_raw, torch.zeros_like(offered_raw))
+    accepted = torch.zeros((batch,), dtype=torch.int32, device=device)
+    still = valid.clone()
+    for step in range(depth):
+        matches = still & (step < offered) & (target_winners[:, step] == drafts[:, step])
+        accepted = torch.where(matches, torch.full_like(accepted, step + 1), accepted)
+        still = matches
+    proposed = torch.where(valid, accepted + 1, torch.zeros_like(accepted))
+    column = torch.arange(width, dtype=torch.int32, device=device)
+    emit = valid[:, None] & (column[None, :] <= accepted[:, None])
+    token_ids = torch.where(emit, target_winners, torch.full_like(target_winners, -1))
+    if depth > 0:
+        k = torch.arange(depth, dtype=torch.int32, device=device)
+        survival = torch.where(
+            k[None, :] < accepted[:, None],
+            torch.ones((batch, depth), dtype=torch.float32, device=device),
+            torch.where(
+                k[None, :] < offered[:, None],
+                torch.zeros((batch, depth), dtype=torch.float32, device=device),
+                torch.full((batch, depth), -1.0, dtype=torch.float32, device=device),
+            ),
+        )
+        survival = torch.where(valid[:, None], survival, torch.full_like(survival, -1.0))
+    else:
+        survival = torch.empty((batch, 0), dtype=torch.float32, device=device)
+    return {
+        "token_ids": token_ids.contiguous(),
+        "proposed_count": proposed.contiguous(),
+        "accepted_drafts": accepted.contiguous(),
+        "offered_drafts": offered.contiguous(),
+        "target_winners": target_winners.contiguous(),
+        "survival": survival.contiguous(),
+        "valid": valid.contiguous(),
+        "rng_increment": torch.zeros((batch,), dtype=torch.int64, device=device),
+    }
 
 
 def sampling_policy_uses_filters(defaults) -> bool:
@@ -2401,6 +2590,25 @@ def _finalize_distribution_stats(
 
 
 @triton.jit
+def _refresh_copied_markov_rows(
+    Embedding, Drafts, Copied, Staged,
+    DRAFTS: tl.constexpr, VOCAB: tl.constexpr, BATCH: tl.constexpr,
+    RANK: tl.constexpr, RANK_PAD: tl.constexpr,
+):
+    """Overwrite staged predecessor rows only where copied history proposals replaced learned drafts."""
+    row, pos = tl.program_id(0), tl.program_id(1)
+    if tl.load(Copied + row * DRAFTS + pos) != 0:
+        predecessor = tl.minimum(tl.maximum(tl.load(Drafts + row * DRAFTS + pos), 0), VOCAB - 1).to(tl.int64)
+        column = tl.arange(0, RANK_PAD)
+        inside = column < RANK
+        tl.store(
+            Staged + ((pos + 1) * BATCH + row) * RANK + column,
+            tl.load(Embedding + predecessor * RANK + column, inside),
+            inside,
+        )
+
+
+@triton.jit
 def _stage_pending_markov(
     Pending,
     Embedding,
@@ -2728,104 +2936,79 @@ def _distribution_masses(
 
 @triton.jit
 def _selected_records(
-    Offset,
-    TargetProbs,
-    DraftProbs,
+    VocabularyOffset,
+    P,
+    Q,
     Drafts,
     Partials,
-    TargetTileMasses,
-    DraftTileMasses,
-    Selected,
-    TokenLimits,
+    PMass,
+    QMass,
+    Summary,
+    Limits,
     SampleIndices,
     SampleLimits,
-    LOCAL: tl.constexpr,
-    WIDTH: tl.constexpr,
-    BLOCKS: tl.constexpr,
-    PAD: tl.constexpr,
-    WORDS: tl.constexpr,
+    CopyMask=None,
+    LOCAL: tl.constexpr = 1,
+    WIDTH: tl.constexpr = 1,
+    BLOCKS: tl.constexpr = 1,
+    PAD: tl.constexpr = 1,
+    WORDS: tl.constexpr = 1,
     PRECOMPUTED_MASSES: tl.constexpr = False,
     HAS_LIMITS: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
     POINT_MASS_PROPOSAL: tl.constexpr = False,
-    VOCAB: tl.constexpr = 0,
+    HAS_COPY_MASK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
 ):
-    """Compatibility Stage-1 kernel: pack selected draft probabilities and local shard masses."""
     row = tl.program_id(0)
-    plane: tl.constexpr = WORDS // 4
-    vocab_offset = tl.load(Offset).to(tl.int32)
-    local_end = vocab_offset + LOCAL if VOCAB <= 0 else tl.minimum(VOCAB, vocab_offset + LOCAL)
-
-    lim = tl.full((), WIDTH, tl.int32)
-    if HAS_LIMITS:
-        lim = tl.minimum(tl.maximum(tl.load(TokenLimits + row), 0), WIDTH)
-    if HAS_INDICES:
-        lim = tl.minimum(lim, tl.maximum(tl.load(SampleLimits + row), 0))
-
-    sbase = row.to(tl.int64) * WORDS
-    z = tl.arange(0, WORDS)
-    tl.store(Selected + sbase + z, tl.zeros((WORDS,), dtype=tl.float32))
-
-    CHUNK: tl.constexpr = 128 if PAD > 128 else PAD
-    c_off = tl.arange(0, CHUNK)
-
-    for pos in tl.static_range(WIDTH):
-        p_active = pos < lim
-        q_active = (pos < WIDTH - 1) & (pos < lim - 1)
-        logical_idx = row.to(tl.int64) * WIDTH + pos
-        phys = logical_idx
-        if HAS_INDICES:
-            raw_phys = tl.load(SampleIndices + logical_idx).to(tl.int64)
-            p_active = p_active & (raw_phys >= 0)
-            phys = tl.where(p_active, raw_phys, 0)
-
-        p_mass = tl.full((), 0.0, tl.float32)
-        if p_active:
-            for tb in range(0, BLOCKS, CHUNK):
-                t = tb + c_off
-                in_t = t < BLOCKS
-                if PRECOMPUTED_MASSES:
-                    p_mass += tl.sum(tl.load(TargetTileMasses + logical_idx * BLOCKS + t, mask=in_t, other=0.0), axis=0)
-                else:
-                    p_mass += tl.sum(tl.load(Partials + logical_idx * 3 * BLOCKS + t, mask=in_t, other=0.0), axis=0)
-        tl.store(Selected + sbase + 2 * plane + pos, p_mass)
-
-        if pos < WIDTH - 1:
-            p_sel = tl.full((), 0.0, tl.float32)
-            q_sel = tl.full((), 0.0, tl.float32)
-            q_mass = tl.full((), 0.0, tl.float32)
-            if q_active:
-                draft_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
-                in_shard = (draft_tok >= vocab_offset) & (draft_tok < local_end)
-                local_tok = tl.where(in_shard, draft_tok - vocab_offset, 0)
-                if in_shard & p_active:
-                    p_sel = tl.load(TargetProbs + phys * LOCAL + local_tok).to(tl.float32)
-                if POINT_MASS_PROPOSAL:
-                    q_sel = tl.where(in_shard, 1.0, 0.0)
-                    q_mass = tl.where(in_shard, 1.0, 0.0)
-                else:
-                    q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-                    if in_shard:
-                        q_sel = tl.load(DraftProbs + q_idx * LOCAL + local_tok).to(tl.float32)
-                    for tb in range(0, BLOCKS, CHUNK):
-                        t = tb + c_off
-                        in_t = t < BLOCKS
+    word = tl.arange(0, WORDS)
+    tl.store(Summary + row * WORDS + word, 0.0)
+    tile = tl.arange(0, PAD)
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    sample_limit = tl.load(SampleLimits + row) if HAS_INDICES else limit
+    for step in tl.static_range(WIDTH):
+        if ((not HAS_LIMITS) or (step < limit)) and ((not HAS_INDICES) or (step < sample_limit)):
+            if PRECOMPUTED_MASSES:
+                pmass = tl.sum(tl.load(PMass + (row * WIDTH + step) * BLOCKS + tile, tile < BLOCKS, other=0.0), 0)
+            else:
+                base = Partials + (row * WIDTH + step) * PARTIAL_WORDS * BLOCKS + tile
+                pmass = tl.sum(tl.load(base, tile < BLOCKS, other=0.0), 0)
+            tl.store(Summary + row * WORDS + 2 * (WORDS // 4) + step, pmass)
+            if step < WIDTH - 1:
+                if ((not HAS_LIMITS) or (step < limit - 1)) and ((not HAS_INDICES) or (step < sample_limit - 1)):
+                    local_token = tl.load(Drafts + row * (WIDTH - 1) + step) - tl.load(VocabularyOffset)
+                    present = (local_token >= 0) & (local_token < LOCAL)
+                    if POINT_MASS_PROPOSAL:
+                        qmass = tl.where(present, 1.0, 0.0)
+                        q = tl.where(present, 1.0, 0.0)
+                    else:
                         if PRECOMPUTED_MASSES:
-                            q_mass += tl.sum(tl.load(DraftTileMasses + q_idx * BLOCKS + t, mask=in_t, other=0.0), axis=0)
-                        else:
-                            q_mass += tl.sum(
-                                tl.load(Partials + (logical_idx * 3 + 1) * BLOCKS + t, mask=in_t, other=0.0), axis=0
+                            qmass = tl.sum(
+                                tl.load(QMass + (row * (WIDTH - 1) + step) * BLOCKS + tile, tile < BLOCKS, other=0.0), 0
                             )
-            tl.store(Selected + sbase + 0 * plane + pos, p_sel)
-            tl.store(Selected + sbase + 1 * plane + pos, q_sel)
-            tl.store(Selected + sbase + 3 * plane + pos, q_mass)
+                        else:
+                            base = Partials + (row * WIDTH + step) * PARTIAL_WORDS * BLOCKS + tile
+                            qmass = tl.sum(tl.load(base + BLOCKS, tile < BLOCKS, other=0.0), 0)
+                        q = tl.load(Q + (row * (WIDTH - 1) + step) * LOCAL + local_token, present, other=0.0)
+                        if HAS_COPY_MASK:
+                            if step < 63:
+                                copy_row_mask = tl.load(CopyMask + row).to(tl.int64)
+                                is_copy = (((copy_row_mask >> step) & 1) != 0)
+                                point_mass = tl.where(present, 1.0, 0.0)
+                                qmass = tl.where(is_copy, point_mass, qmass)
+                                q = tl.where(is_copy, point_mass, q)
+                    tl.store(Summary + row * WORDS + 3 * (WORDS // 4) + step, qmass)
+                    p_row = tl.load(SampleIndices + row * WIDTH + step) if HAS_INDICES else (row * WIDTH + step)
+                    p = tl.load(P + p_row * LOCAL + local_token, present, other=0.0)
+                    tl.store(Summary + row * WORDS + step, p)
+                    tl.store(Summary + row * WORDS + WORDS // 4 + step, q)
 
 
 @triton.jit
 def _selected_records_deferred(
-    Offset,
-    TargetScores,
-    DraftScores,
+    VocabularyOffset,
+    P,
+    Q,
     Drafts,
     TargetNormStats,
     DraftNormStats,
@@ -2833,112 +3016,589 @@ def _selected_records_deferred(
     DraftValid,
     Params,
     Slots,
-    Selected,
-    TokenLimits,
+    Summary,
+    Limits,
     SampleIndices,
     SampleLimits,
-    CAPACITY: tl.constexpr,
-    LOCAL: tl.constexpr,
-    WIDTH: tl.constexpr,
-    WORDS: tl.constexpr,
+    CopyMask=None,
+    CAPACITY: tl.constexpr = 1,
+    LOCAL: tl.constexpr = 1,
+    WIDTH: tl.constexpr = 1,
+    WORDS: tl.constexpr = 32,
     PARAMETERS: tl.constexpr = 6,
     HAS_LIMITS: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
     POINT_MASS_PROPOSAL: tl.constexpr = False,
-    VOCAB: tl.constexpr = 0,
+    HAS_COPY_MASK: tl.constexpr = False,
 ):
-    """Compatibility deferred Stage-1 kernel."""
+    """Extract selected-token ``p``/``q`` and shard masses on-the-fly from raw scores + NormStats."""
     row = tl.program_id(0)
-    plane: tl.constexpr = WORDS // 4
-    vocab_offset = tl.load(Offset).to(tl.int32)
-    local_end = vocab_offset + LOCAL if VOCAB <= 0 else tl.minimum(VOCAB, vocab_offset + LOCAL)
-
-    slot = tl.load(Slots + row).to(tl.int64)
-    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
-    temp = tl.load(Params + safe * PARAMETERS + 0)
-    greedy = temp <= 0.0
-
-    lim = tl.full((), WIDTH, tl.int32)
-    if HAS_LIMITS:
-        lim = tl.minimum(tl.maximum(tl.load(TokenLimits + row), 0), WIDTH)
-    if HAS_INDICES:
-        lim = tl.minimum(lim, tl.maximum(tl.load(SampleLimits + row), 0))
-
-    sbase = row.to(tl.int64) * WORDS
-    z = tl.arange(0, WORDS)
-    tl.store(Selected + sbase + z, tl.zeros((WORDS,), dtype=tl.float32))
-
-    for pos in tl.static_range(WIDTH):
-        p_active = pos < lim
-        q_active = (pos < WIDTH - 1) & (pos < lim - 1)
-        logical_idx = row.to(tl.int64) * WIDTH + pos
-        phys = logical_idx
-        if HAS_INDICES:
-            raw_phys = tl.load(SampleIndices + logical_idx).to(tl.int64)
-            p_active = p_active & (raw_phys >= 0)
-            phys = tl.where(p_active, raw_phys, 0)
-
-        p_valid = tl.load(TargetValid + logical_idx) != 0
-        p_nbase = logical_idx * 4
-        p_origin = tl.load(TargetNormStats + p_nbase + 0)
-        p_sum = tl.load(TargetNormStats + p_nbase + 1)
-        p_mass_val = tl.load(TargetNormStats + p_nbase + 2)
-        p_arg_f = tl.load(TargetNormStats + p_nbase + 3)
-        p_greedy = greedy | (p_arg_f >= 0.0)
-        p_winner = p_arg_f.to(tl.int32)
-
-        tl.store(Selected + sbase + 2 * plane + pos, tl.where(p_active, p_mass_val, 0.0))
-
-        if pos < WIDTH - 1:
-            p_sel = tl.full((), 0.0, tl.float32)
-            q_sel = tl.full((), 0.0, tl.float32)
-            q_mass = tl.full((), 0.0, tl.float32)
-            if q_active:
-                draft_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
-                in_shard = (draft_tok >= vocab_offset) & (draft_tok < local_end)
-                local_tok = tl.where(in_shard, draft_tok - vocab_offset, 0)
-                if in_shard & p_active:
-                    if not p_valid:
-                        p_sel = tl.where(draft_tok == 0, 1.0, 0.0)
-                    elif p_greedy:
-                        p_sel = tl.where(draft_tok == p_winner, 1.0, 0.0)
+    word = tl.arange(0, WORDS)
+    tl.store(Summary + row * WORDS + word, 0.0)
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    sample_limit = tl.load(SampleLimits + row) if HAS_INDICES else limit
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temp = tl.load(Params + slot * PARAMETERS)
+    my_offset = tl.load(VocabularyOffset)
+    for step in tl.static_range(WIDTH):
+        if ((not HAS_LIMITS) or (step < limit)) and ((not HAS_INDICES) or (step < sample_limit)):
+            p_ns = TargetNormStats + (row * WIDTH + step) * 4
+            pmass = tl.load(p_ns + 2)
+            tl.store(Summary + row * WORDS + 2 * (WORDS // 4) + step, pmass)
+            if step < WIDTH - 1:
+                if ((not HAS_LIMITS) or (step < limit - 1)) and ((not HAS_INDICES) or (step < sample_limit - 1)):
+                    draft_token = tl.load(Drafts + row * (WIDTH - 1) + step)
+                    local_token = draft_token - my_offset
+                    present = (local_token >= 0) & (local_token < LOCAL)
+                    if POINT_MASS_PROPOSAL:
+                        qmass = tl.where(present, 1.0, 0.0)
+                        q = tl.where(present, 1.0, 0.0)
                     else:
-                        ps = tl.load(TargetScores + phys * LOCAL + local_tok).to(tl.float32)
-                        p_sel = tl.where(
-                            (ps > -float("inf")) & (ps == ps),
-                            tl.math.div_rn(tl.exp(ps - p_origin), p_sum),
-                            0.0,
-                        )
+                        q_ns = DraftNormStats + (row * (WIDTH - 1) + step) * 4
+                        qmass = tl.load(q_ns + 2)
+                        q_max = tl.load(q_ns)
+                        q_total = tl.load(q_ns + 1)
+                        q_winner = tl.load(q_ns + 3).to(tl.int64)
+                        q_valid = tl.load(DraftValid + row * (WIDTH - 1) + step)
+                        q_score = tl.load(Q + (row * (WIDTH - 1) + step) * LOCAL + local_token, present, other=-float("inf"))
+                        safe_q_max = tl.where(tl.abs(q_max) < float("inf"), q_max, 0.0)
+                        safe_q_total = tl.where(q_total > 0.0, q_total, 1.0)
+                        q_prob = tl.where(
+                            q_score > -float("inf"), tl.exp(q_score - safe_q_max), 0.0
+                        ) / safe_q_total
+                        q_prob = tl.where(temp > 0, q_prob, (draft_token == q_winner).to(tl.float32))
+                        q = tl.where(present, tl.where(q_valid, q_prob, (draft_token == 0).to(tl.float32)), 0.0)
+                        if HAS_COPY_MASK:
+                            if step < 63:
+                                copy_row_mask = tl.load(CopyMask + row).to(tl.int64)
+                                is_copy = (((copy_row_mask >> step) & 1) != 0)
+                                point_mass = tl.where(present, 1.0, 0.0)
+                                qmass = tl.where(is_copy, point_mass, qmass)
+                                q = tl.where(is_copy, point_mass, q)
+                    tl.store(Summary + row * WORDS + 3 * (WORDS // 4) + step, qmass)
+                    p_row = tl.load(SampleIndices + row * WIDTH + step) if HAS_INDICES else (row * WIDTH + step)
+                    p_max = tl.load(p_ns)
+                    p_total = tl.load(p_ns + 1)
+                    p_winner = tl.load(p_ns + 3).to(tl.int64)
+                    p_valid = tl.load(TargetValid + row * WIDTH + step)
+                    p_score = tl.load(P + p_row * LOCAL + local_token, present, other=-float("inf"))
+                    safe_p_max = tl.where(tl.abs(p_max) < float("inf"), p_max, 0.0)
+                    safe_p_total = tl.where(p_total > 0.0, p_total, 1.0)
+                    p_prob = tl.where(
+                        p_score > -float("inf"), tl.exp(p_score - safe_p_max), 0.0
+                    ) / safe_p_total
+                    p_prob = tl.where(temp > 0, p_prob, (draft_token == p_winner).to(tl.float32))
+                    p = tl.where(present, tl.where(p_valid, p_prob, (draft_token == 0).to(tl.float32)), 0.0)
+                    tl.store(Summary + row * WORDS + step, p)
+                    tl.store(Summary + row * WORDS + WORDS // 4 + step, q)
 
-                if POINT_MASS_PROPOSAL:
-                    q_sel = tl.where(in_shard, 1.0, 0.0)
-                    q_mass = tl.where(in_shard, 1.0, 0.0)
-                else:
-                    q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-                    q_valid = tl.load(DraftValid + q_idx) != 0
-                    q_nbase = q_idx * 4
-                    q_origin = tl.load(DraftNormStats + q_nbase + 0)
-                    q_sum = tl.load(DraftNormStats + q_nbase + 1)
-                    q_mass = tl.load(DraftNormStats + q_nbase + 2)
-                    q_arg_f = tl.load(DraftNormStats + q_nbase + 3)
-                    q_greedy = greedy | (q_arg_f >= 0.0)
-                    q_winner = q_arg_f.to(tl.int32)
-                    if in_shard:
-                        if not q_valid:
-                            q_sel = tl.where(draft_tok == 0, 1.0, 0.0)
-                        elif q_greedy:
-                            q_sel = tl.where(draft_tok == q_winner, 1.0, 0.0)
-                        else:
-                            qs = tl.load(DraftScores + q_idx * LOCAL + local_tok).to(tl.float32)
-                            q_sel = tl.where(
-                                (qs > -float("inf")) & (qs == qs),
-                                tl.math.div_rn(tl.exp(qs - q_origin), q_sum),
-                                0.0,
+
+@triton.jit
+def _correction_tiles_deferred(
+    VocabularyOffset,
+    P,
+    Q,
+    TargetNormStats,
+    DraftNormStats,
+    TargetValid,
+    DraftValid,
+    Params,
+    Selected,
+    Partials,
+    Limits,
+    Seeds,
+    RngGeneration,
+    RngOffset,
+    Slots,
+    Generations,
+    SampleIndices,
+    SampleLimits,
+    LiveRows=None,
+    CopyMask=None,
+    Drafts=None,
+    CAPACITY: tl.constexpr = 1,
+    LOCAL: tl.constexpr = 1,
+    VOCAB: tl.constexpr = 1,
+    WIDTH: tl.constexpr = 1,
+    POS_PAD: tl.constexpr = 1,
+    WORLD: tl.constexpr = 1,
+    RANK_PAD: tl.constexpr = 1,
+    BLOCKS: tl.constexpr = 1,
+    BLOCK: tl.constexpr = 256,
+    HAS_LIMITS: tl.constexpr = False,
+    WORDS: tl.constexpr = 32,
+    PARAMETERS: tl.constexpr = 6,
+    HAS_INDICES: tl.constexpr = False,
+    POINT_MASS_PROPOSAL: tl.constexpr = False,
+    BATCH: tl.constexpr = 0,
+    HAS_LIVE_ROWS: tl.constexpr = False,
+    HAS_COPY_MASK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
+):
+    """Speculative block correction normalizing raw FP32 P/Q scores on-the-fly in registers."""
+    tile, row = tl.program_id(0), tl.program_id(1)
+    pos_group = tl.program_id(2)
+    first_position = pos_group * POS_PAD
+    position = first_position + tl.arange(0, POS_PAD)
+    if HAS_LIVE_ROWS:
+        live_rows = tl.load(LiveRows)
+        if (row >= live_rows) | (live_rows <= 0) | (live_rows > BATCH):
+            base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
+            tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+            tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            if PARTIAL_WORDS >= 5:
+                tl.store(base + 3 * BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+                tl.store(base + 4 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            return
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    if HAS_LIMITS:
+        if first_position >= limit:
+            base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
+            tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+            tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            if PARTIAL_WORDS >= 5:
+                tl.store(base + 3 * BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+                tl.store(base + 4 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            return
+    rank = tl.arange(0, RANK_PAD)
+    selected = Selected + (row * WORLD + rank) * WORDS
+    log_prefix = tl.full((), 0.0, tl.float32)
+    prefix = tl.full((POS_PAD,), 0.0, tl.float32)
+    for step in tl.static_range(WIDTH):
+        if (step >= first_position) & (step < first_position + POS_PAD):
+            prefix = tl.where(position == step, tl.exp(log_prefix), prefix)
+        if step < WIDTH - 1:
+            if step < first_position + POS_PAD - 1:
+                p_chosen = tl.sum(tl.load(selected + step, rank < WORLD, other=0.0), 0)
+                q_chosen = tl.sum(tl.load(selected + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
+                ratio_ok = (p_chosen > 0.0) & (q_chosen > 0.0)
+                p_safe = tl.where(p_chosen > 0.0, p_chosen, 1.0)
+                q_safe = tl.where(q_chosen > 0.0, q_chosen, 1.0)
+                log_prefix = tl.where(
+                    ratio_ok,
+                    tl.minimum(log_prefix + tl.log(p_safe) - tl.log(q_safe), 0.0),
+                    -float("inf"),
+                )
+    local = tile * BLOCK + tl.arange(0, BLOCK)
+    token = tl.load(VocabularyOffset) + local
+    active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
+    inside = active_pos[:, None] & (position[:, None] < WIDTH) & (local[None, :] < LOCAL) & (token[None, :] < VOCAB)
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temp = tl.load(Params + slot * PARAMETERS)
+    if HAS_INDICES:
+        sample_limit = tl.load(SampleLimits + row)
+        p_pos = active_pos & (position < sample_limit) & (position < WIDTH)
+        p_row = tl.load(SampleIndices + row * WIDTH + position, p_pos, other=0)
+        p_mask = inside & (position[:, None] < sample_limit)
+        p_score = tl.load(P + p_row[:, None] * LOCAL + local[None, :], p_mask, other=-float("inf"))
+        q_pos = active_pos & (position < limit - 1) & (position < sample_limit - 1) & (position < WIDTH - 1)
+        q_mask = (
+            inside
+            & (position[:, None] < limit - 1)
+            & (position[:, None] < sample_limit - 1)
+            & (position[:, None] < WIDTH - 1)
+        )
+    else:
+        p_pos = active_pos & (position < WIDTH)
+        p_mask = inside
+        p_score = tl.load(P + (row * WIDTH + position[:, None]) * LOCAL + local[None, :], p_mask, other=-float("inf"))
+        q_pos = active_pos & (position < limit - 1) & (position < WIDTH - 1)
+        q_mask = inside & (position[:, None] < limit - 1) & (position[:, None] < WIDTH - 1)
+    p_ns = TargetNormStats + (row * WIDTH + position) * 4
+    p_max = tl.load(p_ns, p_pos, other=0.0)
+    p_total = tl.load(p_ns + 1, p_pos, other=1.0)
+    p_winner = tl.load(p_ns + 3, p_pos, other=0.0).to(tl.int64)
+    p_valid = tl.load(TargetValid + row * WIDTH + position, p_pos, other=False)
+    safe_p_max = tl.where(tl.abs(p_max) < float("inf"), p_max, 0.0)
+    safe_p_total = tl.where(p_total > 0.0, p_total, 1.0)
+    p_prob = tl.where(
+        p_score > -float("inf"), tl.exp(p_score - safe_p_max[:, None]), 0.0
+    ) / safe_p_total[:, None]
+    p_prob = tl.where(temp > 0, p_prob, (token[None, :].to(tl.int64) == p_winner[:, None]).to(tl.float32))
+    p = tl.where(p_mask, tl.where(p_valid[:, None], p_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
+    if POINT_MASS_PROPOSAL:
+        draft_tok = tl.load(
+            Q + row * (WIDTH - 1) + position,
+            (position < WIDTH - 1) & (position < limit - 1),
+            other=-1,
+        )
+        q = tl.where(q_mask & (token[None, :].to(tl.int64) == draft_tok[:, None]), 1.0, 0.0)
+    else:
+        q_score = tl.load(
+            Q + (row * (WIDTH - 1) + position[:, None]) * LOCAL + local[None, :],
+            q_mask,
+            other=-float("inf"),
+        )
+        q_ns = DraftNormStats + (row * (WIDTH - 1) + position) * 4
+        q_max = tl.load(q_ns, q_pos, other=0.0)
+        q_total = tl.load(q_ns + 1, q_pos, other=1.0)
+        q_winner = tl.load(q_ns + 3, q_pos, other=0.0).to(tl.int64)
+        q_valid = tl.load(DraftValid + row * (WIDTH - 1) + position, q_pos, other=False)
+        safe_q_max = tl.where(tl.abs(q_max) < float("inf"), q_max, 0.0)
+        safe_q_total = tl.where(q_total > 0.0, q_total, 1.0)
+        q_prob = tl.where(
+            q_score > -float("inf"), tl.exp(q_score - safe_q_max[:, None]), 0.0
+        ) / safe_q_total[:, None]
+        q_prob = tl.where(temp > 0, q_prob, (token[None, :].to(tl.int64) == q_winner[:, None]).to(tl.float32))
+        q = tl.where(q_mask, tl.where(q_valid[:, None], q_prob, (token[None, :] == 0).to(tl.float32)), 0.0)
+        if HAS_COPY_MASK:
+            copy_row_mask = tl.load(CopyMask + row).to(tl.int64)
+            is_copy = (position < 63) & (((copy_row_mask >> tl.minimum(position, 62).to(tl.int64)) & 1) != 0)
+            draft_tok_c = tl.load(
+                Drafts + row * (WIDTH - 1) + position,
+                (position < WIDTH - 1) & (position < limit - 1),
+                other=-1,
+            )
+            q_copy = tl.where(
+                q_mask & (token[None, :].to(tl.int64) == draft_tok_c[:, None]),
+                1.0,
+                0.0,
+            )
+            q = tl.where(is_copy[:, None], q_copy, q)
+    correction = tl.where(position[:, None] < limit - 1, tl.maximum(prefix[:, None] * p - q, 0.0), p)
+    seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
+    offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
+    noise = _token_noise(seed, offset + position[:, None], token[None, :])
+    score = tl.log(correction) + noise
+    score = tl.where(inside & (correction > 0) & (score == score), score, -float("inf"))
+    selected_local = tl.argmax(score, 1, tie_break_left=True)
+    base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
+    tl.store(base, tl.sum(correction, 1), position < WIDTH)
+    tl.store(base + BLOCKS, tl.max(score, 1), position < WIDTH)
+    tl.store(
+        base + 2 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + selected_local).to(tl.float32), position < WIDTH
+    )
+    if PARTIAL_WORDS >= 5:
+        # Target-supported recovery draw from p (strictly inside supp(p), zero extra memory
+        # loads or RNG calls), used only when FP32 cancellation empties correction while
+        # acceptance legitimately stays at a rejection step.
+        fb_score = tl.log(p) + noise
+        fb_score = tl.where(inside & (p > 0) & (fb_score == fb_score), fb_score, -float("inf"))
+        fb_local = tl.argmax(fb_score, 1, tie_break_left=True)
+        tl.store(base + 3 * BLOCKS, tl.max(fb_score, 1), position < WIDTH)
+        tl.store(
+            base + 4 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + fb_local).to(tl.float32), position < WIDTH
+        )
+
+
+@triton.jit
+def _correction_tiles(
+    VocabularyOffset,
+    P,
+    Q,
+    Selected,
+    Partials,
+    Limits,
+    Seeds,
+    RngGeneration,
+    RngOffset,
+    Slots,
+    Generations,
+    SampleIndices,
+    SampleLimits,
+    CopyMask=None,
+    Drafts=None,
+    CAPACITY: tl.constexpr = 1,
+    LOCAL: tl.constexpr = 1,
+    VOCAB: tl.constexpr = 1,
+    WIDTH: tl.constexpr = 1,
+    POS_PAD: tl.constexpr = 1,
+    WORLD: tl.constexpr = 1,
+    RANK_PAD: tl.constexpr = 1,
+    BLOCKS: tl.constexpr = 1,
+    BLOCK: tl.constexpr = 256,
+    HAS_LIMITS: tl.constexpr = False,
+    WORDS: tl.constexpr = 32,
+    HAS_INDICES: tl.constexpr = False,
+    POINT_MASS_PROPOSAL: tl.constexpr = False,
+    HAS_COPY_MASK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 3,
+):
+    tile, row = tl.program_id(0), tl.program_id(1)
+    first_position = tl.program_id(2) * POS_PAD
+    position = first_position + tl.arange(0, POS_PAD)
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    if HAS_LIMITS:
+        if first_position >= limit:
+            base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
+            tl.store(base, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            tl.store(base + BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+            tl.store(base + 2 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            if PARTIAL_WORDS >= 5:
+                tl.store(base + 3 * BLOCKS, tl.full((POS_PAD,), -float("inf"), tl.float32), position < WIDTH)
+                tl.store(base + 4 * BLOCKS, tl.full((POS_PAD,), 0.0, tl.float32), position < WIDTH)
+            return
+    rank = tl.arange(0, RANK_PAD)
+    selected = Selected + (row * WORLD + rank) * WORDS
+    log_prefix = tl.full((), 0.0, tl.float32)
+    prefix = tl.full((POS_PAD,), 0.0, tl.float32)
+    for step in tl.static_range(WIDTH):
+        if (step >= first_position) & (step < first_position + POS_PAD):
+            prefix = tl.where(position == step, tl.exp(log_prefix), prefix)
+        if step < WIDTH - 1:
+            if step < first_position + POS_PAD - 1:
+                p_chosen = tl.sum(tl.load(selected + step, rank < WORLD, other=0.0), 0)
+                q_chosen = tl.sum(tl.load(selected + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
+                ratio_ok = (p_chosen > 0.0) & (q_chosen > 0.0)
+                p_safe = tl.where(p_chosen > 0.0, p_chosen, 1.0)
+                q_safe = tl.where(q_chosen > 0.0, q_chosen, 1.0)
+                log_prefix = tl.where(
+                    ratio_ok,
+                    tl.minimum(log_prefix + tl.log(p_safe) - tl.log(q_safe), 0.0),
+                    -float("inf"),
+                )
+    local = tile * BLOCK + tl.arange(0, BLOCK)
+    token = tl.load(VocabularyOffset) + local
+    active_pos = (position < limit) if HAS_LIMITS else (position < WIDTH)
+    inside = active_pos[:, None] & (position[:, None] < WIDTH) & (local[None, :] < LOCAL) & (token[None, :] < VOCAB)
+    if HAS_INDICES:
+        sample_limit = tl.load(SampleLimits + row)
+        p_pos = active_pos & (position < sample_limit) & (position < WIDTH)
+        p_row = tl.load(SampleIndices + row * WIDTH + position, p_pos, other=0)
+        p = tl.load(P + p_row[:, None] * LOCAL + local[None, :], inside & (position[:, None] < sample_limit), other=0.0)
+        q_mask = (
+            inside
+            & (position[:, None] < limit - 1)
+            & (position[:, None] < sample_limit - 1)
+            & (position[:, None] < WIDTH - 1)
+        )
+    else:
+        p = tl.load(P + (row * WIDTH + position[:, None]) * LOCAL + local[None, :], inside, other=0.0)
+        q_mask = inside & (position[:, None] < limit - 1) & (position[:, None] < WIDTH - 1)
+    if POINT_MASS_PROPOSAL:
+        # Q carries Drafts [batch, WIDTH - 1] (int64) directly, eliminating the dense Q buffer.
+        draft_tok = tl.load(
+            Q + row * (WIDTH - 1) + position,
+            (position < WIDTH - 1) & (position < limit - 1),
+            other=-1,
+        )
+        q = tl.where(q_mask & (token[None, :].to(tl.int64) == draft_tok[:, None]), 1.0, 0.0)
+    else:
+        q = tl.load(
+            Q + (row * (WIDTH - 1) + position[:, None]) * LOCAL + local[None, :],
+            q_mask,
+            other=0.0,
+        )
+        if HAS_COPY_MASK:
+            copy_row_mask = tl.load(CopyMask + row).to(tl.int64)
+            is_copy = (position < 63) & (((copy_row_mask >> tl.minimum(position, 62).to(tl.int64)) & 1) != 0)
+            draft_tok_c = tl.load(
+                Drafts + row * (WIDTH - 1) + position,
+                (position < WIDTH - 1) & (position < limit - 1),
+                other=-1,
+            )
+            q_copy = tl.where(
+                q_mask & (token[None, :].to(tl.int64) == draft_tok_c[:, None]),
+                1.0,
+                0.0,
+            )
+            q = tl.where(is_copy[:, None], q_copy, q)
+    correction = tl.where(position[:, None] < limit - 1, tl.maximum(prefix[:, None] * p - q, 0.0), p)
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
+    offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
+    noise = _token_noise(seed, offset + position[:, None], token[None, :])
+    score = tl.log(correction) + noise
+    score = tl.where(inside & (correction > 0) & (score == score), score, -float("inf"))
+    selected_local = tl.argmax(score, 1, tie_break_left=True)
+    base = Partials + (row * WIDTH + position) * PARTIAL_WORDS * BLOCKS + tile
+    tl.store(base, tl.sum(correction, 1), position < WIDTH)
+    tl.store(base + BLOCKS, tl.max(score, 1), position < WIDTH)
+    tl.store(
+        base + 2 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + selected_local).to(tl.float32), position < WIDTH
+    )
+    if PARTIAL_WORDS >= 5:
+        fb_score = tl.log(p) + noise
+        fb_score = tl.where(inside & (p > 0) & (fb_score == fb_score), fb_score, -float("inf"))
+        fb_local = tl.argmax(fb_score, 1, tie_break_left=True)
+        tl.store(base + 3 * BLOCKS, tl.max(fb_score, 1), position < WIDTH)
+        tl.store(
+            base + 4 * BLOCKS, (tl.load(VocabularyOffset) + tile * BLOCK + fb_local).to(tl.float32), position < WIDTH
+        )
+
+
+@triton.jit
+def _correction_records(
+    Partials,
+    Summary,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    WORDS: tl.constexpr,
+    PARTIAL_WORDS: tl.constexpr = 3,
+):
+    distribution = tl.program_id(0)
+    tile = tl.arange(0, PAD)
+    base = Partials + distribution * PARTIAL_WORDS * BLOCKS + tile
+    masses = tl.load(base, tile < BLOCKS, other=0.0)
+    scores = tl.load(base + BLOCKS, tile < BLOCKS, other=-float("inf"))
+    ids = tl.load(base + 2 * BLOCKS, tile < BLOCKS, other=0.0)
+    winner = tl.argmax(scores, 0, tie_break_left=True)
+    token = tl.sum(tl.where(tile == winner, ids, 0.0), 0)
+    word = tl.arange(0, WORDS)
+    record = tl.where(
+        word == 0, tl.sum(masses, 0), tl.where(word == 1, tl.max(scores, 0), tl.where(word == 2, token, 0.0))
+    )
+    if PARTIAL_WORDS >= 5:
+        fb_scores = tl.load(base + 3 * BLOCKS, tile < BLOCKS, other=-float("inf"))
+        fb_ids = tl.load(base + 4 * BLOCKS, tile < BLOCKS, other=0.0)
+        fb_winner = tl.argmax(fb_scores, 0, tie_break_left=True)
+        fb_token = tl.sum(tl.where(tile == fb_winner, fb_ids, 0.0), 0)
+        record = tl.where(word == 3, tl.max(fb_scores, 0), tl.where(word == 4, fb_token, record))
+    tl.store(Summary + distribution * WORDS + word, record)
+
+
+@triton.jit
+def _complete_block(
+    Selected,
+    Residual,
+    Drafts,
+    DraftValid,
+    TargetValid,
+    Limits,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Seeds,
+    RngGeneration,
+    RngOffset,
+    Tokens,
+    Count,
+    Accepted,
+    Offered,
+    Valid,
+    Increment,
+    Survival,
+    WIDTH: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK_PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    VOCAB: tl.constexpr,
+    RUNNING: tl.constexpr,
+    RESERVATION: tl.constexpr,
+    HAS_LIMITS: tl.constexpr,
+    WORDS: tl.constexpr,
+    SURVIVAL: tl.constexpr,
+    POSITIONS: tl.constexpr,
+    HAS_TARGET_FALLBACK: tl.constexpr = False,
+):
+    row = tl.program_id(0)
+    rank = tl.arange(0, RANK_PAD)
+    records = Selected + (row * WORLD + rank) * WORDS
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    valid = (
+        (limit >= 1)
+        & (limit <= WIDTH)
+        & _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+    )
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    seed = tl.load(Seeds + slot).to(tl.int64) ^ _TARGET_DOMAIN
+    offset = tl.where(tl.load(RngGeneration + slot) == tl.load(Generations + row), tl.load(RngOffset + slot), 0)
+    log_prefix = tl.full((), 0.0, tl.float32)
+    accepted = tl.full((), 0, tl.int32)
+    step_ids = tl.arange(0, POSITIONS)
+    probs = tl.full((POSITIONS,), 0.0, tl.float32)
+    survivals = tl.full((POSITIONS,), -1.0, tl.float32)
+    for step in tl.static_range(WIDTH):
+        if step < limit:
+            mass = tl.sum(tl.load(records + 2 * (WORDS // 4) + step, rank < WORLD, other=0.0), 0)
+            valid &= (tl.abs(mass - 1) <= 1e-4) & tl.load(TargetValid + row * WIDTH + step)
+            if step < WIDTH - 1:
+                if step < limit - 1:
+                    qmass = tl.sum(tl.load(records + 3 * (WORDS // 4) + step, rank < WORLD, other=0.0), 0)
+                    token = tl.load(Drafts + row * (WIDTH - 1) + step)
+                    q = tl.sum(tl.load(records + WORDS // 4 + step, rank < WORLD, other=0.0), 0)
+                    p = tl.sum(tl.load(records + step, rank < WORLD, other=0.0), 0)
+                    valid &= (
+                        (tl.abs(qmass - 1) <= 1e-4)
+                        & (q > 0)
+                        & (token >= 0)
+                        & (token < VOCAB)
+                        & tl.load(DraftValid + row * (WIDTH - 1) + step)
+                    )
+                    ratio_ok = (p > 0.0) & (q > 0.0)
+                    p_safe = tl.where(p > 0.0, p, 1.0)
+                    q_safe = tl.where(q > 0.0, q, 1.0)
+                    log_prefix = tl.where(
+                        ratio_ok,
+                        tl.minimum(log_prefix + tl.log(p_safe) - tl.log(q_safe), 0.0),
+                        -float("inf"),
+                    )
+                    prefix = tl.where(log_prefix > -float("inf"), tl.exp(log_prefix), 0.0)
+                    probability = prefix
+                    if step < limit - 2:
+                        next_record = Residual + ((row * WIDTH + step + 1) * WORLD + rank) * WORDS
+                        mass = tl.sum(tl.load(next_record, rank < WORLD, other=0.0), 0)
+                        if HAS_TARGET_FALLBACK:
+                            next_has_winner = tl.max(
+                                tl.load(next_record + 1, rank < WORLD, other=-float("inf")), 0
+                            ) > -float("inf")
+                            # Evaluate 1.0 - prefix first so prefix == 1.0 never suffers FP32
+                            # left-to-right absorption ((mass + 1.0) - 1.0 > mass), and suppress
+                            # empty next residuals when prefix < 1.0 without forcing acceptance
+                            # of zero-probability drafts.
+                            prefix_ok = (prefix == prefix) & (prefix >= 0.0)
+                            one_minus_prefix = tl.where(prefix_ok, tl.where(prefix < 1.0, 1.0 - prefix, 0.0), 1.0)
+                            effective_mass = tl.where(next_has_winner & (mass > 0.0), mass, 0.0)
+                            denominator = effective_mass + one_minus_prefix
+                            probability = tl.where(
+                                prefix_ok & (one_minus_prefix <= 0.0),
+                                1.0,
+                                tl.where(denominator > 0.0, effective_mass / denominator, 1.0),
                             )
-
-            tl.store(Selected + sbase + 0 * plane + pos, p_sel)
-            tl.store(Selected + sbase + 1 * plane + pos, q_sel)
-            tl.store(Selected + sbase + 3 * plane + pos, q_mass)
+                        else:
+                            # Preserve exact HEAD 3-word completion behavior for legacy callers
+                            # that do not supply target-supported fallback records in words 3..4.
+                            denominator = mass + 1.0 - prefix
+                            probability = tl.where(denominator > 0, mass / denominator, 1.0)
+                    counter = (offset + step).to(tl.uint64)
+                    bits, _, _, _ = tl.philox(seed, counter.to(tl.uint32), (counter >> 32).to(tl.uint32), 0, 0)
+                    draw = (bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10
+                    accepted = tl.where(draw <= probability, step + 1, accepted)
+                    clamped_prob = tl.where(
+                        probability == probability, tl.minimum(tl.maximum(probability, 0.0), 1.0), 0.0
+                    )
+                    probs = tl.where(step_ids == step, clamped_prob, probs)
+    # Block verification accepts prefix >= s + 1 iff at least one independent test
+    # k in s..(limit - 2) satisfies draw_k <= h_k, giving conditional survival
+    # P(accepted >= s + 1 | drafts) = 1 - prod_{k=s}^{limit - 2} (1 - h_k).
+    # Evaluating backward via S_s = S_{s+1} + h_s * (1 - S_{s+1}) preserves FP32
+    # monotonicity and avoids catastrophic cancellation near 0.
+    suffix = tl.full((), 0.0, tl.float32)
+    for back in tl.static_range(WIDTH - 1):
+        step = WIDTH - 2 - back
+        if step < limit - 1:
+            h = tl.sum(tl.where(step_ids == step, probs, 0.0), 0)
+            suffix = tl.minimum(suffix + h * (1.0 - suffix), 1.0)
+            survivals = tl.where(step_ids == step, suffix, survivals)
+    correction = Residual + ((row * WIDTH + accepted) * WORLD + rank) * WORDS
+    corr_winners = tl.load(correction + 1, rank < WORLD, other=-float("inf"))
+    corr_ids = tl.load(correction + 2, rank < WORLD, other=0.0)
+    if HAS_TARGET_FALLBACK:
+        corr_has_winner = tl.max(corr_winners, 0) > -float("inf")
+        fb_winners = tl.load(correction + 3, rank < WORLD, other=-float("inf"))
+        fb_ids = tl.load(correction + 4, rank < WORLD, other=0.0)
+        winners = tl.where(corr_has_winner, corr_winners, fb_winners)
+        ids = tl.where(corr_has_winner, corr_ids, fb_ids)
+    else:
+        winners = corr_winners
+        ids = corr_ids
+    selected_rank = tl.argmax(winners, 0, tie_break_left=True)
+    next_token = tl.sum(tl.where(rank == selected_rank, ids, 0.0), 0).to(tl.int64)
+    valid &= tl.max(winners, 0) > -float("inf")
+    draft = tl.load(Drafts + row * (WIDTH - 1) + step_ids, step_ids < WIDTH - 1, other=-1)
+    output = tl.where(step_ids < accepted, draft, next_token)
+    tl.store(Tokens + row * WIDTH + step_ids, tl.where(valid & (step_ids <= accepted), output, -1), step_ids < WIDTH)
+    tl.store(Survival + row * SURVIVAL + step_ids, tl.where(valid, survivals, -1.0), step_ids < SURVIVAL)
+    tl.store(Valid + row, valid)
+    tl.store(Offered + row, tl.minimum(tl.maximum(limit - 1, 0), WIDTH - 1))
+    tl.store(Accepted + row, tl.where(valid, accepted, 0))
+    tl.store(Count + row, tl.where(valid, accepted + 1, 0))
+    tl.store(Increment + row, tl.where(valid, RESERVATION, 0))
 
 
 @triton.jit
@@ -2967,505 +3627,6 @@ def _compute_prefix_ratio(
             next_log = tl.minimum(log_prefix + tl.log(safe_p) - tl.log(safe_q), 0.0)
             log_prefix = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
     return tl.where(log_prefix > -float("inf"), tl.exp(log_prefix), 0.0)
-
-
-@triton.jit
-def _correction_tiles(
-    Offset,
-    TargetProbs,
-    DraftProbs,
-    Selected,
-    Partials,
-    TokenLimits,
-    Seeds,
-    RngGeneration,
-    RngOffset,
-    Slots,
-    Generations,
-    SampleIndices,
-    SampleLimits,
-    Drafts=None,
-    CAPACITY: tl.constexpr = 1,
-    LOCAL: tl.constexpr = 256,
-    VOCAB: tl.constexpr = 256,
-    WIDTH: tl.constexpr = 1,
-    POS_PAD: tl.constexpr = 1,
-    WORLD: tl.constexpr = 1,
-    RANK_PAD: tl.constexpr = 1,
-    BLOCKS: tl.constexpr = 1,
-    BLOCK: tl.constexpr = 256,
-    HAS_LIMITS: tl.constexpr = False,
-    HAS_INDICES: tl.constexpr = False,
-    WORDS: tl.constexpr = 32,
-    POINT_MASS_PROPOSAL: tl.constexpr = False,
-):
-    """Compatibility Stage-2 eager residual correction kernel."""
-    tile = tl.program_id(0)
-    row = tl.program_id(1)
-    pos_group = tl.program_id(2)
-
-    vocab_offset = tl.load(Offset).to(tl.int32)
-    local_col = tile * BLOCK + tl.arange(0, BLOCK)
-    global_tok = vocab_offset + local_col
-    in_local = local_col < LOCAL
-    in_vocab = in_local & (global_tok < VOCAB)
-
-    lim = tl.full((), WIDTH, tl.int32)
-    if HAS_LIMITS:
-        lim = tl.minimum(tl.maximum(tl.load(TokenLimits + row), 0), WIDTH)
-    if HAS_INDICES:
-        lim = tl.minimum(lim, tl.maximum(tl.load(SampleLimits + row), 0))
-
-    slot = tl.load(Slots + row).to(tl.int64)
-    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
-    seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
-    same_gen = tl.load(RngGeneration + safe) == tl.load(Generations + row)
-    base_off = tl.where(same_gen, tl.load(RngOffset + safe).to(tl.uint64), tl.full((), 0, tl.uint64))
-
-    for dp in tl.static_range(POS_PAD):
-        pos = pos_group * POS_PAD + dp
-        if pos < WIDTH:
-            logical_idx = row.to(tl.int64) * WIDTH + pos
-            pbase = logical_idx * 3 * BLOCKS + tile
-            active = pos < lim
-            phys = logical_idx
-            if HAS_INDICES:
-                raw_phys = tl.load(SampleIndices + logical_idx).to(tl.int64)
-                active = active & (raw_phys >= 0)
-                phys = tl.where(active, raw_phys, 0)
-
-            if not active:
-                tl.store(Partials + pbase + 0 * BLOCKS, 0.0)
-                tl.store(Partials + pbase + 1 * BLOCKS, -float("inf"))
-                tl.store(Partials + pbase + 2 * BLOCKS, 0.0)
-            else:
-                p_val = tl.load(TargetProbs + phys * LOCAL + local_col, mask=in_vocab, other=0.0).to(tl.float32)
-                if pos == lim - 1:
-                    corr = tl.where(in_vocab & (p_val > 0.0), p_val, 0.0)
-                else:
-                    prefix = _compute_prefix_ratio(
-                        Selected, row, pos,
-                        WORLD=WORLD, RANK_PAD=RANK_PAD, WORDS=WORDS, MAX_POS=WIDTH - 1,
-                    )
-                    if POINT_MASS_PROPOSAL:
-                        d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
-                        q_val = tl.where(in_vocab & (global_tok == d_tok), 1.0, 0.0)
-                    else:
-                        q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-                        q_val = tl.load(DraftProbs + q_idx * LOCAL + local_col, mask=in_vocab, other=0.0).to(tl.float32)
-                    corr = tl.maximum(prefix * p_val - q_val, 0.0)
-                    corr = tl.where(in_vocab, corr, 0.0)
-
-                tile_mass = tl.sum(corr, axis=0)
-                pos_mask = in_vocab & (corr > 0.0)
-                if tile_mass > 0.0:
-                    draw = base_off + pos
-                    gumbel = _philox_gumbel_f32(
-                        seed, draw.to(tl.uint32), (draw >> 32).to(tl.uint32),
-                        global_tok.to(tl.uint32), tl.full((), 1, tl.uint32),
-                    )
-                    key = tl.where(pos_mask, tl.log(tl.where(pos_mask, corr, 1.0)) + gumbel, -float("inf"))
-                    best_key, best_idx = tl.max(key, axis=0, return_indices=True, return_indices_tie_break_left=True)
-                    best_tok = tl.where(best_key > -float("inf"), (vocab_offset + tile * BLOCK + best_idx).to(tl.float32), 0.0)
-                else:
-                    best_key = tl.full((), -float("inf"), tl.float32)
-                    best_tok = tl.full((), 0.0, tl.float32)
-
-                tl.store(Partials + pbase + 0 * BLOCKS, tile_mass)
-                tl.store(Partials + pbase + 1 * BLOCKS, best_key)
-                tl.store(Partials + pbase + 2 * BLOCKS, best_tok)
-
-
-@triton.jit
-def _correction_tiles_deferred(
-    Offset,
-    TargetScores,
-    DraftScores,
-    TargetNormStats,
-    DraftNormStats,
-    TargetValid,
-    DraftValid,
-    Params,
-    Selected,
-    Partials,
-    TokenLimits,
-    Seeds,
-    RngGeneration,
-    RngOffset,
-    Slots,
-    Generations,
-    SampleIndices,
-    SampleLimits,
-    LiveRows,
-    Drafts=None,
-    CAPACITY: tl.constexpr = 1,
-    LOCAL: tl.constexpr = 256,
-    VOCAB: tl.constexpr = 256,
-    WIDTH: tl.constexpr = 1,
-    POS_PAD: tl.constexpr = 1,
-    WORLD: tl.constexpr = 1,
-    RANK_PAD: tl.constexpr = 1,
-    BLOCKS: tl.constexpr = 1,
-    BLOCK: tl.constexpr = 256,
-    HAS_LIMITS: tl.constexpr = False,
-    HAS_INDICES: tl.constexpr = False,
-    WORDS: tl.constexpr = 32,
-    PARAMETERS: tl.constexpr = 6,
-    BATCH: tl.constexpr = 1,
-    HAS_LIVE_ROWS: tl.constexpr = False,
-    POINT_MASS_PROPOSAL: tl.constexpr = False,
-):
-    """Compatibility Stage-2 deferred residual correction kernel."""
-    tile = tl.program_id(0)
-    row = tl.program_id(1)
-    pos_group = tl.program_id(2)
-
-    vocab_offset = tl.load(Offset).to(tl.int32)
-    local_col = tile * BLOCK + tl.arange(0, BLOCK)
-    global_tok = vocab_offset + local_col
-    in_local = local_col < LOCAL
-    in_vocab = in_local & (global_tok < VOCAB)
-
-    row_live = tl.full((), 1, tl.int1)
-    if HAS_LIVE_ROWS:
-        live_cnt = tl.load(LiveRows)
-        row_live = (live_cnt >= 0) & (live_cnt <= BATCH) & (row < live_cnt)
-
-    lim = tl.full((), WIDTH, tl.int32)
-    if HAS_LIMITS:
-        lim = tl.minimum(tl.maximum(tl.load(TokenLimits + row), 0), WIDTH)
-    if HAS_INDICES:
-        lim = tl.minimum(lim, tl.maximum(tl.load(SampleLimits + row), 0))
-
-    slot = tl.load(Slots + row).to(tl.int64)
-    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
-    temp = tl.load(Params + safe * PARAMETERS + 0)
-    greedy = temp <= 0.0
-
-    seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
-    same_gen = tl.load(RngGeneration + safe) == tl.load(Generations + row)
-    base_off = tl.where(same_gen, tl.load(RngOffset + safe).to(tl.uint64), tl.full((), 0, tl.uint64))
-
-    for dp in tl.static_range(POS_PAD):
-        pos = pos_group * POS_PAD + dp
-        if pos < WIDTH:
-            logical_idx = row.to(tl.int64) * WIDTH + pos
-            pbase = logical_idx * 3 * BLOCKS + tile
-            active = row_live & (pos < lim)
-            phys = logical_idx
-            if HAS_INDICES:
-                raw_phys = tl.load(SampleIndices + logical_idx).to(tl.int64)
-                active = active & (raw_phys >= 0)
-                phys = tl.where(active, raw_phys, 0)
-
-            if not active:
-                tl.store(Partials + pbase + 0 * BLOCKS, 0.0)
-                tl.store(Partials + pbase + 1 * BLOCKS, -float("inf"))
-                tl.store(Partials + pbase + 2 * BLOCKS, 0.0)
-            else:
-                p_valid = tl.load(TargetValid + logical_idx) != 0
-                p_nbase = logical_idx * 4
-                p_origin = tl.load(TargetNormStats + p_nbase + 0)
-                p_sum = tl.load(TargetNormStats + p_nbase + 1)
-                p_arg_f = tl.load(TargetNormStats + p_nbase + 3)
-                p_greedy = greedy | (p_arg_f >= 0.0)
-                p_winner = p_arg_f.to(tl.int32)
-
-                if not p_valid:
-                    p_val = tl.where(in_vocab & (global_tok == 0), 1.0, 0.0)
-                elif p_greedy:
-                    p_val = tl.where(in_vocab & (global_tok == p_winner), 1.0, 0.0)
-                else:
-                    ps = tl.load(TargetScores + phys * LOCAL + local_col, mask=in_vocab, other=-float("inf")).to(tl.float32)
-                    p_val = tl.where(
-                        in_vocab & (ps > -float("inf")) & (ps == ps),
-                        tl.math.div_rn(tl.exp(ps - p_origin), p_sum),
-                        0.0,
-                    )
-
-                if pos == lim - 1:
-                    corr = tl.where(in_vocab & (p_val > 0.0), p_val, 0.0)
-                else:
-                    prefix = _compute_prefix_ratio(
-                        Selected, row, pos,
-                        WORLD=WORLD, RANK_PAD=RANK_PAD, WORDS=WORDS, MAX_POS=WIDTH - 1,
-                    )
-                    if POINT_MASS_PROPOSAL:
-                        d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
-                        q_val = tl.where(in_vocab & (global_tok == d_tok), 1.0, 0.0)
-                    else:
-                        q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-                        q_valid = tl.load(DraftValid + q_idx) != 0
-                        q_nbase = q_idx * 4
-                        q_origin = tl.load(DraftNormStats + q_nbase + 0)
-                        q_sum = tl.load(DraftNormStats + q_nbase + 1)
-                        q_arg_f = tl.load(DraftNormStats + q_nbase + 3)
-                        q_greedy = greedy | (q_arg_f >= 0.0)
-                        q_winner = q_arg_f.to(tl.int32)
-                        if not q_valid:
-                            q_val = tl.where(in_vocab & (global_tok == 0), 1.0, 0.0)
-                        elif q_greedy:
-                            q_val = tl.where(in_vocab & (global_tok == q_winner), 1.0, 0.0)
-                        else:
-                            qs = tl.load(DraftScores + q_idx * LOCAL + local_col, mask=in_vocab, other=-float("inf")).to(tl.float32)
-                            q_val = tl.where(
-                                in_vocab & (qs > -float("inf")) & (qs == qs),
-                                tl.math.div_rn(tl.exp(qs - q_origin), q_sum),
-                                0.0,
-                            )
-                    corr = tl.maximum(prefix * p_val - q_val, 0.0)
-                    corr = tl.where(in_vocab, corr, 0.0)
-
-                tile_mass = tl.sum(corr, axis=0)
-                pos_mask = in_vocab & (corr > 0.0)
-                if tile_mass > 0.0:
-                    if p_greedy:
-                        best_key = tl.full((), 0.0, tl.float32)
-                        best_tok_i32 = tl.min(tl.where(pos_mask, global_tok, VOCAB), axis=0)
-                        best_tok = best_tok_i32.to(tl.float32)
-                    else:
-                        draw = base_off + pos
-                        gumbel = _philox_gumbel_f32(
-                            seed, draw.to(tl.uint32), (draw >> 32).to(tl.uint32),
-                            global_tok.to(tl.uint32), tl.full((), 1, tl.uint32),
-                        )
-                        key = tl.where(pos_mask, tl.log(tl.where(pos_mask, corr, 1.0)) + gumbel, -float("inf"))
-                        best_key, best_idx = tl.max(key, axis=0, return_indices=True, return_indices_tie_break_left=True)
-                        best_tok = tl.where(best_key > -float("inf"), (vocab_offset + tile * BLOCK + best_idx).to(tl.float32), 0.0)
-                else:
-                    best_key = tl.full((), -float("inf"), tl.float32)
-                    best_tok = tl.full((), 0.0, tl.float32)
-
-                tl.store(Partials + pbase + 0 * BLOCKS, tile_mass)
-                tl.store(Partials + pbase + 1 * BLOCKS, best_key)
-                tl.store(Partials + pbase + 2 * BLOCKS, best_tok)
-
-
-@triton.jit
-def _correction_records(
-    Partials,
-    Summary,
-    BLOCKS: tl.constexpr,
-    PAD: tl.constexpr,
-    WORDS: tl.constexpr = 32,
-):
-    """Compatibility Stage-2 reduction kernel."""
-    idx = tl.program_id(0)
-    CHUNK: tl.constexpr = 512 if PAD > 512 else PAD
-    c_off = tl.arange(0, CHUNK)
-    pbase = idx.to(tl.int64) * 3 * BLOCKS
-    if BLOCKS <= CHUNK:
-        in_t = c_off < BLOCKS
-        t_mass = tl.load(Partials + pbase + 0 * BLOCKS + c_off, mask=in_t, other=0.0)
-        t_key = tl.load(Partials + pbase + 1 * BLOCKS + c_off, mask=in_t, other=-float("inf"))
-        t_tok = tl.load(Partials + pbase + 2 * BLOCKS + c_off, mask=in_t, other=0.0)
-        r_mass = tl.sum(t_mass, axis=0)
-        r_key, ki = tl.max(t_key, axis=0, return_indices=True, return_indices_tie_break_left=True)
-        r_tok = tl.where((r_key == r_key) & (r_key > -float("inf")), tl.sum(tl.where(c_off == ki, t_tok, 0.0), axis=0), 0.0)
-    else:
-        r_mass = tl.full((), 0.0, tl.float32)
-        r_key = tl.full((), -float("inf"), tl.float32)
-        r_tok = tl.full((), 0.0, tl.float32)
-        for t0 in range(0, BLOCKS, CHUNK):
-            t = t0 + c_off
-            in_t = t < BLOCKS
-            t_mass = tl.load(Partials + pbase + 0 * BLOCKS + t, mask=in_t, other=0.0)
-            t_key = tl.load(Partials + pbase + 1 * BLOCKS + t, mask=in_t, other=-float("inf"))
-            t_tok = tl.load(Partials + pbase + 2 * BLOCKS + t, mask=in_t, other=0.0)
-            r_mass += tl.sum(t_mass, axis=0)
-            ck, ki = tl.max(t_key, axis=0, return_indices=True, return_indices_tie_break_left=True)
-            ct = tl.sum(tl.where(c_off == ki, t_tok, 0.0), axis=0)
-            take = ck > r_key
-            r_tok = tl.where(take, ct, r_tok)
-            r_key = tl.where(take, ck, r_key)
-        r_tok = tl.where((r_key == r_key) & (r_key > -float("inf")), r_tok, 0.0)
-
-    sbase = idx.to(tl.int64) * WORDS
-    tl.store(Summary + sbase + 0, r_mass)
-    tl.store(Summary + sbase + 1, r_key)
-    tl.store(Summary + sbase + 2, r_tok)
-
-
-@triton.jit
-def _complete_block(
-    Selected,
-    Residual,
-    Drafts,
-    DraftValid,
-    TargetValid,
-    TokenLimits,
-    Slots,
-    Generations,
-    LiveRows,
-    Generation,
-    Status,
-    Seeds,
-    RngGeneration,
-    RngOffset,
-    OutTokenIds,
-    OutProposed,
-    OutAccepted,
-    OutOffered,
-    OutValid,
-    OutRngInc,
-    OutSurvival,
-    SampleLimits=None,
-    WIDTH: tl.constexpr = 1,
-    WORLD: tl.constexpr = 1,
-    RANK_PAD: tl.constexpr = 1,
-    CAPACITY: tl.constexpr = 1,
-    BATCH: tl.constexpr = 1,
-    VOCAB: tl.constexpr = 256,
-    RUNNING: tl.constexpr = 1,
-    RESERVATION: tl.constexpr = 4,
-    HAS_LIMITS: tl.constexpr = False,
-    WORDS: tl.constexpr = 32,
-    SURVIVAL: tl.constexpr = 0,
-    POSITIONS: tl.constexpr = 1,
-    POINT_MASS_PROPOSAL: tl.constexpr = False,
-    HAS_INDICES: tl.constexpr = False,
-):
-    """Compatibility Stage-3 Sun et al. (2024) block verification (fixed constexpr loop bug for CUDA)."""
-    row = tl.program_id(0)
-    plane: tl.constexpr = WORDS // 4
-    ranks = tl.arange(0, RANK_PAD)
-    in_r = ranks < WORLD
-
-    is_live, safe = _row_live_state(
-        Slots, Generations, LiveRows, Generation, Status, row,
-        CAPACITY=CAPACITY, BATCH=BATCH, RUNNING_STATE=RUNNING,
-    )
-
-    lim = tl.full((), WIDTH, tl.int32)
-    if HAS_LIMITS:
-        lim = tl.load(TokenLimits + row)
-
-    lim_valid = (lim >= 1) & (lim <= WIDTH)
-    if HAS_INDICES:
-        lim_valid = lim_valid & (tl.load(SampleLimits + row) >= lim)
-    safe_lim = tl.where(lim_valid, lim, 0)
-    offered = tl.maximum(safe_lim - 1, 0)
-
-    dist_ok = is_live & lim_valid
-    sel_rbase = (row.to(tl.int64) * WORLD + ranks) * WORDS
-
-    for pos in tl.static_range(WIDTH):
-        if pos < safe_lim:
-            p_mass = tl.sum(tl.load(Selected + sel_rbase + 2 * plane + pos, mask=in_r, other=0.0), axis=0)
-            t_ok = tl.load(TargetValid + row.to(tl.int64) * WIDTH + pos) != 0
-            pm_ok = (p_mass == p_mass) & (tl.abs(p_mass - 1.0) <= 1e-3)
-            dist_ok = dist_ok & t_ok & pm_ok
-        if pos < WIDTH - 1:
-            if pos < offered:
-                d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos)
-                d_ok = (tl.load(DraftValid + row.to(tl.int64) * (WIDTH - 1) + pos) != 0) & (d_tok >= 0) & (d_tok < VOCAB)
-                q_mass = tl.sum(tl.load(Selected + sel_rbase + 3 * plane + pos, mask=in_r, other=0.0), axis=0)
-                qm_ok = (q_mass == q_mass) & (tl.abs(q_mass - 1.0) <= 1e-3)
-                dist_ok = dist_ok & d_ok & qm_ok
-
-    if not dist_ok:
-        tl.store(OutValid + row, tl.full((), 0, tl.int1))
-        tl.store(OutProposed + row, 0)
-        tl.store(OutAccepted + row, 0)
-        tl.store(OutOffered + row, 0)
-        tl.store(OutRngInc + row, 0)
-        for pos in tl.static_range(WIDTH):
-            tl.store(OutTokenIds + row.to(tl.int64) * WIDTH + pos, -1)
-        if SURVIVAL > 0:
-            for s_clr in tl.static_range(SURVIVAL):
-                tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_clr, -1.0)
-        return
-
-    seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
-    same_gen = tl.load(RngGeneration + safe) == tl.load(Generations + row)
-    base_off = tl.where(same_gen, tl.load(RngOffset + safe).to(tl.uint64), tl.full((), 0, tl.uint64))
-
-    pos_idx = tl.arange(0, POSITIONS)
-    prefix_vec = tl.zeros((POSITIONS,), dtype=tl.float32)
-    log_prefix = tl.full((), 0.0, tl.float32)
-    for s_fwd in tl.static_range(WIDTH - 1):
-        if s_fwd < offered:
-            p_s = tl.sum(tl.load(Selected + sel_rbase + 0 * plane + s_fwd, mask=in_r, other=0.0), axis=0)
-            q_s = tl.sum(tl.load(Selected + sel_rbase + 1 * plane + s_fwd, mask=in_r, other=0.0), axis=0)
-            stay_neg_inf = (log_prefix == -float("inf")) | (p_s <= 0.0) | (p_s != p_s) | (q_s != q_s)
-            safe_p = tl.where(p_s > 0.0, p_s, 1.0)
-            safe_q = tl.where(q_s > 0.0, q_s, 1.0)
-            next_log = tl.minimum(log_prefix + tl.log(safe_p) - tl.log(safe_q), 0.0)
-            log_prefix = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
-            pref_s = tl.where(log_prefix > -float("inf"), tl.exp(log_prefix), 0.0)
-            prefix_vec = tl.where(pos_idx == s_fwd, pref_s, prefix_vec)
-
-    accepted = tl.full((), 0, tl.int32)
-    suffix_survival = tl.full((), 0.0, tl.float32)
-    if SURVIVAL > 0:
-        for s_init in tl.static_range(SURVIVAL):
-            if s_init >= offered:
-                tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_init, -1.0)
-
-    for rev in tl.static_range(WIDTH - 1):
-        s_rev = (WIDTH - 2) - rev
-        if s_rev < offered:
-            pref_s = tl.sum(tl.where(pos_idx == s_rev, prefix_vec, 0.0), axis=0)
-            if s_rev < offered - 1:
-                res_next_base = ((row.to(tl.int64) * WIDTH + (s_rev + 1)) * WORLD + ranks) * WORDS
-                weight = tl.sum(tl.load(Residual + res_next_base + 0, mask=in_r, other=0.0), axis=0)
-                denom = weight + 1.0 - pref_s
-                h_s = tl.where(denom > 0.0, tl.math.div_rn(weight, denom), 1.0)
-            else:
-                h_s = pref_s
-            h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
-            suffix_survival = suffix_survival + h_s * (1.0 - suffix_survival)
-            if SURVIVAL > 0:
-                if s_rev < SURVIVAL:
-                    tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_rev, suffix_survival)
-            draw = base_off + s_rev
-            u_s = _philox_uniform_f32(
-                seed, draw.to(tl.uint32), (draw >> 32).to(tl.uint32),
-                tl.full((), 0, tl.uint32), tl.full((), 0, tl.uint32),
-            )
-            if (accepted == 0) & (u_s <= h_s):
-                accepted = s_rev + 1
-
-    res_acc_base = ((row.to(tl.int64) * WIDTH + accepted) * WORLD + ranks) * WORDS
-    r_keys = tl.load(Residual + res_acc_base + 1, mask=in_r, other=-float("inf"))
-    r_toks = tl.load(Residual + res_acc_base + 2, mask=in_r, other=0.0)
-    best_key = tl.max(r_keys, axis=0)
-    has_res = (best_key == best_key) & (best_key > -float("inf"))
-    tie_tok = tl.where(in_r & (r_keys == best_key), r_toks, float("inf"))
-    res_tok = tl.where(has_res, tl.min(tie_tok, axis=0).to(tl.int64), 0)
-
-    if not has_res:
-        tl.store(OutValid + row, tl.full((), 0, tl.int1))
-        tl.store(OutProposed + row, 0)
-        tl.store(OutAccepted + row, 0)
-        tl.store(OutOffered + row, 0)
-        tl.store(OutRngInc + row, 0)
-        for pos in tl.static_range(WIDTH):
-            tl.store(OutTokenIds + row.to(tl.int64) * WIDTH + pos, -1)
-        if SURVIVAL > 0:
-            for s_fail in tl.static_range(SURVIVAL):
-                tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s_fail, -1.0)
-        return
-
-    for pos in tl.static_range(WIDTH):
-        if pos < accepted:
-            tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos)
-        elif pos == accepted:
-            tok = res_tok
-        else:
-            tok = tl.full((), -1, tl.int64)
-        tl.store(OutTokenIds + row.to(tl.int64) * WIDTH + pos, tok)
-
-    tl.store(OutValid + row, tl.full((), 1, tl.int1))
-    tl.store(OutProposed + row, accepted + 1)
-    tl.store(OutAccepted + row, accepted)
-    tl.store(OutOffered + row, offered)
-    tl.store(OutRngInc + row, RESERVATION)
-
-
-# ---------------------------------------------------------------------------
-# SM120 Roofline Single-Channel (B, summary_words) Block Verification Kernels
-# ---------------------------------------------------------------------------
 
 
 @triton.jit
@@ -5411,8 +5572,11 @@ class PreparedVocabularyBlockVerification:
         sample_indices: torch.Tensor | None = None,
         sample_limits: torch.Tensor | None = None,
         point_mass_proposal: bool = False,
+        copy_offered_mask_supported: bool = False,
         correction_block: int = DEFAULT_VERIFY_CORRECTION_BLOCK,
     ):
+        if type(copy_offered_mask_supported) is not bool:
+            raise TypeError("copy_offered_mask_supported must be a boolean")
         if type(correction_block) is not int or correction_block not in ALLOWED_VERIFY_CORRECTION_BLOCKS:
             raise ValueError(
                 f"correction_block must be one of {ALLOWED_VERIFY_CORRECTION_BLOCKS}, got {correction_block!r}"
@@ -5437,6 +5601,8 @@ class PreparedVocabularyBlockVerification:
         self.sample_indices = sample_indices
         self.sample_limits = sample_limits
         self.point_mass_proposal = bool(point_mass_proposal)
+        self.copy_offered_mask_supported = bool(copy_offered_mask_supported)
+        self._use_copy_mask = bool(copy_offered_mask_supported and not self.point_mass_proposal)
 
         self.start = int(start)
         self.world = 1 if runtime is None else int(runtime.world_size)
@@ -5925,6 +6091,7 @@ class PreparedVocabularyBlockVerification:
         target_norm_stats: torch.Tensor | None = None,
         sample_indices: torch.Tensor | None = None,
         sample_limits: torch.Tensor | None = None,
+        copy_offered_mask: torch.Tensor | None = None,
     ) -> SpeculativeAcceptance:
         """Execute functional block verification and return a fresh SpeculativeAcceptance."""
         if (sample_indices is not None) != self.has_indices:
@@ -5936,6 +6103,15 @@ class PreparedVocabularyBlockVerification:
         need_draft = (self.width > 1) and (not self.point_mass_proposal)
         if need_draft and draft_probabilities is None:
             raise ValueError("vocabulary verification requires draft_probabilities")
+        if copy_offered_mask is not None:
+            if not isinstance(copy_offered_mask, torch.Tensor):
+                raise TypeError("copy_offered_mask must be a Torch tensor")
+            if copy_offered_mask.ndim != 1 or int(copy_offered_mask.shape[0]) != self.batch:
+                raise ValueError("copy_offered_mask must have shape (batch,)")
+            if copy_offered_mask.dtype != torch.int64:
+                raise ValueError("copy_offered_mask must have dtype int64")
+            if copy_offered_mask.device != target_probabilities.device:
+                raise ValueError("copy_offered_mask must live on the target probability device")
         if (target_norm_stats is not None) != self.deferred_norm:
             raise ValueError("vocabulary verification target_norm_stats must match the prepared contract")
         if need_draft:
@@ -5986,6 +6162,7 @@ __all__ = [
     "PreparedVocabularyBlockVerification",
     "PreparedVocabularySoftmax",
     "SUMMARY_WORDS",
+    "copy_verify_greedy_cpu",
     "sampling_policy_uses_filters",
     "verification_summary_words",
 ]

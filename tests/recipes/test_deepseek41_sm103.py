@@ -1207,11 +1207,9 @@ def test_live_device_sm103_guard_rejects_restricted_flags_and_skips_query_when_o
     monkeypatch.setattr(sm103_mod, "is_sm103", lambda _dev: True)
     for attr, message in (
         ("copy_drafting", "--copy-drafting"),
-        ("coupled_gumbel_speculation", "--coupled-gumbel-speculation"),
-        ("confidence_mlp_path", "--confidence-mlp-path"),
-        ("certified_lm_head", "--certified-lm-head"),
+        ("global_kv_tap_checkpoint", "--global-kv-tap-checkpoint"),
     ):
-        value = "/tmp/sidecar" if attr == "confidence_mlp_path" else True
+        value = "/tmp/stage1" if attr == "global_kv_tap_checkpoint" else True
         with pytest.raises(ValueError, match=message):
             bootstrap._validate_live_device_sm103_flags(SimpleNamespace(**{attr: value}), device)
     monkeypatch.setattr(sm103_mod, "is_sm103", lambda _dev: False)
