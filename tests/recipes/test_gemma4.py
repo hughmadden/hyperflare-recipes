@@ -696,6 +696,134 @@ def test_gemma4_draft_config_and_donor_kv_sharing():
     assert draft_12b.architecture == "Gemma4UnifiedAssistantForCausalLM"
 
 
+@pytest.mark.parametrize(("world_size", "rank"), [(1, 0), (2, 0), (2, 1)])
+def test_gemma4_draft_weight_loader_fuses_gate_up_with_provenance(world_size, rank):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.gemma4.config import DraftConfig
+    from hyperflare_recipes.recipes.gemma4.weights import DraftWeightLoader
+    from ignition.preparation import provenance
+
+    target_text = {
+        "model_type": "gemma4_text",
+        "hidden_activation": "gelu_pytorch_tanh",
+        "attention_bias": False,
+        "attention_k_eq_v": False,
+        "head_dim": 256,
+        "global_head_dim": 512,
+        "hidden_size": 16,
+        "intermediate_size": 64,
+        "vocab_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "num_kv_shared_layers": 0,
+        "hidden_size_per_layer_input": 0,
+        "enable_moe_block": False,
+        "sliding_window": 16,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-6,
+        "final_logit_softcapping": None,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "rope_parameters": _rope_params(),
+    }
+    target = ModelConfig.from_dict({
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "text_config": target_text,
+    })
+    draft_cfg = DraftConfig.from_dict({
+        "architectures": ["Gemma4AssistantForCausalLM"],
+        "model_type": "gemma4_assistant",
+        "backbone_hidden_size": target.hidden,
+        "use_ordered_embeddings": False,
+        "text_config": {
+            **target_text,
+            "hidden_size": 16,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "layer_types": ["sliding_attention", "full_attention"],
+        },
+    }, target)
+
+    gen = torch.Generator().manual_seed(17)
+
+    def bf16(*shape):
+        return torch.randn(shape, generator=gen, dtype=torch.float32).to(torch.bfloat16)
+
+    bh = draft_cfg.backbone_hidden_size
+    sources = {
+        "pre_projection.weight": bf16(draft_cfg.hidden, 2 * bh),
+        "post_projection.weight": bf16(bh, draft_cfg.hidden),
+        "model.norm.weight": bf16(draft_cfg.hidden),
+        "model.embed_tokens.weight": bf16(draft_cfg.vocabulary, draft_cfg.hidden),
+    }
+    for index in range(draft_cfg.num_layers):
+        prefix = f"model.layers.{index}"
+        dim = draft_cfg.layer_head_dim(index)
+        full_q = draft_cfg.heads * dim
+        for name, shape in (
+            ("input_layernorm.weight", (draft_cfg.hidden,)),
+            ("post_attention_layernorm.weight", (draft_cfg.hidden,)),
+            ("pre_feedforward_layernorm.weight", (draft_cfg.hidden,)),
+            ("post_feedforward_layernorm.weight", (draft_cfg.hidden,)),
+            ("layer_scalar", (1,)),
+            ("self_attn.q_norm.weight", (dim,)),
+            ("self_attn.q_proj.weight", (full_q, draft_cfg.hidden)),
+            ("self_attn.o_proj.weight", (draft_cfg.hidden, full_q)),
+            ("mlp.gate_proj.weight", (draft_cfg.intermediate_size, draft_cfg.hidden)),
+            ("mlp.up_proj.weight", (draft_cfg.intermediate_size, draft_cfg.hidden)),
+            ("mlp.down_proj.weight", (draft_cfg.hidden, draft_cfg.intermediate_size)),
+        ):
+            sources[f"{prefix}.{name}"] = bf16(*shape)
+
+    class _CopySession:
+        def __call__(self, destination, source):
+            destination.copy_(source)
+            return True
+
+        def flush(self):
+            pass
+
+    shard = TensorParallelShard(rank, world_size)
+    manifest = SimpleNamespace(tensors={name: SimpleNamespace() for name in sources})
+    loader = DraftWeightLoader(manifest, "cpu", config=draft_cfg, shard=shard)
+    loader._sources = sources
+    loader._session = _CopySession()
+    weights = loader.load_all()
+
+    for index, layer in enumerate(weights.layers):
+        prefix = f"model.layers.{index}"
+        r0, r1 = draft_cfg.intermediate_range(index, shard)
+        local_inter = r1 - r0
+        gate_name = f"{prefix}.mlp.gate_proj.weight"
+        up_name = f"{prefix}.mlp.up_proj.weight"
+        assert set(layer) == {
+            "input_layernorm", "post_attention_layernorm",
+            "pre_feedforward_layernorm", "post_feedforward_layernorm",
+            "layer_scalar", "q_norm", "q_proj", "o_proj", "gate_up_proj", "down_proj",
+        }
+        assert "gate_proj" not in layer and "up_proj" not in layer
+        gate_up = layer["gate_up_proj"]
+        expected = torch.cat((
+            sources[gate_name][r0:r1],
+            sources[up_name][r0:r1],
+        ), dim=0)
+        assert gate_up.shape == (2 * local_inter, draft_cfg.hidden)
+        assert gate_up.dtype == torch.bfloat16
+        assert torch.equal(gate_up, expected)
+        recorded = provenance.lookup(gate_up)
+        assert recorded is not None
+        assert recorded["packing"] == "bfloat16"
+        assert recorded["statistics_domain"] == "tensor"
+        assert [source["tensor"] for source in recorded["sources"]] == [gate_name, up_name]
+        assert [source["ranges"] for source in recorded["sources"]] == [
+            ((r0, r1), (0, draft_cfg.hidden)),
+            ((r0, r1), (0, draft_cfg.hidden)),
+        ]
+        assert all(source["concatenation_axis"] == 0 for source in recorded["sources"])
+
+
 def test_gemma4_per_layer_config_normalization_and_validation():
     from hyperflare_recipes.recipes.gemma4.config import DraftConfig
 

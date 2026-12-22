@@ -422,7 +422,7 @@ class PreparedRound:
         pages = self.inputs.page_tables[safe]
         candidates = torch.zeros((b, w), dtype=torch.int64, device=slots.device)
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
-        probabilities = torch.zeros((b, w - 1, self.requests.vocab_size), dtype=torch.float32, device=slots.device)
+        probabilities = torch.empty((b, w - 1, self.requests.vocab_size), dtype=torch.float32, device=slots.device)
         valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
         candidates[:, 0].copy_(self.requests.pending_token[safe])
         base_offset = torch.where(self.draft_generation[safe] == self.requests.generation[safe], self.draft_offset[safe], 0)
@@ -435,12 +435,12 @@ class PreparedRound:
                 proposing = active & (i < limits - 1)
                 logits, previous = self.draft.step(i, tokens, previous, before, states, pages, self.inputs.live_rows, active)
                 scratch = {name: torch.empty(shape, dtype=dtype, device=slots.device)
-                           for name, (shape, dtype) in proposal.layout.items()}
+                           for name, (shape, dtype) in proposal.layout.items() if name != "probabilities"}
+                scratch["probabilities"] = probabilities[:, i:i + 1]
                 sampled = torch.empty((b,), dtype=torch.int64, device=slots.device)
                 proposal.run(scratch, logits.view(b, 1, -1), candidates=drafts,
                              seed=seed, offset=base_offset + 4 * i, sampled=sampled)
                 drafts[:, i].copy_(sampled)
-                probabilities[:, i].copy_(scratch["probabilities"][:, 0])
                 valid[:, i].copy_(scratch["valid"][:, 0] & proposing)
             matches = active[None] & (slots[None] == torch.arange(self.requests.capacity, device=slots.device)[:, None])
             base = torch.where(matches, base_offset[None], 0).sum(1)
@@ -701,7 +701,7 @@ class PreparedMixedRound:
         pages = d_in.page_tables[safe]
         candidates = torch.zeros((b, w), dtype=torch.int64, device=slots.device)
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
-        probabilities = torch.zeros((b, w - 1, self.requests.vocab_size), dtype=torch.float32, device=slots.device)
+        probabilities = torch.empty((b, w - 1, self.requests.vocab_size), dtype=torch.float32, device=slots.device)
         valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
         candidates[:, 0].copy_(self.requests.pending_token[safe])
         base_offset = torch.where(
@@ -719,7 +719,9 @@ class PreparedMixedRound:
             scratch = {
                 name: torch.empty(shape, dtype=dtype, device=slots.device)
                 for name, (shape, dtype) in proposal.layout.items()
+                if name != "probabilities"
             }
+            scratch["probabilities"] = probabilities[:, i:i + 1]
             sampled = torch.empty((b,), dtype=torch.int64, device=slots.device)
             proposal.run(
                 scratch,
@@ -733,7 +735,6 @@ class PreparedMixedRound:
                 live_rows=d_live,
             )
             drafts[:, i].copy_(sampled)
-            probabilities[:, i].copy_(scratch["probabilities"][:, 0])
             valid[:, i].copy_(scratch["valid"][:, 0] & proposing)
         matches = active[None] & (slots[None] == torch.arange(self.requests.capacity, device=slots.device)[:, None])
         base = torch.where(matches, base_offset[None], 0).sum(1)

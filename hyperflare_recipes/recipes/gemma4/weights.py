@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from hyperflare_recipes.components.hexint import HexInt6Weight, HexInt8Weight
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.sm103 import is_sm103
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
@@ -66,8 +67,32 @@ def _gemma4_a4_scale_vectors(sources, prefixes, *, g_suffix: str, a_suffix: str,
 def _linear_shape(weight) -> tuple[int, int]:
     if isinstance(weight, torch.Tensor):
         return tuple(weight.shape)
+    if isinstance(weight, (HexInt8Weight, HexInt6Weight)):
+        return int(weight.out_features), int(weight.in_features)
     packed = weight.packed if isinstance(weight, TensorFP8Weight) else weight
     return int(packed.out_features), int(packed.in_features)
+
+
+_FUSIBLE_PROJECTION_FORMATS = frozenset(("bfloat16", "mxfp8", "hx8", "hx6"))
+
+
+def _fusable_projection_format(loader, prefixes) -> str | None:
+    """Return the shared fusible format for ``prefixes``, or None to load separately."""
+    try:
+        formats = {loader.linear_format(prefix) for prefix in prefixes}
+    except (KeyError, ValueError):
+        return None
+    if len(formats) != 1:
+        return None
+    fmt = formats.pop()
+    if fmt not in _FUSIBLE_PROJECTION_FORMATS:
+        return None
+    if fmt in ("hx8", "hx6"):
+        quantization = loader.quantization
+        seeds = {quantization.get(prefix, {}).get("rht_seed") for prefix in prefixes}
+        if len(seeds) != 1 or type(next(iter(seeds))) is not int:
+            return None
+    return fmt
 
 
 @weight_container(('gate_up_proj', 'down_proj'))
@@ -127,6 +152,36 @@ class DraftWeightLoader(DirectWeightLoader):
             raise ValueError(f"Gemma 4 Assistant {name}: expected BF16 {expected_shape}, got {tensor.dtype} {tuple(tensor.shape)}")
         return tensor
 
+    def _fused_gate_up(self, prefix: str, rows: tuple[int, int], *, local_inter: int, hidden: int) -> torch.Tensor:
+        gate_name = f"{prefix}.mlp.gate_proj.weight"
+        up_name = f"{prefix}.mlp.up_proj.weight"
+        r0, r1 = rows
+        expected = (local_inter, hidden)
+        gate = self._sources[gate_name][r0:r1]
+        up = self._sources[up_name][r0:r1]
+        for name, tensor in ((gate_name, gate), (up_name, up)):
+            if tensor.dtype != torch.bfloat16 or tuple(tensor.shape) != expected:
+                raise ValueError(
+                    f"Gemma 4 Assistant {name}: expected BF16 {expected}, got {tensor.dtype} {tuple(tensor.shape)}"
+                )
+        gate_up = persistent_empty((2 * local_inter, hidden), dtype=torch.bfloat16, device=self.device)
+        self._copy(gate_up[:local_inter], gate)
+        self._copy(gate_up[local_inter:], up)
+        self._session.flush()
+        from ignition.preparation import provenance
+
+        provenance.record_sources(
+            gate_up,
+            [
+                dict(tensor=gate_name, ranges=((r0, r1), (0, hidden))),
+                dict(tensor=up_name, ranges=((r0, r1), (0, hidden))),
+            ],
+            packing="bfloat16",
+            concatenation_axis=0,
+            statistics_domain="tensor",
+        )
+        return gate_up
+
     def load_all(self) -> DraftWeights:
         c = self.config
         bh = c.backbone_hidden_size
@@ -178,8 +233,7 @@ class DraftWeightLoader(DirectWeightLoader):
                 "q_norm": q_norm,
                 "q_proj": self._matrix(f"{prefix}.self_attn.q_proj.weight", (local_q, c.hidden), rows=(q0, q1)),
                 "o_proj": self._matrix(f"{prefix}.self_attn.o_proj.weight", (c.hidden, local_q), columns=(q0, q1)),
-                "gate_proj": self._matrix(f"{prefix}.mlp.gate_proj.weight", (local_inter, c.hidden), rows=(r0, r1)),
-                "up_proj": self._matrix(f"{prefix}.mlp.up_proj.weight", (local_inter, c.hidden), rows=(r0, r1)),
+                "gate_up_proj": self._fused_gate_up(prefix, (r0, r1), local_inter=local_inter, hidden=c.hidden),
                 "down_proj": self._matrix(f"{prefix}.mlp.down_proj.weight", (c.hidden, local_inter), columns=(r0, r1)),
             })
         return DraftWeights(
@@ -390,6 +444,16 @@ class Gemma4WeightLoader(DirectWeightLoader):
             raise ValueError(f"{name}: expected projection shape {expected_shape}, got {_linear_shape(weight)}")
         return weight
 
+    def _fused_linear(self, prefixes, row_ranges, expected_shape, name):
+        if _fusable_projection_format(self, prefixes) is None:
+            return None
+        weight = self.load_linear_group(prefixes, row_ranges=tuple(row_ranges))
+        if _linear_shape(weight) != expected_shape:
+            raise ValueError(
+                f"{name}: expected fused projection shape {expected_shape}, got {_linear_shape(weight)}"
+            )
+        return weight
+
     def load_ple(self) -> PLEWeights:
         c = self.config
         prefix = c.text_prefix
@@ -489,10 +553,7 @@ class Gemma4WeightLoader(DirectWeightLoader):
             "post_feedforward_layernorm": loaded[f"{prefix}.post_feedforward_layernorm.weight"],
             "layer_scalar": loaded[f"{prefix}.layer_scalar"],
             "q_norm": loaded[f"{prefix}.self_attn.q_norm.weight"],
-            "q_proj": self._checked_linear(f"{prefix}.self_attn.q_proj", (local_q, c.hidden), rows=q_rows),
             "o_proj": self._checked_linear(f"{prefix}.self_attn.o_proj", (c.hidden, local_q), columns=q_rows),
-            "gate_proj": self._checked_linear(f"{prefix}.mlp.gate_proj", (local_inter, c.hidden), rows=inter_range),
-            "up_proj": self._checked_linear(f"{prefix}.mlp.up_proj", (local_inter, c.hidden), rows=inter_range),
             "down_proj": self._checked_linear(f"{prefix}.mlp.down_proj", (c.hidden, local_inter), columns=inter_range),
         }
         if not shared_kv:
@@ -500,11 +561,44 @@ class Gemma4WeightLoader(DirectWeightLoader):
             if k_norm.shape != (dim,):
                 raise ValueError(f"{prefix}.self_attn.k_norm.weight: shape differs from head_dim")
             layer["k_norm"] = k_norm
-            layer["k_proj"] = self._checked_linear(f"{prefix}.self_attn.k_proj", (local_kv, c.hidden), rows=kv_rows)
+            qkv_prefixes = [f"{prefix}.self_attn.q_proj", f"{prefix}.self_attn.k_proj"]
+            qkv_ranges = [q_rows, kv_rows]
             if c.layer_has_v_proj(index):
-                layer["v_proj"] = self._checked_linear(
-                    f"{prefix}.self_attn.v_proj", (local_kv, c.hidden), rows=kv_rows
-                )
+                qkv_prefixes.append(f"{prefix}.self_attn.v_proj")
+                qkv_ranges.append(kv_rows)
+            expected_qkv = (local_q + local_kv * (len(qkv_ranges) - 1), c.hidden)
+            fused_qkv = self._fused_linear(
+                tuple(qkv_prefixes), tuple(qkv_ranges), expected_qkv, f"{prefix}.self_attn"
+            )
+            if fused_qkv is not None:
+                layer["qkv_proj"] = fused_qkv
+            else:
+                layer["q_proj"] = self._checked_linear(qkv_prefixes[0], (local_q, c.hidden), rows=q_rows)
+                layer["k_proj"] = self._checked_linear(qkv_prefixes[1], (local_kv, c.hidden), rows=kv_rows)
+                if len(qkv_prefixes) == 3:
+                    layer["v_proj"] = self._checked_linear(
+                        qkv_prefixes[2], (local_kv, c.hidden), rows=kv_rows
+                    )
+        else:
+            layer["q_proj"] = self._checked_linear(
+                f"{prefix}.self_attn.q_proj", (local_q, c.hidden), rows=q_rows
+            )
+        gate_up_prefixes = (f"{prefix}.mlp.gate_proj", f"{prefix}.mlp.up_proj")
+        fused_mlp = self._fused_linear(
+            gate_up_prefixes,
+            (inter_range, inter_range),
+            (2 * local_inter, c.hidden),
+            f"{prefix}.mlp",
+        )
+        if fused_mlp is not None:
+            layer["gate_up_proj"] = fused_mlp
+        else:
+            layer["gate_proj"] = self._checked_linear(
+                gate_up_prefixes[0], (local_inter, c.hidden), rows=inter_range
+            )
+            layer["up_proj"] = self._checked_linear(
+                gate_up_prefixes[1], (local_inter, c.hidden), rows=inter_range
+            )
         if c.ple_dim > 0:
             ple_norm = loaded[f"{prefix}.post_per_layer_input_norm.weight"]
             if ple_norm.shape != (c.hidden,):

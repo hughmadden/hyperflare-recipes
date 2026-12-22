@@ -70,14 +70,15 @@ def _candidate_positions(ordered, pivot, present, K: tl.constexpr):
     return position, take, count
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["prob_stride"])
 def _block_candidates(Scores, Probabilities, TopK, Candidates, V: tl.constexpr, BLOCKS: tl.constexpr,
-                      BLOCK: tl.constexpr, K: tl.constexpr):
+                      BLOCK: tl.constexpr, K: tl.constexpr, prob_stride):
     row, block = tl.program_id(0), tl.program_id(1)
     tokens = block * BLOCK + tl.arange(0, BLOCK)
     inside = tokens < V
     scores = tl.load(Scores + row * V + tokens, inside, other=-float("inf"))
-    tl.store(Probabilities + row * V + tokens, tl.zeros((BLOCK,), tl.float32), inside)
+    tl.store(Probabilities + row.to(tl.int64) * prob_stride + tokens,
+             tl.zeros((BLOCK,), tl.float32), inside)
     k = tl.minimum(tl.maximum(tl.load(TopK + row), 1), K)
     ordered = tl.where(inside, _orderable(scores), -2147483648)
     position, take, count = _candidate_positions(ordered, _kth_largest(ordered, k), inside, K)
@@ -107,12 +108,13 @@ def _shortlist_candidates(Scores, Ids, Candidates, id_stride, V: tl.constexpr,
     tl.store(Candidates + row * POOL + index, tl.where(present, keys, -9223372036854775808))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["prob_stride"])
 def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, Params, Slots, Seed,
                        Offset, Sampled, V: tl.constexpr, BLOCKS: tl.constexpr, POOL: tl.constexpr, K: tl.constexpr,
-                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, WRITE_SUPPORT: tl.constexpr,
-                       WRITE_DENSE: tl.constexpr = True):
+                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, prob_stride,
+                       WRITE_SUPPORT: tl.constexpr, WRITE_DENSE: tl.constexpr = True):
     row = tl.program_id(0)
+    prob_row = row.to(tl.int64) * prob_stride
     index = tl.arange(0, POOL)
     pool = tl.load(Candidates + row * BLOCKS * K + index, index < BLOCKS * K, other=-9223372036854775808)
     top_k = tl.minimum(tl.maximum(tl.load(TopK + row), 1), K)
@@ -168,8 +170,8 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     sampled = tl.where(valid, sampled, 0)
 
     if WRITE_DENSE:
-        tl.store(Probabilities + row * V + tokens, probabilities, kept & valid)
-        tl.store(Probabilities + row * V + sampled, 1., ~valid)
+        tl.store(Probabilities + prob_row + tokens, probabilities, kept & valid)
+        tl.store(Probabilities + prob_row + sampled, 1., ~valid)
     tl.store(Valid + row, valid)
     tl.store(Sampled + row, sampled.to(tl.int64))
     if WRITE_SUPPORT:
@@ -179,7 +181,7 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
             local_keys = tl.load(Selected + row * K + rank)
             support_ids = tl.where(local_keys != -9223372036854775808,
                                    2147483647 - (local_keys & 2147483647).to(tl.int32), 0)
-            support_probabilities = tl.load(Probabilities + row * V + support_ids)
+            support_probabilities = tl.load(Probabilities + prob_row + support_ids)
             tl.store(SupportIds + row * K + rank, tl.where(valid, support_ids, 0))
             tl.store(SupportProbabilities + row * K + rank, tl.where(valid, support_probabilities, 1.))
         else:
@@ -191,24 +193,25 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
             tl.store(SupportProbabilities + row * K + rank, support_probabilities)
 
 
-@triton.jit
-def _restore_draft_support(Selected, SupportIds, SupportProbabilities, Probabilities,
+@triton.jit(do_not_specialize=["prob_stride"])
+def _restore_draft_support(Selected, SupportIds, SupportProbabilities, Probabilities, prob_stride,
                            V: tl.constexpr, K: tl.constexpr):
     row = tl.program_id(0)
+    prob_row = row.to(tl.int64) * prob_stride
     rank = tl.arange(0, K)
     keys = tl.load(Selected + row * K + rank)
     local_ids = 2147483647 - (keys & 2147483647).to(tl.int32)
     # Candidate generation zeroed the dense row; selection only wrote its local support or token zero.
-    tl.store(Probabilities + row * V + local_ids, 0.,
+    tl.store(Probabilities + prob_row + local_ids, 0.,
              (keys != -9223372036854775808) & (local_ids > 0) & (local_ids < V))
-    tl.store(Probabilities + row * V, 0.)
+    tl.store(Probabilities + prob_row, 0.)
     tl.debug_barrier()
     ids = tl.load(SupportIds + row * K + rank)
     values = tl.load(SupportProbabilities + row * K + rank)
     # Padding repeats zero with identical bits. Write it once without floating-point arithmetic.
     zero_bits = tl.max(tl.where(ids == 0, values.to(tl.uint32, bitcast=True), 0), 0)
-    tl.store(Probabilities + row * V, zero_bits.to(tl.float32, bitcast=True))
-    tl.store(Probabilities + row * V + ids, values, ids != 0)
+    tl.store(Probabilities + prob_row, zero_bits.to(tl.float32, bitcast=True))
+    tl.store(Probabilities + prob_row + ids, values, ids != 0)
 
 
 @triton.jit
@@ -264,10 +267,10 @@ def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, Gra
     tl.store(BlockMax + row * BLOCKS + block, maximum)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["prob_stride"])
 def _draft_score_candidates(Logits, Bias, Histogram, PrefixIds, Slots, Params, GrammarMask, GrammarEnabled,
                             TopK, Probabilities, LocalCandidates, BlockMax, hist_stride, mask_stride,
-                            candidate_stride, logit_stride, bias_stride, ADD_BIAS: tl.constexpr,
+                            candidate_stride, logit_stride, bias_stride, prob_stride, ADD_BIAS: tl.constexpr,
                             CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
                             BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr):
     tokens, inside, scores = _draft_score_values(Logits, Bias, Histogram, PrefixIds, Slots, Params,
@@ -278,7 +281,8 @@ def _draft_score_candidates(Logits, Bias, Histogram, PrefixIds, Slots, Params, G
     has_nan = tl.max((inside & (scores != scores)).to(tl.int32), 0)
     block_max = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, scores, -float("inf")), 0))
     tl.store(BlockMax + row * BLOCKS + block, block_max)
-    tl.store(Probabilities + row * V + tokens, tl.zeros((BLOCK,), tl.float32), inside)
+    tl.store(Probabilities + row.to(tl.int64) * prob_stride + tokens,
+             tl.zeros((BLOCK,), tl.float32), inside)
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     top_k = tl.load(TopK + safe)
     k = tl.minimum(tl.maximum(tl.where(top_k > 0, top_k, V), 1), K)
@@ -420,7 +424,8 @@ class PreparedDraftProposal:
                     or tensor.device != scores.device or not tensor.is_contiguous()):
                 raise ValueError("draft proposal scratch requires contiguous Int64 tensors on the score device")
         pool = triton.next_power_of_2(self.blocks * DRAFT_CANDIDATES)
-        self._block_args = (scores, probabilities, top_k, self.candidates, vocab, self.blocks, BLOCK, DRAFT_CANDIDATES)
+        self._block_args = (scores, probabilities, top_k, self.candidates, vocab, self.blocks, BLOCK,
+                            DRAFT_CANDIDATES, probabilities.stride(0))
         self._select_args = (self.selected, probabilities, valid, top_k, top_p, params, slots,
                              seed, offset, sampled, vocab)
         self._candidate_source = self.candidates
@@ -464,7 +469,8 @@ class PreparedDraftProposal:
 
         support = (self.selected, self._block_args[1]) if self._support is None else self._support
         return prepare_triton(_select_and_sample,
-                              (self._candidate_source, *self._select_args, *self._candidate_geometry, *support), self._grids[1],
+                              (self._candidate_source, *self._select_args, *self._candidate_geometry, *support,
+                               self._select_args[1].stride(0)), self._grids[1],
                               WRITE_SUPPORT=self._support is not None, WRITE_DENSE=self._write_dense, num_warps=4)
 
     def prepare(self, *, candidates_prepared=False):
@@ -589,7 +595,8 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         from ignition.preparation.triton import prepare_triton
 
         self._restore_support = prepare_triton(_restore_draft_support,
-            (self.proposal_selected, self.support_ids, self.support_probabilities, self.probabilities),
+            (self.proposal_selected, self.support_ids, self.support_probabilities, self.probabilities,
+             self.probabilities.stride(0)),
             (self.logits.shape[0], 1, 1), V=self.logits.shape[-1], K=DRAFT_CANDIDATES, num_warps=4)
 
     def prepare(self):
@@ -640,7 +647,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                     self.candidates, self.slots, state.parameters, state.grammar_mask, state.grammar_enabled,
                     state.top_k, self.probabilities, self.proposal_candidates, self.block_max,
                     state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0),
-                    self.source_logits.stride(0), bias.stride(0)), (batch, blocks, 1),
+                    self.source_logits.stride(0), bias.stride(0), self.probabilities.stride(0)), (batch, blocks, 1),
                     ADD_BIAS=self.source_bias is not None, CAPACITY=state.capacity, V=vocab,
                     PREFIX=self.prefix_offset, BLOCK=BLOCK, BLOCKS=blocks, K=DRAFT_CANDIDATES,
                     num_warps=8, enable_fp_fusion=False), self._score_kernels[1])
@@ -795,6 +802,22 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             args = list(kernel.args)
             for index, name in kernel.scratch_slots:
                 args[index] = runtime[name] if name in runtime else scratch[name]
+            if "probabilities" in scratch:
+                prob_stride = scratch["probabilities"].stride(0)
+                if self._candidate_kernels is not None and kernel is self._candidate_kernels[0]:
+                    args[17] = prob_stride
+                elif self._restore_support is not None and kernel is self._restore_support:
+                    args[4] = prob_stride
+                elif self.proposal._kernels and kernel is self.proposal._kernels[-1]:
+                    if len(args) > 18:
+                        args[18] = prob_stride
+                elif (
+                    not self._runtime_shortlist
+                    and self._shortlist_score_kernel is None
+                    and len(self.proposal._kernels) > 1
+                    and kernel is self.proposal._kernels[0]
+                ):
+                    args[8] = prob_stride
             if functional:
                 if self._shortlist_score_kernel is not None and kernel is self._shortlist_score_kernel:
                     args[20] = candidates.stride(0)

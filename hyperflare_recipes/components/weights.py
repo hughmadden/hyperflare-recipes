@@ -605,6 +605,142 @@ def _record_nvfp4_linear_provenance(values, prefix, *, r0, r1, c0, c1):
         packing_parameters=dict(format="nvfp4", group_size=16))
 
 
+def _record_hx_linear_provenance(w_packed, s_packed, parts, *, fmt, local_k):
+    """Record exact affine byte pieces for repacked HX8/HX6 linear weight owners.
+
+    ``parts`` describes each concatenated checkpoint slice (logical row/column
+    range, destination row offset, and source byte strides). The SM89 repack
+    kernels leave the fused row concatenation in place while rearranging bytes
+    into the MMA-aligned SoA layout, so each owner field records one ordered
+    source per part with explicit affine byte pieces. Padding rows, when
+    present, stay unclaimed; ``sign_bits`` is derived solely from ``rht_seed``
+    and the selected column range and has no checkpoint byte source.
+    """
+    import torch
+    from ignition.preparation import provenance
+
+    if fmt not in ("hx8", "hx6") or not parts:
+        return
+    if local_k <= 0 or local_k % 128 or any(part["c1"] - part["c0"] != local_k for part in parts):
+        return
+    num_kb = local_k // 128
+    total_rows = sum(part["r1"] - part["r0"] for part in parts)
+    n16 = w_packed.shape[0] if getattr(w_packed, "ndim", 0) == 5 else -1
+    expected_w = (n16, num_kb, 4, 4, 32) if fmt == "hx8" else (n16, num_kb, 4, 3, 32)
+    if (
+        total_rows <= 0
+        or n16 <= 0
+        or n16 * 16 < total_rows
+        or tuple(w_packed.shape) != expected_w
+        or w_packed.dtype != torch.uint32
+        or not w_packed.is_contiguous()
+        or tuple(s_packed.shape) != (n16, num_kb, 16)
+        or s_packed.dtype != torch.float16
+        or not s_packed.is_contiguous()
+    ):
+        return
+    for part in parts:
+        rows = part["r1"] - part["r0"]
+        if (
+            rows <= 0
+            or part["row_offset"] < 0
+            or part["row_offset"] % 16
+            or rows % 16
+            or part["c0"] < 0
+            or part["c0"] % 128
+            or not part["weight_contiguous"]
+            or not part["scale_contiguous"]
+            or part["weight_element_size"] not in (1, 4)
+            or part["scale_element_size"] != 2
+        ):
+            return
+        if fmt == "hx8" and part["weight_element_size"] != 1:
+            return
+        if fmt == "hx6" and part["weight_element_size"] != 4:
+            return
+
+    weight_sources, scale_sources = [], []
+    for part in parts:
+        prefix = part["prefix"]
+        r0, r1, c0, c1 = part["r0"], part["r1"], part["c0"], part["c1"]
+        row_offset = part["row_offset"]
+        nt_part = row_offset // 16
+        nb_count = (r1 - r0) // 16
+        w_row = part["weight_row_stride"]
+        w_col = part["weight_col_stride"]
+        if fmt == "hx8":
+            pieces = []
+            for j in range(4):
+                hi = 8 if j >= 2 else 0
+                col_shift = 16 if (j & 1) else 0
+                pieces.append(dict(
+                    source_offset=(r0 + hi) * w_row + (c0 + col_shift) * w_col,
+                    destination_offset=(nt_part * num_kb * 512 + j * 32) * 4,
+                    contiguous_bytes=16,
+                    extents=(nb_count, num_kb, 4, 8),
+                    source_strides=(16 * w_row, 128 * w_col, 32 * w_col, w_row),
+                    destination_strides=(num_kb * 2048, 2048, 512, 16),
+                ))
+            weight_sources.append(dict(
+                tensor=f"{prefix}.weight", ranges=((r0, r1), (c0, c1)), pieces=tuple(pieces),
+            ))
+        else:
+            # HX6 repacking partitions each 3-u32 (12-byte) block into four
+            # 3-byte groups and interleaves g0..g3 across the p0/p1/p2 words.
+            def _piece(p, hi, q, contiguous, source_byte, dst_byte):
+                return dict(
+                    source_offset=(
+                        (r0 + (8 if hi else 0)) * w_row
+                        + ((c0 // 16) * 3 + q * 3) * w_col
+                        + source_byte
+                    ),
+                    destination_offset=nt_part * num_kb * 1536 + p * 128 + dst_byte,
+                    contiguous_bytes=contiguous,
+                    extents=(nb_count, num_kb, 4, 8, 4),
+                    source_strides=(16 * w_row, 24 * w_col, 6 * w_col, w_row, 3),
+                    destination_strides=(num_kb * 1536, 1536, 384, 16, 4),
+                )
+
+            pieces = (
+                _piece(0, False, 0, 3, 0, 0),
+                _piece(0, False, 1, 1, 0, 3),
+                _piece(1, False, 1, 2, 1, 0),
+                _piece(1, True, 0, 2, 0, 2),
+                _piece(2, True, 0, 1, 2, 0),
+                _piece(2, True, 1, 3, 0, 1),
+            )
+            weight_sources.append(dict(
+                tensor=f"{prefix}.weight",
+                ranges=((r0, r1), ((c0 // 16) * 3, (c1 // 16) * 3)),
+                pieces=pieces,
+            ))
+        scale_col0, scale_col1 = c0 // 128, c1 // 128
+        scale_sources.append(dict(
+            tensor=f"{prefix}.{part['scale_name']}",
+            ranges=((r0, r1), (scale_col0, scale_col1)),
+            pieces=(dict(
+                source_offset=r0 * part["scale_row_stride"] + scale_col0 * part["scale_col_stride"],
+                destination_offset=nt_part * num_kb * 32,
+                contiguous_bytes=2,
+                extents=(nb_count, num_kb, 16),
+                source_strides=(
+                    16 * part["scale_row_stride"], part["scale_col_stride"], part["scale_row_stride"],
+                ),
+                destination_strides=(num_kb * 32, 32, 2),
+            ),),
+        ))
+    axis = 0 if len(parts) > 1 else None
+    params = dict(format=fmt, group_size=128)
+    provenance.record_sources(
+        w_packed, weight_sources, packing=fmt, statistics_domain="tensor",
+        concatenation_axis=axis, packing_parameters=params,
+    )
+    provenance.record_sources(
+        s_packed, scale_sources, packing=fmt, statistics_domain="tensor",
+        concatenation_axis=axis, packing_parameters=params,
+    )
+
+
 def fp4_down_staging_bytes(hidden_size, intermediate_size, group):
     """Bytes one whole packed FP4 down projection and its block scales occupy in shared staging."""
     return -(-(hidden_size * (intermediate_size // 2 + intermediate_size // group)) // 4096) * 4096
@@ -1248,13 +1384,15 @@ class DirectWeightLoader:
         groups = []
         for prefix, rows in zip(prefixes, ranges, strict=True):
             fmt = self.linear_format(prefix)
+            rht_seed = self.quantization[prefix].get("rht_seed") if fmt in ("hx8", "hx6") else None
             if groups and groups[-1][0] == fmt and (
                 fmt not in ("nvfp4", "tensor_fp8", "hx8", "hx6") and not fmt.startswith(("prq1_", "prq2_", "prq3_"))
                 or (fmt == "tensor_fp8"
                     and self._tensor_fp8_calibration(prefix) == self._tensor_fp8_calibration(groups[-1][1][0]))
                 or (fmt in ("hx8", "hx6")
-                    and self.quantization[prefix].get("rht_seed") is not None
-                    and self.quantization[prefix].get("rht_seed") == self.quantization[groups[-1][1][0]].get("rht_seed"))
+                    and type(rht_seed) is int
+                    and type(self.quantization[groups[-1][1][0]].get("rht_seed")) is int
+                    and rht_seed == self.quantization[groups[-1][1][0]].get("rht_seed"))
                 or (fmt.startswith(("prq1_", "prq2_", "prq3_"))
                     and self._prq_weight_scale_2(prefix) == self._prq_weight_scale_2(groups[-1][1][0]))
             ):
@@ -1810,9 +1948,10 @@ class DirectWeightLoader:
             if len(seeds) != 1 or type(next(iter(seeds))) is not int:
                 raise ValueError("fused HEXINT8 projections must share the same integer rht_seed")
             rht_seed = seeds.pop()
-            weights_slices, scale_slices = [], []
+            weights_slices, scale_slices, provenance_parts = [], [], []
             full_k = None
             col_slice = None
+            row_offset = 0
             for prefix, row_range in zip(prefixes, row_ranges, strict=True):
                 source = self._sources[f"{prefix}.weight"]
                 scale = self._sources[f"{prefix}.{scale_name}"]
@@ -1830,6 +1969,19 @@ class DirectWeightLoader:
                     col_slice = (c0, c1)
                 elif k != full_k or (c0, c1) != col_slice:
                     raise ValueError("fused HEXINT8 projections must share full input width and column slice")
+                provenance_parts.append(dict(
+                    prefix=prefix, r0=r0, r1=r1, c0=c0, c1=c1, row_offset=row_offset,
+                    scale_name=scale_name,
+                    weight_row_stride=source.stride(0) * source.element_size(),
+                    weight_col_stride=source.stride(1) * source.element_size(),
+                    weight_contiguous=source.stride(1) == 1,
+                    weight_element_size=source.element_size(),
+                    scale_row_stride=scale.stride(0) * scale.element_size(),
+                    scale_col_stride=scale.stride(1) * scale.element_size(),
+                    scale_contiguous=scale.stride(1) == 1,
+                    scale_element_size=scale.element_size(),
+                ))
+                row_offset += r1 - r0
                 weights_slices.append(source[r0:r1, c0:c1])
                 scale_slices.append(scale[r0:r1, c0 // 128:c1 // 128])
             c0, c1 = col_slice
@@ -1874,6 +2026,9 @@ class DirectWeightLoader:
             )
             for tensor in (w_packed, s_packed, sign_bits):
                 record_numeric_tensor(tensor)
+            _record_hx_linear_provenance(
+                w_packed, s_packed, provenance_parts, fmt="hx8", local_k=local_k,
+            )
             return HexInt8Weight(
                 w_packed=w_packed,
                 s_packed=s_packed,
@@ -1890,9 +2045,10 @@ class DirectWeightLoader:
             if len(seeds) != 1 or type(next(iter(seeds))) is not int:
                 raise ValueError("fused HEXINT6 projections must share the same integer rht_seed")
             rht_seed = seeds.pop()
-            weights_slices, scale_slices = [], []
+            weights_slices, scale_slices, provenance_parts = [], [], []
             full_k = None
             col_slice = None
+            row_offset = 0
             for prefix, row_range in zip(prefixes, row_ranges, strict=True):
                 source = self._sources[f"{prefix}.weight"]
                 scale = self._sources[f"{prefix}.{scale_name}"]
@@ -1911,6 +2067,19 @@ class DirectWeightLoader:
                     col_slice = (c0, c1)
                 elif k != full_k or (c0, c1) != col_slice:
                     raise ValueError("fused HEXINT6 projections must share full input width and column slice")
+                provenance_parts.append(dict(
+                    prefix=prefix, r0=r0, r1=r1, c0=c0, c1=c1, row_offset=row_offset,
+                    scale_name=scale_name,
+                    weight_row_stride=source.stride(0) * source.element_size(),
+                    weight_col_stride=source.stride(1) * source.element_size(),
+                    weight_contiguous=source.stride(1) == 1,
+                    weight_element_size=source.element_size(),
+                    scale_row_stride=scale.stride(0) * scale.element_size(),
+                    scale_col_stride=scale.stride(1) * scale.element_size(),
+                    scale_contiguous=scale.stride(1) == 1,
+                    scale_element_size=scale.element_size(),
+                ))
+                row_offset += r1 - r0
                 weights_slices.append(source[r0:r1, (c0 // 16) * 3:(c1 // 16) * 3])
                 scale_slices.append(scale[r0:r1, c0 // 128:c1 // 128])
             c0, c1 = col_slice
@@ -1959,6 +2128,9 @@ class DirectWeightLoader:
             )
             for tensor in (w_packed, s_packed, sign_bits):
                 record_numeric_tensor(tensor)
+            _record_hx_linear_provenance(
+                w_packed, s_packed, provenance_parts, fmt="hx6", local_k=local_k,
+            )
             return HexInt6Weight(
                 w_packed=w_packed,
                 s_packed=s_packed,
@@ -2001,7 +2173,7 @@ class DirectWeightLoader:
         fp4 = fmt == "mxfp4"
         pack = 2 if fp4 else 1
         dtype = torch.uint8 if fp4 else torch.float8_e4m3fn
-        weights, block_scales = [], []
+        weights, block_scales, provenance_sources = [], [], []
         for prefix, row_range in zip(prefixes, row_ranges, strict=True):
             weight = self._sources[f"{prefix}.weight"]
             scale = self._sources[f"{prefix}.{scale_name}"]
@@ -2016,6 +2188,9 @@ class DirectWeightLoader:
                 raise ValueError(f"{prefix}: {fmt.upper()} block scale geometry mismatch")
             weights.append(weight[r0:r1, c0 // pack:c1 // pack])
             block_scales.append(scale[r0:r1, c0 // 32:c1 // 32].view(torch.uint8))
+            provenance_sources.append(dict(
+                tensor=f"{prefix}.weight", ranges=((r0, r1), (c0, c1)),
+            ))
         columns = weights[0].shape[1] * pack
         if any(weight.shape[1] * pack != columns for weight in weights):
             raise ValueError("packed projections must share input width")
@@ -2038,7 +2213,17 @@ class DirectWeightLoader:
 
             return replace(pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="mxfp4", allocate=allocate),
                            in_features=columns)
-        return pack_weight(values, scales, recipe="mxfp8", allocate=allocate)
+        packed = pack_weight(values, scales, recipe="mxfp8", allocate=allocate)
+        owner_values = getattr(getattr(packed, "weight", None), "values", None)
+        if isinstance(owner_values, torch.Tensor) and tuple(owner_values.shape) == tuple(values.shape):
+            from ignition.preparation import provenance
+
+            provenance.record_sources(
+                owner_values, provenance_sources, packing="mxfp8", statistics_domain="tensor",
+                concatenation_axis=0 if len(provenance_sources) > 1 else None,
+                packing_parameters=dict(format="mxfp8", group_size=32),
+            )
+        return packed
 
     def load_block_quant_experts(self, prefixes, *, hidden_size, intermediate_size,
                                  intermediate_range=None, projection_names=("up_proj", "down_proj"),

@@ -130,17 +130,35 @@ class PreparedLayer:
             image_token=image_token,
         )
 
-        self.gate_out = zeros("gate_out", (tokens, inter))
-        self.up_out = zeros("up_out", (tokens, inter))
+        self.intermediate = inter
+        self.gate_up_out = None
+        self.gate_up_proj = None
+        self.gate_proj = None
+        self.up_proj = None
+        if "gate_up_proj" in weights:
+            self.gate_up_out = zeros("gate_up_out", (tokens, 2 * inter))
+            self.gate_up_proj = prepare_projection(
+                self.normed,
+                weights["gate_up_proj"],
+                self.gate_up_out,
+                session=session,
+                name=name + ".gate_up_proj",
+                workspace=workspace,
+            )
+        else:
+            self.gate_out = zeros("gate_out", (tokens, inter))
+            self.up_out = zeros("up_out", (tokens, inter))
+            self.gate_proj = prepare_projection(
+                self.normed, weights["gate_proj"], self.gate_out,
+                session=session, name=name + ".gate_proj", workspace=workspace,
+            )
+            self.up_proj = prepare_projection(
+                self.normed, weights["up_proj"], self.up_out,
+                session=session, name=name + ".up_proj", workspace=workspace,
+            )
         self.mlp_act = zeros("mlp_act", (tokens, inter))
         self.mlp_partial = zeros("mlp_partial", (tokens, config.hidden))
         self.mlp_out = zeros("mlp_out", (tokens, config.hidden))
-        self.gate_proj = prepare_projection(
-            self.normed, weights["gate_proj"], self.gate_out, session=session, name=name + ".gate_proj", workspace=workspace
-        )
-        self.up_proj = prepare_projection(
-            self.normed, weights["up_proj"], self.up_out, session=session, name=name + ".up_proj", workspace=workspace
-        )
         self.down_proj = prepare_projection(
             self.mlp_act,
             weights["down_proj"],
@@ -198,14 +216,14 @@ class PreparedLayer:
                 workspace=workspace,
             )
 
-        for projection in (self.gate_proj, self.up_proj, self.down_proj, self.ple_gate,
-                           getattr(self, "ple_proj", None)):
+        for projection in (self.gate_up_proj, self.gate_proj, self.up_proj, self.down_proj,
+                           self.ple_gate, getattr(self, "ple_proj", None)):
             if projection is not None:
                 projection.functional(session=session)
         self.mlp_reduce.functional(session=session)
         if self.moe is not None:
             self.moe.functional(session=session)
-        for field in ("normed", "gate_out", "up_out", "mlp_act", "mlp_partial", "mlp_out",
+        for field in ("normed", "gate_up_out", "gate_out", "up_out", "mlp_act", "mlp_partial", "mlp_out",
                       "ple_gate_out", "ple_act", "ple_out"):
             if hasattr(self, field):
                 setattr(self, field, None)
@@ -242,7 +260,14 @@ class PreparedLayer:
         hidden_states = residual + rms_norm(attn_out, self.post_attention_layernorm, self.eps)
         residual = hidden_states
         normalized = rms_norm(residual, self.pre_feedforward_layernorm, self.eps)
-        gate, up = self.gate_proj(normalized), self.up_proj(normalized)
+        if self.gate_up_proj is not None:
+            gate_up = self.gate_up_proj(normalized)
+            # Strided column slices preserve exact Gemma 4 gelu_tanh(gate) * up;
+            # the product is contiguous for down_proj.
+            gate = gate_up[:, : self.intermediate]
+            up = gate_up[:, self.intermediate :]
+        else:
+            gate, up = self.gate_proj(normalized), self.up_proj(normalized)
         activation = torch.nn.functional.gelu(gate, approximate="tanh") * up
         mlp_out = self.mlp_reduce(self.down_proj(activation))
         if self.moe is not None:
