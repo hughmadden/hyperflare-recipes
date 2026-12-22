@@ -62,8 +62,10 @@ def _begin(Records, Slots, Params, TopK, Search, Gates, WIDTH: tl.constexpr, VOC
 
 
 @triton.jit
-def _tally(Scores, Indices, Search, Partial, COUNT: tl.constexpr, HAS_INDICES: tl.constexpr,
+def _tally(Scores, Indices, Search, Partial, Gate, COUNT: tl.constexpr, HAS_INDICES: tl.constexpr,
            LOCAL: tl.constexpr, CHUNKS: tl.constexpr, BLOCK: tl.constexpr):
+    if tl.load(Gate) == 0:
+        return
     chunk, row = tl.program_id(0), tl.program_id(1)
     state = Search + row * 10
     digit = tl.arange(0, 16)
@@ -96,7 +98,9 @@ def _tally(Scores, Indices, Search, Partial, COUNT: tl.constexpr, HAS_INDICES: t
 
 
 @triton.jit
-def _packet(Partial, Packet, CHUNKS: tl.constexpr, PAD: tl.constexpr):
+def _packet(Partial, Packet, Gate, CHUNKS: tl.constexpr, PAD: tl.constexpr):
+    if tl.load(Gate) == 0:
+        return
     row = tl.program_id(0)
     digit = tl.arange(0, 16)
     chunk = tl.arange(0, PAD)
@@ -105,7 +109,9 @@ def _packet(Partial, Packet, CHUNKS: tl.constexpr, PAD: tl.constexpr):
 
 
 @triton.jit
-def _advance(Packet, Search, COUNT: tl.constexpr, WORLD: tl.constexpr, RANK_PAD: tl.constexpr):
+def _advance(Packet, Search, Gate, COUNT: tl.constexpr, WORLD: tl.constexpr, RANK_PAD: tl.constexpr):
+    if tl.load(Gate) == 0:
+        return
     row = tl.program_id(0)
     state = Search + row * 10
     request = tl.load(state + (1 if COUNT else 2))
@@ -139,9 +145,11 @@ def _advance(Packet, Search, COUNT: tl.constexpr, WORLD: tl.constexpr, RANK_PAD:
 
 
 @triton.jit
-def _mask(Scores, Indices, Search, Partials, Params, Slots, HAS_INDICES: tl.constexpr,
+def _mask(Scores, Indices, Search, Partials, Params, Slots, Gate, HAS_INDICES: tl.constexpr,
           WIDTH: tl.constexpr, CAPACITY: tl.constexpr, LOCAL: tl.constexpr,
           BLOCKS: tl.constexpr, BLOCK: tl.constexpr, PARTIAL_WORDS: tl.constexpr):
+    if tl.load(Gate) == 0:
+        return
     tile, row = tl.program_id(0), tl.program_id(1)
     state = Search + row * 10
     live = tl.load(state + 3)
@@ -196,8 +204,17 @@ def filter_scores(scores, indices, partials, records, slots, params, top_k, gath
     local = scores.shape[-1]
     if partial_words not in (5, 6):
         raise ValueError(f"partials must have 5 or 6 words, got {partial_words}")
-    if type(block) is not int or block <= 0 or (block & (block - 1)) != 0 or blocks != triton.cdiv(local, block):
-        raise ValueError(f"filter_scores block={block} does not match partials tiles={blocks} for local={local}")
+    if (
+        type(block) is not int
+        or block <= 0
+        or block > 2048
+        or (block & (block - 1)) != 0
+        or blocks != triton.cdiv(local, block)
+    ):
+        raise ValueError(
+            f"filter_scores block={block} does not match partials tiles={blocks} for local={local} "
+            "(requires a power-of-two block <= 2048)"
+        )
     chunks = min(triton.cdiv(local, _TALLY_BLOCK), 64)
     ranks = triton.next_power_of_2(world)
     capacity = params.shape[0]
@@ -210,16 +227,19 @@ def filter_scores(scores, indices, partials, records, slots, params, top_k, gath
     radix_gathered = torch.empty_like(records)
     _launch(_begin, (1,), records, slots, params, top_k, search, gates, WIDTH=width, VOCAB=vocabulary,
             CAPACITY=capacity, WORLD=world, RANK_PAD=ranks, ROWS=rows, PAD=triton.next_power_of_2(rows))
+    count_gate = gates[0, :1]
+    mass_gate = gates[1, :1]
+    active_gate = gates[2, :1]
     for count in (True, False):
-        gate = gates[0 if count else 1, :1]
+        gate = count_gate if count else mass_gate
         for _ in range(8):
-            _launch(_tally, (chunks, rows), scores, indices_arg, search, partial, COUNT=count,
+            _launch(_tally, (chunks, rows), scores, indices_arg, search, partial, gate, COUNT=count,
                     HAS_INDICES=has_indices, LOCAL=local, CHUNKS=chunks, BLOCK=_TALLY_BLOCK)
-            _launch(_packet, (rows,), partial, packet, CHUNKS=chunks, PAD=triton.next_power_of_2(chunks))
+            _launch(_packet, (rows,), partial, packet, gate, CHUNKS=chunks, PAD=triton.next_power_of_2(chunks))
             gathered = gather(packet.view(torch.float32), output=radix_gathered, gate=gate)
-            _launch(_advance, (rows,), gathered.view(torch.float64), search, COUNT=count,
+            _launch(_advance, (rows,), gathered.view(torch.float64), search, gate, COUNT=count,
                     WORLD=world, RANK_PAD=ranks, num_warps=1)
-    _launch(_mask, (blocks, rows), scores, indices_arg, search, partials, params, slots,
+    _launch(_mask, (blocks, rows), scores, indices_arg, search, partials, params, slots, active_gate,
             HAS_INDICES=has_indices, WIDTH=width, CAPACITY=capacity, LOCAL=local,
             BLOCKS=blocks, BLOCK=block, PARTIAL_WORDS=partial_words)
-    return gates[2, :1]
+    return active_gate

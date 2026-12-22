@@ -1070,6 +1070,7 @@ def _normalize(
     LiveRows,
     Generation,
     Status,
+    Params,
     V: tl.constexpr,
     DEPTH: tl.constexpr,
     ACTIVE_DEPTH: tl.constexpr,
@@ -1103,7 +1104,16 @@ def _normalize(
     )
     valid = scores_valid & (total > 0.0) & (total < float("inf"))
     score = tl.load(Scores + (row * DEPTH + step) * V + token, token < V, other=-float("inf"))
-    q = tl.exp(score - maximum) / total
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temperature = tl.load(Params + slot * 6)
+    if temperature > 0.0:
+        q = tl.exp(score - maximum) / total
+    else:
+        if step == ACTIVE_DEPTH - 1:
+            winner = _previous(Maximum, Arg, row, BLOCKS, PAD)
+        else:
+            winner = tl.load(Tokens + row * DEPTH + step)
+        q = (token.to(tl.int64) == winner).to(tl.float32)
     tl.store(Scores + (row * DEPTH + step) * V + token, tl.where(valid, q, (token == 0).to(tl.float32)), token < V)
     if block == 0:
         tl.store(Valid + row * DEPTH + step, valid)
@@ -1407,6 +1417,7 @@ class PreparedMarkovProposals:
                     self.live_rows,
                     self.state.generation,
                     self.state.status,
+                    self.state.parameters,
                 ),
                 (n, b, d),
                 V=v,

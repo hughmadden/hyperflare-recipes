@@ -424,6 +424,7 @@ def _glm_target(width):
     assert verify.precomputed_masses is True
     for kernel in target.steps[0]:
         kernel.compiled = _InterpreterLaunch(kernel)
+    target._post_filter_summary_op.compiled = _InterpreterLaunch(target._post_filter_summary_op)
     target.functional(session=None)
     logits = torch.linspace(-3, 6, vocab).bfloat16().repeat(b, width, 1)
     original = logits.clone()
@@ -621,9 +622,195 @@ def _confidence_partial_words():
         torch.testing.assert_close(confidence[row].double(), (expected * expected).sum(), rtol=3e-6, atol=1e-9)
 
 
+def _filter_interpreter_state(batch, vocab, policies):
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=max(batch, 4))
+    state.status.fill_(RUNNING)
+    state.generation.fill_(7)
+    state.seed[:batch].copy_(torch.arange(batch, dtype=torch.int64) + 1001)
+    state.grammar_enabled.zero_()
+    state.grammar_mask.zero_()
+    state.histogram.zero_()
+    for row, (top_k, top_p, minimum, temperature) in enumerate(policies):
+        state.parameters[row].copy_(torch.tensor([temperature, top_p, minimum, 1.0, 0.0, 0.0]))
+        state.top_k[row] = top_k
+    return state
+
+
+class _FilterPoisonProxy:
+    """Intercept filter_scores allocations and poison its radix partials and packets with NaN."""
+
+    def __init__(self, real_torch, rows):
+        self._real = real_torch
+        self._rows = rows
+        self.partials = []
+        self.packets = []
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def _nan(self, shape, dtype, device):
+        if device is None:
+            tensor = self._real.empty(shape, dtype=dtype)
+        else:
+            tensor = self._real.empty(shape, dtype=dtype, device=device)
+        tensor.fill_(float("nan"))
+        return tensor
+
+    def empty(self, size, *args, **kwargs):
+        shape = tuple(size)
+        dtype = kwargs.get("dtype")
+        device = kwargs.get("device")
+        if dtype is None and args:
+            dtype = args[0]
+        if device is None and len(args) > 1:
+            device = args[1]
+        if len(shape) == 3 and shape[0] == self._rows and shape[1] == 16:
+            tensor = self._nan(shape, dtype, device)
+            self.partials.append(tensor)
+            return tensor
+        if len(shape) == 2 and shape == (self._rows, 16):
+            tensor = self._nan(shape, dtype, device)
+            self.packets.append(tensor)
+            return tensor
+        return self._real.empty(size, *args, **kwargs)
+
+
+def _run_filter_poison_check(case: str):
+    from types import SimpleNamespace
+
+    import hyperflare_recipes.components.vocabulary_filter as vf
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+
+    def _fake_prepare(kernel, args, grid, **options):
+        op = SimpleNamespace(kernel=kernel, compiled=None, args=args, grid=grid, options=options)
+        op.compiled = _InterpreterLaunch(op)
+        return op
+
+    original_prepare = vs.prepare_triton
+    vs.prepare_triton = _fake_prepare
+    try:
+        if case == "unfiltered":
+            batch, width, vocab = 2, 1, 512
+            policies = [(-1, 1.0, 0.0, 1.0)] * batch
+            logits = torch.randn((batch, width, vocab), generator=torch.Generator().manual_seed(606))
+            slots = torch.arange(batch, dtype=torch.int32)
+            gens = torch.full((batch,), 7, dtype=torch.int64)
+            live = torch.tensor([batch], dtype=torch.int32)
+            drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+
+            def build():
+                state = _filter_interpreter_state(batch, vocab, policies)
+                probs = torch.empty_like(logits)
+                valid = torch.empty((batch, width), dtype=torch.bool)
+                op = vs.PreparedVocabularySoftmax(
+                    logits, probs, valid, state, slots, gens, live, drafts,
+                    start=0, runtime=None, session=None, coordinator=None, name="filter.unfiltered",
+                    apply_filters=True,
+                )
+                return op, probs, valid
+
+            baseline, base_probs, base_valid = build()
+            baseline.prepare()
+            baseline()
+            poisoned, probs, valid = build()
+            poisoned.prepare()
+            assert poisoned.steps[0][1].options["HAS_GATE"] is False
+            assert poisoned._post_filter_summary_op.options["HAS_GATE"] is True
+
+            snapshot = {}
+            original_filter = vs.filter_scores
+
+            def _snapshot_filter(*args, **kwargs):
+                active_gate = original_filter(*args, **kwargs)
+                snapshot["summary"] = poisoned.scratch["summary"].clone()
+                # Poison softmax partials between filter and post-filter summary: a gated-off
+                # post-filter summary must leave both summary and probs unaffected.
+                poisoned.scratch["partials"].fill_(float("nan"))
+                return active_gate
+
+            proxy = _FilterPoisonProxy(torch, batch * width)
+            vs.filter_scores = _snapshot_filter
+            vf.torch = proxy
+            try:
+                poisoned()
+            finally:
+                vf.torch = torch
+                vs.filter_scores = original_filter
+
+            assert torch.equal(probs, base_probs)
+            assert torch.equal(valid, base_valid)
+            assert "summary" in snapshot
+            assert torch.equal(poisoned.scratch["summary"], snapshot["summary"])
+            assert torch.equal(poisoned.scratch["summary"][:, :5], baseline.scratch["summary"][:, :5])
+            assert proxy.partials and all(torch.isnan(t).all() for t in proxy.partials)
+            assert proxy.packets and all(torch.isnan(t).all() for t in proxy.packets)
+        else:
+            batch, width, vocab = 4, 1, 512
+            policies = [
+                (-1, 1.0, 0.0, 1.0),   # unfiltered row
+                (4, 1.0, 0.0, 1.0),    # top_k row
+                (-1, 0.8, 0.0, 1.0),   # top_p row
+                (-1, 1.0, 0.1, 1.0),   # min_p row
+            ]
+            logits = torch.randn((batch, width, vocab), generator=torch.Generator().manual_seed(707))
+            slots = torch.arange(batch, dtype=torch.int32)
+            gens = torch.full((batch,), 7, dtype=torch.int64)
+            live = torch.tensor([batch], dtype=torch.int32)
+            drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+
+            def run_case(poison):
+                state = _filter_interpreter_state(batch, vocab, policies)
+                probs = torch.empty_like(logits)
+                valid = torch.empty((batch, width), dtype=torch.bool)
+                op = vs.PreparedVocabularySoftmax(
+                    logits, probs, valid, state, slots, gens, live, drafts,
+                    start=0, runtime=None, session=None, coordinator=None, name="filter.mixed",
+                    apply_filters=True,
+                )
+                op.prepare()
+                proxy = None
+                if poison:
+                    proxy = _FilterPoisonProxy(torch, batch * width)
+                    vf.torch = proxy
+                try:
+                    op()
+                finally:
+                    if poison:
+                        vf.torch = torch
+                return op, probs, valid, proxy
+
+            baseline, base_probs, base_valid, _ = run_case(False)
+            poisoned, probs, valid, proxy = run_case(True)
+            assert torch.equal(probs, base_probs)
+            assert torch.equal(valid, base_valid)
+            assert torch.equal(poisoned.scratch["summary"][:, :5], baseline.scratch["summary"][:, :5])
+            assert proxy.partials
+            assert proxy.packets
+            assert not all(torch.isnan(t).all() for t in proxy.partials)
+            assert not all(torch.isnan(t).all() for t in proxy.packets)
+            for row, (top_k, top_p, minimum, temperature) in enumerate(policies):
+                expected = _reference(logits[row, 0], top_k, top_p, minimum, temp=temperature)
+                torch.testing.assert_close(probs[row, 0].double(), expected, rtol=3e-6, atol=1e-9)
+    finally:
+        vs.prepare_triton = original_prepare
+
+
+def test_vocabulary_filter_unfiltered_zero_hbm_poison():
+    _run_interpreter("unfiltered_zero_hbm")
+
+
+def test_vocabulary_filter_mixed_batch_poisoned_filter_partials():
+    _run_interpreter("mixed_poison")
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if mode not in ("all", "core", "multitile_block_gt_256", "confidence_partial_words"):
+    if mode not in (
+        "all", "core", "multitile_block_gt_256", "confidence_partial_words",
+        "unfiltered_zero_hbm", "mixed_poison",
+    ):
         raise ValueError(f"unknown test mode: {mode}")
     if mode in ("all", "core"):
         _distributed(2)
@@ -634,3 +821,7 @@ if __name__ == "__main__":
         _multitile_large_block()
     if mode in ("all", "confidence_partial_words"):
         _confidence_partial_words()
+    if mode in ("all", "unfiltered_zero_hbm"):
+        _run_filter_poison_check("unfiltered")
+    if mode in ("all", "mixed_poison"):
+        _run_filter_poison_check("mixed")
