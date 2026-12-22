@@ -4609,9 +4609,9 @@ class PreparedVocabularySoftmax:
         # Wave-matched SM120 tiling geometry:
         # - TC Markov (B>=2): BM=16 (B<=16) or BM=32 (B>16), BN=64, BK=min(64, pow2(rank)), 4w -> 0 spills.
         # - B=1 Markov: BLOCK=128, 8w, MARKOV_CHUNK=64 -> 253 blocks, single-pass 512-chunk reduce.
-        # - Small Target (B*W<=16, no filter): BLOCK=256, 4w -> REG=32, 7.5us at B=1.
-        # - Large Target (B*W>16, no filter): BLOCK=min(score_block, 2048), 8w -> 28.6us B=64(48) / 33.5us B=64(64).
-        # - Filtered Target: BLOCK=256 (required by vocabulary_filter.filter_scores).
+        # - Small Target (B*W<=16): BLOCK=256, 4w -> REG=32, 7.5us at B=1.
+        # - Large Target (B*W>16, local>=1024): BLOCK=min(score_block, 2048), 8w -> 28.6us B=64(48) / 33.5us B=64(64).
+        # - Filtered large targets use the same BLOCK because filter_scores accepts power-of-two blocks up to 2048.
         if self._use_tc_markov:
             if tile_rows is not None and tile_rows in (16, 32, 64):
                 self._tc_bm = tile_rows
@@ -4626,7 +4626,7 @@ class PreparedVocabularySoftmax:
         elif self.markov:
             self._tc_bm = 1
             self.block = 128 if self.local >= 128 else 64
-        elif not self.apply_filters and not self.is_proposal and self.batch * self.width > 16 and self.local >= 1024:
+        elif not self.is_proposal and self.batch * self.width > 16 and self.local >= 1024:
             self._tc_bm = 1
             self.block = min(score_block, 2048)
         else:
@@ -4727,6 +4727,7 @@ class PreparedVocabularySoftmax:
         else:
             self._open_gate = None
         self.steps = ()
+        self._post_filter_summary_op = None
         self._batched_finish_op = None
         self._extract_ops = ()
         self._gate_prep_op = None
@@ -5101,6 +5102,16 @@ class PreparedVocabularySoftmax:
             )
             shared_summary_op = prepare_triton(summary_kernel, ma, summary_grid, **summary_opts)
 
+        if self.apply_filters and not self.is_proposal and step_count > 0:
+            post_summary_opts = {**summary_opts, "HAS_GATE": True}
+            ma = self._summary_args(
+                step_gate=self.offset_tensor, partials=self.scratch["partials"],
+                summary=self.scratch["summary"], raw_partials=raw_partials,
+            )
+            self._post_filter_summary_op = prepare_triton(
+                summary_kernel, ma, summary_grid, **post_summary_opts
+            )
+
         for step in range(step_count):
             step_gate = gate_buf[step, :1] if self.step_gated else None
             if shared_tc_score_op is not None:
@@ -5204,6 +5215,8 @@ class PreparedVocabularySoftmax:
                 summary_op.args = ()
             if finish_op is not None:
                 finish_op.args = ()
+        if self._post_filter_summary_op is not None:
+            self._post_filter_summary_op.args = ()
         for ext_op in self._extract_ops:
             ext_op.args = ()
         if self._batched_finish_op is not None:
@@ -5350,9 +5363,9 @@ class PreparedVocabularySoftmax:
                 block=self.block,
             )
             ma = self._summary_args(
-                step_gate=None, partials=partials, summary=summary, raw_partials=raw_partials,
+                step_gate=active_gate, partials=partials, summary=summary, raw_partials=raw_partials,
             )
-            _launch_op(summary_op, ma)
+            _launch_op(self._post_filter_summary_op, ma)
             records = _call_exchange(
                 self.gather,
                 summary,
@@ -6210,6 +6223,8 @@ class PreparedVocabularyBlockVerification:
             raise ValueError("copy_offered_mask must have dtype int64")
         if copy_offered_mask.device != device:
             raise ValueError("copy_offered_mask must live on the target probability device")
+        if not copy_offered_mask.is_contiguous():
+            raise ValueError("copy_offered_mask must be contiguous")
         return copy_offered_mask
 
     def __call__(self, copy_offered_mask=None):
@@ -6220,6 +6235,10 @@ class PreparedVocabularyBlockVerification:
         else:
             device = self.target_probabilities.device
         copy_offered_mask = self._validate_copy_offered_mask(copy_offered_mask, device)
+        if copy_offered_mask is not None and not self._use_copy_mask and not self.point_mass_proposal:
+            raise ValueError(
+                "copy_offered_mask requires copy_offered_mask_supported=True or point_mass_proposal=True"
+            )
         if copy_offered_mask is None:
             copy_offered_mask = self.copy_offered_mask
         return self._execute(
@@ -6270,6 +6289,10 @@ class PreparedVocabularyBlockVerification:
         copy_offered_mask = self._validate_copy_offered_mask(
             copy_offered_mask, target_probabilities.device
         )
+        if copy_offered_mask is not None and not self._use_copy_mask and not self.point_mass_proposal:
+            raise ValueError(
+                "copy_offered_mask requires copy_offered_mask_supported=True or point_mass_proposal=True"
+            )
         if (target_norm_stats is not None) != self.deferred_norm:
             raise ValueError("vocabulary verification target_norm_stats must match the prepared contract")
         if need_draft:

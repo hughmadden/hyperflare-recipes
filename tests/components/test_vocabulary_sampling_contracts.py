@@ -918,6 +918,81 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         assert any(rn for rn, _ in compiled[kname]), f"{kname} did not emit div.rn.f32 in SM120 PTX"
 
 
+def test_filtered_target_selects_2048_score_block():
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+
+    batch, width, vocab = 8, 5, 1024
+    state = _fake_request_state(batch, vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    target = vs.PreparedVocabularySoftmax(
+        torch.zeros((batch, width, vocab), dtype=torch.float32),
+        torch.empty((batch, width, vocab), dtype=torch.float32),
+        torch.empty((batch, width), dtype=torch.bool),
+        state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="filtered.block2048",
+        apply_filters=True,
+    )
+    assert target.block == 2048
+
+
+def test_verification_unsupported_copy_offered_mask_fails_closed():
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+    batch, width, vocab = 2, 1, 64
+    state = _fake_request_state(batch, vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    target_probs = torch.full((batch, width, vocab), 1.0 / vocab, dtype=torch.float32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+    verify = vs.PreparedVocabularyBlockVerification(
+        None, drafts, target_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.copy.unsupported",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+    )
+    mask = torch.tensor([1, 0], dtype=torch.int64)
+    message = "copy_offered_mask requires copy_offered_mask_supported=True or point_mass_proposal=True"
+    with pytest.raises(ValueError, match=message):
+        verify(copy_offered_mask=mask)
+    with pytest.raises(ValueError, match=message):
+        verify.run(None, drafts, target_probs, draft_valid, target_valid, copy_offered_mask=mask)
+
+
+def test_verification_noncontiguous_copy_offered_mask_fails_closed():
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+    batch, width, vocab = 2, 1, 64
+    state = _fake_request_state(batch, vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    target_probs = torch.full((batch, width, vocab), 1.0 / vocab, dtype=torch.float32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+    verify = vs.PreparedVocabularyBlockVerification(
+        None, drafts, target_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.copy.noncontig",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+        copy_offered_mask_supported=True,
+    )
+    mask = torch.arange(batch * 2, dtype=torch.int64)[::2]
+    assert mask.shape == (batch,) and not mask.is_contiguous()
+    with pytest.raises(ValueError, match="copy_offered_mask must be contiguous"):
+        verify(copy_offered_mask=mask)
+    with pytest.raises(ValueError, match="copy_offered_mask must be contiguous"):
+        verify.run(None, drafts, target_probs, draft_valid, target_valid, copy_offered_mask=mask)
+
+
 def test_vocabulary_sampling_interpreter_contracts():
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve())],
@@ -945,7 +1020,7 @@ def _bind_interpreter_ops(obj):
                     op.compiled = _InterpreterLaunch(op)
         for op in getattr(obj, "_extract_ops", ()):
             op.compiled = _InterpreterLaunch(op)
-        for attr in ("_batched_finish_op", "_gate_prep_op", "_stage_pending_op"):
+        for attr in ("_post_filter_summary_op", "_batched_finish_op", "_gate_prep_op", "_stage_pending_op"):
             op = getattr(obj, attr, None)
             if op is not None:
                 op.compiled = _InterpreterLaunch(op)
