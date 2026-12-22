@@ -179,5 +179,194 @@ def _run_markov_greedy_check():
         ms.prepare_triton = original_prepare
 
 
+def test_speculative_distributions_temperature_zero_greedy_cpu_interpreter():
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "speculative_greedy"],
+        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _run_speculative_greedy_check():
+    import functools
+
+    import torch
+    import triton
+    import triton.language as tl
+    from triton.runtime.interpreter import TensorHandle
+
+    import hyperflare_recipes.components.speculation as sp
+    from hyperflare_recipes.components.probability_normalization import PreparedProbabilityNormalization
+    from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+    from ignition.components.sampling import RUNNING, DeviceRequestState
+
+    def _cpu_log1p(x):
+        if hasattr(x, "handle"):
+            return tl.tensor(TensorHandle(np.log1p(x.handle.data).astype(np.float32), x.handle.dtype), x.type)
+        if isinstance(x, TensorHandle):
+            return TensorHandle(np.log1p(x.data).astype(np.float32), x.dtype)
+        return np.log1p(np.asarray(x, dtype=np.float32)).astype(np.float32)
+
+    import numpy as np
+
+    sp.tl.extra.cuda.libdevice.log1p = _cpu_log1p
+
+    batch, width, vocab = 6, 1, 16
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=8)
+    state.status[:batch] = RUNNING
+    state.generation[:batch] = 7
+    state.histogram.zero_()
+    state.grammar_enabled.zero_()
+    state.grammar_mask.zero_()
+    state.top_k[:batch] = 0
+    state.parameters[:batch] = torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+    state.parameters[5, 0] = 1.0
+    logits = torch.full((batch, width, vocab), -1.0, dtype=torch.float32)
+    # Row 0: temperature 0 tie -> lowest token id (2).
+    logits[0, 0, 2] = 3.0
+    logits[0, 0, 3] = 3.0
+    logits[0, 0, 4] = 2.0
+    # Row 1: temperature 0 presence penalty removes the lower-token tie winner (1 -> 2).
+    logits[1, 0, 1] = 2.0
+    logits[1, 0, 2] = 2.0
+    state.histogram[1, 1] = 1
+    state.parameters[1, 4] = 1.0
+    # Row 2: temperature 0 grammar mask forces allowed token 5 over higher logit token 3.
+    logits[2, 0, 3] = 5.0
+    logits[2, 0, 5] = 1.0
+    state.grammar_enabled[2] = 1
+    state.grammar_mask[2, 5 // 32] |= 1 << (5 % 32)
+    # Row 3: temperature 0 all masked -> fail closed.
+    state.grammar_enabled[3] = 1
+    # Row 4: temperature 0 NaN allowed logit -> fail closed.
+    logits[4, 0, 4] = float("nan")
+    # Row 5: temperature 1.0 retains the ordinary stochastic logits.
+    logits[5, 0] = torch.tensor(
+        [0.0, 2.0, 1.0, -1.0, 0.5, -0.5, 0.25, 1.5, -2.0, 0.75, -0.25, 0.0, 0.1, -0.1, 0.3, -0.3],
+        dtype=torch.float32,
+    )
+    slots = torch.arange(batch, dtype=torch.int32)
+    generations = torch.full((batch,), 7, dtype=torch.int64)
+    live_rows = torch.tensor([batch], dtype=torch.int32)
+    candidates = torch.zeros((batch, 1), dtype=torch.int64)
+
+    # Python reference path in PreparedSpeculativeDistributions.
+    reference = PreparedSpeculativeDistributions(logits, state, slots, generations, live_rows, candidates)
+    reference.prepare_scores()
+    reference_scores = reference.scores.clone()
+    reference_maximum = reference.maximum.clone()
+    reference_valid = reference.valid.clone()
+
+    # Triton distribution kernels executed under TRITON_INTERPRET=1.
+    blocks = triton.cdiv(vocab, sp._SCORE_BLOCK)
+    block_count = max(16, triton.next_power_of_2(blocks))
+    scores = torch.empty((batch, width, vocab), dtype=torch.float32)
+    block_max = torch.empty((batch * width, blocks), dtype=torch.float32)
+    block_argmax = torch.empty((batch * width, blocks), dtype=torch.int32)
+    greedy_argmax = torch.empty((batch * width,), dtype=torch.int32)
+    maximum = torch.empty((batch, width), dtype=torch.float32)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    packed_top_k = torch.empty((batch * width,), dtype=torch.int32)
+    packed_top_p = torch.empty((batch * width,), dtype=torch.float32)
+    sp._target_scores_kernel[(batch * width, blocks)](
+        logits, state.histogram, candidates, slots, state.parameters,
+        state.grammar_mask, state.grammar_enabled,
+        slots, slots, slots, slots, state.grammar_mask,
+        scores, block_max, block_argmax,
+        state.histogram.stride(0), state.grammar_mask.stride(0), 0,
+        candidates.stride(0), batch * width,
+        CAPACITY=state.capacity, WIDTH=width, V=vocab,
+        PREFIX_OFFSET=0, MAX_PREFIX=0,
+        HAS_3D_GRAMMAR=False, HAS_TOKEN_LIMITS=False, HAS_SAMPLE_INDICES=False,
+        HAS_ASYNC_GRAMMAR=False, HAS_ROW_OFFSETS=False,
+        MAX_PACKED_ROWS=1, ASYNC_MASK_WORDS=1, MAX_MASK_ROWS=1,
+        COL_OFFSET=0, TOTAL_WIDTH=width,
+        BLOCK=sp._SCORE_BLOCK, BLOCKS=blocks, enable_fp_fusion=False,
+    )
+    sp._target_scores_finish[(batch * width,)](
+        block_max, block_argmax, greedy_argmax, candidates, slots, generations, live_rows,
+        state.generation, state.status, state.top_k, state.parameters,
+        state.grammar_enabled, slots, slots,
+        maximum, valid, packed_top_k, packed_top_p,
+        candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
+        WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=0,
+        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0, HAS_TOKEN_LIMITS=False,
+        BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
+        COL_OFFSET=0, TOTAL_WIDTH=width,
+    )
+    sp._target_greedy_one_hot_kernel[(batch * width, blocks)](
+        scores, greedy_argmax, V=vocab, BLOCK=sp._SCORE_BLOCK,
+    )
+
+    def _nan_equal(actual, expected):
+        assert torch.equal(actual.isnan(), expected.isnan())
+        finite = ~expected.isnan()
+        assert torch.equal(actual[finite], expected[finite])
+
+    # Triton and Python reference paths match bit-for-bit (including NaN failure rows).
+    _nan_equal(scores, reference_scores)
+    _nan_equal(maximum, reference_maximum)
+    assert torch.equal(valid, reference_valid)
+    assert greedy_argmax.tolist() == [2, 2, 5, -1, -1, -1]
+    assert packed_top_k.tolist() == [vocab] * batch
+
+    for row, winner in ((0, 2), (1, 2), (2, 5)):
+        expected = torch.full((vocab,), -torch.inf)
+        expected[winner] = 0.0
+        assert torch.equal(reference_scores[row, 0], expected)
+        assert reference_maximum[row, 0].item() == 0.0
+        assert bool(reference_valid[row, 0].item()) is True
+    # Raw row-1 tie would pick token 1; the presence penalty must move the winner to token 2.
+    assert reference_scores[1, 0, 1].item() == -torch.inf
+    assert reference_scores[1, 0, 2].item() == 0.0
+    # All-masked and NaN rows fail closed.
+    assert torch.isneginf(reference_maximum[3, 0])
+    assert bool(reference_valid[3, 0].item()) is False
+    assert torch.isneginf(reference_scores[3, 0]).all()
+    assert torch.isnan(reference_maximum[4, 0])
+    assert bool(reference_valid[4, 0].item()) is False
+    # Temperature 1.0 keeps the original logits and finite maximum.
+    torch.testing.assert_close(reference_scores[5, 0], logits[5, 0], rtol=0.0, atol=0.0)
+    assert reference_maximum[5, 0].item() == 2.0
+    assert bool(reference_valid[5, 0].item()) is True
+    assert int(torch.isfinite(reference_scores[5, 0]).sum().item()) == vocab
+
+    # Downstream softmax/filtering of the greedy scores is an exact one-hot distribution.
+    masked_invalid = torch.where(
+        valid[:, :, None],
+        scores,
+        torch.where(
+            torch.arange(vocab)[None, None, :] == 0,
+            torch.zeros((), dtype=torch.float32),
+            torch.full((), -torch.inf, dtype=torch.float32),
+        ),
+    )
+    probabilities = torch.softmax(masked_invalid.float(), dim=-1)
+    for row, winner in ((0, 2), (1, 2), (2, 5)):
+        expected = torch.zeros((vocab,))
+        expected[winner] = 1.0
+        assert torch.equal(probabilities[row, 0], expected)
+    reference_t1 = torch.softmax(masked_invalid[5, 0].float(), dim=-1)
+    torch.testing.assert_close(reference_t1, torch.softmax(logits[5, 0].float(), dim=-1), rtol=0.0, atol=0.0)
+    normalized = torch.empty_like(probabilities)
+    normalization_valid = valid.clone()
+    norm = PreparedProbabilityNormalization(normalized, normalization_valid)
+    norm(probabilities, state.parameters[slots.long()])
+    for row, winner in ((0, 2), (1, 2), (2, 5)):
+        expected = torch.zeros((vocab,))
+        expected[winner] = 1.0
+        assert torch.equal(normalized[row, 0], expected)
+        assert bool(normalization_valid[row, 0].item()) is True
+    assert bool(normalization_valid[3, 0].item()) is False
+    assert bool(normalization_valid[4, 0].item()) is False
+    torch.testing.assert_close(normalized[5, 0], reference_t1, rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
-    _run_markov_greedy_check()
+    if len(sys.argv) > 1 and sys.argv[1] == "speculative_greedy":
+        _run_speculative_greedy_check()
+    else:
+        _run_markov_greedy_check()

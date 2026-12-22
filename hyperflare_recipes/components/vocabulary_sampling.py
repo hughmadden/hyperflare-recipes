@@ -3648,6 +3648,7 @@ def _verify_stage1_selected_kernel(
     TokenLimits,
     SampleIndices,
     SampleLimits,
+    CopyMask,
     LOCAL: tl.constexpr,
     VOCAB: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -3664,6 +3665,7 @@ def _verify_stage1_selected_kernel(
     TARGET_PRECOMPUTED: tl.constexpr,
     DRAFT_PRECOMPUTED: tl.constexpr,
     POINT_MASS: tl.constexpr,
+    HAS_COPY_MASK: tl.constexpr = False,
     PACKED_ROWS: tl.constexpr = 0,
 ):
     """Stage 1: Build (B, words) 4-plane summary [p_sel, q_sel, M_p, M_q] parallelized across (row, pos)."""
@@ -3737,6 +3739,11 @@ def _verify_stage1_selected_kernel(
                     else:
                         p_sel = tl.load(TargetProbs + phys_row * LOCAL + d_local)
 
+                is_copy = tl.full((), False, tl.int1)
+                if HAS_COPY_MASK:
+                    copy_row_mask = tl.load(CopyMask + row).to(tl.int64)
+                    is_copy = (pos < 63) & (((copy_row_mask >> tl.minimum(pos, 62).to(tl.int64)) & 1) != 0)
+
                 if POINT_MASS:
                     q_sel = tl.where(d_in_shard, 1.0, 0.0)
                     m_q = tl.where(d_in_shard, 1.0, 0.0)
@@ -3757,6 +3764,9 @@ def _verify_stage1_selected_kernel(
                                     tl.math.div_rn(tl.exp(sc_q - q_m), tl.where(q_Z > 0.0, q_Z, 1.0)),
                                     0.0,
                                 )
+                    if HAS_COPY_MASK:
+                        q_sel = tl.where(is_copy, tl.where(d_in_shard, 1.0, 0.0), q_sel)
+                        m_q = tl.where(is_copy, tl.where(d_in_shard, 1.0, 0.0), m_q)
                 else:
                     if d_in_shard:
                         q_sel = tl.load(DraftProbs + draft_pos * LOCAL + d_local)
@@ -3768,6 +3778,9 @@ def _verify_stage1_selected_kernel(
                         for tb in range(0, MASS_BLOCKS, MASS_CHUNK):
                             t = tb + c_off
                             m_q += tl.sum(tl.load(MassPartials + (logical_p * 3 + 1) * MASS_BLOCKS + t, mask=t < MASS_BLOCKS, other=0.0), axis=0)
+                    if HAS_COPY_MASK:
+                        q_sel = tl.where(is_copy, tl.where(d_in_shard, 1.0, 0.0), q_sel)
+                        m_q = tl.where(is_copy, tl.where(d_in_shard, 1.0, 0.0), m_q)
 
     tl.store(SelectedSummary + out_base + 0 * PLANE + pos, p_sel)
     tl.store(SelectedSummary + out_base + 1 * PLANE + pos, q_sel)
@@ -3844,6 +3857,7 @@ def _verify_stage2_residual_tiles_kernel(
     TokenLimits,
     SampleIndices,
     SampleLimits,
+    CopyMask,
     LOCAL: tl.constexpr,
     VOCAB: tl.constexpr,
     BATCH: tl.constexpr,
@@ -3861,6 +3875,9 @@ def _verify_stage2_residual_tiles_kernel(
     DRAFT_DEFERRED: tl.constexpr,
     POINT_MASS: tl.constexpr,
     USE_PRE_RHO: tl.constexpr,
+    HAS_COPY_MASK: tl.constexpr = False,
+    HAS_TARGET_FALLBACK: tl.constexpr = False,
+    PARTIAL_WORDS: tl.constexpr = 4,
     PACKED_ROWS: tl.constexpr = 0,
 ):
     """Stage 2: SM120-roofline residual sweep, Philox Gumbel-Max, and combined bad_pq_flag."""
@@ -3869,13 +3886,16 @@ def _verify_stage2_residual_tiles_kernel(
     row = pid1 // WIDTH
     pos = pid1 % WIDTH
 
-    out_base = pid1.to(tl.int64) * 4 * BLOCKS + tile
+    out_base = pid1.to(tl.int64) * PARTIAL_WORDS * BLOCKS + tile
     live_rows = tl.load(LiveRows)
     if (live_rows < 0) | (live_rows > BATCH) | (row >= live_rows):
         tl.store(ResPartials + out_base + 0 * BLOCKS, 0.0)
         tl.store(ResPartials + out_base + 1 * BLOCKS, -float("inf"))
         tl.store(ResPartials + out_base + 2 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
         tl.store(ResPartials + out_base + 3 * BLOCKS, 0.0)
+        if HAS_TARGET_FALLBACK:
+            tl.store(ResPartials + out_base + 4 * BLOCKS, -float("inf"))
+            tl.store(ResPartials + out_base + 5 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
         return
 
     lim = tl.load(TokenLimits + row) if HAS_LIMITS else WIDTH
@@ -3890,6 +3910,9 @@ def _verify_stage2_residual_tiles_kernel(
         tl.store(ResPartials + out_base + 1 * BLOCKS, -float("inf"))
         tl.store(ResPartials + out_base + 2 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
         tl.store(ResPartials + out_base + 3 * BLOCKS, 0.0)
+        if HAS_TARGET_FALLBACK:
+            tl.store(ResPartials + out_base + 4 * BLOCKS, -float("inf"))
+            tl.store(ResPartials + out_base + 5 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
         return
 
     phys_row = pid1.to(tl.int64)
@@ -3903,6 +3926,9 @@ def _verify_stage2_residual_tiles_kernel(
             tl.store(ResPartials + out_base + 1 * BLOCKS, -float("inf"))
             tl.store(ResPartials + out_base + 2 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
             tl.store(ResPartials + out_base + 3 * BLOCKS, 1.0)
+            if HAS_TARGET_FALLBACK:
+                tl.store(ResPartials + out_base + 4 * BLOCKS, -float("inf"))
+                tl.store(ResPartials + out_base + 5 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
             return
         phys_row = raw_phys
 
@@ -3969,6 +3995,7 @@ def _verify_stage2_residual_tiles_kernel(
     if WIDTH > 1:
         if pos < eff_K:
             draft_pos = row.to(tl.int64) * (WIDTH - 1) + pos
+            base_bad_vec = bad_vec
             if POINT_MASS:
                 d_tok = tl.load(Drafts + draft_pos).to(tl.int32)
                 q_v = tl.where(in_vocab & (global_id == d_tok), 1.0, 0.0)
@@ -3994,6 +4021,14 @@ def _verify_stage2_residual_tiles_kernel(
                 q_v = tl.load(DraftProbs + draft_pos * LOCAL + local_id, mask=in_vocab, other=0.0).to(tl.float32)
                 bad_q_scalar = False
                 bad_vec = bad_vec | (in_vocab & ((q_v != q_v) | (q_v < 0.0) | (q_v == float("inf"))))
+            if HAS_COPY_MASK:
+                copy_row_mask = tl.load(CopyMask + row).to(tl.int64)
+                is_copy = (pos < 63) & (((copy_row_mask >> tl.minimum(pos, 62).to(tl.int64)) & 1) != 0)
+                if is_copy:
+                    d_tok_c = tl.load(Drafts + draft_pos).to(tl.int32)
+                    q_v = tl.where(in_vocab & (global_id == d_tok_c), 1.0, 0.0)
+                    bad_q_scalar = False
+                    bad_vec = base_bad_vec
             res_raw = tl.maximum(rho * p_v - q_v, 0.0)
             bad_tile = bad_p_scalar | bad_q_scalar | (tl.max(bad_vec.to(tl.int32), axis=0) != 0)
         else:
@@ -4008,7 +4043,9 @@ def _verify_stage2_residual_tiles_kernel(
 
     z_tile = tl.full((), -float("inf"), tl.float32)
     tok_tile = tl.full((), 0, tl.int32)
-    if m_tile > 0.0:
+    fb_z_tile = tl.full((), -float("inf"), tl.float32)
+    fb_tok_tile = tl.full((), 0, tl.int32)
+    if HAS_TARGET_FALLBACK:
         slot = tl.load(Slots + row).to(tl.int64)
         safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
         seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
@@ -4021,22 +4058,56 @@ def _verify_stage2_residual_tiles_kernel(
             global_id.to(tl.uint32),
             tl.full((), 1, tl.uint32),
         )
-        pos_mask = in_vocab & (res_w > 0.0)
-        if TARGET_DEFERRED:
-            if (not is_draft_pos) & (p_arg < 0.0):
-                log_res = (sc_p - p_m) - log_p_Z
+        if m_tile > 0.0:
+            pos_mask = in_vocab & (res_w > 0.0)
+            if TARGET_DEFERRED:
+                if (not is_draft_pos) & (p_arg < 0.0):
+                    log_res = (sc_p - p_m) - log_p_Z
+                else:
+                    log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
             else:
                 log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
-        else:
-            log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
-        z_vec = tl.where(pos_mask, log_res + g, -float("inf"))
-        z_tile, z_idx = tl.max(z_vec, axis=0, return_indices=True, return_indices_tie_break_left=True)
-        tok_tile = tl.where(z_tile > -float("inf"), vocab_offset + tile * BLOCK + z_idx, 0)
+            z_vec = tl.where(pos_mask, log_res + g, -float("inf"))
+            z_tile, z_idx = tl.max(z_vec, axis=0, return_indices=True, return_indices_tie_break_left=True)
+            tok_tile = tl.where(z_tile > -float("inf"), vocab_offset + tile * BLOCK + z_idx, 0)
+        fb_mask = in_vocab & (p_v > 0.0) & (p_v < float("inf")) & (p_v == p_v)
+        log_p = tl.log(tl.where(fb_mask, p_v, 1.0))
+        fb_vec = tl.where(fb_mask, log_p + g, -float("inf"))
+        fb_z_tile, fb_idx = tl.max(fb_vec, axis=0, return_indices=True, return_indices_tie_break_left=True)
+        fb_tok_tile = tl.where(fb_z_tile > -float("inf"), vocab_offset + tile * BLOCK + fb_idx, 0)
+    else:
+        if m_tile > 0.0:
+            slot = tl.load(Slots + row).to(tl.int64)
+            safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+            seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
+            base_off = tl.where(tl.load(RngGen + safe) == tl.load(Generations + row), tl.load(RngOff + safe), 0).to(tl.uint64)
+            draw = base_off + pos
+            g = _philox_gumbel_f32(
+                seed,
+                draw.to(tl.uint32),
+                (draw >> 32).to(tl.uint32),
+                global_id.to(tl.uint32),
+                tl.full((), 1, tl.uint32),
+            )
+            pos_mask = in_vocab & (res_w > 0.0)
+            if TARGET_DEFERRED:
+                if (not is_draft_pos) & (p_arg < 0.0):
+                    log_res = (sc_p - p_m) - log_p_Z
+                else:
+                    log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
+            else:
+                log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
+            z_vec = tl.where(pos_mask, log_res + g, -float("inf"))
+            z_tile, z_idx = tl.max(z_vec, axis=0, return_indices=True, return_indices_tie_break_left=True)
+            tok_tile = tl.where(z_tile > -float("inf"), vocab_offset + tile * BLOCK + z_idx, 0)
 
     tl.store(ResPartials + out_base + 0 * BLOCKS, m_tile)
     tl.store(ResPartials + out_base + 1 * BLOCKS, z_tile)
     tl.store(ResPartials + out_base + 2 * BLOCKS, tok_tile.to(tl.float32, bitcast=True))
     tl.store(ResPartials + out_base + 3 * BLOCKS, tl.where(bad_tile, 1.0, 0.0))
+    if HAS_TARGET_FALLBACK:
+        tl.store(ResPartials + out_base + 4 * BLOCKS, fb_z_tile)
+        tl.store(ResPartials + out_base + 5 * BLOCKS, fb_tok_tile.to(tl.float32, bitcast=True))
 
 
 @triton.jit
@@ -4048,16 +4119,20 @@ def _verify_stage2_reduce_kernel(
     PLANE: tl.constexpr,
     BLOCKS: tl.constexpr,
     RED_CHUNK: tl.constexpr,
+    PARTIAL_WORDS: tl.constexpr = 4,
+    HAS_TARGET_FALLBACK: tl.constexpr = False,
 ):
     """Reduce Stage-2 tile partials into compact (B, words) 4-plane summary [m_res, z_max, c_tok, bad_pq]."""
     pid1 = tl.program_id(0)
     row = pid1 // WIDTH
     pos = pid1 % WIDTH
-    p_base = pid1.to(tl.int64) * 4 * BLOCKS
+    p_base = pid1.to(tl.int64) * PARTIAL_WORDS * BLOCKS
 
     m_sum = tl.full((), 0.0, tl.float32)
     z_best = tl.full((), -float("inf"), tl.float32)
     tok_best = tl.full((), 0, tl.int32)
+    fb_z_best = tl.full((), -float("inf"), tl.float32)
+    fb_tok_best = tl.full((), 0, tl.int32)
     bad_any = tl.full((), 0.0, tl.float32)
 
     c_off = tl.arange(0, RED_CHUNK)
@@ -4075,12 +4150,27 @@ def _verify_stage2_reduce_kernel(
         take = z_cm > z_best
         tok_best = tl.where(take, tk_cm, tok_best)
         z_best = tl.where(take, z_cm, z_best)
+        if HAS_TARGET_FALLBACK:
+            fz_c = tl.load(ResPartials + p_base + 4 * BLOCKS + t, mask=tm, other=-float("inf"))
+            ft_c = tl.load(ResPartials + p_base + 5 * BLOCKS + t, mask=tm, other=0.0).to(tl.int32, bitcast=True)
+            fz_cm, fz_idx = tl.max(fz_c, axis=0, return_indices=True, return_indices_tie_break_left=True)
+            ft_cm = tl.sum(tl.where(c_off == fz_idx, ft_c, 0), axis=0)
+            take_fb = fz_cm > fb_z_best
+            fb_tok_best = tl.where(take_fb, ft_cm, fb_tok_best)
+            fb_z_best = tl.where(take_fb, fz_cm, fb_z_best)
 
-    tok_best = tl.where(z_best > -float("inf"), tok_best, 0)
+    if HAS_TARGET_FALLBACK:
+        use_primary = m_sum > 0.0
+        out_z = tl.where(use_primary, z_best, fb_z_best)
+        out_tok = tl.where(use_primary, tok_best, fb_tok_best)
+        out_tok = tl.where(out_z > -float("inf"), out_tok, 0)
+    else:
+        out_z = z_best
+        out_tok = tl.where(z_best > -float("inf"), tok_best, 0)
     s_base = row.to(tl.int64) * WORDS
     tl.store(ResidualSummary + s_base + 0 * PLANE + pos, m_sum)
-    tl.store(ResidualSummary + s_base + 1 * PLANE + pos, z_best)
-    tl.store(ResidualSummary + s_base + 2 * PLANE + pos, tok_best.to(tl.float32, bitcast=True))
+    tl.store(ResidualSummary + s_base + 1 * PLANE + pos, out_z)
+    tl.store(ResidualSummary + s_base + 2 * PLANE + pos, out_tok.to(tl.float32, bitcast=True))
     tl.store(ResidualSummary + s_base + 3 * PLANE + pos, bad_any)
 
     if pos == 0 and WIDTH < PLANE:
@@ -4131,6 +4221,7 @@ def _verify_stage3_complete_kernel(
     SURVIVAL: tl.constexpr,
     HAS_LIMITS: tl.constexpr,
     HAS_INDICES: tl.constexpr,
+    HAS_TARGET_FALLBACK: tl.constexpr = False,
     PACKED_ROWS: tl.constexpr = 0,
 ):
     """Stage 3: Exact Sun et al. (2024) Algorithm 1 backward block acceptance from compact (B, W*words) exchanges."""
@@ -4207,8 +4298,29 @@ def _verify_stage3_complete_kernel(
                 log_rho = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
                 rho_next = tl.where(log_rho == -float("inf"), 0.0, tl.exp(log_rho))
                 m_next = tl.sum(tl.load(ResidualGathered + res_rbase + 0 * PLANE + (s_fwd + 1), mask=in_w, other=0.0), axis=0)
-                denom = m_next + 1.0 - rho_next
-                h_mid = tl.where(denom > 0.0, tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)), 1.0)
+                if HAS_TARGET_FALLBACK:
+                    next_z = tl.load(
+                        ResidualGathered + res_rbase + 1 * PLANE + (s_fwd + 1), mask=in_w, other=-float("inf")
+                    )
+                    next_has_winner = tl.max(next_z, axis=0) > -float("inf")
+                    prefix_ok = (rho_next == rho_next) & (rho_next >= 0.0)
+                    one_minus_prefix = tl.where(
+                        prefix_ok, tl.where(rho_next < 1.0, 1.0 - rho_next, 0.0), 1.0
+                    )
+                    effective_mass = tl.where(next_has_winner & (m_next > 0.0), m_next, 0.0)
+                    denom = effective_mass + one_minus_prefix
+                    h_mid = tl.where(
+                        prefix_ok & (one_minus_prefix <= 0.0),
+                        1.0,
+                        tl.where(
+                            denom > 0.0,
+                            tl.math.div_rn(effective_mass, tl.where(denom > 0.0, denom, 1.0)),
+                            1.0,
+                        ),
+                    )
+                else:
+                    denom = m_next + 1.0 - rho_next
+                    h_mid = tl.where(denom > 0.0, tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)), 1.0)
                 h_s = tl.where((s_fwd + 1) == K, rho_next, h_mid)
                 h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
                 h_vec = tl.where(pos_vec == s_fwd, h_s, h_vec)
@@ -4239,7 +4351,14 @@ def _verify_stage3_complete_kernel(
 
     z_r = tl.load(ResidualGathered + res_rbase + 1 * PLANE + accepted, mask=in_w, other=-float("inf"))
     tk_r = tl.load(ResidualGathered + res_rbase + 2 * PLANE + accepted, mask=in_w, other=0.0).to(tl.int32, bitcast=True)
-    z_max, z_r_idx = tl.max(z_r, axis=0, return_indices=True, return_indices_tie_break_left=True)
+    if HAS_TARGET_FALLBACK:
+        m_r = tl.load(ResidualGathered + res_rbase + 0 * PLANE + accepted, mask=in_w, other=0.0)
+        primary_mask = m_r > 0.0
+        has_primary = tl.max(primary_mask.to(tl.int32), axis=0) != 0
+        z_select = tl.where(has_primary, tl.where(primary_mask, z_r, -float("inf")), z_r)
+    else:
+        z_select = z_r
+    z_max, z_r_idx = tl.max(z_select, axis=0, return_indices=True, return_indices_tie_break_left=True)
     has_res = (z_max == z_max) & (z_max > -float("inf"))
     res_tok = tl.where(has_res, tl.sum(tl.where(ranks == z_r_idx, tk_r, 0), axis=0).to(tl.int64), 0)
 
@@ -5603,6 +5722,8 @@ class PreparedVocabularyBlockVerification:
         self.point_mass_proposal = bool(point_mass_proposal)
         self.copy_offered_mask_supported = bool(copy_offered_mask_supported)
         self._use_copy_mask = bool(copy_offered_mask_supported and not self.point_mass_proposal)
+        self._has_target_fallback = bool(self.point_mass_proposal or self.copy_offered_mask_supported)
+        self._partial_words = 6 if self._has_target_fallback else 4
 
         self.start = int(start)
         self.world = 1 if runtime is None else int(runtime.world_size)
@@ -5664,6 +5785,12 @@ class PreparedVocabularyBlockVerification:
         device = target_probabilities.device
         offset_src = torch.tensor([self.start], dtype=torch.int32, device=device)
         self.offset_tensor = persistent_copy(offset_src) if device.type == "cuda" else offset_src
+        self.copy_offered_mask = None
+        if self._use_copy_mask:
+            if device.type == "cuda":
+                self.copy_offered_mask = persistent_zeros((self.batch,), torch.int64, device=device)
+            else:
+                self.copy_offered_mask = torch.zeros((self.batch,), dtype=torch.int64, device=device)
 
         self.output = SpeculativeAcceptance.allocate(self.batch, self.width, device)
 
@@ -5671,7 +5798,7 @@ class PreparedVocabularyBlockVerification:
         # with TWO distinct gathered output buffers (`selected` and `residual`).
         scratch_spec = {
             "partials": ((self.batch, self.width, 3, self.blocks), torch.float32),
-            "res_partials": ((self.batch * self.width, 4, self._corr_blocks), torch.float32),
+            "res_partials": ((self.batch * self.width, self._partial_words, self._corr_blocks), torch.float32),
             "selected_summary": ((self.batch, self.summary_words), torch.float32),
             "selected": ((self.batch, self.world * self.summary_words), torch.float32),
             "residual_summary": ((self.batch, self.summary_words), torch.float32),
@@ -5756,6 +5883,7 @@ class PreparedVocabularyBlockVerification:
                 self.token_limits,
                 self.sample_indices,
                 self.sample_limits,
+                self.copy_offered_mask if self._use_copy_mask else self.slots,
             ),
             (self.batch * self.width, 1, 1),
             LOCAL=self.local,
@@ -5774,6 +5902,7 @@ class PreparedVocabularyBlockVerification:
             TARGET_PRECOMPUTED=self._target_precomputed,
             DRAFT_PRECOMPUTED=self._draft_precomputed,
             POINT_MASS=self.point_mass_proposal,
+            HAS_COPY_MASK=self._use_copy_mask,
             PACKED_ROWS=self.packed_rows if self.has_indices else 0,
             num_warps=4 if (self._target_precomputed or self._need_mass_scan) else 1,
             enable_fp_fusion=False,
@@ -5819,6 +5948,7 @@ class PreparedVocabularyBlockVerification:
                 self.token_limits,
                 self.sample_indices,
                 self.sample_limits,
+                self.copy_offered_mask if self._use_copy_mask else self.slots,
             ),
             (self._corr_blocks, self.batch * self.width, 1),
             LOCAL=self.local,
@@ -5838,6 +5968,9 @@ class PreparedVocabularyBlockVerification:
             DRAFT_DEFERRED=self._draft_deferred,
             POINT_MASS=self.point_mass_proposal,
             USE_PRE_RHO=self._use_pre_rho,
+            HAS_COPY_MASK=self._use_copy_mask,
+            HAS_TARGET_FALLBACK=self._has_target_fallback,
+            PARTIAL_WORDS=self._partial_words,
             PACKED_ROWS=self.packed_rows if self.has_indices else 0,
             num_warps=4,
             enable_fp_fusion=False,
@@ -5852,6 +5985,8 @@ class PreparedVocabularyBlockVerification:
             PLANE=self._plane,
             BLOCKS=self._corr_blocks,
             RED_CHUNK=red_chunk,
+            PARTIAL_WORDS=self._partial_words,
+            HAS_TARGET_FALLBACK=self._has_target_fallback,
             num_warps=1 if self._corr_blocks <= 32 else 4,
             enable_fp_fusion=False,
         )
@@ -5900,6 +6035,7 @@ class PreparedVocabularyBlockVerification:
             SURVIVAL=survival_cols,
             HAS_LIMITS=self.has_limits,
             HAS_INDICES=self.has_indices,
+            HAS_TARGET_FALLBACK=self._has_target_fallback,
             PACKED_ROWS=self.packed_rows if self.has_indices else 0,
             num_warps=4,
             enable_fp_fusion=False,
@@ -5953,6 +6089,7 @@ class PreparedVocabularyBlockVerification:
         target_norm_stats,
         sample_indices,
         sample_limits,
+        copy_offered_mask,
         scratch,
         output,
     ):
@@ -5963,6 +6100,10 @@ class PreparedVocabularyBlockVerification:
         residual_summary = scratch["residual_summary"]
         residual_buf = scratch["residual"]
         row_rho = scratch.get("row_rho")
+        if self._use_copy_mask:
+            copy_mask_arg = self.copy_offered_mask if copy_offered_mask is None else copy_offered_mask
+        else:
+            copy_mask_arg = self.slots
 
         if self._mass_op is not None:
             _launch_op(
@@ -5990,6 +6131,7 @@ class PreparedVocabularyBlockVerification:
                 token_limits,
                 sample_indices,
                 sample_limits,
+                copy_mask_arg,
             ),
         )
 
@@ -6019,6 +6161,7 @@ class PreparedVocabularyBlockVerification:
                 token_limits,
                 sample_indices,
                 sample_limits,
+                copy_mask_arg,
             ),
         )
 
@@ -6056,9 +6199,29 @@ class PreparedVocabularyBlockVerification:
         )
         return output
 
-    def __call__(self):
+    def _validate_copy_offered_mask(self, copy_offered_mask, device):
+        if copy_offered_mask is None:
+            return None
+        if not isinstance(copy_offered_mask, torch.Tensor):
+            raise TypeError("copy_offered_mask must be a Torch tensor")
+        if copy_offered_mask.ndim != 1 or int(copy_offered_mask.shape[0]) != self.batch:
+            raise ValueError("copy_offered_mask must have shape (batch,)")
+        if copy_offered_mask.dtype != torch.int64:
+            raise ValueError("copy_offered_mask must have dtype int64")
+        if copy_offered_mask.device != device:
+            raise ValueError("copy_offered_mask must live on the target probability device")
+        return copy_offered_mask
+
+    def __call__(self, copy_offered_mask=None):
         if self._is_functional:
             raise RuntimeError("functional vocabulary verification must be invoked through run()")
+        if self.copy_offered_mask is not None:
+            device = self.copy_offered_mask.device
+        else:
+            device = self.target_probabilities.device
+        copy_offered_mask = self._validate_copy_offered_mask(copy_offered_mask, device)
+        if copy_offered_mask is None:
+            copy_offered_mask = self.copy_offered_mask
         return self._execute(
             draft_probabilities=self.draft_probabilities,
             drafts=self.drafts,
@@ -6072,6 +6235,7 @@ class PreparedVocabularyBlockVerification:
             target_norm_stats=self.target_norm_stats,
             sample_indices=self.sample_indices,
             sample_limits=self.sample_limits,
+            copy_offered_mask=copy_offered_mask,
             scratch=self.scratch,
             output=self.output,
         )
@@ -6103,15 +6267,9 @@ class PreparedVocabularyBlockVerification:
         need_draft = (self.width > 1) and (not self.point_mass_proposal)
         if need_draft and draft_probabilities is None:
             raise ValueError("vocabulary verification requires draft_probabilities")
-        if copy_offered_mask is not None:
-            if not isinstance(copy_offered_mask, torch.Tensor):
-                raise TypeError("copy_offered_mask must be a Torch tensor")
-            if copy_offered_mask.ndim != 1 or int(copy_offered_mask.shape[0]) != self.batch:
-                raise ValueError("copy_offered_mask must have shape (batch,)")
-            if copy_offered_mask.dtype != torch.int64:
-                raise ValueError("copy_offered_mask must have dtype int64")
-            if copy_offered_mask.device != target_probabilities.device:
-                raise ValueError("copy_offered_mask must live on the target probability device")
+        copy_offered_mask = self._validate_copy_offered_mask(
+            copy_offered_mask, target_probabilities.device
+        )
         if (target_norm_stats is not None) != self.deferred_norm:
             raise ValueError("vocabulary verification target_norm_stats must match the prepared contract")
         if need_draft:
@@ -6146,6 +6304,7 @@ class PreparedVocabularyBlockVerification:
             target_norm_stats=target_norm_stats,
             sample_indices=sample_indices,
             sample_limits=sample_limits,
+            copy_offered_mask=copy_offered_mask,
             scratch=scratch,
             output=output,
         )
