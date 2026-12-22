@@ -406,8 +406,10 @@ def test_p2p_kv_gather_mode_parsing_and_sm89_auto_resolution(monkeypatch):
         ("off", "0"),
         ("sync", "sync"),
         ("overlap", "overlap"),
-        ("1", "overlap"),
-        ("true", "overlap"),
+        ("1", "sync"),
+        ("true", "sync"),
+        ("on", "sync"),
+        ("yes", "sync"),
     ):
         monkeypatch.setenv("FLARE_SM89_P2P_KV_GATHER", raw)
         assert decoder._p2p_kv_gather_mode() == expected
