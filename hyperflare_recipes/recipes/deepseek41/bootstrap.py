@@ -105,6 +105,11 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_max_tokens,
     packed_prefill_shapes as _packed_prefill_shapes,
 )
+from hyperflare_recipes.components.copy_draft import (
+    COPY_INPUT_NAMES,
+    DEFAULT_COPY_DRAFT_WIDTHS,
+    CopyDraftInputs,
+)
 from hyperflare_recipes.components.moe import (
     FusedRouterCloser,
     close_session_fused_routers,
@@ -527,6 +532,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.packed_prefill
 
     @property
+    def copy_drafting(self) -> bool:
+        return self.parameters.copy_drafting
+
+    @property
+    def copy_draft_widths(self) -> tuple[int, ...]:
+        return DEFAULT_COPY_DRAFT_WIDTHS if self.copy_drafting else ()
+
+    @property
     def global_kv_tap_checkpoint(self) -> str | None:
         return self.parameters.global_kv_tap_checkpoint
 
@@ -594,20 +607,28 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek41Parameters):
             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
-        caps = self.preparation_capabilities
-        sm103_only = bool(caps) and all(cap == (10, 3) for cap in caps)
-        if sm103_only:
-            for name, message in (
-                ("copy_drafting", "--copy-drafting"),
-                ("coupled_gumbel_speculation", "--coupled-gumbel-speculation"),
-                ("confidence_mlp_path", "--confidence-mlp-path"),
-                ("certified_lm_head", "--certified-lm-head"),
+        if type(self.copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
+        if self.copy_drafting:
+            if self.sm103 is not None or (
+                bool(self.preparation_capabilities)
+                and all(cap == (10, 3) for cap in self.preparation_capabilities)
             ):
-                value = getattr(self, name, None)
-                if (name == "confidence_mlp_path" and value is not None) or (
-                    name != "confidence_mlp_path" and bool(value)
-                ):
-                    raise ValueError(f"reference SM103 preparation does not support {message}")
+                raise ValueError(
+                    "reference SM103 preparation does not support --copy-drafting"
+                )
+            if not self.dspark or self.draft_tokens < 1:
+                raise ValueError(
+                    "--copy-drafting requires positive learned draft depth"
+                )
+            if not self.vocabulary_parallel_sampling:
+                raise ValueError(
+                    "--copy-drafting requires --vocabulary-parallel-sampling"
+                )
+            if len(self.devices) <= 1:
+                raise ValueError(
+                    "--copy-drafting requires tensor parallelism (TP >= 2)"
+                )
         if self.speculative_method not in (None, "dspark", "dfly2"):
             raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', or 'dfly2'")
         if self.mtp_only and (not self.dspark
@@ -863,6 +884,7 @@ class PreparationConfig(BasePreparationConfig):
         return max(
             self.request_capacity,
             max((tokens for _, tokens in self.packed_speculative_shapes), default=0),
+            max(self.copy_draft_widths, default=0),
         )
 
     @property
@@ -902,7 +924,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self):
-        return max(self.speculative_widths) if self.dspark else 1
+        return max((*self.speculative_widths, *self.copy_draft_widths)) if self.dspark else 1
 
 
 def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
@@ -940,6 +962,10 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
 
     policy = getattr(config, "policy", None)
     glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
+    copy_drafting = bool(getattr(config, "copy_drafting", False))
+    copy_draft_widths = (
+        tuple(getattr(config, "copy_draft_widths", ()) or ()) if copy_drafting else ()
+    )
 
     def glue(round_):
         if glue_pass2 and hasattr(round_, "validator"):
@@ -960,6 +986,8 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             *(field for field in forward_inputs if field != "query_lengths"),
             "speculative_prefix_limits",
         )
+        if copy_drafting:
+            packed_inputs = (*packed_inputs, *COPY_INPUT_NAMES)
         packed_batches = {batch for batch, _ in config.packed_speculative_shapes}
         proposals = {}
         if config.is_dfly2:
@@ -1004,24 +1032,78 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
         )
         eff_width = eff_drafts + 1
+        copy_active = bool(copy_drafting and eff_drafts >= 1)
         target_name = f"verification{batch}x{eff_width}-tokens{packed_tokens}"
+        target_kwargs = {"copy_drafting": True} if copy_active else {}
         target = glue(PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
             generate_proposals=False, target_token_capacity=packed_tokens,
-            reported_verification_width=logical_width))
+            reported_verification_width=logical_width, **target_kwargs))
         target.prepare()
         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+        forward_kwargs = dict(
+            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue),
+        )
+        if copy_active:
+            forward_kwargs["copy_drafting"] = True
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits,
-            confidence.device_view, name=name,
-            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue))
-        packed.append((name, forward, batch, logical_width, packed_tokens, eff_drafts))
+            confidence.device_view, name=name, **forward_kwargs)
+        packed.append((name, forward, batch, logical_width, packed_tokens, eff_drafts, copy_active))
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
         forward = glue(PreparedParallelDraftRound(speculation, batch, 1, name))
         forward.prepare()
         add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
-    for name, forward, batch, logical_width, packed_tokens, eff_drafts in packed:
-        add(name, forward, "speculative", batch, logical_width, packed_inputs,
-            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
+    for name, forward, batch, logical_width, packed_tokens, eff_drafts, copy_active in packed:
+        if copy_active:
+            add(name, forward, "speculative", batch, logical_width, packed_inputs,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts,
+                copy_proposals_supported=True, copy_only=False,
+                stochastic_copy_exact=False)
+        else:
+            add(name, forward, "speculative", batch, logical_width, packed_inputs,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
+    if copy_drafting:
+        spec_vp = bool(getattr(speculation, "vocabulary_parallel_sampling", False))
+        for copy_width in sorted(copy_draft_widths, reverse=True):
+            name = f"copy-speculative1x{copy_width}"
+            forward = glue(PreparedParallelDraftRound(
+                speculation,
+                1,
+                copy_width,
+                name,
+                generate_proposals=False,
+                point_mass_proposal=True,
+                copy_drafting=True,
+                copy_only=True,
+                target_token_capacity=copy_width,
+                reported_verification_width=copy_width,
+            ))
+            forward.prepare()
+            copy_fields = (*forward_inputs, *COPY_INPUT_NAMES)
+            # Match PreparedParallelDraftRound.propose_copy() fail-closed ownership:
+            # copy-only rounds verify point-mass proposals under Sun-et-al. Leviathan
+            # block verification (exact in real arithmetic, realized at standard FP32 /
+            # 32-bit Philox precision matching neural verification) whenever vocabulary-
+            # parallel point-mass verification is active on the prepared round.
+            copy_only_exact = bool(
+                getattr(forward, "point_mass_proposal", spec_vp)
+                and getattr(forward, "vocabulary_parallel", spec_vp)
+            )
+            add(
+                name,
+                forward,
+                "speculative",
+                1,
+                copy_width,
+                copy_fields,
+                enabled=True,
+                packed_tokens=copy_width,
+                draft_tokens=copy_width - 1,
+                copy_proposals_supported=True,
+                copy_only=True,
+                stochastic_copy_exact=copy_only_exact,
+                maintains_draft_cursor=True,
+            )
     return confidence
 
 
@@ -1139,6 +1221,24 @@ def _small_peer_slab_bytes(config, verification_samples: int, world: int) -> int
     if config.vocabulary_parallel_sampling:
         total += _dcp_bytes(verification_samples, 64 * world)
         total += _dcp_bytes(verification_samples, 512 * world)
+        if getattr(config, "copy_drafting", False) and getattr(config, "copy_draft_widths", ()):
+            from hyperflare_recipes.components.vocabulary_sampling import (
+                SUMMARY_WORDS,
+                verification_summary_words,
+            )
+
+            for words in sorted({
+                verification_summary_words(w)
+                for w in config.copy_draft_widths
+                if verification_summary_words(w) > SUMMARY_WORDS
+            }):
+                max_w = max(
+                    w for w in config.copy_draft_widths
+                    if verification_summary_words(w) == words
+                )
+                total += _dcp_bytes(
+                    max(verification_samples, max_w), words * 2 * world
+                )
     if (
         policy is not None
         and policy.prefill.defer_cr_mlp1_mode == "512"
@@ -1222,9 +1322,16 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             max(128, config.decode_tokens, config.packed_prefill_max_tokens) * (main_part[1] - main_part[0]) * 2
             if main_part is not None else 0
         )
+        from hyperflare_recipes.components.vocabulary_sampling import verification_summary_words
+
+        copy_gather_bytes = max(
+            (w * verification_summary_words(w) * 4 for w in getattr(config, "copy_draft_widths", ())),
+            default=0,
+        )
         gather_bytes = max(sample_rows * local_vocab * 4,
                            context_gather_bytes,
-                           (result_bytes + 15) // 16 * 16)
+                           (result_bytes + 15) // 16 * 16,
+                           copy_gather_bytes)
         decode_tokens = max(config.all_reduce_tokens, config.decode_tokens * 5)
         runtime = create_roce_runtime(group, device, max_tokens=decode_tokens, pipe_tokens=tokens,
             hidden_size=5120, gather_bytes=gather_bytes, ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage)
@@ -2110,7 +2217,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "model_contract": prepare_contract(signatures, buffers, pool,
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
-            embedding_tables=range(delivery.num_tables))}
+            embedding_tables=range(delivery.num_tables),
+            copy_drafting=getattr(config, "copy_drafting", False))}
     staging_estimate = 0
     if config.sm103 is not None and config.sm103.prefill_staging is not None:
         from types import SimpleNamespace
@@ -2308,6 +2416,7 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    copy_drafting: bool | None = None,
     global_kv_tap_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
@@ -2326,6 +2435,8 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if copy_drafting:
+        payload["copy_drafting"] = True
     if global_kv_tap_sha256 is not None:
         payload["global_kv_tap_sha256"] = global_kv_tap_sha256
     return payload
@@ -2635,21 +2746,10 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
 
 
 def _validate_live_device_sm103_flags(config: "PreparationConfig", device: torch.device) -> None:
-    """Fail closed when live rank preparation targets an SM103 GPU with unsupported features."""
-    restricted = (
-        ("copy_drafting", "--copy-drafting"),
-        ("coupled_gumbel_speculation", "--coupled-gumbel-speculation"),
-        ("confidence_mlp_path", "--confidence-mlp-path"),
-        ("certified_lm_head", "--certified-lm-head"),
-    )
-    active = [
-        message
-        for name, message in restricted
-        if (
-            (message == "--confidence-mlp-path" and getattr(config, name, None) is not None)
-            or (message != "--confidence-mlp-path" and bool(getattr(config, name, False)))
-        )
-    ]
+    """Reject flags unsupported on SM103 when multi-capability configs run on a live SM103 GPU."""
+    active = []
+    if getattr(config, "copy_drafting", False):
+        active.append("--copy-drafting")
     if getattr(config, "global_kv_tap_checkpoint", None) is not None:
         active.append("--global-kv-tap-checkpoint")
     if not active:
@@ -2754,6 +2854,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         raise ValueError("DeepSeek preparation requires core storage")
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
+    if shard.world_size <= 1 and getattr(config, "copy_drafting", False):
+        raise UsageError("--copy-drafting requires tensor parallelism (TP >= 2)")
     lcm_shards = config.lcm_shards
     if lcm_shards is None:
         lcm_shards = core_snapshot.current_lcm_shards()
@@ -3007,6 +3109,14 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         inputs = BatchInputs.allocate(
             config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering, persistent=True,
         )
+        copy_inputs = None
+        if config.copy_drafting:
+            copy_inputs = CopyDraftInputs.allocate(
+                config.request_capacity,
+                max(config.draft_tokens, max(config.copy_draft_widths) - 1),
+                device,
+                persistent=True,
+            )
         admission, admission_host = _pack_dataclass_persistent(
             AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots),
             host_allocator=admission_host_alloc,
@@ -3024,8 +3134,12 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             shard=shard,
         )
         verification_samples = (
-            slots * max(config.speculative_widths)
-            if config.packed_verification else config.decode_tokens
+            max(
+                slots * max(config.speculative_widths),
+                max(config.copy_draft_widths, default=0),
+            )
+            if config.packed_verification
+            else max(config.decode_tokens, max(config.copy_draft_widths, default=0))
         )
         if (
             policy is not None
@@ -3085,6 +3199,29 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             logprob_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=small_ipc))
+        verification_sampling_collectives = {}
+        if use_vp_sampling and getattr(config, "copy_drafting", False) and getattr(config, "copy_draft_widths", ()):
+            from hyperflare_recipes.components.vocabulary_sampling import (
+                SUMMARY_WORDS as _VERIFY_SUMMARY_WORDS,
+                verification_summary_words as _verification_summary_words,
+            )
+            for words in sorted({
+                _verification_summary_words(w)
+                for w in config.copy_draft_widths
+                if _verification_summary_words(w) > _VERIFY_SUMMARY_WORDS
+            }):
+                max_w = max(w for w in config.copy_draft_widths if _verification_summary_words(w) == words)
+                verification_sampling_collectives[words] = (
+                    collective
+                    if coordinator.spans_hosts
+                    else create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=max(verification_samples, max_w),
+                        columns=words * 2 * shard.world_size,
+                        ipc=small_ipc,
+                    )
+                )
         engram_readiness = (
             None if (policy is not None and policy.prefill.engram_no_readiness_barrier) else collective
         )
@@ -3117,6 +3254,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            copy_drafting=getattr(config, "copy_drafting", False),
             global_kv_tap_sha256=global_kv_tap_sha256,
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -3281,6 +3419,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        if copy_inputs is not None:
+            buffers.update(copy_inputs.buffers())
         tiered.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
@@ -3319,6 +3459,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 vocabulary_parallel_sampling=use_vp_sampling,
                 vocabulary_filter_targets=sampling_policy_uses_filters(RECIPE.sampling_defaults),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
+                verification_sampling_runtimes=verification_sampling_collectives,
                 share_vocabulary_columns=bool(policy is not None and policy.memory.share_vocab_columns),
                 stage_markov_rows=bool(policy is not None and policy.memory.markov_stage_rows and use_vp_sampling),
                 logprob_single_exchange=(
@@ -3332,7 +3473,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                     None if config.is_dfly2 else PreparedMarkov,
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                copy_inputs=copy_inputs)
             l2_prefetch_guard.arm_extra(speculation)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
@@ -3362,6 +3504,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                            + len(packed_shapes)
                            + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
+             + len(config.copy_draft_widths)
              + (len(config.batch_capacities) if False in modes else 0))
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
     catalog_bytes = {}
@@ -3371,7 +3514,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
-                draft_tokens=None, encoder_only=False):
+                draft_tokens=None, encoder_only=False, copy_proposals_supported=False,
+                copy_only=False, stochastic_copy_exact=False, maintains_draft_cursor=None):
             nonlocal catalog_previous
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
@@ -3386,9 +3530,15 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                     forward, kind=kind, name=name, encoder_only=encoder_only, policy=policy,
                 )
             forwards[name] = forward
+            signature_kwargs = {}
+            if copy_only and maintains_draft_cursor is not None:
+                signature_kwargs["maintains_draft_cursor"] = maintains_draft_cursor
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,
-                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0)
+                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0,
+                copy_proposals_supported=copy_proposals_supported, copy_only=copy_only,
+                stochastic_copy_exact=stochastic_copy_exact,
+                **signature_kwargs)
             allocated = torch.cuda.memory_allocated(device)
             catalog_bytes[kind] = catalog_bytes.get(kind, 0) + allocated - catalog_previous
             catalog_previous = allocated
@@ -3847,6 +3997,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         global_kv_tap_sha256=global_kv_tap_sha256,
         global_kv_index_state=global_kv_index_state,
         l2_prefetch_guard=l2_prefetch_guard,
+        verification_sampling_collectives=tuple(verification_sampling_collectives.values()),
     )
 
 
@@ -3917,6 +4068,7 @@ def _finalize_prepared_rank_model(
     global_kv_index_state=None,
     global_kv_sync_collective=None,
     l2_prefetch_guard=None,
+    verification_sampling_collectives=(),
 ):
     session.freeze()
     pool.clear_for_preparation()
@@ -3940,7 +4092,7 @@ def _finalize_prepared_rank_model(
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
-            steering=has_steering)}
+            steering=has_steering, copy_drafting=getattr(config, "copy_drafting", False))}
     tap_enabled = (
         getattr(config, "global_kv_tap_checkpoint", None) is not None
         and config.dspark
@@ -3986,6 +4138,8 @@ def _finalize_prepared_rank_model(
         "row_shard_attention": config.row_shard_attention,
         "packed_prefill": config.packed_prefill,
         "packed_prefill_shapes": packed_shapes,
+        "copy_drafting": getattr(config, "copy_drafting", False),
+        "copy_draft_widths": getattr(config, "copy_draft_widths", ()),
         **tap_report_fields,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
@@ -4012,10 +4166,29 @@ def _finalize_prepared_rank_model(
         memory.update(scoring.memory_report())
     memory["draft_prefix_selection"] = config.draft_prefix_selection
     if config.dspark:
-        server_config.update(speculative_widths=config.speculative_widths,
-            speculative_token_capacity=speculative_token_capacity(
-                config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
-            speculative_fixed_width=config.speculative_fixed_width)
+        copy_widths = (
+            tuple(getattr(config, "copy_draft_widths", ()) or ())
+            if getattr(config, "copy_drafting", False)
+            else ()
+        )
+        exported_spec_widths = (
+            tuple(sorted({*config.speculative_widths, *copy_widths}))
+            if copy_widths
+            else config.speculative_widths
+        )
+        exported_spec_cap = max(
+            speculative_token_capacity(
+                config.max_active,
+                max(config.speculative_widths),
+                config.speculative_token_capacity,
+            ),
+            max(copy_widths, default=0),
+        )
+        server_config.update(
+            speculative_widths=exported_spec_widths,
+            speculative_token_capacity=exported_spec_cap,
+            speculative_fixed_width=config.speculative_fixed_width,
+        )
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
@@ -4063,9 +4236,10 @@ def _finalize_prepared_rank_model(
         resources=(l2_prefetch_closer, router_closer, scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, global_kv_sync_collective, small_peer_slab, coordinator, speculation, confidence,
+            *verification_sampling_collectives,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), global_kv_index_state, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, global_kv_sync_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, *verification_sampling_collectives, result_collective, prefill_collective, kv_collective, context_collective, global_kv_sync_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
