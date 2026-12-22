@@ -598,3 +598,29 @@ def test_sm120_tp2_wo_projection_untiled_saves_16mib_per_layer_and_matches_tiled
     )
     torch.cuda.synchronize(device)
     assert torch.equal(out_tiled, out_untiled)
+
+
+def test_sm89_tp8_policy_enables_export_scratch_split_examples_flush_and_shared_vision_slab():
+    """SM89 TP8 48 GB cards keep 38.4 GiB weights and 128+ graphs; enable split scratch & shared vision slab."""
+    pol_sm89 = DeepSeek41TP3Policy.resolve(
+        world_size=8,
+        prefill_chunk_size=8192,
+        is_sm89=True,
+    )
+    assert pol_sm89.memory.shared_vision_slab is True
+    assert pol_sm89.memory.scratch_pool_split == 8
+    assert pol_sm89.memory.examples_pool_flush_bytes == (16 << 20)
+    assert pol_sm89.memory.share_engram_token_map is True
+    assert pol_sm89.memory.share_engram_residual is True
+    assert pol_sm89.decode.defer_aux_mhc is True
+    assert pol_sm89.decode.roce_l2_prefetch is False
+
+    # SM103 fallback must remain untouched.
+    pol_sm103 = DeepSeek41TP3Policy.resolve(
+        world_size=1,
+        prefill_chunk_size=8192,
+        is_sm103=True,
+    )
+    assert pol_sm103.memory.shared_vision_slab is False
+    assert pol_sm103.memory.scratch_pool_split == 0
+    assert pol_sm103.memory.examples_pool_flush_bytes == 0

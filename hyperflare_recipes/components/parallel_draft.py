@@ -405,7 +405,7 @@ class PreparedParallelDraftRound:
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
-                 reported_verification_width=None, point_mass_proposal=False,
+                 draft_block=None, reported_verification_width=None, point_mass_proposal=False,
                  fuse_decode_prologue=None, deferred_vocab_norm=None,
                  copy_drafting: bool = False, copy_only: bool = False):
         if type(copy_drafting) is not bool:
@@ -520,8 +520,19 @@ class PreparedParallelDraftRound:
             name=name + ".context",
             workspace=o.workspace,
         )
-        block = o.block_size
-        self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
+        if draft_block is not None:
+            if type(draft_block) is not int or not 1 <= draft_block <= o.block_size:
+                raise ValueError(f"draft_block must be an integer in [1, {o.block_size}], got {draft_block!r}")
+            if w > 1 and generate_proposals and o.logit_offset + w - 1 > draft_block:
+                raise ValueError(
+                    f"draft_block {draft_block} cannot cover proposal logit slice "
+                    f"({o.logit_offset}, {o.logit_offset + w - 1})"
+                )
+        block = o.block_size if draft_block is None else draft_block
+        self.draft_block = block
+        self.draft_metadata = Metadata.allocate(
+            b * block, b, blocks, device, samples=b * block, max_query_tokens=block
+        )
         if w == 1 or not generate_proposals:
             self.draft = None
         else:
@@ -530,6 +541,8 @@ class PreparedParallelDraftRound:
                 draft_extra["logit_slice"] = (o.logit_offset, o.logit_offset + w - 1)
             if draft_backbone is not None and _draft_accepts_param(forwards.draft, "backbone"):
                 draft_extra["backbone"] = draft_backbone
+            if draft_block is not None and _draft_accepts_param(forwards.draft, "draft_block"):
+                draft_extra["draft_block"] = block
             self.draft = forwards.draft(
                 o.weights,
                 o.draft_scratch.rows(b * block, b * block),
@@ -951,7 +964,7 @@ class PreparedParallelDraftRound:
                                    device=o.requests.histogram.device).view(b, w - 1, -1)
             else:
                 local = torch.empty(self.draft.local_logit_shape, dtype=self.draft.local_logit_dtype,
-                                    device=o.requests.histogram.device).view(b, o.block_size, -1)
+                                    device=o.requests.histogram.device).view(b, getattr(self, "draft_block", o.block_size), -1)
                 base = local[:, o.logit_offset:o.logit_offset + w - 1]
             transition = ({} if self.recurrent is not None else dict(
                 embedding=o.weights.draft.markov_embedding, head=o.weights.draft.markov_head,
@@ -1356,7 +1369,8 @@ class PreparedParallelDraftRound:
             seed = torch.empty((b,), dtype=torch.int64, device=device)
             sampled = torch.empty((b,), dtype=torch.int64, device=device)
             if self.draft is not None:
-                fused_draft_inputs = torch.empty((b, o.block_size), dtype=torch.int64, device=device)
+                block = getattr(self, "draft_block", o.block_size)
+                fused_draft_inputs = torch.empty((b, block), dtype=torch.int64, device=device)
                 fused_draft_lengths = torch.empty((b,), dtype=torch.int32, device=device)
                 fused_markov_token = torch.empty((b,), dtype=torch.int64, device=device)
             seams.launch_fused_decode_propose_setup_pdl(
@@ -1403,7 +1417,7 @@ class PreparedParallelDraftRound:
             row_slots = o.inputs.row_slot_ids[:b]
             q_lengths = o.inputs.query_lengths[:b]
             has_draft = self.draft is not None
-            block = o.block_size if has_draft else 1
+            block = getattr(self, "draft_block", o.block_size) if has_draft else 1
             can_fuse_prologue = bool(
                 getattr(self, "fuse_decode_prologue", False)
                 and device.type == "cuda"
@@ -1511,7 +1525,7 @@ class PreparedParallelDraftRound:
                             if getattr(self, "distribution_confidence", False) else None)
         candidates_filled = False
         if self.draft is not None:
-            block = o.block_size
+            block = getattr(self, "draft_block", o.block_size)
             if fused_draft_inputs is not None:
                 draft_inputs = fused_draft_inputs
                 draft_lengths = fused_draft_lengths
@@ -1521,8 +1535,8 @@ class PreparedParallelDraftRound:
                 draft_lengths = active.int() * block
             draft_metadata = Metadata.pack(before, draft_lengths, states,
                 o.inputs.page_tables, draft_inputs, o.inputs.live_rows,
-                token_capacity=b * block, sample_count=b * block, rotary_offset=offsets,
-                page_row_indices=safe,
+                token_capacity=b * block, sample_count=b * block, max_query_tokens=block,
+                rotary_offset=offsets, page_row_indices=safe,
                 fuse_decode_prologue=self.fuse_decode_prologue)
             result = self.draft(draft_metadata)
             draft_output, selector_features = result[:2]

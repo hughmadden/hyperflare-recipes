@@ -23,6 +23,8 @@ from b12x.quantization import mla_norm_mxfp8, mxfp8
 from hyperflare_recipes.components.stream_fork import forward_execution
 
 from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components.sm89 import is_sm89
+from hyperflare_recipes.components.stream_fork import forward_execution
 from hyperflare_recipes.components.attention_output import (
     PreparedGroupedOutputProjection,
     supports_wo_prequantized_out,
@@ -1258,7 +1260,8 @@ def _index_norm_and_rotate(keys_raw, kw, latent, angles, eps):
 
 @triton.jit
 def _f32_to_e2m1_nibble_emulated(x):
-    """Exact IEEE-754 RNE + satfinite FP32 -> E2M1 4-bit nibble (TRITON_INTERPRET=1 CPU testing only)."""
+    """Exact IEEE-754 RNE + satfinite FP32 -> E2M1 4-bit nibble (SM89/pre-Blackwell and CPU interpret)."""
+    is_nan = x != x
     sign = ((x.to(tl.uint32, bitcast=True) >> 31) & 1).to(tl.uint8) << 3
     mag = tl.minimum(tl.abs(x), 6.0)
     code = tl.zeros_like(sign)
@@ -1269,6 +1272,8 @@ def _f32_to_e2m1_nibble_emulated(x):
     code = tl.where(mag > 2.5, 5, code)
     code = tl.where(mag >= 3.5, 6, code)
     code = tl.where(mag > 5.0, 7, code)
+    code = tl.where(is_nan, 7, code)
+    sign = tl.where(is_nan, 0, sign)
     return sign | code
 
 
@@ -1277,6 +1282,7 @@ def _index_norm_rotate_quant_kernel(
     KEYS_IN, KW, ANGLES, LATENT, CACHE, SLOTS,
     pool_pages, page_stride,
     EPS: tl.constexpr, PAGE_SIZE: tl.constexpr,
+    USE_HW_E2M1: tl.constexpr = True,
 ):
     """Fused index_k RMSNorm (128) + tail-64 split RoPE + paged MXFP4 K-quant (task 0) and latent RoPE (task 1)."""
     row = tl.program_id(0).to(tl.int64)
@@ -1314,7 +1320,7 @@ def _index_norm_rotate_quant_kernel(
             inv_sf = tl.where(ue8m0 == 0, 0.0, ((254 - ue8m0) << 23).to(tl.float32, bitcast=True))
             s_even = v_even * inv_sf[:, None]
             s_odd = v_odd * inv_sf[:, None]
-            if not _TRITON_INTERPRET:
+            if USE_HW_E2M1 and not _TRITON_INTERPRET:
                 packed_u16 = tl.inline_asm_elementwise(
                     asm="{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, $2, $1; cvt.u16.u8 $0, b; }",
                     constraints="=h,f,f",
@@ -1440,16 +1446,23 @@ def _can_fuse_index_k_quant(indexer, keys_raw: torch.Tensor, slots: torch.Tensor
     )
 
 
-def _index_norm_rotate_and_quantize(keys_raw, kw, latent, angles, cache, slots, eps):
+def _index_norm_rotate_and_quantize(
+    keys_raw, kw, latent, angles, cache, slots, eps, *, use_hw_e2m1: bool | None = None
+):
     rows = keys_raw.shape[0]
     if rows == 0:
         return
     if keys_raw.is_cuda:
         page_size = cache.shape[1] // 68
+        hw_e2m1 = (
+            torch.cuda.get_device_capability(keys_raw.device) >= (10, 0)
+            if use_hw_e2m1 is None
+            else bool(use_hw_e2m1)
+        )
         torch.library.wrap_triton(_index_norm_rotate_quant_kernel)[(rows, 2)](
             keys_raw, kw, angles, latent, cache, slots,
             cache.shape[0], cache.stride(0),
-            EPS=float(eps), PAGE_SIZE=page_size, num_warps=2,
+            EPS=float(eps), PAGE_SIZE=page_size, USE_HW_E2M1=hw_e2m1, num_warps=2,
         )
         return
     _index_norm_rotate_and_quantize_cpu(keys_raw, kw, latent, angles, cache, slots, eps)
@@ -1461,6 +1474,7 @@ def _index_norm_rotate_quant_cache_kernel(
     pool_pages, page_stride,
     latent_stride, latent_pages, latent_page_stride,
     EPS: tl.constexpr, PAGE_SIZE: tl.constexpr, LATENT_PAGE_SIZE: tl.constexpr,
+    USE_HW_E2M1: tl.constexpr = True,
 ):
     """Fused index_k RMSNorm+RoPE+MXFP4 K-quant (task 0) and latent tail-64 RoPE + DS41 NVFP4 ConcatAndCache (task 1)."""
     row = tl.program_id(0).to(tl.int64)
@@ -1498,7 +1512,7 @@ def _index_norm_rotate_quant_cache_kernel(
             inv_sf = tl.where(ue8m0 == 0, 0.0, ((254 - ue8m0) << 23).to(tl.float32, bitcast=True))
             s_even = v_even * inv_sf[:, None]
             s_odd = v_odd * inv_sf[:, None]
-            if not _TRITON_INTERPRET:
+            if USE_HW_E2M1 and not _TRITON_INTERPRET:
                 packed_u16 = tl.inline_asm_elementwise(
                     asm="{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, $2, $1; cvt.u16.u8 $0, b; }",
                     constraints="=h,f,f",
@@ -1589,7 +1603,7 @@ def _index_norm_rotate_quant_cache_kernel(
             safe_ds = tl.where(nz, decoded_scale[:, None], 1.0)
             q_even = tl.where(nz, tl.div_rn(v_even, safe_ds), 0.0)
             q_odd = tl.where(nz, tl.div_rn(v_odd, safe_ds), 0.0)
-            if not _TRITON_INTERPRET:
+            if USE_HW_E2M1 and not _TRITON_INTERPRET:
                 packed_u16 = tl.inline_asm_elementwise(
                     asm="{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, $2, $1; cvt.u16.u8 $0, b; }",
                     constraints="=h,f,f",
@@ -1670,18 +1684,25 @@ def _can_fuse_index_latent_cache(writer, latent: torch.Tensor, slots: torch.Tens
 
 
 def _index_norm_rotate_quant_and_cache(
-    keys_raw, kw, latent, angles, index_cache, latent_cache, slots, eps, latent_page_size: int
+    keys_raw, kw, latent, angles, index_cache, latent_cache, slots, eps, latent_page_size: int,
+    *, use_hw_e2m1: bool | None = None,
 ):
     rows = keys_raw.shape[0]
     if rows == 0:
         return
     if keys_raw.is_cuda:
         page_size = index_cache.shape[1] // 68
+        hw_e2m1 = (
+            torch.cuda.get_device_capability(keys_raw.device) >= (10, 0)
+            if use_hw_e2m1 is None
+            else bool(use_hw_e2m1)
+        )
         torch.library.wrap_triton(_index_norm_rotate_quant_cache_kernel)[(rows, 2)](
             keys_raw, kw, angles, latent, index_cache, latent_cache, slots,
             index_cache.shape[0], index_cache.stride(0),
             latent.stride(0), latent_cache.shape[0], latent_cache.stride(0),
             EPS=float(eps), PAGE_SIZE=page_size, LATENT_PAGE_SIZE=int(latent_page_size),
+            USE_HW_E2M1=hw_e2m1,
             num_warps=4,
         )
         return
@@ -2287,6 +2308,9 @@ class PreparedGlobalKV:
         self.ratio = pool.config.text["compress_ratios"][layer]
         self.fuse_index_k_quant = bool(fuse_index_k_quant)
         self.fuse_index_latent_cache = bool(fuse_index_latent_cache)
+        self.use_hw_e2m1 = (not source.is_cuda) or (
+            torch.cuda.get_device_capability(source.device) >= (10, 0)
+        )
         total = metadata.positions.numel() if row_shard else source.shape[0]
         if indices.metadata is not metadata or indices.position.shape != (total,):
             raise ValueError("global KV indices must describe every source row")
@@ -2349,12 +2373,14 @@ class PreparedGlobalKV:
                     _index_norm_rotate_quant_and_cache(
                         keys_raw, self.index_norm_weight, latent, half_angles,
                         indexer.cache, self.writer.cache, slots, self.eps, l_page_size,
+                        use_hw_e2m1=getattr(self, "use_hw_e2m1", None),
                     )
                     latent_cached = True
                 else:
                     _index_norm_rotate_and_quantize(
                         keys_raw, self.index_norm_weight, latent, half_angles,
                         indexer.cache, slots, self.eps,
+                        use_hw_e2m1=getattr(self, "use_hw_e2m1", None),
                     )
             else:
                 keys = _index_norm_and_rotate(keys_raw, self.index_norm_weight, latent, half_angles, self.eps)
@@ -2389,12 +2415,14 @@ class PreparedGlobalKV:
                     _index_norm_rotate_quant_and_cache(
                         keys_raw, self.index_norm_weight, latent, angles,
                         indexer.cache, self.writer.cache, slots, self.eps, l_page_size,
+                        use_hw_e2m1=getattr(self, "use_hw_e2m1", None),
                     )
                     latent_cached = True
                 else:
                     _index_norm_rotate_and_quantize(
                         keys_raw, self.index_norm_weight, latent, angles,
                         indexer.cache, slots, self.eps,
+                        use_hw_e2m1=getattr(self, "use_hw_e2m1", None),
                     )
             else:
                 keys = _index_norm_and_rotate(keys_raw, self.index_norm_weight, latent, angles, self.eps)
@@ -2795,10 +2823,74 @@ def resolve_split_swa_h24(
     return True
 
 
-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
-    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
+_EXTEND_HEAD_TOKEN_THRESHOLD = 1536
+_SM89_VERIFY_EXTEND_DEFAULT_MIN_TOKENS = 96
+
+
+def _sm89_verify_extend_min_tokens() -> int | None:
+    """Resolve FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS (auto=96, off/0 disables single-pass verify)."""
+    raw = os.environ.get("FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS", "auto").strip().lower()
+    if raw in ("", "auto"):
+        return _SM89_VERIFY_EXTEND_DEFAULT_MIN_TOKENS
+    if raw in ("0", "off", "false", "no"):
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS must be 'auto', 'off'/'0', or a positive integer, got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS must be >= 1 when enabled, got {raw!r}"
+        )
+    return value
+
+
+def _use_sm89_verify_extend(*, mode: str, mla_tokens: int, heads: int, device) -> bool:
+    """Return True when SM89 wide-verify should run single-pass Sm89PrefillMGKernel (unfused).
+
+    On SM89 TP8 (8 local heads, 114 SMs), Sm89PrefillMGKernel launches ``grid=(mla_tokens,)``
+    without KV splitting; for wide packed verification (``mla_tokens >= 96`` by default,
+    tunable via ``FLARE_SM89_VERIFY_EXTEND_MIN_TOKENS``), it fills ~1 wave and eliminates
+    split-KV partial buffer traffic and 40 merge launches/step while keeping WO unfused
+    (fused MLA->MXFP8 WO in b12x is SM120/SM121-only).
+    """
+    if mode != "verify" or not is_sm89(device):
+        return False
+    local_heads = int(heads)
+    if local_heads < 8 or local_heads % 8 != 0:
+        return False
+    min_tokens = _sm89_verify_extend_min_tokens()
+    return min_tokens is not None and int(mla_tokens) >= min_tokens
+
+
+def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:
+    """Return True when decode or verify has enough head-token occupancy for single-pass extend.
+
+    Prefill always runs ``extend`` and draft stays on ``decode``.
+    Wide-head configurations (``heads >= 32``, e.g., DP-Attention 64H or TP2 32H)
+    qualify for ``decode`` and ``verify`` once ``mla_tokens > 32`` and
+    ``mla_tokens * heads >= 1536`` (``mla_tokens >= 33`` at 64H, ``>= 48`` at 32H).
+    Narrower head partitions (``heads < 32``, e.g., TP3 24H, TP4 16H, or TP8 8H)
+    keep ``decode`` on split-KV and qualify ``verify`` once ``mla_tokens >= 128``
+    and ``mla_tokens * heads >= 1536`` (``>= 128`` at 24H/16H, ``>= 192`` at 8H).
+    """
+    tokens = int(mla_tokens)
+    local_heads = int(heads)
+    if tokens <= 32 or tokens * local_heads < _EXTEND_HEAD_TOKEN_THRESHOLD:
+        return False
+    if mode == "verify":
+        return local_heads >= 32 or tokens >= 128
+    if mode == "decode":
+        return local_heads >= 32
+    return False
+
+
+def _supports_fused_mxfp8_wo(*, mode: str, mla_tokens: int, heads: int, output_weight, angles, device) -> bool:
+    """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
     return (
-        mode == "prefill"
+        (mode == "prefill" or _is_wide_extend_stage(mode=mode, mla_tokens=mla_tokens, heads=heads))
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -2825,6 +2917,7 @@ class PreparedAttention:
     mla_fused_q_rope = False
     mla_fuses_mxfp8_wo = False
     fused_mxfp8_wo = False
+    sm89_verify_extend = False
     split_swa_h24 = False
     use_request_page_table = False
     external_tail = False
@@ -3070,7 +3163,6 @@ class PreparedAttention:
             sink_weight = weights["sink"]
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
-        mla_mode = "decode" if mode in ("decode", "verify", "draft") else "extend"
         has_valid_output_weight = not (
             self.external_tail
             or (hasattr(output_weight, "wo_a") and getattr(output_weight.wo_a, "scale_mma", None) is None)
@@ -3081,12 +3173,13 @@ class PreparedAttention:
         wo_groups = int(getattr(output_weight, "groups", 0) or 0)
         wo_group_width = int(getattr(output_weight, "group_width", 0) or 0)
         wo_hpg = local_heads // wo_groups if (query_buf.ndim == 3 and wo_groups > 0) else 0
+        sm89_device = is_sm89(device)
         self._want_mxfp8_wo = bool(
             has_valid_output_weight
+            and not sm89_device
             and not isinstance(output_weight, dict)
             and supports_prefill_mg_mxfp8_inv_rope_out()
             and supports_wo_prequantized_out()
-            and mla_mode == "extend"
             and mode == "prefill"
             and mla_compute_mode == "bf16"
             and mla_tokens > 32
@@ -3107,6 +3200,19 @@ class PreparedAttention:
                 mode=mode, mla_tokens=mla_tokens, heads=local_heads,
                 output_weight=output_weight, angles=self.angles, device=device,
             )
+        )
+        self.sm89_verify_extend = bool(
+            not self.fused_mxfp8_wo
+            and _use_sm89_verify_extend(
+                mode=mode, mla_tokens=mla_tokens, heads=local_heads, device=device,
+            )
+        )
+        # Switch decode/verify to single-pass extend when fused MXFP8 WO activates (SM120/SM121)
+        # or on SM89 wide-verify where Sm89PrefillMGKernel avoids split-KV partial writes + merge.
+        mla_mode = (
+            "extend"
+            if (mode == "prefill" or self.fused_mxfp8_wo or self.sm89_verify_extend)
+            else "decode"
         )
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
@@ -3404,6 +3510,7 @@ class PreparedAttention:
         self.mla_uses_request_page_table = bool(
             self.ratio
             and not self.dfly_indexed
+            and not self.fused_mxfp8_wo
             and mla_mode == "extend"
             and isinstance(PreparedCompressedMLA, type)
             and _compressed_mla_supports_request_ids()
@@ -3427,6 +3534,7 @@ class PreparedAttention:
         mg_q_angles = bool(
             not self.fused_mxfp8_wo
             and mla_mode == "extend"
+            and not sm89_device
             and query_buf.shape[1] == 64
             and self.angles is not None
             and supports_prefill_mg_q_angles()
@@ -3446,11 +3554,10 @@ class PreparedAttention:
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
             None if (self.fused_mxfp8_wo or self._want_mxfp8_wo) else attended_buf,
             window_page_size=self.staging_page_size,
-            # Speculative rows use explicit indices into staged caches. Their
-            # prepared row bound belongs to the decode contract, including
-            # multi-request verification and noncausal draft blocks.
+            # Speculative rows supply explicit indices into staged caches, which single-pass
+            # extend accepts directly; keep decode_row_capacity set only for split-KV decode.
             mode=mla_mode,
-            decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
+            decode_row_capacity=mla_tokens if mla_mode == "decode" else None,
             session=session, name=f"{name}.attention",
             workspace=workspace, compute_mode=mla_compute_mode,
             swa_history_present=self.split_swa_h24,

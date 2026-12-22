@@ -1365,15 +1365,22 @@ class PreparedRoutedExperts:
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
 
+        from hyperflare_recipes.components.sm89 import is_sm89_safe
         from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
             W4A8_WEIGHT_PACK_STANDARD,
             expert_w4a8_weight_pack,
             normalize_w4a8_weight_pack,
         )
 
         actual_weight_pack = expert_w4a8_weight_pack(experts)
+        sm89_device = is_sm89_safe(source.device, tensor=source)
+        if sm89_device and actual_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM89 routed experts do not support W4A8 canonical_presplit weight packing")
         if weight_pack is not None:
             expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
+            if sm89_device and expected_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+                raise ValueError("SM89 routed experts do not support W4A8 canonical_presplit weight packing")
             if actual_weight_pack is None:
                 if expected_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
                     raise ValueError(
@@ -1889,6 +1896,13 @@ class PreparedRoutedExperts:
                  pre_phase2_stream: int = 0, pre_phase2_event_slot: int = 0,
                  scale_storage: list[torch.Tensor] | None = None, skip_w1_csf_decode: bool = False,
                  return_scale_storage: bool = False):
+        if (prequant_a_values is None) != (prequant_a_scales is None):
+            raise ValueError("MXFP8 prequant_a_values and prequant_a_scales must both be provided")
+        if prequant_a_values is not None and (
+            self.output is not None or not self.accepts_prequant_mxfp8
+            or getattr(self, "prequantized_input", False) or a_scales is not None
+        ):
+            raise ValueError("MXFP8 sidecars require compatible functional experts without a_scales")
         if self.output is None:
             from b12x.moe.fused_moe import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
@@ -1983,7 +1997,7 @@ class PreparedRoutedExperts:
                     self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
-            elif prequant_a_values is not None and prequant_a_scales is not None:
+            elif prequant_a_values is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, call_scale_inputs, call_scale_storage, self.plan.handle, True, None, None, None,
                     None, None, False, self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)

@@ -188,89 +188,87 @@ def _run_shared_expert(
     fused_act_down = scale_kinds[1] in (4, 5)
     if not fused_down and not fused_act_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
-    with torch.cuda.stream(auxiliary):
-        if phase in (0, 1):
-            project(source, 0, gate_up)
-            if not fused_down and not fused_act_down:
-                if activation == "relu2":
-                    torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
-                else:
-                    torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
-            if len(weights) == 3:
-                project(source, 2, outputs[3])
-        if phase in (0, 2):
-            if fused_down:
-                bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
-                sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
-                run_fused_swiglu_down(
-                    gate_up,
+    if phase in (0, 1):
+        project(source, 0, gate_up)
+        if not fused_down and not fused_act_down:
+            if activation == "relu2":
+                torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
+            else:
+                torch.ops.b12x.hyperconnection_swiglu(gate_up, intermediate, limit, round_silu, plans[-1])
+        if len(weights) == 3:
+            project(source, 2, outputs[3])
+    if phase in (0, 2):
+        if fused_down:
+            bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+            sk_ws = _carve_streamk_workspace(workspace, streamk_offset, streamk_nbytes)
+            run_fused_swiglu_down(
+                gate_up,
+                bases[0],
+                bases[1],
+                bases[2],
+                weights[1],
+                scales[1],
+                projected,
+                plans[1],
+                stream=auxiliary,
+                streamk_workspace=sk_ws,
+            )
+        elif fused_act_down:
+            from b12x import gemm
+            from b12x.preparation.types import plan_from_handle
+
+            bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
+            oai_kwargs = (
+                {
+                    "swiglu_limit": limit,
+                    "swiglu_alpha": swiglu_alpha,
+                    "swiglu_beta": swiglu_beta,
+                }
+                if (activation != "relu2" and limit != float("inf"))
+                else {}
+            )
+            if scale_kinds[1] == 4:
+                from b12x.quantization import nvfp4
+
+                nvfp4.run_fused_act(
+                    plan=plan_from_handle(quantizers[1]),
+                    x=gate_up,
+                    fp4_out=bases[0],
+                    scale_out=bases[1],
+                    global_scale=activation_scales[1],
+                    **oai_kwargs,
+                )
+                gemm.nvfp4_mm_bases(
                     bases[0],
                     bases[1],
-                    bases[2],
+                    weights[1],
+                    scales[1],
+                    gains[1],
+                    projected,
+                    workspace,
+                    plan=plan_from_handle(plans[1]),
+                )
+            else:
+                from b12x.quantization import mxfp8
+
+                mxfp8.run_fused_act(
+                    plan=plan_from_handle(quantizers[1]),
+                    x=gate_up,
+                    q_out=bases[0],
+                    scale_out=bases[1],
+                    **oai_kwargs,
+                )
+                gemm.mxfp8_mm_bases(
+                    bases[0],
+                    bases[1],
                     weights[1],
                     scales[1],
                     projected,
-                    plans[1],
-                    stream=auxiliary,
-                    streamk_workspace=sk_ws,
+                    workspace,
+                    plan=plan_from_handle(plans[1]),
                 )
-            elif fused_act_down:
-                from b12x import gemm
-                from b12x.preparation.types import plan_from_handle
-
-                bases = encoded[encoding_offsets[1] : encoding_offsets[2]]
-                oai_kwargs = (
-                    {
-                        "swiglu_limit": limit,
-                        "swiglu_alpha": swiglu_alpha,
-                        "swiglu_beta": swiglu_beta,
-                    }
-                    if (activation != "relu2" and limit != float("inf"))
-                    else {}
-                )
-                if scale_kinds[1] == 4:
-                    from b12x.quantization import nvfp4
-
-                    nvfp4.run_fused_act(
-                        plan=plan_from_handle(quantizers[1]),
-                        x=gate_up,
-                        fp4_out=bases[0],
-                        scale_out=bases[1],
-                        global_scale=activation_scales[1],
-                        **oai_kwargs,
-                    )
-                    gemm.nvfp4_mm_bases(
-                        bases[0],
-                        bases[1],
-                        weights[1],
-                        scales[1],
-                        gains[1],
-                        projected,
-                        workspace,
-                        plan=plan_from_handle(plans[1]),
-                    )
-                else:
-                    from b12x.quantization import mxfp8
-
-                    mxfp8.run_fused_act(
-                        plan=plan_from_handle(quantizers[1]),
-                        x=gate_up,
-                        q_out=bases[0],
-                        scale_out=bases[1],
-                        **oai_kwargs,
-                    )
-                    gemm.mxfp8_mm_bases(
-                        bases[0],
-                        bases[1],
-                        weights[1],
-                        scales[1],
-                        projected,
-                        workspace,
-                        plan=plan_from_handle(plans[1]),
-                    )
-            else:
-                project(intermediate, 1, projected)
-
+        else:
+            project(intermediate, 1, projected)
 
 # A stream and its plans can be shared by several layers. Bind a distinct
 # owner at runtime so cached forwards retain the executing rank's resources.

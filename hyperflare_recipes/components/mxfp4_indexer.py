@@ -402,6 +402,25 @@ def _quantize_fake(query, packed, scales, handle):
 
 
 @triton.jit
+def _f32_to_e2m1_nibble_emulated(x):
+    """Exact IEEE-754 RNE + satfinite FP32 -> E2M1 4-bit nibble for pre-Blackwell GPUs."""
+    is_nan = x != x
+    sign = ((x.to(tl.uint32, bitcast=True) >> 31) & 1).to(tl.uint8) << 3
+    mag = tl.minimum(tl.abs(x), 6.0)
+    code = tl.zeros_like(sign)
+    code = tl.where(mag > 0.25, 1, code)
+    code = tl.where(mag >= 0.75, 2, code)
+    code = tl.where(mag > 1.25, 3, code)
+    code = tl.where(mag >= 1.75, 4, code)
+    code = tl.where(mag > 2.5, 5, code)
+    code = tl.where(mag >= 3.5, 6, code)
+    code = tl.where(mag > 5.0, 7, code)
+    code = tl.where(is_nan, 7, code)
+    sign = tl.where(is_nan, 0, sign)
+    return sign | code
+
+
+@triton.jit
 def _quantize_q_mxfp4_with_rope_kernel(
     Q,
     ANGLES,
@@ -409,6 +428,7 @@ def _quantize_q_mxfp4_with_rope_kernel(
     OUT_SC,
     TOTAL_HEADS,
     HEADS: tl.constexpr,
+    USE_HW_E2M1: tl.constexpr = True,
 ):
     """Fused tail-64 split Q-RoPE + MXFP4 (E2M1 + UE8M0) query quantization for DS41 indexer."""
     pid = tl.program_id(0).to(tl.int64)
@@ -445,15 +465,19 @@ def _quantize_q_mxfp4_with_rope_kernel(
         inv_sf = ((254 - ue8m0) << 23).to(tl.float32, bitcast=True)
         s_even = v_even * inv_sf
         s_odd = v_odd * inv_sf
-        packed_u16 = tl.inline_asm_elementwise(
-            asm="{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, $2, $1; cvt.u16.u8 $0, b; }",
-            constraints="=h,f,f",
-            args=[s_even, s_odd],
-            dtype=tl.uint16,
-            is_pure=True,
-            pack=1,
-        )
-        tl.store(OUT_Q + out_q_base + g * 16 + k, packed_u16.to(tl.uint8))
+        if USE_HW_E2M1:
+            packed_u16 = tl.inline_asm_elementwise(
+                asm="{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, $2, $1; cvt.u16.u8 $0, b; }",
+                constraints="=h,f,f",
+                args=[s_even, s_odd],
+                dtype=tl.uint16,
+                is_pure=True,
+                pack=1,
+            )
+            packed_u8 = packed_u16.to(tl.uint8)
+        else:
+            packed_u8 = _f32_to_e2m1_nibble_emulated(s_even) | (_f32_to_e2m1_nibble_emulated(s_odd) << 4)
+        tl.store(OUT_Q + out_q_base + g * 16 + k, packed_u8)
         tl.store(OUT_SC + out_sc_base + g, ue8m0.to(tl.uint8))
 
 
@@ -506,8 +530,16 @@ def quantize_q_mxfp4_with_rope(
     if query.is_cuda:
         total_heads = query.shape[0] * query.shape[1]
         if total_heads > 0:
+            use_hw_e2m1 = torch.cuda.get_device_capability(query.device) >= (10, 0)
             _quantize_q_mxfp4_with_rope_kernel[(total_heads,)](
-                query, angles, packed, scales, total_heads, HEADS=query.shape[1], num_warps=1
+                query,
+                angles,
+                packed,
+                scales,
+                total_heads,
+                HEADS=query.shape[1],
+                USE_HW_E2M1=use_hw_e2m1,
+                num_warps=1,
             )
         return packed, scales
     _quantize_q_mxfp4_with_rope_cpu(query, angles, packed, scales)

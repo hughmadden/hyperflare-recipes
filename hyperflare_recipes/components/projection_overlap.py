@@ -748,9 +748,10 @@ def _run_attn_aux_indexed(
     ) as (auxiliary, event):
         # Run indexer preparation first and record an internal event before q_b so the
         # main stream can overlap MXFP4 selection with q_b (+ RoPE) on the auxiliary stream.
+        iq_pf_kw = {} if iq_flags is None else {"flags": iq_flags}
         _run_mxfp8_with_rope(query_low, iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind,
                              iq_out, workspace, iq_plan, index_angles, iq_head_dim, rope_dim, auxiliary,
-                             flags=iq_flags)
+                             **iq_pf_kw)
         bf16_extra = {} if iw_flags is None else {"flags": iw_flags, "workspace": workspace}
         bf16_out(source, iw_w, iw_out, iw_plan, **bf16_extra)
         iw_out.mul_(iw_scale)
@@ -766,9 +767,10 @@ def _run_attn_aux_indexed(
             _run_encoded_with_rope(q_values_base, q_mma_base, q_w, q_s, q_out, workspace,
                                    q_plan, layer_angles, q_head_dim, rope_dim, stream=auxiliary)
         else:
+            q_pf_kw = {} if q_flags is None else {"flags": q_flags}
             _run_mxfp8_with_rope(query_low, q_w, q_s, q_gain, q_act_scale, q_scale_kind,
                                  q_out, workspace, q_plan, layer_angles, q_head_dim, rope_dim, auxiliary,
-                                 flags=q_flags)
+                                 **q_pf_kw)
 
 
 @torch.library.custom_op(
