@@ -3549,3 +3549,266 @@ def test_copy_only_stochastic_exact_catalog_contract_and_fail_closed(monkeypatch
     assert len(packed_override_calls) == 1
     se_kw = next(kw for kw in packed_override_calls[0].keywords if kw.arg == "stochastic_exact")
     assert ast.unparse(se_kw.value) == "False"
+
+
+_PRODUCTION_VERIFICATION_DRIVER = r"""
+import json
+import sys
+from functools import partial
+from types import SimpleNamespace
+
+import torch
+import triton
+import triton.language as tl
+
+tl.extra.cuda.libdevice.log1p = lambda x: tl.log(1.0 + x)
+
+import hyperflare_recipes.components.vocabulary_sampling as vs
+from ignition.components.sampling import RUNNING, DeviceRequestState
+from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+
+class _InterpreterLaunch:
+    def __init__(self, op):
+        self.op = op
+
+    def __getitem__(self, grid):
+        return partial(self.op.kernel[grid], **self.op.options)
+
+
+def _fake_prepare(kernel, args, grid, **options):
+    op = SimpleNamespace(kernel=kernel, args=args, grid=grid, options=options)
+    op.compiled = _InterpreterLaunch(op)
+    return op
+
+
+vs.prepare_triton = _fake_prepare
+
+
+def _state(batch, vocab, seed):
+    state = DeviceRequestState.allocate(torch.device("cpu"), vocab_size=vocab, capacity=max(batch, 4))
+    state.status[:] = RUNNING
+    state.generation[:] = 5
+    state.seed[:] = seed
+    state.parameters[:, 0] = 1.0
+    state.parameters[:, 1] = 1.0
+    state.parameters[:, 3] = 1.0
+    state.top_k[:] = 0
+    state.grammar_enabled[:] = 0
+    return state
+
+
+def _make_verify(batch, width, vocab, target_probs, drafts, limits, *, point_mass, copy_supported, draft_probs, seed):
+    state = _state(batch, vocab, seed)
+    slots = torch.arange(batch, dtype=torch.int32)
+    generations = torch.full((batch,), 5, dtype=torch.int64)
+    live_rows = torch.tensor([batch], dtype=torch.int32)
+    rng = SpeculativeRngState.allocate(torch.device("cpu"), capacity=max(batch, 4))
+    rng.generation[:] = 5
+    rng.target_offset[:] = 0
+    target_masses = target_probs.sum(-1, keepdim=True)
+    draft_masses = None if draft_probs is None else draft_probs.sum(-1, keepdim=True)
+    verify = vs.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, target_probs, state, slots, generations, live_rows,
+        start=0, runtime=None, session=None, coordinator=None, name="production.verify",
+        rng=rng,
+        draft_valid=torch.ones_like(drafts, dtype=torch.bool),
+        target_valid=torch.ones((batch, width), dtype=torch.bool),
+        token_limits=limits,
+        target_tile_masses=target_masses,
+        draft_tile_masses=draft_masses,
+        point_mass_proposal=point_mass,
+        copy_offered_mask_supported=copy_supported,
+    )
+    verify.prepare()
+    return verify, target_masses, draft_masses
+
+
+def _result(output, limit):
+    return {
+        "valid": output.valid.tolist(),
+        "accepted": output.accepted_drafts.tolist(),
+        "proposed": output.proposed_count.tolist(),
+        "tokens": output.token_ids[:, :limit].tolist(),
+        "survival": output.survival[:, : max(limit - 1, 1)].tolist(),
+    }
+
+
+def _pure_copy():
+    batch, width, vocab = 1, 16, 64
+    target = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    for step in range(width - 1):
+        token = step + 1
+        drafts[0, step] = token
+        target[0, step, token] = 1.0
+    target[0, width - 1, 7] = 1.0
+    limits = torch.full((batch,), width, dtype=torch.int32)
+    verify, masses, _ = _make_verify(
+        batch, width, vocab, target, drafts, limits,
+        point_mass=True, copy_supported=False, draft_probs=None, seed=11,
+    )
+    full_run = verify.run(
+        None, drafts, target, torch.ones_like(drafts, dtype=torch.bool),
+        torch.ones((batch, width), dtype=torch.bool),
+        token_limits=limits, target_tile_masses=masses,
+    )
+    verify_bound, _, _ = _make_verify(
+        batch, width, vocab, target, drafts, limits,
+        point_mass=True, copy_supported=False, draft_probs=None, seed=11,
+    )
+    full_bound = verify_bound()
+
+    reject_target = target.clone()
+    reject_target[0, 1] = 0.0
+    reject_target[0, 1, 5] = 1.0
+    reject_drafts = drafts.clone()
+    reject_drafts[0, 1] = 2
+    reject_limits = torch.tensor([4], dtype=torch.int32)
+    verify_reject, reject_masses, _ = _make_verify(
+        batch, width, vocab, reject_target, reject_drafts, reject_limits,
+        point_mass=True, copy_supported=False, draft_probs=None, seed=11,
+    )
+    rejected = verify_reject.run(
+        None, reject_drafts, reject_target, torch.ones_like(reject_drafts, dtype=torch.bool),
+        torch.ones((batch, width), dtype=torch.bool),
+        token_limits=reject_limits, target_tile_masses=reject_masses,
+    )
+
+    eps_target = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    eps_drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    eps_drafts[0, 0] = 0
+    eps_target[0, 0, 0] = 0.9995
+    eps_target[0, 1, 3] = 1.0
+    eps_limits = torch.tensor([2], dtype=torch.int32)
+    verify_eps, eps_masses, _ = _make_verify(
+        batch, width, vocab, eps_target, eps_drafts, eps_limits,
+        point_mass=True, copy_supported=False, draft_probs=None, seed=26730645,
+    )
+    zero_residual = verify_eps.run(
+        None, eps_drafts, eps_target, torch.ones_like(eps_drafts, dtype=torch.bool),
+        torch.ones((batch, width), dtype=torch.bool),
+        token_limits=eps_limits, target_tile_masses=eps_masses,
+    )
+    return {
+        "full_run": _result(full_run, width),
+        "full_bound": _result(full_bound, width),
+        "rejected": _result(rejected, 4),
+        "zero_residual": _result(zero_residual, 2),
+    }
+
+
+def _hybrid_copy():
+    batch, width, vocab = 1, 8, 64
+    target = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    draft_probs = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
+    drafts[0, 0] = 0
+    target[0, 0, 0] = 0.2
+    target[0, 0, 1] = 0.8
+    draft_probs[0, 0, 1] = 1.0
+    for step in range(1, width):
+        target[0, step, 5] = 1.0
+    for step in range(1, width - 1):
+        drafts[0, step] = step
+        draft_probs[0, step, step] = 1.0
+    limits = torch.tensor([2], dtype=torch.int32)
+    mask = torch.tensor([1], dtype=torch.int64)
+    zero_mask = torch.zeros((batch,), dtype=torch.int64)
+
+    verify_masked, masses, draft_masses = _make_verify(
+        batch, width, vocab, target, drafts, limits,
+        point_mass=False, copy_supported=True, draft_probs=draft_probs, seed=26730645,
+    )
+    masked = verify_masked.run(
+        draft_probs, drafts, target, torch.ones_like(drafts, dtype=torch.bool),
+        torch.ones((batch, width), dtype=torch.bool),
+        token_limits=limits, target_tile_masses=masses, draft_tile_masses=draft_masses,
+        copy_offered_mask=mask,
+    )
+    verify_unmasked, masses2, draft_masses2 = _make_verify(
+        batch, width, vocab, target, drafts, limits,
+        point_mass=False, copy_supported=True, draft_probs=draft_probs, seed=26730645,
+    )
+    unmasked = verify_unmasked.run(
+        draft_probs, drafts, target, torch.ones_like(drafts, dtype=torch.bool),
+        torch.ones((batch, width), dtype=torch.bool),
+        token_limits=limits, target_tile_masses=masses2, draft_tile_masses=draft_masses2,
+        copy_offered_mask=zero_mask,
+    )
+
+    verify_bound, _, _ = _make_verify(
+        batch, width, vocab, target, drafts, limits,
+        point_mass=False, copy_supported=True, draft_probs=draft_probs, seed=26730645,
+    )
+    verify_bound.copy_offered_mask.copy_(mask)
+    captured = verify_bound()
+    verify_kw, _, _ = _make_verify(
+        batch, width, vocab, target, drafts, limits,
+        point_mass=False, copy_supported=True, draft_probs=draft_probs, seed=26730645,
+    )
+    captured_kw = verify_kw(copy_offered_mask=mask)
+    return {
+        "masked": _result(masked, 2),
+        "unmasked": _result(unmasked, 2),
+        "captured": _result(captured, 2),
+        "captured_kw": _result(captured_kw, 2),
+    }
+
+
+print(json.dumps(_pure_copy() if sys.argv[1] == "pure" else _hybrid_copy()))
+"""
+
+
+def _run_production_verification(case: str):
+    import json
+    import subprocess
+    import sys
+
+    env = dict(os.environ, TRITON_INTERPRET="1", PYTHONDONTWRITEBYTECODE="1", CUDA_VISIBLE_DEVICES="")
+    proc = subprocess.run(
+        [sys.executable, "-c", _PRODUCTION_VERIFICATION_DRIVER, case],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_production_vocabulary_verification_point_mass_copy_and_fp32_fallback():
+    result = _run_production_verification("pure")
+    full_tokens = list(range(1, 16)) + [7]
+    for key in ("full_run", "full_bound"):
+        assert result[key]["valid"] == [True]
+        assert result[key]["accepted"] == [15]
+        assert result[key]["proposed"] == [16]
+        assert result[key]["tokens"] == [full_tokens]
+        assert result[key]["survival"] == [[1.0] * 15]
+    assert result["rejected"]["valid"] == [True]
+    assert result["rejected"]["accepted"] == [1]
+    assert result["rejected"]["proposed"] == [2]
+    assert result["rejected"]["tokens"] == [[1, 5, -1, -1]]
+    zero = result["zero_residual"]
+    assert zero["valid"] == [True]
+    assert zero["accepted"] == [0]
+    assert zero["proposed"] == [1]
+    assert zero["tokens"] == [[0, -1]]
+    assert zero["survival"][0][0] == pytest.approx(0.9995, rel=0.0, abs=1e-6)
+
+
+def test_production_vocabulary_verification_hybrid_copy_mask_changes_acceptance():
+    result = _run_production_verification("hybrid")
+    assert result["masked"]["valid"] == [True]
+    assert result["masked"]["accepted"] == [0]
+    assert result["masked"]["proposed"] == [1]
+    assert result["masked"]["tokens"] == [[1, -1]]
+    assert result["masked"]["survival"][0][0] == pytest.approx(0.2, rel=0.0, abs=1e-6)
+    assert result["unmasked"]["valid"] == [True]
+    assert result["unmasked"]["accepted"] == [1]
+    assert result["unmasked"]["proposed"] == [2]
+    assert result["unmasked"]["tokens"] == [[0, 5]]
+    assert result["unmasked"]["survival"][0][0] == pytest.approx(1.0, rel=0.0, abs=1e-6)
+    assert result["captured"] == result["masked"]
+    assert result["captured_kw"] == result["masked"]
+
