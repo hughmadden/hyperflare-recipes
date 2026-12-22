@@ -252,3 +252,116 @@ def test_mistral5_quantize_draft_head_forwards_norm_importance(monkeypatch) -> N
     assert load_calls[0][1] == "nvfp4"
     assert load_calls[0][2] is norm_w
     assert loaded.mtp is not None and loaded.mtp.draft_head == "quantized-draft-head"
+
+
+def test_deepseek41_model_weights_load_forwards_draft_norm_importance(monkeypatch) -> None:
+    """DeepSeek V4.1 ModelWeights.load passes norm_channel_importance(draft.norm) to nvfp4_draft_head."""
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41 import weights as ds41_weights
+
+    hidden_size = 256
+    vocab_rows = 64
+    markov_rank = 128
+    gen = torch.Generator().manual_seed(4100)
+    lm_head = (torch.randn((vocab_rows, hidden_size), generator=gen) * 0.02).to(torch.bfloat16)
+    lm_head[:, 11] *= 7.0
+    lm_head[:, 75] *= 6.0
+    draft_norm = torch.full((hidden_size,), 2.0, dtype=torch.bfloat16)
+    draft_norm[[3, 19, 35, 67]] = 12.0
+    markov_head = (torch.randn((vocab_rows, markov_rank), generator=gen) * 0.02).to(torch.bfloat16)
+
+    fake_blockscaled = types.ModuleType("b12x.gemm.blockscaled")
+    fake_quant = types.ModuleType("b12x.quantization")
+    fake_blockscaled.pack_weight = lambda values, scale_mma, *, recipe, global_scale, global_scale_kind, allocate: (
+        SimpleNamespace(
+            values=values,
+            scales=scale_mma,
+            global_scale=global_scale,
+            recipe=recipe,
+            global_scale_kind=global_scale_kind,
+        )
+    )
+    fake_quant.swizzle_block_scale = lambda scales, *, allocate: scales.clone()
+    monkeypatch.setitem(sys.modules, "b12x", types.ModuleType("b12x"))
+    monkeypatch.setitem(sys.modules, "b12x.gemm", types.ModuleType("b12x.gemm"))
+    monkeypatch.setitem(sys.modules, "b12x.gemm.blockscaled", fake_blockscaled)
+    monkeypatch.setitem(sys.modules, "b12x.quantization", fake_quant)
+
+    calls: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+    real_nvfp4_draft_head = ds41_weights.nvfp4_draft_head
+
+    def _spy_nvfp4_draft_head(weight, *, rows_per_chunk=1024, channel_importance=None):
+        calls.append((weight, channel_importance))
+        return real_nvfp4_draft_head(
+            weight, rows_per_chunk=rows_per_chunk, channel_importance=channel_importance
+        )
+
+    fake_draft = ds41_weights.DSparkWeights(
+        layers=(),
+        main_projection=torch.zeros(1),
+        context_kv=torch.zeros(1),
+        main_norm=torch.ones(hidden_size, dtype=torch.bfloat16),
+        norm=draft_norm,
+        markov_embedding=torch.zeros(1),
+        markov_head=markov_head,
+    )
+
+    class _FakeLoader:
+        def __init__(self, manifest, device, **kwargs):
+            self._sources = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def load_tensors(self, names):
+            return (torch.zeros(1), torch.ones(hidden_size, dtype=torch.bfloat16))
+
+        def load_padded_tensor(self, name, *, rows):
+            assert name == "head.weight"
+            return lm_head
+
+        def load_layer(self, index):
+            return SimpleNamespace()
+
+    fake_config = SimpleNamespace(layers=0, vision=None, text={"hidden_size": hidden_size})
+    monkeypatch.setattr(ds41_weights.ModelConfig, "load", staticmethod(lambda _path: fake_config))
+    monkeypatch.setattr(ds41_weights, "DeepSeekWeightLoader", _FakeLoader)
+    monkeypatch.setattr(ds41_weights.DSparkWeights, "load", classmethod(lambda cls, loader, **kw: fake_draft))
+    monkeypatch.setattr(ds41_weights, "nvfp4_draft_head", _spy_nvfp4_draft_head)
+    monkeypatch.setattr(ds41_weights, "allocated_tensor_bytes", lambda _dev: 0)
+    monkeypatch.setattr(ds41_weights, "annotate_deepseek41_weights", lambda *a, **kw: None)
+
+    loaded = ds41_weights.ModelWeights.load(
+        SimpleNamespace(metadata_path="unused"),
+        "cpu",
+        shard=TensorParallelShard(0, 1),
+        dspark=True,
+        draft_head_quantization="nvfp4",
+        markov_head_quantization="nvfp4",
+    )
+
+    assert len(calls) == 2
+    head_w, head_imp = calls[0]
+    markov_w, markov_imp = calls[1]
+    assert head_w is lm_head
+    assert head_imp is not None
+    assert head_imp.shape == (hidden_size,)
+    assert head_imp.shape[0] == lm_head.shape[1]
+    torch.testing.assert_close(head_imp, norm_channel_importance(draft_norm))
+    assert markov_w is markov_head
+    assert markov_imp is None
+
+    # Verify weighted MSE <= RTN on every 16-element block and overall reduction vs RTN.
+    packed = loaded.draft.draft_head
+    deq = _dequantize_packed_nvfp4(packed.values, packed.scales, packed.global_scale).view(
+        vocab_rows, hidden_size
+    )
+    rtn = _rtn_dequantize_nvfp4(lm_head)
+    imp = norm_channel_importance(draft_norm)
+    rtn_blk = ((rtn - lm_head.float()).pow(2) * imp.unsqueeze(0)).view(vocab_rows, hidden_size // 16, 16).sum(-1)
+    opt_blk = ((deq - lm_head.float()).pow(2) * imp.unsqueeze(0)).view(vocab_rows, hidden_size // 16, 16).sum(-1)
+    assert bool((opt_blk <= rtn_blk + 1e-9).all())
+    assert opt_blk.sum().item() < rtn_blk.sum().item() * 0.85

@@ -146,6 +146,25 @@ class ExpertBenchmarkInputs:
             logits.scatter_(1, self.long_routes[index], self.route_scores)
 
 
+def state_accepts_prequant_mxfp8_sidecars(
+    state,
+    tokens: int,
+    *,
+    has_router_logits: bool = False,
+) -> bool:
+    """Return True when ``state.bind(...)`` accepts pre-quantized MXFP8 sidecars."""
+    if has_router_logits:
+        return False
+    variant = state.for_tokens(int(tokens)) if hasattr(state, "for_tokens") else state
+    if getattr(variant, "sm89_launches", None) is not None:
+        return True
+    if getattr(variant, "compact_launches", None) is not None:
+        return not bool(
+            getattr(getattr(variant, "config", None), "compact_fuse_input_quantization", False)
+        )
+    return not (hasattr(variant, "sm89_launches") or hasattr(variant, "compact_launches"))
+
+
 def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
                    a_scales=None, prequant_mxfp8: bool = False):
@@ -156,12 +175,20 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
             a_scales=a_scales, prequant_mxfp8=prequant_mxfp8))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
+    accepts_prequant = (
+        operands.prequant_a_values is not None
+        and state_accepts_prequant_mxfp8_sidecars(
+            state,
+            source.shape[0],
+            has_router_logits="router_logits" in operands.route_inputs,
+        )
+    )
     prequant_kwargs = (
         {
             "prequant_a_values": operands.prequant_a_values,
             "prequant_a_scales": operands.prequant_a_scales,
         }
-        if operands.prequant_a_values is not None
+        if accepts_prequant
         else {}
     )
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,

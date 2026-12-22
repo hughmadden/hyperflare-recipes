@@ -447,12 +447,14 @@ def test_pre_o_proj_sm120_cubin(width, rank, tensor_strength, inplace):
     signature = {
         "InPtr": "constexpr" if inplace else "*bf16", "ReadPtr": "*bf16", "OutPtr": "*bf16",
         "BasisPtr": "*fp32", "ReadBasisPtr": "*fp32", "GainPtr": "*fp32", "ScalePtr": "*fp32",
-        "StrengthPtr": "*fp32", "strength": "fp32", "in_row_stride": "i32", "read_row_stride": "i32",
+        "StrengthPtr": "*fp32", "ResPtr": "*bf16", "strength": "fp32", "in_row_stride": "i32",
+        "read_row_stride": "i32",
         "out_row_stride": "i32", "basis_row_stride": "i32", "read_basis_row_stride": "i32",
-        "scale_row_stride": "i32", "strength_stride": "i32",
+        "scale_row_stride": "i32", "strength_stride": "i32", "res_row_stride": "i32",
     }
     constants = dict(HIDDEN=4096, READ_WIDTH=width, RANK=rank, HAS_STRENGTH=True,
-                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, BLOCK_D=1024)
+                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, HAS_RESIDUAL=False,
+                     BLOCK_D=1024)
     if inplace:
         constants["InPtr"] = None
     source = ASTSource(fn=kernel, signature=signature, constexprs=constants)
@@ -574,3 +576,21 @@ def test_tensor_strength_requires_one_fp32_value(strength):
 def test_tensor_strength_must_share_output_device():
     with pytest.raises(ValueError, match="same device"):
         project_subspace_steering(torch.ones(1, 2), torch.ones(2), torch.ones(1, device="meta"), torch.ones(1, 1))
+
+@pytest.mark.parametrize("gain", [None, torch.tensor([0.5, -0.25])])
+def test_fused_residual_matches_unfused_and_validates(gain):
+    x = torch.tensor([[1.5, -0.5], [2.0, 1.0], [-1.0, 0.25]], dtype=torch.bfloat16)
+    res = torch.tensor([[0.25, 0.5], [-0.5, 1.25], [3.0, -0.75]], dtype=torch.bfloat16)
+    scales = torch.tensor([[0.0], [-0.0], [1.0]])
+    basis = torch.tensor([1.0, 0.0])
+    for strength in (0.0, 3.26, torch.tensor([3.26])):
+        unfused = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
+        fused = project_subspace_steering(x, basis, strength, scales, gain_delta=gain, residual=res)
+        assert torch.equal(fused.view(torch.uint16), (res + unfused).view(torch.uint16))
+        assert torch.equal(fused[:2].view(torch.uint16), (res + x)[:2].view(torch.uint16))
+    with pytest.raises(ValueError, match="same device"):
+        project_subspace_steering(x, basis, 1.0, scales, residual=res.to("meta"))
+    with pytest.raises(ValueError, match="shape and dtype"):
+        project_subspace_steering(x, basis, 1.0, scales, residual=res[:1])
+    with pytest.raises(ValueError, match="shape and dtype"):
+        project_subspace_steering(x, basis, 1.0, scales, residual=res.float())

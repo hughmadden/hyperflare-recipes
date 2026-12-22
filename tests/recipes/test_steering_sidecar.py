@@ -917,6 +917,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "GainPtr": "*fp32",
         "ScalePtr": "*fp32",
         "StrengthPtr": "*fp32",
+        "ResPtr": "*bf16",
         "strength": "fp64",  # Whole-forward compilation may widen Python floats.
         "in_row_stride": "i32",
         "read_row_stride": "i32",
@@ -925,23 +926,29 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "read_basis_row_stride": "i32",
         "scale_row_stride": "i32",
         "strength_stride": "i32",
+        "res_row_stride": "i32",
     }
-    for hidden, rank, has_strength, has_gain, tensor_strength in (
-        (5120, 1, True, True, True),
-        (5120, 1, True, False, True),
-        (5120, 1, True, True, False),
-        (5120, 1, True, False, False),
-        (5120, 1, False, True, False),
-        (2560, 2, True, False, False),
-        (4096, 1, True, False, False),
-        (4096, 2, True, False, False),
-        (4096, 3, True, False, False),
-        (4096, 3, True, False, True),
-        (8192, 1, True, False, False),
-        (8192, 3, True, False, True),
+    for hidden, rank, has_strength, has_gain, tensor_strength, has_residual in (
+        (5120, 1, True, True, True, False),
+        (5120, 1, True, False, True, False),
+        (5120, 1, True, False, True, True),
+        (5120, 1, True, True, True, True),
+        (5120, 1, True, True, False, False),
+        (5120, 1, True, False, False, True),
+        (5120, 1, False, True, False, False),
+        (5120, 1, False, True, False, True),
+        (2560, 2, True, False, False, False),
+        (2560, 2, True, False, False, True),
+        (4096, 1, True, False, False, False),
+        (4096, 2, True, False, False, False),
+        (4096, 3, True, False, False, False),
+        (4096, 3, True, False, True, False),
+        (8192, 1, True, False, False, False),
+        (8192, 3, True, False, True, False),
     ):
         for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
-            variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
+            variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr,
+                                             "ResPtr": out_ptr}
             constexprs = {
                 "ReadPtr": None,
                 "HIDDEN": hidden,
@@ -950,6 +957,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
                 "HAS_STRENGTH": has_strength,
                 "STRENGTH_IS_TENSOR": tensor_strength,
                 "HAS_GAIN": has_gain,
+                "HAS_RESIDUAL": has_residual,
                 "BLOCK_D": 1024,
             }
             if in_ptr == "constexpr":

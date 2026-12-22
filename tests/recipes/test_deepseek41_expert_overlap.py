@@ -855,3 +855,42 @@ def test_layer_passes_prequant_mxfp8_flag_matching_split_mhc(monkeypatch, split_
     assert layer.split_mhc is split_mhc
     assert len(expert_kwargs) == 1
     assert expert_kwargs[0]["prequant_mxfp8"] is split_mhc
+
+def test_shared_expert_flags_ops_preserve_split_down_phases_for_launch_order_two(monkeypatch):
+    from hyperflare_recipes.components import expert_overlap
+
+    phases = []
+    waits = []
+    import contextlib
+
+    class _Stream:
+        def wait_stream(self, other):
+            waits.append(other)
+
+    main_stream = _Stream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: main_stream)
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda stream, device=None: _Stream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
+    monkeypatch.setattr(
+        expert_overlap,
+        "_run_shared_expert",
+        lambda *args, **kwargs: phases.append(kwargs.get("phase")),
+    )
+    src = torch.zeros((1, 4))
+    weights = [torch.zeros(1)]
+    outputs = [torch.zeros(1), torch.zeros(1), torch.zeros(1)]
+    encoded = [torch.zeros(1), torch.zeros(1)]
+    start_args = (
+        src, weights, [None], [None], [None], [1], outputs, torch.zeros(1),
+        [torch.zeros(1)], [0], [0], "swiglu", float("inf"), True, 0, 2,
+        encoded, [0, 1], [0], [src],
+    )
+    expert_overlap._start_shared_expert_flags._init_fn(*start_args)
+    join_args = (
+        src, src, weights, [None], [None], [None], [1], outputs, torch.zeros(1),
+        [torch.zeros(1)], [0], [0], "swiglu", float("inf"), True, 0, 2,
+        encoded, [0, 1], [0],
+    )
+    expert_overlap._join_shared_expert_flags._init_fn(*join_args)
+    assert phases == [1, 2]
+    assert len(waits) >= 2

@@ -386,3 +386,97 @@ def test_side_streams_close_fails_closed_while_in_flight_and_rejects_post_close_
     finally:
         side_streams._EVENTS.pop(h1, None)
         side_streams._TASKS.pop(h1, None)
+
+
+def test_side_streams_aot_unbacked_handle_traces_without_specializing_or_requiring_tasks():
+    """AOT unbacked_sources turns Task.handle into an unbacked SymInt and workers have empty _TASKS."""
+    from hyperflare_recipes.components import side_streams
+
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.handle = 999_997
+    task.stream_handle = 4321
+    task.run = lambda inputs, outputs: None
+    task.purpose = "aot-unbacked-test"
+    task.low_priority = False
+    task.high_priority = False
+    task._closed = False
+    assert task.handle not in side_streams._TASKS
+
+    graphs = []
+    seen_examples = []
+
+    def _capture_backend(gm, examples):
+        graphs.append(gm)
+        seen_examples.append(examples)
+        return lambda *args: (next(a for a in reversed(args) if isinstance(a, torch.Tensor)) + 1,)
+
+    anchor = torch.zeros((1,), dtype=torch.bfloat16)
+    inp = torch.zeros((4, 4), dtype=torch.bfloat16)
+    out = torch.zeros((4, 4), dtype=torch.bfloat16)
+
+    def _fn(a, x, y):
+        task.launch(a, (x,), (y,))
+        task.join(a, (x,), (y,))
+        return y + 1
+
+    with torch.compiler.config.patch(unbacked_sources=r".*\.(?:[A-Za-z0-9_]*handle)"):
+        compiled = torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)
+        res = compiled(anchor, inp, out)
+        assert res.shape == out.shape
+        assert len(graphs) == 1
+        assert any(isinstance(v, torch.SymInt) for v in seen_examples[0])
+
+        task._closed = True
+        with pytest.raises(RuntimeError, match="closed"):
+            torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)(anchor, inp, out)
+
+
+def test_side_streams_aot_tracing_does_not_guard_on_task_run_type():
+    """compile_pool pickles local Task.run closures as _Unavailable; tracing must not guard on task.run."""
+    from hyperflare_recipes.components import side_streams
+
+    class _UnavailableStub:
+        pass
+
+    task = side_streams.Task.__new__(side_streams.Task)
+    task.handle = 999_998
+    task.stream_handle = 4322
+    task.run = _UnavailableStub()
+    task.purpose = "aot-unavailable-run-test"
+    task.low_priority = False
+    task.high_priority = False
+    task._closed = False
+
+    compile_count = [0]
+
+    def _capture_backend(gm, examples):
+        compile_count[0] += 1
+        return lambda *args: (next(a for a in reversed(args) if isinstance(a, torch.Tensor)) + 1,)
+
+    anchor = torch.zeros((1,), dtype=torch.bfloat16)
+    inp = torch.zeros((4, 4), dtype=torch.bfloat16)
+    out = torch.zeros((4, 4), dtype=torch.bfloat16)
+
+    def _fn(t, a, x, y):
+        t.launch(a, (x,), (y,))
+        t.join(a, (x,), (y,))
+        return y + 1
+
+    with torch.compiler.config.patch(unbacked_sources=r".*\.(?:[A-Za-z0-9_]*handle)"):
+        compiled = torch.compile(_fn, fullgraph=True, dynamic=False, backend=_capture_backend)
+        res1 = compiled(task, anchor, inp, out)
+        assert res1.shape == out.shape
+        assert compile_count[0] == 1
+
+        live_task = side_streams.Task.__new__(side_streams.Task)
+        live_task.handle = 999_999
+        live_task.stream_handle = 4323
+        live_task.run = lambda inputs, outputs: None
+        live_task.purpose = "aot-unavailable-run-test"
+        live_task.low_priority = False
+        live_task.high_priority = False
+        live_task._closed = False
+
+        res2 = compiled(live_task, anchor, inp, out)
+        assert res2.shape == out.shape
+        assert compile_count[0] == 1

@@ -20,7 +20,10 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+import weakref
+from weakref import WeakKeyDictionary
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -49,6 +52,9 @@ L2_PREFETCH_STREAM_PURPOSE = "l2-prefetch"
 
 _PREPARED_PREFETCH_LAUNCHERS: dict[tuple[object, ...], object] = {}
 register_program_cache(_PREPARED_PREFETCH_LAUNCHERS)
+_SESSION_L2_PREFETCHES: WeakKeyDictionary[object, list[weakref.ref["PreparedL2Prefetch"]]] = (
+    WeakKeyDictionary()
+)
 
 
 @dsl_user_op
@@ -599,7 +605,9 @@ class PreparedL2Prefetch:
         purpose: str = L2_PREFETCH_STREAM_PURPOSE,
         low_priority: bool = True,
         session=None,
+        _launcher: Callable[..., None] | None = None,
     ) -> None:
+        self._closed = False
         self.device = torch.device(device)
         self.tensors = collect_prefetch_tensors(tensors, device=self.device, max_count=3)
         self.max_ns = int(max_ns)
@@ -607,7 +615,7 @@ class PreparedL2Prefetch:
         self.grid_x = int(grid_x)
         self.purpose = str(purpose)
         self.low_priority = bool(low_priority)
-        self._launcher: Callable[..., None] | None = None
+        self._launcher: Callable[..., None] | None = _launcher
         self.task: side_streams.Task | None = None
         if self.tensors and self.device.type == "cuda":
             self.task = side_streams.register(
@@ -616,14 +624,45 @@ class PreparedL2Prefetch:
                 self.device,
                 low_priority=self.low_priority,
             )
-            if session is not None:
-                register_finalizer(session, self._finalize)
-            else:
-                self._finalize()
+            try:
+                _register_session_l2_prefetch(session, self)
+                if session is not None:
+                    register_finalizer(session, self._finalize)
+                else:
+                    self._finalize()
+            except BaseException:
+                self.close()
+                raise
 
     @property
     def active(self) -> bool:
-        return self.task is not None and bool(self.tensors)
+        return (not self._closed) and self.task is not None and bool(self.tensors)
+
+    def clone(self, *, session=None) -> "PreparedL2Prefetch":
+        """Create an independent prefetch task over the same persistent weight tensors."""
+        return PreparedL2Prefetch(
+            self.tensors,
+            device=self.device,
+            max_ns=self.max_ns,
+            pace_ns=self.pace_ns,
+            grid_x=self.grid_x,
+            purpose=self.purpose,
+            low_priority=self.low_priority,
+            session=session,
+            _launcher=self._launcher,
+        )
+
+    def close(self) -> None:
+        """Idempotently deregister the side-stream task and release bound weight references."""
+        if self._closed:
+            return
+        task = self.task
+        if task is not None:
+            task.close()
+        self.task = None
+        self.tensors = ()
+        self._launcher = None
+        self._closed = True
 
     def _finalize(self) -> None:
         if self.active and self._launcher is None:
@@ -677,13 +716,194 @@ class PreparedL2Prefetch:
         self.task.join(dependency, self.tensors, outs)
 
 
+def _register_session_l2_prefetch(session, pf) -> None:
+    if session is None:
+        return
+    try:
+        _SESSION_L2_PREFETCHES.setdefault(session, []).append(weakref.ref(pf))
+    except TypeError:
+        pass
+
+
+def _live_session_l2_prefetches(session) -> list[PreparedL2Prefetch]:
+    if session is None:
+        return []
+    try:
+        refs = _SESSION_L2_PREFETCHES.get(session)
+    except TypeError:
+        return []
+    if not refs:
+        return []
+    out: list[PreparedL2Prefetch] = []
+    seen: set[int] = set()
+    for ref in refs:
+        pf = ref()
+        if pf is not None and id(pf) not in seen:
+            seen.add(id(pf))
+            out.append(pf)
+    return out
+
+
+def session_l2_prefetch_resources(session) -> tuple[PreparedL2Prefetch, ...]:
+    """Return live L2 prefetch helpers registered for ``session``."""
+    return tuple(_live_session_l2_prefetches(session))
+
+
+def close_session_l2_prefetches(session) -> None:
+    """Close every live L2 prefetch helper registered for ``session``."""
+    if session is None:
+        return
+    try:
+        refs = _SESSION_L2_PREFETCHES.pop(session, [])
+    except TypeError:
+        return
+    seen: set[int] = set()
+    first_error = None
+    for ref in refs:
+        pf = ref()
+        if pf is None or id(pf) in seen:
+            continue
+        seen.add(id(pf))
+        try:
+            pf.close()
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+
+
+_L2_PREFETCH_TRAVERSAL_ATTRS = (
+    "forward",
+    "decoder",
+    "target",
+    "source",
+    "draft",
+    "layers",
+    "attention",
+    "entry_l2_prefetch",
+    "head_l2_prefetch",
+    "wo_l2_prefetch",
+    "layer_wo_l2_prefetches",
+)
+
+
+def collect_l2_prefetch_resources(*roots) -> tuple[PreparedL2Prefetch, ...]:
+    """Walk prepared forward graphs and return deduplicated L2 prefetch helpers."""
+    collected: list[PreparedL2Prefetch] = []
+    seen_objects: set[int] = set()
+    seen_resources: set[int] = set()
+    queue: deque[object] = deque(roots)
+    while queue:
+        obj = queue.popleft()
+        if obj is None:
+            continue
+        oid = id(obj)
+        if oid in seen_objects:
+            continue
+        seen_objects.add(oid)
+        if isinstance(obj, PreparedL2Prefetch):
+            if oid not in seen_resources:
+                seen_resources.add(oid)
+                collected.append(obj)
+            continue
+        if isinstance(obj, Mapping):
+            queue.extend(obj.values())
+            continue
+        if isinstance(obj, (list, tuple)):
+            queue.extend(obj)
+            continue
+        if isinstance(obj, (str, bytes, bool, int, float, torch.Tensor)):
+            continue
+        resolver = getattr(obj, "l2_prefetch_resources", None)
+        if callable(resolver):
+            try:
+                resources = resolver()
+            except Exception:
+                resources = ()
+            if isinstance(resources, PreparedL2Prefetch):
+                queue.append(resources)
+            elif resources is not None:
+                try:
+                    queue.extend(resources)
+                except TypeError:
+                    pass
+        for attr in _L2_PREFETCH_TRAVERSAL_ATTRS:
+            try:
+                value = getattr(obj, attr, None)
+            except Exception:
+                continue
+            if value is not None:
+                queue.append(value)
+    return tuple(collected)
+
+
+class L2PrefetchCloser:
+    """Idempotently close collected L2 prefetches and their session registrations."""
+
+    def __init__(self, session=None, resources=()):
+        self._closed = False
+        self._session_ref = None
+        self._session_strong = None
+        if session is not None:
+            try:
+                self._session_ref = weakref.ref(session)
+            except TypeError:
+                self._session_strong = session
+        dedup: list[PreparedL2Prefetch] = []
+        seen: set[int] = set()
+        for pf in resources:
+            if pf is not None and id(pf) not in seen:
+                seen.add(id(pf))
+                dedup.append(pf)
+        self._resources = tuple(dedup)
+
+    def _resolve_session(self):
+        if self._session_ref is not None:
+            return self._session_ref()
+        return self._session_strong
+
+    def l2_prefetch_resources(self) -> tuple:
+        return self._resources
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        resources = self._resources
+        session = self._resolve_session()
+        remaining = []
+        first_error = None
+        for pf in resources:
+            try:
+                pf.close()
+            except BaseException as error:
+                remaining.append(pf)
+                if first_error is None:
+                    first_error = error
+        try:
+            close_session_l2_prefetches(session)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+        self._resources = tuple(remaining)
+        if first_error is None:
+            self._session_ref = None
+            self._session_strong = None
+            self._closed = True
+        else:
+            raise first_error
+
+
 __all__ = [
     "DEFAULT_SIDE_GRID_X",
     "DEFAULT_SIDE_PACE_NS",
     "L2_PREFETCH_STREAM_PURPOSE",
+    "L2PrefetchCloser",
     "L2WeightPrefetchLaunch",
     "PREFETCH_CHUNK_BYTES",
     "PreparedL2Prefetch",
+    "close_session_l2_prefetches",
+    "collect_l2_prefetch_resources",
     "collect_prefetch_tensors",
     "contiguous_storage_view",
     "cp_async_bulk_prefetch_l2",
@@ -698,5 +918,6 @@ __all__ = [
     "ld_acquire_gpu_u64",
     "prefetch_range_paced_bounded",
     "prepare_l2_prefetch",
+    "session_l2_prefetch_resources",
     "st_release_cta_shared_u32",
 ]

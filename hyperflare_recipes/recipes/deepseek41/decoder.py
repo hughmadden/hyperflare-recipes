@@ -66,6 +66,7 @@ from hyperflare_recipes.components.moe import (
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
+from hyperflare_recipes.components.stream_fork import forward_execution
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.weight_gather import (
     DS41AttentionWeightGatherer,
@@ -5606,6 +5607,34 @@ class PreparedLayer:
         if self.concurrent_shared is not None:
             self.shared = None
 
+    def l2_prefetch_resources(self) -> tuple:
+        attn = getattr(self, "attention", None)
+        resources = getattr(attn, "l2_prefetch_resources", None)
+        if callable(resources):
+            return tuple(resources())
+        pf = getattr(attn, "wo_l2_prefetch", None)
+        return (pf,) if pf is not None else ()
+
+    def close(self) -> None:
+        first_error = None
+        attn = getattr(self, "attention", None)
+        if attn is not None:
+            try:
+                closer = getattr(attn, "close", None)
+                if callable(closer):
+                    closer()
+                    if getattr(attn, "wo_l2_prefetch", None) is not None:
+                        attn.wo_l2_prefetch = None
+                else:
+                    pf = getattr(attn, "wo_l2_prefetch", None)
+                    if pf is not None:
+                        pf.close()
+                        attn.wo_l2_prefetch = None
+            except BaseException as error:
+                first_error = error
+        if first_error is not None:
+            raise first_error
+
     def __call__(
         self,
         incoming,
@@ -5649,13 +5678,29 @@ class PreparedLayer:
         residual_handoff=None,
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
+        wo_l2_prefetch=None,
     ):
         run_fn = getattr(self, "_run", None)
-        incoming, next_mix, records, selection, _ = (
+        exec_fn = (
             run_fn
             if run_fn is not None
             else (lambda *args, **kwargs: PreparedLayer._run(self, *args, **kwargs))
-        )(
+        )
+        # Opaque calls register against the executing artifact, not the trace.
+        scope = (
+            nullcontext()
+            if (
+                torch.compiler.is_compiling()
+                or (
+                    getattr(self, "concurrent_shared", None) is None
+                    and wo_l2_prefetch is None
+                )
+            )
+            else forward_execution(self, incoming, pre_mix, metadata)
+        )
+        wo_pf_kw = {} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}
+        with scope:
+            incoming, next_mix, records, selection, _ = exec_fn(
             incoming,
             pre_mix,
             metadata,
@@ -5696,6 +5741,7 @@ class PreparedLayer:
             residual_handoff=residual_handoff,
             has_draft_ctx=has_draft_ctx,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
+            **wo_pf_kw,
         )
         return incoming, next_mix, records, selection
 
@@ -5824,7 +5870,7 @@ class PreparedLayer:
 
         def _combine(routed_out, shared_out):
             if steering is not None:
-                return routed_out + steer_shared_expert(shared_out, steering, token_scale)
+                return steer_shared_expert(shared_out, steering, token_scale, residual=routed_out)
             return routed_out + shared_out
 
         if getattr(self, "ffn_packed_gather", False):
@@ -5991,6 +6037,7 @@ class PreparedLayer:
         engram_gathered=None,
         ffn_engram_overlaps=None,
         shard_inputs=None,
+        wo_l2_prefetch=None,
     ):
         s_tok = self.shard_tokens
         steering = getattr(self, "steering", None)
@@ -6006,15 +6053,16 @@ class PreparedLayer:
                 incoming = (self.engram(incoming[0], metadata),)
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+        attn_pf_kw = {} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}
         if self.row_shard_attn:
-            attn_kw = {} if shard_inputs is None else {"shard_inputs": shard_inputs}
+            attn_kw = {**({} if shard_inputs is None else {"shard_inputs": shard_inputs}), **attn_pf_kw}
             attention_output, records, selection = self.attention(
                 norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw
             )
         else:
             norm_full = self.attn_gather(norm_sh)
             attended, records, selection = self.attention(
-                norm_full, metadata, selection, indices=indices, window_cache=window_cache
+                norm_full, metadata, selection, indices=indices, window_cache=window_cache, **attn_pf_kw
             )
             attention_output = self.attention_reduce(attended)
         if steering is not None:
@@ -6132,6 +6180,7 @@ class PreparedLayer:
         out_mlp_b_src=None,
         out_mlp_b_dst=None,
         deferred_src_b=None,
+        wo_l2_prefetch=None,
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
@@ -9496,6 +9545,7 @@ class PreparedLayer:
         residual_handoff=None,
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
+        wo_l2_prefetch=None,
     ):
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
@@ -9530,6 +9580,7 @@ class PreparedLayer:
                 out_mlp_b_src=out_mlp_b_src,
                 out_mlp_b_dst=out_mlp_b_dst,
                 deferred_src_b=deferred_src_b,
+                **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
             )
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
@@ -9545,6 +9596,7 @@ class PreparedLayer:
                 engram_gathered=engram_gathered,
                 ffn_engram_overlaps=ffn_engram_overlaps,
                 shard_inputs=shard_inputs,
+                **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
@@ -9857,6 +9909,7 @@ class PreparedLayer:
                     **({} if full_wo_pad is None else {"pad_rows": full_wo_pad}),
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
                     **({} if after_q_b is None else {"after_q_b": after_q_b}),
+                    **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
                 )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
@@ -9940,9 +9993,14 @@ class PreparedLayer:
                 partial_a = self.shared(norm_a, residual=routed_a)
             else:
                 shared_a = self.shared(norm_a)
-                if steering is not None:
-                    shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
-                partial_a = _add_and_pad_rows(routed_a, shared_a, h_pad)
+                if steering is not None and h_pad == h:
+                    partial_a = steer_shared_expert(
+                        shared_a, steering, token_scale[:h], residual=routed_a
+                    )
+                else:
+                    if steering is not None:
+                        shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
+                    partial_a = _add_and_pad_rows(routed_a, shared_a, h_pad)
             att_b_raw = self.cr_att_1.finish(p_att_b, partial_a)
             att_b = _unpad_rows(att_b_raw, h)
             p_mlp_a = _start_concurrent(
@@ -9977,9 +10035,14 @@ class PreparedLayer:
                 partial_b = self.shared(norm_b, residual=routed_b)
             else:
                 shared_b = self.shared(norm_b)
-                if steering is not None:
-                    shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
-                partial_b = _add_and_pad_rows(routed_b, shared_b, h_pad)
+                if steering is not None and h_pad == h:
+                    partial_b = steer_shared_expert(
+                        shared_b, steering, token_scale[h:], residual=routed_b
+                    )
+                else:
+                    if steering is not None:
+                        shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
+                    partial_b = _add_and_pad_rows(routed_b, shared_b, h_pad)
             mlp_a_raw = self.cr_mlp_0.finish(p_mlp_a, partial_b)
             mlp_a = _unpad_rows(mlp_a_raw, h)
             mlp1_anchors = (mlp_a,) if (self.defer_mlp_b or self.post is not None) else (res_a,)
@@ -10187,29 +10250,49 @@ class PreparedLayer:
                 )
         else:
             shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
-            if steering is not None:
+            fused_addend = getattr(self.mlp_reduce, "fused_addend", False)
+            fuse_steering = steering is not None and not fused_addend
+            if steering is not None and not fuse_steering:
                 shared = steer_shared_expert(shared, steering, token_scale)
             mlp_deps = (packed_blk0_dep,) if packed_blk0_dep is not None else ()
-            if split_mhc:
-                pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
-                mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
-            if getattr(self.mlp_reduce, "fused_addend", False):
-                output = (
-                    self.mlp_reduce(routed, addend=shared, dependencies=mlp_deps, **ar_live_kw)
-                    if mlp_deps
-                    else self.mlp_reduce(routed, addend=shared, **ar_live_kw)
+            if fuse_steering:
+                shared = steer_shared_expert(
+                    shared, steering, token_scale, residual=routed
                 )
-            else:
+                if split_mhc:
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared)
+                    mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
                 if full_pad > tokens:
-                    mlp_src = _add_and_pad_rows(routed, shared, full_pad)
+                    mlp_src = _pad_rows(shared, full_pad)
                 else:
-                    mlp_src = _pad_rows(routed + shared, full_pad)
+                    mlp_src = shared
                 output = _unpad_rows(
                     self.mlp_reduce(mlp_src, dependencies=mlp_deps, **ar_live_kw)
                     if mlp_deps
                     else self.mlp_reduce(mlp_src, **ar_live_kw),
                     tokens,
                 )
+            else:
+                if split_mhc:
+                    pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
+                    mlp_deps = (*mlp_deps, pending_ffn_hc.pre_out)
+                if fused_addend:
+                    output = (
+                        self.mlp_reduce(routed, addend=shared, dependencies=mlp_deps, **ar_live_kw)
+                        if mlp_deps
+                        else self.mlp_reduce(routed, addend=shared, **ar_live_kw)
+                    )
+                else:
+                    if full_pad > tokens:
+                        mlp_src = _add_and_pad_rows(routed, shared, full_pad)
+                    else:
+                        mlp_src = _pad_rows(routed + shared, full_pad)
+                    output = _unpad_rows(
+                        self.mlp_reduce(mlp_src, dependencies=mlp_deps, **ar_live_kw)
+                        if mlp_deps
+                        else self.mlp_reduce(mlp_src, **ar_live_kw),
+                        tokens,
+                    )
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
         incoming = (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
@@ -11752,6 +11835,47 @@ class PreparedDecoder:
         )
         self.local_logits = self.head.output if vocabulary_parallel else scratch.local_logits
         self.head.functional(session=session, dynamic_indices=True)
+
+    def l2_prefetch_resources(self) -> tuple:
+        out = []
+        seen = set()
+
+        def add(pf):
+            if pf is not None and id(pf) not in seen:
+                seen.add(id(pf))
+                out.append(pf)
+
+        for layer in getattr(self, "layers", ()) or ():
+            resolver = getattr(layer, "l2_prefetch_resources", None)
+            if callable(resolver):
+                try:
+                    resources = resolver()
+                except Exception:
+                    resources = ()
+                for pf in resources or ():
+                    add(pf)
+            else:
+                add(getattr(getattr(layer, "attention", None), "wo_l2_prefetch", None))
+        return tuple(out)
+
+    def close(self) -> None:
+        first_error = None
+        for layer in getattr(self, "layers", ()) or ():
+            try:
+                closer = getattr(layer, "close", None)
+                if callable(closer):
+                    closer()
+                else:
+                    attn = getattr(layer, "attention", None)
+                    pf = getattr(attn, "wo_l2_prefetch", None)
+                    if pf is not None:
+                        pf.close()
+                        attn.wo_l2_prefetch = None
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def release_outputs(self):
         self.scratch = self.metadata = self.output_scratch = self.output_metadata = None
