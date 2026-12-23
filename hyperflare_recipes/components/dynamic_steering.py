@@ -121,6 +121,7 @@ class DynamicSteeringBuffers:
 @triton.jit
 def _dynamic_steering_4stream_kernel(
     FlagsPtr,
+    SuppressPtr,
     AblateDirsPtr,
     AblateMetaPtr,
     AblateBetasPtr,
@@ -134,7 +135,11 @@ def _dynamic_steering_4stream_kernel(
     HIDDEN: tl.constexpr,
     MAX_ABLATE: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_SUPPRESS: tl.constexpr = False,
 ):
+    if HAS_SUPPRESS:
+        if tl.load(SuppressPtr).to(tl.int32) != 0:
+            return
     num_ablate = tl.load(FlagsPtr).to(tl.int32)
     any_add = tl.load(FlagsPtr + 1).to(tl.int32)
     if num_ablate <= 0 and any_add == 0:
@@ -232,7 +237,11 @@ def _apply_dynamic_steering_cpu(
     residual: torch.Tensor,
     steering: DynamicSteeringBuffers,
     layer_idx: int,
+    *,
+    suppress_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if suppress_flag is not None and int(suppress_flag[0].item()) != 0:
+        return residual
     num_ablate = int(steering.obs_steer_flags[0].item())
     any_add = int(steering.obs_steer_flags[1].item())
     if num_ablate <= 0 and any_add == 0:
@@ -303,8 +312,14 @@ def apply_dynamic_steering(
     steering: DynamicSteeringBuffers,
     *,
     layer_idx: int,
+    suppress_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply in-place dynamic directional ablation and 4-stream steering at layer ``layer_idx``."""
+    """Apply in-place dynamic directional ablation and 4-stream steering at layer ``layer_idx``.
+
+    When ``suppress_flag`` is provided (a 1-element ``int32`` device tensor, such as
+    the observatory ``suppress_steering`` control word on scored-prefill graphs) and
+    its value is non-zero, steering is bypassed without touching ``obs_steer_flags``.
+    """
     idx = _check_nonbool_int(layer_idx, "layer_idx")
     if not (0 <= idx < steering.num_layers):
         raise ValueError(f"layer_idx {idx} out of range 0..{steering.num_layers - 1}")
@@ -321,16 +336,26 @@ def apply_dynamic_steering(
         raise ValueError("apply_dynamic_steering requires unit inner stride on residual")
     if residual.device != steering.obs_steer_flags.device:
         raise ValueError("residual and steering buffers must reside on the same device")
+    if suppress_flag is not None:
+        if suppress_flag.ndim != 1 or suppress_flag.numel() < 1 or suppress_flag.dtype != torch.int32:
+            raise ValueError(
+                f"suppress_flag must be int32[>=1], got {suppress_flag.dtype}{tuple(suppress_flag.shape)}"
+            )
+        if suppress_flag.device != residual.device:
+            raise ValueError("suppress_flag must reside on the same device as residual")
     rows = residual.shape[0]
     if rows == 0:
         return residual
     if residual.device.type != "cuda":
-        return _apply_dynamic_steering_cpu(residual, steering, idx)
+        return _apply_dynamic_steering_cpu(residual, steering, idx, suppress_flag=suppress_flag)
 
     block_d = min(1024, triton.next_power_of_2(steering.hidden_size))
     num_warps = 8 if block_d >= 1024 else 4
+    has_suppress = suppress_flag is not None
+    suppress_ptr = suppress_flag if has_suppress else steering.obs_steer_flags
     torch.library.wrap_triton(_dynamic_steering_4stream_kernel)[(DYNAMIC_STEERING_STREAMS, rows)](
         steering.obs_steer_flags,
+        suppress_ptr,
         steering.obs_steer_ablate_dirs,
         steering.obs_steer_ablate_meta,
         steering.obs_steer_ablate_betas,
@@ -344,6 +369,7 @@ def apply_dynamic_steering(
         HIDDEN=steering.hidden_size,
         MAX_ABLATE=MAX_DYNAMIC_ABLATE,
         BLOCK_D=block_d,
+        HAS_SUPPRESS=has_suppress,
         num_warps=num_warps,
     )
     return residual

@@ -124,6 +124,11 @@ from hyperflare_recipes.components.lora_overlay import (
     LoraOverlayBuffers,
     LoraOverlayConfig,
 )
+from hyperflare_recipes.components.observatory import (
+    ObservatoryBuffers,
+    obs_proj_capture_logits,
+    obs_proj_override_hidden,
+)
 from hyperflare_recipes.components.moe import (
     FusedRouterCloser,
     close_session_fused_routers,
@@ -191,6 +196,8 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None, *, conf
     if config is not None:
         if getattr(config, "effective_dynamic_overlays", False):
             ns["dynamic_overlays"] = True
+        if getattr(config, "observatory", False):
+            ns["observatory"] = True
         lora_cfg = getattr(config, "lora_config", None)
         if lora_cfg is not None:
             ns["lora_overlay"] = (
@@ -211,13 +218,16 @@ def forward_namespace_exclude_for(
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
     has_dyn = config is not None and getattr(config, "effective_dynamic_overlays", False)
+    has_obs = config is not None and getattr(config, "observatory", False)
     has_lora = config is not None and getattr(config, "lora_config", None) is not None
     if kind in ("vision", "init", "restore", "snapshot"):
-        if not has_dyn and not has_lora:
+        if not has_dyn and not has_obs and not has_lora:
             return FORWARD_NAMESPACE_KEYS
         keys = list(FORWARD_NAMESPACE_KEYS)
         if has_dyn:
             keys.append("dynamic_overlays")
+        if has_obs:
+            keys.append("observatory")
         if has_lora:
             keys.append("lora_overlay")
         return tuple(keys)
@@ -232,10 +242,13 @@ def forward_namespace_exclude_for(
             if weights is None
             else getattr(getattr(weights, "config", None), "decoder_start", None)
         )
-        if encoder_only and decoder_start is not None:
-            steering = getattr(weights, "steering", None)
-            if steering is None or all(layer >= decoder_start for layer in steering.layers):
-                exclude.append("steering")
+        if encoder_only:
+            if decoder_start is not None:
+                steering = getattr(weights, "steering", None)
+                if steering is None or all(layer >= decoder_start for layer in steering.layers):
+                    exclude.append("steering")
+            if has_obs:
+                exclude.append("observatory")
         return tuple(sorted(exclude))
     return ()
 
@@ -462,7 +475,9 @@ def _forward_factories(mla_compute_mode, *, vision,
                        global_kv_sync_runtime=None,
                        lora_overlay=None,
                        dynamic_steering=None,
-                       lexotomy=None):
+                       lexotomy=None,
+                       observatory=None,
+                       submission_sequence=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     resolved_engram_gather = engram_gather_runtime if engram_gather_runtime is not None else engram_runtime
     draft_factory = (
@@ -482,16 +497,33 @@ def _forward_factories(mla_compute_mode, *, vision,
                     global_kv_sync_runtime=global_kv_sync_runtime,
                     lora_overlay=lora_overlay,
                     dynamic_steering=dynamic_steering,
-                    lexotomy=lexotomy),
+                    lexotomy=lexotomy,
+                    observatory=observatory,
+                    submission_sequence=submission_sequence),
             draft_factory)
 
 
-class _OverlayResume(PreparedResume):
-    """PreparedResume subclass applying sparse Lexotomy logit biases before sampling."""
+class _ObservatoryResume(PreparedResume):
+    """PreparedResume subclass supporting observatory residual-to-logit projection and Lexotomy."""
 
-    def __init__(self, *args, lexotomy: LexotomyBuffers, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        weights,
+        *args,
+        lexotomy: LexotomyBuffers | None = None,
+        observatory: ObservatoryBuffers | None = None,
+        **kwargs,
+    ):
+        super().__init__(weights, *args, **kwargs)
         self.lexotomy = lexotomy
+        self.observatory = observatory
+        if observatory is not None:
+            self.norm_weight = weights.norm
+            record_numeric_tensor(self.norm_weight)
+            self.rms_norm_eps = float(weights.config.text["rms_norm_eps"])
+        else:
+            self.norm_weight = None
+            self.rms_norm_eps = 1e-6
 
     def forward(self):
         from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
@@ -499,6 +531,14 @@ class _OverlayResume(PreparedResume):
         validation, present = self.state.validate()
         totals = self.validation(validation)
         hidden = self.state.gather(totals, present=present)
+        if self.observatory is not None:
+            obs_proj_override_hidden(
+                hidden,
+                self.observatory.obs_proj_enable,
+                self.observatory.obs_proj_in[: self._rows],
+                self.norm_weight,
+                self.rms_norm_eps,
+            )
         if self.grammar_delivery is not None:
             publish_single_token_grammar_proposals(
                 self.requests,
@@ -509,9 +549,19 @@ class _OverlayResume(PreparedResume):
                 grammar_delivery=self.grammar_delivery,
             )
         logits = self.projection(hidden)
-        apply_lexotomy(logits, self.lexotomy, vocab_offset=0, vocab_size=129280)
+        if self.observatory is not None:
+            obs_proj_capture_logits(
+                logits,
+                self.observatory.obs_proj_enable,
+                self.observatory.obs_proj_logits[: self._rows],
+            )
+        if self.lexotomy is not None:
+            apply_lexotomy(logits, self.lexotomy, vocab_offset=0, vocab_size=129280)
         self.completion.run(logits)
         return hidden, logits
+
+
+_OverlayResume = _ObservatoryResume
 
 
 class _MaintenanceWithGlobalKVReset:
@@ -631,6 +681,14 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def effective_dynamic_overlays(self) -> bool:
         return self.parameters.effective_dynamic_overlays
+
+    @property
+    def observatory(self) -> bool:
+        return self.parameters.observatory
+
+    @property
+    def prompt_logprobs(self) -> bool:
+        return super().prompt_logprobs or self.observatory
 
     @property
     def lora_config(self) -> LoraOverlayConfig | None:
@@ -833,9 +891,9 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
-            if self.effective_dynamic_overlays or self.lora_slots > 0:
+            if self.effective_dynamic_overlays or self.lora_slots > 0 or self.observatory:
                 raise ValueError(
-                    "reference SM103 preparation does not support --dynamic-overlays or --lora-slots"
+                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, or --observatory"
                 )
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
@@ -3374,9 +3432,12 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         dynamic_steering = None
         lexotomy = None
         lora_overlay = None
+        observatory = None
         if config.effective_dynamic_overlays:
             dynamic_steering = DynamicSteeringBuffers.allocate(device, persistent=True)
             lexotomy = LexotomyBuffers.allocate(device, persistent=True)
+        if config.observatory:
+            observatory = ObservatoryBuffers.allocate(slots, device, persistent=True)
         if config.lora_config is not None:
             rsa_layers = (
                 row_shard_attention_encoder_layers(weights.config)
@@ -3707,7 +3768,9 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             global_kv_sync_runtime=global_kv_sync_collective,
             lora_overlay=lora_overlay,
             dynamic_steering=dynamic_steering,
-            lexotomy=lexotomy)
+            lexotomy=lexotomy,
+            observatory=observatory,
+            submission_sequence=sequence)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -3721,6 +3784,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             buffers.update(lexotomy.buffers())
         if lora_overlay is not None:
             buffers.update(lora_overlay.buffers())
+        if observatory is not None:
+            buffers.update(observatory.buffers())
         tiered.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
@@ -3817,6 +3882,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         and lora_overlay is None
         and dynamic_steering is None
         and lexotomy is None
+        and observatory is None
     ):
         from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
@@ -4060,8 +4126,13 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 resume_act_mode = (
                     "auto" if (not isinstance(mode_weights.head, torch.Tensor) and sm89) else "a16"
                 )
-                resume_cls = _OverlayResume if lexotomy is not None else PreparedResume
-                resume_extra = {"lexotomy": lexotomy} if lexotomy is not None else {}
+                use_obs_resume = lexotomy is not None or observatory is not None
+                resume_cls = _ObservatoryResume if use_obs_resume else PreparedResume
+                resume_extra = (
+                    {"lexotomy": lexotomy, "observatory": observatory}
+                    if use_obs_resume
+                    else {}
+                )
                 forward = resume_cls(mode_weights, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, activation_mode=resume_act_mode,
@@ -4374,6 +4445,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         lora_overlay=lora_overlay,
         dynamic_steering=dynamic_steering,
         lexotomy=lexotomy,
+        observatory=observatory,
         cuda_backing=backing,
     )
 
@@ -4453,6 +4525,7 @@ def _finalize_prepared_rank_model(
     lora_overlay=None,
     dynamic_steering=None,
     lexotomy=None,
+    observatory=None,
     cuda_backing=None,
 ):
     if cuda_backing is not None:
@@ -4561,13 +4634,17 @@ def _finalize_prepared_rank_model(
         "tp3_policy": None if policy is None else policy.to_metadata()}
     if scoring is not None:
         memory.update(scoring.memory_report())
-    if dynamic_steering is not None or lexotomy is not None or lora_overlay is not None:
+    if dynamic_steering is not None or lexotomy is not None or lora_overlay is not None or observatory is not None:
         if dynamic_steering is not None or lexotomy is not None:
             memory["dynamic_overlays"] = True
+        if observatory is not None:
+            memory["observatory"] = True
+            memory["observatory_bytes"] = observatory.nbytes
         memory["dynamic_overlay_bytes"] = (
             (0 if dynamic_steering is None else dynamic_steering.nbytes)
             + (0 if lexotomy is None else lexotomy.nbytes)
             + (0 if lora_overlay is None else lora_overlay.nbytes)
+            + (0 if observatory is None else observatory.nbytes)
         )
         if lora_overlay is not None:
             memory["lora_overlay"] = {
