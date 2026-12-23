@@ -1,0 +1,295 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pure-Python specifications, bounds, and byte-size estimators for runtime overlays.
+
+Kept free of ``torch`` and ``triton`` imports so CLI parameter validation and
+memory planning run without initializing CUDA or PyTorch.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import re
+from types import MappingProxyType
+
+from hyperflare_recipes.components.parallel import TensorParallelShard
+
+# ---------------------------------------------------------------------------
+# LoRA overlay constants and geometry
+# ---------------------------------------------------------------------------
+
+LORA_SLOT_PARAMETER = "lora_slot"
+LORA_SCALE_PARAMETER = "lora_scale"
+LORA_SLOTS_BUFFER = "lora_slots"
+LORA_SCALES_BUFFER = "lora_scales"
+LORA_INPUT_NAMES: tuple[str, ...] = (LORA_SLOTS_BUFFER, LORA_SCALES_BUFFER)
+
+LORA_SLOT_DEFAULT = -1.0
+LORA_SCALE_DEFAULT = 0.0
+LORA_SCALE_MIN = -4.0
+LORA_SCALE_MAX = 4.0
+
+LORA_RANK_ALIGNMENT = 8
+LORA_MAX_RANK_LIMIT = 128
+
+PROJ_WQ_A = 0
+PROJ_WKV = 1
+PROJ_WQ_B = 2
+PROJ_WO_A = 3
+PROJ_WO_B = 4
+PROJ_SHARED_W1 = 5
+PROJ_SHARED_W3 = 6
+PROJ_SHARED_W2 = 7
+LORA_PROJECTION_COUNT = 8
+
+LORA_PROJECTION_NAMES: tuple[str, ...] = (
+    "wq_a",
+    "wkv",
+    "wq_b",
+    "wo_a",
+    "wo_b",
+    "shared_w1",
+    "shared_w3",
+    "shared_w2",
+)
+
+PEFT_SUFFIX_TO_PROJ: Mapping[str, int] = MappingProxyType({
+    "attn.linears.wq_a": PROJ_WQ_A,
+    "self_attn.q_a_proj": PROJ_WQ_A,
+    "attn.wq_a": PROJ_WQ_A,
+    "attn.linears.wkv": PROJ_WKV,
+    "self_attn.kv_a_proj_with_mqa": PROJ_WKV,
+    "attn.wkv": PROJ_WKV,
+    "attn.linears.wq_b": PROJ_WQ_B,
+    "self_attn.q_b_proj": PROJ_WQ_B,
+    "attn.wq_b": PROJ_WQ_B,
+    "attn.linears.wo_a": PROJ_WO_A,
+    "self_attn.o_a_proj": PROJ_WO_A,
+    "attn.wo_a": PROJ_WO_A,
+    "attn.linears.wo_b": PROJ_WO_B,
+    "self_attn.o_b_proj": PROJ_WO_B,
+    "self_attn.o_proj": PROJ_WO_B,
+    "attn.wo_b": PROJ_WO_B,
+    "ffn.shared_experts.w1": PROJ_SHARED_W1,
+    "mlp.shared_experts.gate_proj": PROJ_SHARED_W1,
+    "ffn.shared_experts.w3": PROJ_SHARED_W3,
+    "mlp.shared_experts.up_proj": PROJ_SHARED_W3,
+    "ffn.shared_experts.w2": PROJ_SHARED_W2,
+    "mlp.shared_experts.down_proj": PROJ_SHARED_W2,
+})
+
+_DEFAULT_HIDDEN_SIZE = 5120
+_DEFAULT_Q_LORA_RANK = 1280
+_DEFAULT_KV_DIM = 512
+_DEFAULT_NUM_HEADS = 64
+_DEFAULT_HEAD_DIM = 512
+_DEFAULT_O_GROUPS = 8
+_DEFAULT_O_LORA_RANK = 1024
+_DEFAULT_SHARED_INTERMEDIATE = 2304
+_DEFAULT_NUM_LAYERS = 40
+
+_LAYER_RANGE_RE = re.compile(r"^\s*([0-9]+)(?:\s*-\s*([0-9]+))?\s*$")
+
+# ---------------------------------------------------------------------------
+# Dynamic 4-stream steering constants
+# ---------------------------------------------------------------------------
+
+MAX_DYNAMIC_ABLATE = 16
+DYNAMIC_STEERING_STREAMS = 4
+BOS_SINK_RMS_THRESHOLD = 10.0
+BOS_SINK_MEAN_SQ_THRESHOLD = BOS_SINK_RMS_THRESHOLD * BOS_SINK_RMS_THRESHOLD
+DYNAMIC_STEERING_RMS_EPS = 1e-6
+
+ADD_MASK_PLAIN_BIT = 1
+ADD_MASK_RMS_BIT = 2
+
+DYNAMIC_STEERING_BUFFER_NAMES: tuple[str, ...] = (
+    "obs_steer_flags",
+    "obs_steer_ablate_dirs",
+    "obs_steer_ablate_meta",
+    "obs_steer_ablate_betas",
+    "obs_steer_add_mask",
+    "obs_steer_add_plain",
+    "obs_steer_add_rms",
+)
+
+# ---------------------------------------------------------------------------
+# Lexotomy sparse logit bias constants
+# ---------------------------------------------------------------------------
+
+MAX_LEXOTOMY = 1024
+LEXOTOMY_COUNT_BUFFER = "obs_lexotomy_count"
+LEXOTOMY_IDS_BUFFER = "obs_lexotomy_ids"
+LEXOTOMY_BIASES_BUFFER = "obs_lexotomy_biases"
+
+
+def _check_nonbool_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    return value
+
+
+def parse_lora_layers(spec: str, *, num_layers: int = _DEFAULT_NUM_LAYERS) -> tuple[int, int]:
+    """Parse an inclusive ``START-END`` (or single-layer ``N``) LoRA layer range."""
+    if not isinstance(spec, str):
+        raise TypeError(f"lora_layers must be a string, got {type(spec).__name__}")
+    total_layers = _check_nonbool_int(num_layers, "num_layers")
+    if total_layers < 1:
+        raise ValueError("num_layers must be positive")
+    match = _LAYER_RANGE_RE.match(spec)
+    if match is None:
+        raise ValueError(f"invalid lora_layers specification {spec!r}; expected 'START-END' or 'N'")
+    start = int(match.group(1))
+    end = start if match.group(2) is None else int(match.group(2))
+    if start > end or start < 0 or end >= total_layers:
+        raise ValueError(
+            f"lora_layers range {start}-{end} must satisfy 0 <= start <= end < {total_layers}"
+        )
+    return start, end
+
+
+@dataclass(frozen=True)
+class LoraOverlayConfig:
+    """Geometry and slot bounds for fixed-address GPU LoRA overlay buffers."""
+
+    slots: int = 0
+    max_rank: int = 64
+    layer_start: int = 0
+    layer_end: int = _DEFAULT_NUM_LAYERS - 1
+
+    def __post_init__(self) -> None:
+        slots = _check_nonbool_int(self.slots, "slots")
+        max_rank = _check_nonbool_int(self.max_rank, "max_rank")
+        layer_start = _check_nonbool_int(self.layer_start, "layer_start")
+        layer_end = _check_nonbool_int(self.layer_end, "layer_end")
+        if slots < 0:
+            raise ValueError(f"lora slots must be non-negative, got {slots}")
+        if max_rank < LORA_RANK_ALIGNMENT or max_rank > LORA_MAX_RANK_LIMIT or max_rank % LORA_RANK_ALIGNMENT != 0:
+            raise ValueError(
+                f"lora max_rank must be a multiple of {LORA_RANK_ALIGNMENT} in "
+                f"[{LORA_RANK_ALIGNMENT}, {LORA_MAX_RANK_LIMIT}], got {max_rank}"
+            )
+        if layer_start < 0 or layer_end < layer_start:
+            raise ValueError(
+                f"lora layer bounds must satisfy 0 <= layer_start <= layer_end, got {layer_start}..{layer_end}"
+            )
+
+    @property
+    def enabled(self) -> bool:
+        return self.slots > 0
+
+    @property
+    def num_layers(self) -> int:
+        return self.layer_end - self.layer_start + 1
+
+    def contains_layer(self, layer_idx: int) -> bool:
+        return self.enabled and self.layer_start <= layer_idx <= self.layer_end
+
+    def layer_offset(self, layer_idx: int) -> int:
+        if not self.contains_layer(layer_idx):
+            raise ValueError(
+                f"layer {layer_idx} is outside LoRA overlay range {self.layer_start}..{self.layer_end}"
+            )
+        return layer_idx - self.layer_start
+
+    def estimate_device_bytes(
+        self,
+        *,
+        world_size: int,
+        row_shard_attention_layers: int = 0,
+        request_capacity: int = 0,
+        hidden_size: int = _DEFAULT_HIDDEN_SIZE,
+        q_lora_rank: int = _DEFAULT_Q_LORA_RANK,
+        kv_dim: int = _DEFAULT_KV_DIM,
+        num_heads: int = _DEFAULT_NUM_HEADS,
+        head_dim: int = _DEFAULT_HEAD_DIM,
+        o_groups: int = _DEFAULT_O_GROUPS,
+        o_lora_rank: int = _DEFAULT_O_LORA_RANK,
+        shared_intermediate: int = _DEFAULT_SHARED_INTERMEDIATE,
+    ) -> int:
+        """Return exact per-rank persistent device bytes for all LoRA overlay buffers."""
+        if not self.enabled:
+            return 0
+        ws = _check_nonbool_int(world_size, "world_size")
+        rsa_count = _check_nonbool_int(row_shard_attention_layers, "row_shard_attention_layers")
+        req_cap = _check_nonbool_int(request_capacity, "request_capacity")
+        if ws < 1:
+            raise ValueError(f"world_size must be positive, got {ws}")
+        if rsa_count < 0:
+            raise ValueError(f"row_shard_attention_layers must be non-negative, got {rsa_count}")
+        if req_cap < 0:
+            raise ValueError(f"request_capacity must be non-negative, got {req_cap}")
+
+        shard0 = TensorParallelShard(0, ws)
+        g_start, g_end = shard0.padded_partition(o_groups)
+        local_groups = g_end - g_start
+        s_start, s_end = shard0.partition(shared_intermediate, alignment=32)
+        local_shared = s_end - s_start
+
+        full_q_out = num_heads * head_dim
+        group_width = full_q_out // o_groups
+        local_q_out = local_groups * group_width
+        local_o_in = local_groups * group_width
+        local_o_mid = local_groups * o_lora_rank
+        full_o_mid = o_groups * o_lora_rank
+
+        k = self.slots
+        layers = self.num_layers
+        r = self.max_rank
+
+        meta_bytes = (
+            4  # lora_global_active: int32[1]
+            + k * layers * LORA_PROJECTION_COUNT * 4  # lora_active_mask: int32[K, L, 8]
+            + k * layers * LORA_PROJECTION_COUNT * 4  # lora_slot_peft_scale: float32[K, L, 8]
+        )
+        per_layer_bf16_elems = r * (
+            (hidden_size + q_lora_rank)  # wq_a
+            + (hidden_size + kv_dim)  # wkv
+            + (q_lora_rank + local_q_out)  # wq_b
+            + (local_o_in + local_o_mid)  # wo_a
+            + (local_o_mid + hidden_size)  # wo_b
+            + (hidden_size + local_shared)  # shared_w1
+            + (hidden_size + local_shared)  # shared_w3
+            + (local_shared + hidden_size)  # shared_w2
+        )
+        weight_bytes = k * layers * per_layer_bf16_elems * 2
+
+        rsa_bytes = 0
+        if rsa_count > 0:
+            rsa_elems_per_layer = r * (
+                full_q_out  # lora_wq_b_full_b
+                + (full_q_out + full_o_mid)  # lora_wo_a_full_a/b
+                + (full_o_mid + hidden_size)  # lora_wo_b_full_a/b
+            )
+            rsa_bytes = k * rsa_count * rsa_elems_per_layer * 2
+
+        input_bytes = req_cap * 4 * 2  # lora_slots + lora_scales (FP32)
+        return meta_bytes + weight_bytes + rsa_bytes + input_bytes
+
+
+def estimate_dynamic_steering_bytes(
+    *,
+    num_layers: int = _DEFAULT_NUM_LAYERS,
+    hidden_size: int = _DEFAULT_HIDDEN_SIZE,
+) -> int:
+    """Return exact per-rank persistent device bytes for dynamic 4-stream steering buffers."""
+    layers = _check_nonbool_int(num_layers, "num_layers")
+    hidden = _check_nonbool_int(hidden_size, "hidden_size")
+    if layers < 1 or hidden < 1:
+        raise ValueError("num_layers and hidden_size must be positive integers")
+    return (
+        2 * 4  # obs_steer_flags: int32[2]
+        + MAX_DYNAMIC_ABLATE * hidden * 4  # obs_steer_ablate_dirs: float32[16, H]
+        + MAX_DYNAMIC_ABLATE * 4 * 4  # obs_steer_ablate_meta: int32[16, 4]
+        + MAX_DYNAMIC_ABLATE * DYNAMIC_STEERING_STREAMS * 4  # obs_steer_ablate_betas: float32[16, 4]
+        + layers * 4  # obs_steer_add_mask: int32[L]
+        + layers * DYNAMIC_STEERING_STREAMS * hidden * 4  # obs_steer_add_plain: float32[L, 4, H]
+        + layers * DYNAMIC_STEERING_STREAMS * hidden * 4  # obs_steer_add_rms: float32[L, 4, H]
+    )
+
+
+def estimate_lexotomy_bytes() -> int:
+    """Return exact per-rank persistent device bytes for Lexotomy buffers."""
+    return 4 + MAX_LEXOTOMY * 4 + MAX_LEXOTOMY * 4

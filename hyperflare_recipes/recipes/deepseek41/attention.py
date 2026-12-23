@@ -50,6 +50,17 @@ from hyperflare_recipes.components.linear import (
     UnquantizedProjection,
     ensure_persistent_flags,
 )
+from hyperflare_recipes.components.lora_overlay import (
+    LoraOverlayBuffers,
+    PROJ_WKV,
+    PROJ_WO_A,
+    PROJ_WO_B,
+    PROJ_WQ_A,
+    apply_lora_linear,
+    apply_lora_q_b,
+    apply_lora_wo_ab,
+    extract_wo_mid_from_scratch,
+)
 from hyperflare_recipes.components.mla_norm_quant import (
     PreparedMLANormQuant,
     dense_bases_with_pads,
@@ -335,6 +346,8 @@ class ShardAttentionInputs:
     request_ids: tuple[torch.Tensor, torch.Tensor] | None = None
     active_width_a: torch.Tensor | None = None
     requests: torch.Tensor | None = None
+    lora_slots: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
+    lora_scales: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -2736,7 +2749,19 @@ class PreparedBF16GroupedOutputProjection:
         del prequantized
         return False
 
-    def __call__(self, source, *, positions=None, cos_sin_cache=None, pad_rows=None, weights=None):
+    def __call__(
+        self,
+        source,
+        *,
+        positions=None,
+        cos_sin_cache=None,
+        pad_rows=None,
+        weights=None,
+        lora_overlay=None,
+        lora_layer=None,
+        lora_params=None,
+        lora_full=False,
+    ):
         del positions, pad_rows, weights
         x = source.clone() if self.angles is not None else source
         if self.angles is not None:
@@ -2744,7 +2769,32 @@ class PreparedBF16GroupedOutputProjection:
         tokens = x.shape[0]
         grouped = x.reshape(tokens, self.groups, -1).transpose(0, 1).contiguous()
         mid = self.wo_a(grouped).transpose(0, 1).contiguous().reshape(tokens, -1)
-        return self.wo_b(mid)
+        if lora_overlay is not None and lora_layer is not None and lora_params is not None:
+            token_slots, token_scales = lora_params
+            apply_lora_linear(
+                mid,
+                x.contiguous().view(tokens, -1),
+                lora_overlay,
+                lora_layer,
+                PROJ_WO_A,
+                token_slots,
+                token_scales,
+                full=lora_full,
+            )
+        out = self.wo_b(mid)
+        if lora_overlay is not None and lora_layer is not None and lora_params is not None:
+            token_slots, token_scales = lora_params
+            apply_lora_linear(
+                out,
+                mid,
+                lora_overlay,
+                lora_layer,
+                PROJ_WO_B,
+                token_slots,
+                token_scales,
+                full=lora_full,
+            )
+        return out
 
 
 def _should_use_request_page_table(
@@ -2939,6 +2989,8 @@ class PreparedAttention:
     cr_window_gather = None
     window_gather = None
     shard_rows = None
+    lora_overlay: LoraOverlayBuffers | None = None
+    _lora_full_attn = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -2948,7 +3000,8 @@ class PreparedAttention:
                  rank_row_splits=None, runtime_weights=False, policy: DeepSeek41TP3Policy | None = None,
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
-                 external_tail=False, staged_rebase_window=None):
+                 external_tail=False, staged_rebase_window=None,
+                 lora_overlay: LoraOverlayBuffers | None = None):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -2956,6 +3009,11 @@ class PreparedAttention:
         self.runtime_weights = bool(runtime_weights)
         self.external_tail = bool(external_tail)
         self.policy = policy
+        self.lora_overlay = (
+            lora_overlay
+            if (lora_overlay is not None and mode != "draft" and lora_overlay.config.contains_layer(layer))
+            else None
+        )
 
         dec = None if policy is None else policy.decode
         pf = None if policy is None else policy.prefill
@@ -2999,6 +3057,7 @@ class PreparedAttention:
         if not sharded and (shard_tokens is None) != (replicated_weights is None):
             raise ValueError("row-sharded attention requires both shard_tokens and replicated_weights")
         self.row_shard_attention = shard_tokens is not None
+        self._lora_full_attn = bool(self.row_shard_attention or sharded)
         if self.row_shard_attention:
             if mode != "prefill" or pipelined_mode not in ("full", "mla_wo"):
                 raise ValueError("row-sharded attention requires prefill mode with pipelined attention")
@@ -3175,7 +3234,8 @@ class PreparedAttention:
         wo_hpg = local_heads // wo_groups if (query_buf.ndim == 3 and wo_groups > 0) else 0
         sm89_device = is_sm89(device)
         self._want_mxfp8_wo = bool(
-            has_valid_output_weight
+            self.lora_overlay is None
+            and has_valid_output_weight
             and not sm89_device
             and not isinstance(output_weight, dict)
             and supports_prefill_mg_mxfp8_inv_rope_out()
@@ -3194,7 +3254,8 @@ class PreparedAttention:
             and int(query_buf.shape[2]) == 512
         )
         self.fused_mxfp8_wo = bool(
-            not self._want_mxfp8_wo
+            self.lora_overlay is None
+            and not self._want_mxfp8_wo
             and has_valid_output_weight
             and _supports_fused_mxfp8_wo(
                 mode=mode, mla_tokens=mla_tokens, heads=local_heads,
@@ -3269,7 +3330,10 @@ class PreparedAttention:
             and isinstance(getattr(weights["index_q"], "weight", None), mxfp8.MXFP8Rows)
             and idx_tokens > 28
         )
-        norm_write_qbf = bool("index_q" in weights and not index_q_will_use_norm_quant)
+        norm_write_qbf = bool(
+            ("index_q" in weights and not index_q_will_use_norm_quant)
+            or self.lora_overlay is not None
+        )
         norm_supports_fuse = getattr(PreparedMLANormQuant, "supports_fuse_kv_rope", lambda: False)()
         if norm_supports_fuse:
             norm_quant_rope_kwargs = {
@@ -3698,7 +3762,7 @@ class PreparedAttention:
 
     def prepare_projection_norm(self):
         qkv = self.projections["qkv_a"]
-        if not _is_quantized_projection(qkv) or self.norm_quant is None:
+        if self.lora_overlay is not None or not _is_quantized_projection(qkv) or self.norm_quant is None:
             self.split_k_norm = False
             self.fuse_window_writer = False
             return
@@ -3883,8 +3947,138 @@ class PreparedAttention:
             )
         return self.window_writer(window_values_full, slots, cache=cache)
 
+    @staticmethod
+    def _resolve_shard_lora_params(lora_params, shard_inputs, half_idx=None):
+        if lora_params is not None:
+            return lora_params
+        if shard_inputs is None or shard_inputs.lora_slots is None or shard_inputs.lora_scales is None:
+            return None
+        if half_idx is not None and isinstance(shard_inputs.lora_slots, tuple):
+            return (shard_inputs.lora_slots[half_idx], shard_inputs.lora_scales[half_idx])
+        return (shard_inputs.lora_slots, shard_inputs.lora_scales)
+
+    def _apply_qkv_lora(self, projected, source, lora_params, *, qkv_encoded=None):
+        if self.lora_overlay is None or lora_params is None:
+            return
+        token_slots, token_scales = lora_params
+        x_scale_rows = (
+            qkv_encoded[1]
+            if (
+                source.dtype == torch.float8_e4m3fn
+                and qkv_encoded is not None
+                and len(qkv_encoded) >= 2
+                and qkv_encoded[1] is not None
+            )
+            else None
+        )
+        apply_lora_linear(
+            projected[:, :1280],
+            source,
+            self.lora_overlay,
+            self.layer,
+            PROJ_WQ_A,
+            token_slots,
+            token_scales,
+            x_scale_rows=x_scale_rows,
+        )
+        apply_lora_linear(
+            projected[:, 1280:],
+            source,
+            self.lora_overlay,
+            self.layer,
+            PROJ_WKV,
+            token_slots,
+            token_scales,
+            x_scale_rows=x_scale_rows,
+        )
+
+    def _apply_qb_lora(self, query, query_low, layer_angles, lora_params):
+        if self.lora_overlay is None or lora_params is None:
+            return
+        token_slots, token_scales = lora_params
+        fused_rope = bool(self.angles is not None and not self.mla_fused_q_rope)
+        apply_lora_q_b(
+            query,
+            query_low,
+            self.lora_overlay,
+            self.layer,
+            token_slots,
+            token_scales,
+            fused_rope=fused_rope,
+            layer_angles=layer_angles if fused_rope else None,
+            split_angles=bool(self.angles is not None and self.angles.split),
+            full=self._lora_full_attn,
+        )
+
+    def _call_output_projection(
+        self,
+        attended,
+        *,
+        positions=None,
+        cos_sin_cache=None,
+        pad_rows=None,
+        weights=None,
+        lora_params=None,
+    ):
+        extra = {}
+        if pad_rows is not None:
+            extra["pad_rows"] = pad_rows
+        if weights is not None:
+            extra["weights"] = weights
+        if self.lora_overlay is None or lora_params is None:
+            return self.output_projection(
+                attended,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                **extra,
+            )
+        if isinstance(self.output_projection, PreparedBF16GroupedOutputProjection):
+            return self.output_projection(
+                attended,
+                positions=positions,
+                cos_sin_cache=cos_sin_cache,
+                lora_overlay=self.lora_overlay,
+                lora_layer=self.layer,
+                lora_params=lora_params,
+                lora_full=self._lora_full_attn,
+                **extra,
+            )
+        token_slots, token_scales = lora_params
+        split_angles = bool(self.angles is not None and self.angles.split)
+        has_angles = self.angles is not None
+        full = self._lora_full_attn
+        layer_idx = self.layer
+        overlay = self.lora_overlay
+        plan = self.output_projection.plan
+
+        def _post_chunk(out_chunk, src_chunk, scratch, begin, end, w):
+            mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
+            chunk_angles = None if (not has_angles or cos_sin_cache is None) else cos_sin_cache[begin:end]
+            apply_lora_wo_ab(
+                out_chunk,
+                src_chunk,
+                overlay,
+                layer_idx,
+                token_slots[begin:end],
+                token_scales[begin:end],
+                layer_angles=chunk_angles,
+                split_angles=split_angles,
+                mid_bf16=mid_bf16,
+                mid_mxfp8=mid_mxfp8,
+                wo_b_weight=w,
+                full=full,
+            )
+
+        return self.output_projection(
+            attended,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            post_chunk=_post_chunk,
+            **extra,
+        )
+
     def _run_shard_qkv_norm(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
-                            quantize_swa_kv: bool = False, qkv_encoded=None):
+                            quantize_swa_kv: bool = False, qkv_encoded=None, lora_params=None):
         qkv = self.projections["qkv_a"]
         if _is_quantized_projection(qkv):
             if qkv_encoded is not None and qkv.encoded_layout is not None:
@@ -3896,6 +4090,8 @@ class PreparedAttention:
                 projected = qkv(source_shard, encoded_bases=qkv_encoded_bases)
         else:
             projected = qkv(source_shard)
+        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+        self._apply_qkv_lora(projected, source_shard, active_lora, qkv_encoded=qkv_encoded)
         encoded_bases = None
         angle_key = (bool(self.ratio), 0)
         layer_angles = (
@@ -3948,10 +4144,11 @@ class PreparedAttention:
 
     def _run_shard_qkv_core(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
                             on_norm_ready=None, on_kv_ready=None, before_q_b=None, q_b_weight=None,
-                            quantize_swa_kv: bool = False, qkv_encoded=None):
+                            quantize_swa_kv: bool = False, qkv_encoded=None, lora_params=None):
+        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
         query_low, window_values, layer_angles, encoded_bases = self._run_shard_qkv_norm(
             source_shard, indices=indices, shard_rows=shard_rows, half_idx=half_idx, shard_inputs=shard_inputs,
-            quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded,
+            quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded, lora_params=active_lora,
         )
         if on_norm_ready is not None:
             on_norm_ready(query_low, encoded_bases)
@@ -3960,23 +4157,26 @@ class PreparedAttention:
         if before_q_b is not None:
             before_q_b(query_low, window_values)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
+        self._apply_qb_lora(query, query_low, layer_angles, active_lora)
         return query, query_low, window_values, layer_angles, encoded_bases
 
     def run_shard_qkv_q(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
-                        on_kv_ready=None, q_b_weight=None, quantize_swa_kv: bool = False, qkv_encoded=None):
+                        on_kv_ready=None, q_b_weight=None, quantize_swa_kv: bool = False, qkv_encoded=None,
+                        lora_params=None):
         """Run rank-local [st, 5120] through qkv_a, norm_quant, KV RoPE, q_b_full, and Q RoPE."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_qkv_q requires row-sharded attention")
         query, _, window_values, layer_angles, _ = self._run_shard_qkv_core(
             source_shard, indices=indices, shard_rows=shard_rows, half_idx=half_idx, shard_inputs=shard_inputs,
             on_kv_ready=on_kv_ready, q_b_weight=q_b_weight, quantize_swa_kv=quantize_swa_kv,
-            qkv_encoded=qkv_encoded,
+            qkv_encoded=qkv_encoded, lora_params=lora_params,
         )
         return query, window_values, layer_angles
 
     def run_shard_mla_wo_local(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
                                on_kv_ready=None, on_qb_ready=None, q_b_weight=None, return_quantized=False,
-                               pack_kv=True, hoist_kva=True, quantize_swa_kv: bool = False, qkv_encoded=None):
+                               pack_kv=True, hoist_kva=True, quantize_swa_kv: bool = False, qkv_encoded=None,
+                               lora_params=None):
         """Run rank-local QKV, compressor projections, and indexer query/weight projections."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo_local requires row-sharded attention")
@@ -4030,6 +4230,7 @@ class PreparedAttention:
             on_norm_ready=_start_index_side if index_side is not None else None,
             before_q_b=_before_q_b if do_hoist_kva else None,
             q_b_weight=q_b_weight, quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded,
+            lora_params=lora_params,
         )
         if hoisted_kv:
             kv_pack_sh, side_dep = hoisted_kv[0]
@@ -4098,7 +4299,7 @@ class PreparedAttention:
 
     def run_shard_mla_wo_local_pre_qb(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
                                       return_quantized=False, pack_kv=True, quantize_swa_kv: bool = False,
-                                      qkv_encoded=None):
+                                      qkv_encoded=None, lora_params=None):
         """Run Half-B QKV/norm/compressor/indexer BEFORE ``q_b(B)`` to hide L2/L8 ``p_kv_a`` DMA.
 
         Consumes and frees ``source_shard`` before Half-A MLA+Wo starts while never allocating
@@ -4115,7 +4316,7 @@ class PreparedAttention:
             )
         query_low, window_values, layer_angles, encoded_bases = self._run_shard_qkv_norm(
             source_shard, indices=indices, shard_rows=shard_rows, half_idx=half_idx, shard_inputs=shard_inputs,
-            quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded,
+            quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded, lora_params=lora_params,
         )
         if self.global_kv is not None:
             values_sh, gates_sh = self.global_kv.compressor.project_shard(source_shard)
@@ -4155,10 +4356,15 @@ class PreparedAttention:
                 iq_tmp = None
         return query_low, encoded_bases, kv_pack_sh, iq_sh, iw_sh, layer_angles, idx_angles, iq_quant
 
-    def finish_shard_mla_wo_local_qb(self, pre_qb_state, *, q_b_weight=None, return_quantized=False):
+    def finish_shard_mla_wo_local_qb(
+        self, pre_qb_state, *, q_b_weight=None, return_quantized=False,
+        shard_inputs=None, half_idx=None, lora_params=None,
+    ):
         """Complete deferred Half-B ``q_b`` (+ fallback ``index_q``) after Half-A MLA+Wo finishes."""
         query_low, encoded_bases, kv_pack_sh, iq_sh, iw_sh, layer_angles, idx_angles, iq_quant = pre_qb_state
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
+        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+        self._apply_qb_lora(query, query_low, layer_angles, active_lora)
         if self.selectors and iq_sh is None and iq_quant is None:
             iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
             iq_sh = self._project_index_q_with_rope(query_low, idx_angles, self.shard_tokens, encoded_bases=iq_bases)
@@ -4282,7 +4488,7 @@ class PreparedAttention:
 
     def supports_split_wo_wait(self) -> bool:
         """Return True when split wo_a / wo_b execution is supported on this layer."""
-        if self.output_projection is None or getattr(self, "fused_mxfp8_wo", False):
+        if self.lora_overlay is not None or self.output_projection is None or getattr(self, "fused_mxfp8_wo", False):
             return False
         return bool(
             self.output_projection.supports_split_wo_ab(
@@ -4303,7 +4509,7 @@ class PreparedAttention:
         )
 
     def run_output_projection(self, attended_or_scratch, *, positions=None, cos_sin_cache=None,
-                              pad_rows=None, weights=None):
+                              pad_rows=None, weights=None, lora_params=None):
         """Run WO from BF16 ``attended`` or fused prequantized ``wo_scratch`` / MXFP8 bases."""
         if getattr(self, "fused_mxfp8_wo", False):
             return self.output_projection(
@@ -4314,18 +4520,23 @@ class PreparedAttention:
             return self.output_projection.run_prequantized(
                 attended_or_scratch, pad_rows=pad_rows, weights=weights,
             )
-        return self.output_projection(
-            attended_or_scratch, positions=positions, cos_sin_cache=cos_sin_cache,
-            **({} if pad_rows is None else {"pad_rows": pad_rows}),
-            **({} if weights is None else {"weights": weights}),
+        return self._call_output_projection(
+            attended_or_scratch,
+            positions=positions,
+            cos_sin_cache=cos_sin_cache,
+            pad_rows=pad_rows,
+            weights=weights,
+            lora_params=lora_params,
         )
 
     def run_shard_mla_wo(self, query_shard, window_values_full, metadata, selection, *,
                          indices, window_cache, half_idx, shard_rows, layer_angles, shard_inputs=None,
-                         output_weight=None, output_weight_fn=None, split_output_weight_fns=None):
+                         output_weight=None, output_weight_fn=None, split_output_weight_fns=None,
+                         lora_params=None):
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo requires row-sharded attention")
+        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
         attended = self.run_shard_mla_only(
             query_shard, window_values_full, metadata, selection,
             indices=indices, window_cache=window_cache, half_idx=half_idx,
@@ -4342,14 +4553,14 @@ class PreparedAttention:
             output_weight = output_weight_fn(attended)
         return self.run_output_projection(
             attended, positions=self.token_offsets[: self.shard_tokens],
-            cos_sin_cache=layer_angles, weights=output_weight,
+            cos_sin_cache=layer_angles, weights=output_weight, lora_params=active_lora,
         )
 
     def run_shard_mla_wo_source(self, query_shard, kv_pack_full, iq_sh, iw_sh, metadata, selection, *,
                                 indices, window_cache, half_idx, shard_rows, layer_angles,
                                 pending_compress=None, shard_inputs=None, iq_quant=None,
                                 output_weight=None, output_weight_fn=None, split_output_weight_fns=None,
-                                committed_selected_capture=None):
+                                committed_selected_capture=None, lora_params=None):
         """Compress half-chunk global KV, run rank-local MXFP4 selection, then run MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo_source requires row-sharded attention")
@@ -4473,6 +4684,7 @@ class PreparedAttention:
             query_shard, window_values_full, metadata, half_selection,
             indices=indices, window_cache=window_cache, half_idx=half_idx,
             shard_rows=shard_rows, layer_angles=layer_angles, shard_inputs=shard_inputs,
+            lora_params=lora_params,
             **({} if output_weight is None else {"output_weight": output_weight}),
             **({} if output_weight_fn is None else {"output_weight_fn": output_weight_fn}),
             **({} if split_output_weight_fns is None else {"split_output_weight_fns": split_output_weight_fns}),
@@ -4480,7 +4692,7 @@ class PreparedAttention:
         return att_sh, sel_sh
 
     def run_half(self, source_half, metadata, selection, *, indices, window_cache, half_idx,
-                 pad_rows=None, qkv_encoded_bases=None):
+                 pad_rows=None, qkv_encoded_bases=None, lora_params=None):
         """Run one half-chunk [h, 5120] through QKV, SWA cache write, MLA, and Wo."""
         m = metadata
         h = self.half_tokens
@@ -4498,6 +4710,7 @@ class PreparedAttention:
             projected = qkv(source_half, encoded_bases=qkv_encoded_bases)
         else:
             projected = qkv(source_half)
+        self._apply_qkv_lora(projected, source_half, lora_params, qkv_encoded=qkv_encoded_bases)
         encoded_bases = None
         layer_angles = indices.angles[(bool(self.ratio), 0)][sl]
         if self.fused_qkv_norm_rope:
@@ -4522,6 +4735,7 @@ class PreparedAttention:
             if not fuse_kv:
                 self.angles.apply(window_values, layer_angles)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+        self._apply_qb_lora(query, query_low, layer_angles, lora_params)
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
         selected, _, _ = selection
         geometry = indices.compressed(self.ratio) if self.ratio else None
@@ -4564,13 +4778,13 @@ class PreparedAttention:
             **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
             **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
         )
-        return self.output_projection(
+        return self._call_output_projection(
             attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles,
-            **({} if pad_rows is None else {"pad_rows": pad_rows}),
+            pad_rows=pad_rows, lora_params=lora_params,
         )
 
     def run_prefix(self, source, metadata, selection, *, indices, window_cache=None,
-                   committed_selected_capture=None):
+                   committed_selected_capture=None, lora_params=None):
         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
         m = metadata
         if window_cache is None:
@@ -4583,6 +4797,8 @@ class PreparedAttention:
             projected = qkv(source, encoded_bases=qkv_encoded_bases)
         else:
             projected = qkv(source)
+            qkv_encoded_bases = None
+        self._apply_qkv_lora(projected, source, lora_params, qkv_encoded=qkv_encoded_bases)
         encoded_bases = None
         layer_angles = indices.angles[(bool(self.ratio), 0)]
         if self.fused_qkv_norm_rope:
@@ -4610,6 +4826,7 @@ class PreparedAttention:
             source, query_low, indices.angles[(True, 0)], encoded_bases=encoded_bases,
         )
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+        self._apply_qb_lora(query, query_low, layer_angles, lora_params)
         defer_window_write = side is not None and bool(self.ratio)
         if not defer_window_write:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
@@ -4695,7 +4912,7 @@ class PreparedAttention:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
         return (query, window_cache, records, (selected, candidates, candidate_counts), geometry, layer_angles)
 
-    def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None):
+    def run_mla_wo_half(self, prefix_state, metadata, *, indices, half_idx, pad_rows=None, lora_params=None):
         """Run one half-chunk [h, ...] of MLA + Wo using state produced by ``run_prefix``."""
         query, window_cache, _, selection, geometry, layer_angles = prefix_state
         selected, _, _ = selection
@@ -4740,15 +4957,15 @@ class PreparedAttention:
             **({"request_ids": metadata.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
             **({"q_angles": layer_angles[sl]} if self.mla_fused_q_rope else {}),
         )
-        return self.output_projection(
+        return self._call_output_projection(
             attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles[sl],
-            **({} if pad_rows is None else {"pad_rows": pad_rows}),
+            pad_rows=pad_rows, lora_params=lora_params,
         )
 
     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
                  prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None,
-                 committed_selected_capture=None):
+                 committed_selected_capture=None, lora_params=None):
         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
         output, records, selection, _ = self._run(
             source, metadata, selection, indices=indices, replay_start=replay_start,
@@ -4756,17 +4973,18 @@ class PreparedAttention:
             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
             wo_l2_prefetch=wo_l2_prefetch,
             committed_selected_capture=committed_selected_capture,
+            lora_params=lora_params,
         )
         return output, records, selection
 
     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
              mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
              prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None,
-             committed_selected_capture=None):
+             committed_selected_capture=None, lora_params=None):
         def _run_impl(source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
                       mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
                       prequant_qkv_bases=None, shard_inputs=None, wo_l2_prefetch=None,
-                      committed_selected_capture=None):
+                      committed_selected_capture=None, lora_params=None):
             if prequant_qkv_bases is None:
                 prequant_qkv_bases = qkv_encoded_bases
             m = metadata
@@ -4840,6 +5058,7 @@ class PreparedAttention:
                     else rank_page_table(m.token_page_table)
                 )
             )
+            active_lora_params = self._resolve_shard_lora_params(lora_params, shard_inputs)
             kv_rotated = False
             swa_written = False
             if self.split_k_norm:
@@ -4868,6 +5087,7 @@ class PreparedAttention:
                         projected = qkv(source, encoded_bases=qkv_encoded_bases)
                 else:
                     projected = qkv(source)
+                self._apply_qkv_lora(projected, source, active_lora_params, qkv_encoded=qkv_encoded_bases)
                 if self.fused_qkv_norm_rope:
                     query_low, window_values = _q_kv_norm_rope(
                         projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps,
@@ -4944,6 +5164,7 @@ class PreparedAttention:
                 win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
                 pending_window = cr_window_gather.start(window_values, anchors=win_anchors)
                 query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params)
                 window_values_full = cr_window_gather.finish(pending_window, query)
                 if after_q_b is not None:
                     after_q_b(query)
@@ -4951,6 +5172,7 @@ class PreparedAttention:
             else:
                 if self.concurrent_query is None:
                     query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+                    self._apply_qb_lora(query, query_low, layer_angles, active_lora_params)
                     if after_q_b is not None:
                         after_q_b(query)
                         after_q_b = None
@@ -5143,6 +5365,7 @@ class PreparedAttention:
 
             if self.concurrent_query is not None and not joined_query:
                 query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
+                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params)
             if after_q_b is not None:
                 after_q_b(query)
                 after_q_b = None
@@ -5174,9 +5397,9 @@ class PreparedAttention:
                 )
                 if wo_pf_token is not None:
                     wo_pf.finish(wo_pf_token, query, (attended,))
-                output = self.output_projection(
+                output = self._call_output_projection(
                     attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
-                    **({} if pad_rows is None else {"pad_rows": pad_rows}),
+                    pad_rows=pad_rows, lora_params=active_lora_params,
                 )
             elif getattr(self, "fused_mxfp8_wo", False) and not self.external_tail:
                 attended, output = self._attend_and_project(
@@ -5231,9 +5454,9 @@ class PreparedAttention:
                     return attended, record, (selected, candidates, candidate_counts), observations
                 if wo_pf_token is not None:
                     wo_pf.finish(wo_pf_token, query, (attended,))
-                output = self.output_projection(
+                output = self._call_output_projection(
                     attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
-                    **({} if pad_rows is None else {"pad_rows": pad_rows}),
+                    pad_rows=pad_rows, lora_params=active_lora_params,
                 )
             record = window_cache, records
             if self.mode == "prefill":
@@ -5260,6 +5483,7 @@ class PreparedAttention:
                 prequant_qkv_bases=prequant_qkv_bases, shard_inputs=shard_inputs,
                 wo_l2_prefetch=wo_l2_prefetch,
                 committed_selected_capture=committed_selected_capture,
+                lora_params=lora_params,
             )
         with forward_execution(self, source, metadata, selection):
             return _run_impl(
@@ -5269,6 +5493,7 @@ class PreparedAttention:
                 prequant_qkv_bases=prequant_qkv_bases, shard_inputs=shard_inputs,
                 wo_l2_prefetch=wo_l2_prefetch,
                 committed_selected_capture=committed_selected_capture,
+                lora_params=lora_params,
             )
 
     def l2_prefetch_resources(self) -> tuple:

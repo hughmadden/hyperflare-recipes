@@ -38,10 +38,19 @@ from hyperflare_recipes.components.collectives import (
     order_barrier,
     row_shard_surfaces,
 )
+from hyperflare_recipes.components.dynamic_steering import (
+    DynamicSteeringBuffers,
+    apply_dynamic_steering,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.host_embedding import HostRowGather
+from hyperflare_recipes.components.lexotomy import LexotomyBuffers, apply_lexotomy
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.lora_overlay import (
+    LoraOverlayBuffers,
+    gather_token_lora_params,
+)
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
     MHCWeights,
@@ -114,6 +123,30 @@ from .engram import (
     engram_allgather_min_tokens,
 )
 from .steering import LayerSteering, steer_attention, steer_shared_expert
+
+
+def _shared_lora_kwargs(layer, lora_params):
+    overlay = getattr(layer, "lora_overlay", None)
+    if overlay is None or lora_params is None:
+        return {}
+    return {
+        "lora_overlay": overlay,
+        "lora_layer": layer.index,
+        "lora_params": lora_params,
+    }
+
+
+def _apply_post_steering(layer, residual):
+    steering = getattr(layer, "dynamic_steering", None)
+    if steering is not None:
+        apply_dynamic_steering(residual, steering, layer_idx=layer.index)
+    return residual
+
+
+def _slice_lora_params(lora_params, sl):
+    if lora_params is None:
+        return None
+    return (lora_params[0][sl], lora_params[1][sl])
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .trellismx import has_trellismx_p8_attachment
 
@@ -3474,6 +3507,8 @@ class PreparedLayer:
     _engram_wg_disjoint_from_prev_mlp = False
     _prev_mlp_rs_handle = -1
     _prev_mlp_1b_rs_handle = -1
+    lora_overlay: LoraOverlayBuffers | None = None
+    dynamic_steering: DynamicSteeringBuffers | None = None
 
     def __init__(
         self,
@@ -3527,6 +3562,8 @@ class PreparedLayer:
         encoder_only=False,
         next_is_engram=False,
         ffn_overlaps_roce: bool | None = None,
+        lora_overlay: LoraOverlayBuffers | None = None,
+        dynamic_steering: DynamicSteeringBuffers | None = None,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -3549,6 +3586,14 @@ class PreparedLayer:
         self.has_valid_tokens = False
         self.metadata = metadata
         self.steering = steering
+        self.lora_overlay = (
+            lora_overlay
+            if (lora_overlay is not None and mode != "draft" and lora_overlay.config.contains_layer(self.index))
+            else None
+        )
+        self.dynamic_steering = (
+            dynamic_steering if (dynamic_steering is not None and mode != "draft") else None
+        )
         self.image_mask = (
             torch.zeros(metadata.token_ids.shape, dtype=torch.bool, device=metadata.token_ids.device)
             if mode == "prefill" and weights.experts.vision_correction is not None
@@ -3840,7 +3885,11 @@ class PreparedLayer:
                     and isinstance(getattr(weights.attention.get("q_b"), "weight", None), _b12x_mxfp8.MXFP8Rows)
                 ):
                     self.attn_hc_emit_mxfp8 = True
-                    _needs_bf16 = bool(("compressor" in weights.attention) or ("index_q" in weights.attention))
+                    _needs_bf16 = bool(
+                        ("compressor" in weights.attention)
+                        or ("index_q" in weights.attention)
+                        or self.lora_overlay is not None
+                    )
                     attn_hc_mxfp8_kw = dict(emit_mxfp8=True, write_bf16=_needs_bf16, mxfp8_min_amax=1e-4)
             self.attention_hc = PreparedMHC(
                 attn_incoming,
@@ -4036,6 +4085,7 @@ class PreparedLayer:
             pin_small_qproj=bool(decode_pol.pin_small_qproj and mode != "prefill"),
             pin_mid_qkv_norm=bool(decode_pol.pin_mid_qkv_norm and mode != "prefill"),
             a16_qkv=bool(decode_pol.a16_qkv),
+            lora_overlay=self.lora_overlay,
         )
         if self.split_mhc and hasattr(self.attention, "projections") and "qkv_a" in self.attention.projections:
             if self.attention_hc is not None:
@@ -4697,7 +4747,7 @@ class PreparedLayer:
                 strided_a=bool(self._strided_ffn_a_requested and shared_native_strided_a),
             )
             self.concurrent_shared = None
-            if shared_overlap_active:
+            if shared_overlap_active and self.lora_overlay is None:
                 from hyperflare_recipes.components import side_streams
 
                 shared_parallel = tuple(
@@ -5676,7 +5726,8 @@ class PreparedLayer:
             self.concurrent_shared = None
             self._split_shared_after_route = False
             if (
-                mode in ("decode", "verify", "draft")
+                self.lora_overlay is None
+                and mode in ("decode", "verify", "draft")
                 and s.ffn_hc.normalized.shape[0] <= 128
                 and workspace.overlap
             ):
@@ -5730,7 +5781,8 @@ class PreparedLayer:
                     **({"split_down": True, "stream": decode_shared_stream} if use_split_down else {}),
                 )
             elif (
-                mode == "prefill"
+                self.lora_overlay is None
+                and mode == "prefill"
                 and device.type == "cuda"
                 and prefill_pol.prefill_shared_overlap
                 and s.ffn_hc.normalized.shape[0] <= 128
@@ -5972,6 +6024,16 @@ class PreparedLayer:
         if first_error is not None:
             raise first_error
 
+    def _shared_lora_kwargs(self, lora_params):
+        return _shared_lora_kwargs(self, lora_params)
+
+    def _apply_post_steering(self, residual):
+        return _apply_post_steering(self, residual)
+
+    @staticmethod
+    def _slice_lora_params(lora_params, sl):
+        return _slice_lora_params(lora_params, sl)
+
     def __call__(
         self,
         incoming,
@@ -6017,6 +6079,7 @@ class PreparedLayer:
         packed_engram_blk0_prefetch=None,
         wo_l2_prefetch=None,
         committed_selected_capture=None,
+        lora_params=None,
     ):
         run_fn = getattr(self, "_run", None)
         exec_fn = (
@@ -6085,6 +6148,7 @@ class PreparedLayer:
                 if committed_selected_capture is None
                 else {"committed_selected_capture": committed_selected_capture}
             ),
+            **({} if lora_params is None else {"lora_params": lora_params}),
         )
         return incoming, next_mix, records, selection
 
@@ -6204,12 +6268,14 @@ class PreparedLayer:
         pending_csf=None,
         return_csf_storage: bool = False,
         out_partial=None,
+        lora_params=None,
     ):
         if token_scale is None:
             token_scale = half_scale
         steering = getattr(self, "steering", None)
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
+        shared_lora_kw = _shared_lora_kwargs(self, lora_params)
         concurrent_shared = getattr(self, "concurrent_shared", None)
         preinit_scatter = bool(getattr(self, "prefill_shared_preinit_scatter", False) and steering is None)
         csf_kw = {}
@@ -6308,8 +6374,11 @@ class PreparedLayer:
                 image_mask=None,
             )
             if steering is None and getattr(self.shared, "supports_residual", False):
-                return _ret(self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids)
-            shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+                return _ret(
+                    self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed, **shared_lora_kw),
+                    route_ids,
+                )
+            shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases, **shared_lora_kw)
             return _ret(_combine(routed, shared), route_ids)
         full_rows = vals_full_bf16.shape[0]
         if self.ffn_quantizer_plan is not None:
@@ -6368,8 +6437,11 @@ class PreparedLayer:
                 image_mask=None,
             )
             if steering is None and getattr(self.shared, "supports_residual", False):
-                return _ret(self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids)
-            shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+                return _ret(
+                    self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed, **shared_lora_kw),
+                    route_ids,
+                )
+            shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases, **shared_lora_kw)
             return _ret(_combine(routed, shared), route_ids)
         route_words = meta_full.contiguous().view(torch.int32)
         top_k = route_words.shape[1] // 2
@@ -6401,8 +6473,8 @@ class PreparedLayer:
             vals_full_bf16, route_ids, route_weights, router_logits=None, selected_logits=None, image_mask=None
         )
         if steering is None and getattr(self.shared, "supports_residual", False):
-            return _ret(self.shared(vals_full_bf16, residual=routed), route_ids)
-        shared = self.shared(vals_full_bf16)
+            return _ret(self.shared(vals_full_bf16, residual=routed, **shared_lora_kw), route_ids)
+        shared = self.shared(vals_full_bf16, **shared_lora_kw)
         return _ret(_combine(routed, shared), route_ids)
 
     def _run_row_shard_roce(
@@ -6421,6 +6493,7 @@ class PreparedLayer:
         shard_inputs=None,
         wo_l2_prefetch=None,
         committed_selected_capture=None,
+        lora_params=None,
     ):
         s_tok = self.shard_tokens
         steering = getattr(self, "steering", None)
@@ -6443,7 +6516,17 @@ class PreparedLayer:
             else {"committed_selected_capture": committed_selected_capture}
         )
         if self.row_shard_attn:
-            attn_kw = {**({} if shard_inputs is None else {"shard_inputs": shard_inputs}), **attn_pf_kw}
+            roce_lora_kw = (
+                {}
+                if (lora_params is None or (shard_inputs is not None and shard_inputs.lora_slots is not None))
+                else {
+                    "lora_params": (
+                        torch.index_select(lora_params[0], 0, self.shard_rows),
+                        torch.index_select(lora_params[1], 0, self.shard_rows),
+                    )
+                }
+            )
+            attn_kw = {**({} if shard_inputs is None else {"shard_inputs": shard_inputs}), **attn_pf_kw, **roce_lora_kw}
             attention_output, records, selection = self.attention(
                 norm_sh, metadata, selection, indices=indices, window_cache=window_cache, **attn_kw, **cap_kw
             )
@@ -6451,7 +6534,8 @@ class PreparedLayer:
             norm_full = self.attn_gather(norm_sh)
             attended, records, selection = self.attention(
                 norm_full, metadata, selection, indices=indices, window_cache=window_cache,
-                **attn_pf_kw, **cap_kw
+                **attn_pf_kw, **cap_kw,
+                **({} if lora_params is None else {"lora_params": lora_params}),
             )
             attention_output = self.attention_reduce(attended)
         if steering is not None:
@@ -6521,7 +6605,10 @@ class PreparedLayer:
                 pending_engrams.append((cr_e, p_eng, st_e))
                 eng_dep = p_eng.output
         partial, route_ids = self._run_ffn_gathered(
-            vals_full, meta_full, **({} if steering is None else {"token_scale": token_scale})
+            vals_full,
+            meta_full,
+            **({} if steering is None else {"token_scale": token_scale}),
+            **({} if lora_params is None else {"lora_params": lora_params}),
         )
         if pending_engrams:
             mlp_dep = partial
@@ -6532,7 +6619,11 @@ class PreparedLayer:
             mlp_sh = self.mlp_reduce(partial, dependencies=(mlp_dep,))
         else:
             mlp_sh = self.mlp_reduce(partial)
-        incoming = (self.post(mlp_sh, residual, post, comb),) if self.post is not None else (mlp_sh, residual, post, comb)
+        incoming = (
+            (_apply_post_steering(self, self.post(mlp_sh, residual, post, comb)),)
+            if self.post is not None
+            else (mlp_sh, residual, post, comb)
+        )
         return incoming, next_mix, records, selection
 
     def _run_row_shard_dma(
@@ -6571,9 +6662,17 @@ class PreparedLayer:
         deferred_src_b=None,
         wo_l2_prefetch=None,
         committed_selected_capture=None,
+        lora_params=None,
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
+        lora_a = _slice_lora_params(lora_params, slice(0, h))
+        lora_b = _slice_lora_params(lora_params, slice(h, 2 * h))
+        shard_lora_a = (
+            (shard_inputs.lora_slots[0], shard_inputs.lora_scales[0])
+            if (shard_inputs is not None and shard_inputs.lora_slots is not None and isinstance(shard_inputs.lora_slots, tuple))
+            else None
+        )
         steering = getattr(self, "steering", None)
         if token_scale is None:
             token_scale = getattr(metadata, "steering_scale", None)
@@ -7914,7 +8013,7 @@ class PreparedLayer:
                             kv_b_sh = pre_qb_b[2]
                             p_kv_b = _start_kv(1, kv_b_sh, (*kv_b_base_deps, _kv_t(kv_b_sh)))
                             local_b = self.attention.finish_shard_mla_wo_local_qb(
-                                pre_qb_b, return_quantized=has_index_side, **qb_kw
+                                pre_qb_b, return_quantized=has_index_side, **sh_kw_b, **qb_kw
                             )
                             pre_qb_b = None
                             if has_index_side:
@@ -7979,7 +8078,7 @@ class PreparedLayer:
                             kv_b_sh = pre_qb_b[2]
                             p_kv_b = _start_kv(1, kv_b_sh, (*kv_b_base_deps, _kv_t(kv_b_sh)))
                             local_b = self.attention.finish_shard_mla_wo_local_qb(
-                                pre_qb_b, return_quantized=has_index_side, **qb_kw
+                                pre_qb_b, return_quantized=has_index_side, **sh_kw_b, **qb_kw
                             )
                             pre_qb_b = None
                             if has_index_side:
@@ -8812,6 +8911,7 @@ class PreparedLayer:
                                         positions=self.attention.token_offsets[: self.shard_tokens],
                                         cos_sin_cache=angles_a,
                                         weights=l0_wo,
+                                        **({} if shard_lora_a is None else {"lora_params": shard_lora_a}),
                                     )
                             wo_kw = {"output_weight": l0_wo}
                             if not defer_qb:
@@ -8913,6 +9013,7 @@ class PreparedLayer:
                                         positions=self.attention.token_offsets[: self.shard_tokens],
                                         cos_sin_cache=angles_a,
                                         weights=l0_wo,
+                                        **({} if shard_lora_a is None else {"lora_params": shard_lora_a}),
                                     )
                             wo_kw = {"output_weight": l0_wo}
                             if not defer_qb:
@@ -9019,6 +9120,7 @@ class PreparedLayer:
                                     positions=self.attention.token_offsets[: self.shard_tokens],
                                     cos_sin_cache=angles_a,
                                     weights=l0_wo,
+                                    **({} if shard_lora_a is None else {"lora_params": shard_lora_a}),
                                 )
                         wo_kw = {"output_weight": l0_wo}
                         if not defer_qb:
@@ -9171,13 +9273,17 @@ class PreparedLayer:
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 src_a_att, enc_a_att = self._unpack_attn_gathered(norm_a)
                 out_a = self.attention.run_half(
-                    src_a_att, metadata, selection, indices=indices, window_cache=wc, half_idx=0, qkv_encoded_bases=enc_a_att
+                    src_a_att, metadata, selection, indices=indices, window_cache=wc, half_idx=0,
+                    qkv_encoded_bases=enc_a_att,
+                    **({} if lora_a is None else {"lora_params": lora_a}),
                 )
                 norm_b = self.cr_attn_gather_1.finish(p_ag_b, out_a)
                 p_att_a = _start_concurrent(self.cr_att_0, out_a, dependencies=(norm_b,), copy_input=False)
                 src_b_att, enc_b_att = self._unpack_attn_gathered(norm_b)
                 out_b = self.attention.run_half(
-                    src_b_att, metadata, selection, indices=indices, window_cache=wc, half_idx=1, qkv_encoded_bases=enc_b_att
+                    src_b_att, metadata, selection, indices=indices, window_cache=wc, half_idx=1,
+                    qkv_encoded_bases=enc_b_att,
+                    **({} if lora_b is None else {"lora_params": lora_b}),
                 )
                 records = (wc, None)
                 if self.attention.mode == "prefill":
@@ -9211,16 +9317,23 @@ class PreparedLayer:
                     indices=indices,
                     window_cache=window_cache,
                     committed_selected_capture=committed_selected_capture,
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                 )
                 _, wc, kv_records, selection, _, _ = prefix_state
-                out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0)
+                out_a = self.attention.run_mla_wo_half(
+                    prefix_state, metadata, indices=indices, half_idx=0,
+                    **({} if lora_a is None else {"lora_params": lora_a}),
+                )
                 att0_deps = ()
                 if pending_engram is not None:
                     engram_chunk = cr_engram.finish(pending_engram, out_a)
                     engram_state["chunks"].append(engram_chunk)
                     att0_deps = (engram_chunk,)
                 p_att_a = _start_concurrent(self.cr_att_0, out_a, dependencies=att0_deps, copy_input=False)
-                out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1)
+                out_b = self.attention.run_mla_wo_half(
+                    prefix_state, metadata, indices=indices, half_idx=1,
+                    **({} if lora_b is None else {"lora_params": lora_b}),
+                )
                 records = (wc, kv_records)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
@@ -9468,6 +9581,7 @@ class PreparedLayer:
                     pending_csf=pending_csf_a,
                     return_csf_storage=True,
                     **({} if token_scale is None else {"token_scale": token_scale[:h]}),
+                    **({} if lora_a is None else {"lora_params": lora_a}),
                 )
             else:
                 partial_a, route_ids_a = self._run_ffn_gathered(
@@ -9475,6 +9589,7 @@ class PreparedLayer:
                     meta_a_full,
                     pending_csf=pending_csf_a,
                     **({} if token_scale is None else {"token_scale": token_scale[:h]}),
+                    **({} if lora_a is None else {"lora_params": lora_a}),
                 )
             pending_csf_a = None
         elif reuse_w1_scales:
@@ -9483,10 +9598,14 @@ class PreparedLayer:
                 meta_a_full,
                 capture_w1_storage=True,
                 **({} if token_scale is None else {"token_scale": token_scale[:h]}),
+                **({} if lora_a is None else {"lora_params": lora_a}),
             )
         else:
             partial_a, route_ids_a = self._run_ffn_gathered(
-                vals_a_full, meta_a_full, **({} if token_scale is None else {"token_scale": token_scale[:h]})
+                vals_a_full,
+                meta_a_full,
+                **({} if token_scale is None else {"token_scale": token_scale[:h]}),
+                **({} if lora_a is None else {"lora_params": lora_a}),
             )
         # FC29-3b: Drop Half-A gathered inputs immediately before Half-B joins & staging.
         vals_a_full = meta_a_full = None
@@ -9753,6 +9872,7 @@ class PreparedLayer:
             **({} if w1_scale_storage is None else {"reuse_w1_storage": w1_scale_storage}),
             **({} if token_scale is None else {"token_scale": token_scale[h:]}),
             **({} if partial_b_out is None else {"out_partial": partial_b_out}),
+            **({} if lora_b is None else {"lora_params": lora_b}),
         )
         vals_b_full = meta_b_full = w1_scale_storage = None
         mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
@@ -9868,7 +9988,7 @@ class PreparedLayer:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
             else:
-                out_a = self.post(mlp_a, res_a, post_a, comb_a)
+                out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a))
                 if engram_project is not None:
                     consumer_engram, engram_state = engram_project
                     pw_chunks = engram_state.get("proj_weight_chunks")
@@ -9883,7 +10003,7 @@ class PreparedLayer:
             incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
             next_mix = (next_mix_a, next_mix_b)
         elif self.post is not None:
-            out_a = self.post(mlp_a, res_a, post_a, comb_a)
+            out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a))
             finish_dep = out_a
             if engram_project is not None:
                 consumer_engram, engram_state = engram_project
@@ -9896,7 +10016,7 @@ class PreparedLayer:
                 engram_state["projected"] = projected
                 finish_dep = projected
             mlp_b = _finish_mlp_b_any(p_mlp_b, finish_dep)
-            out_b = self.post(mlp_b, res_b, post_b, comb_b)
+            out_b = _apply_post_steering(self, self.post(mlp_b, res_b, post_b, comb_b))
             incoming = (out_a, out_b)
             next_mix = (next_mix_a, next_mix_b)
         else:
@@ -9950,6 +10070,7 @@ class PreparedLayer:
         packed_engram_blk0_prefetch=None,
         wo_l2_prefetch=None,
         committed_selected_capture=None,
+        lora_params=None,
     ):
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
@@ -9986,6 +10107,7 @@ class PreparedLayer:
                 deferred_src_b=deferred_src_b,
                 **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
                 committed_selected_capture=committed_selected_capture,
+                **({} if lora_params is None else {"lora_params": lora_params}),
             )
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
@@ -10003,6 +10125,7 @@ class PreparedLayer:
                 shard_inputs=shard_inputs,
                 **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
                 committed_selected_capture=committed_selected_capture,
+                **({} if lora_params is None else {"lora_params": lora_params}),
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
@@ -10061,6 +10184,8 @@ class PreparedLayer:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         h = getattr(self, "half_tokens", 0)
         h_pad = getattr(self, "half_pad_tokens", h)
+        lora_a = _slice_lora_params(lora_params, slice(0, h)) if h > 0 else None
+        lora_b = _slice_lora_params(lora_params, slice(h, 2 * h)) if h > 0 else None
         pipelined_attn = getattr(self, "pipelined_attn", None)
         pipelined_attn_hc = getattr(self, "pipelined_attn_hc", False)
         pipelined_ffn = getattr(self, "pipelined_ffn", False)
@@ -10075,7 +10200,8 @@ class PreparedLayer:
                 )
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(
-                    norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0, pad_rows=wo_pad
+                    norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0,
+                    pad_rows=wo_pad, **({} if lora_a is None else {"lora_params": lora_a}),
                 )
                 mlp_b_raw = self.cr_att_0.finish(p_mlp_b, out_a)
                 mlp_b = _unpad_rows(mlp_b_raw, h)
@@ -10091,7 +10217,8 @@ class PreparedLayer:
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b
                 )
                 out_b = self.attention.run_half(
-                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1, pad_rows=wo_pad
+                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1,
+                    pad_rows=wo_pad, **({} if lora_b is None else {"lora_params": lora_b}),
                 )
             else:
                 src = incoming[0]
@@ -10099,7 +10226,8 @@ class PreparedLayer:
                 res_a, post_a, comb_a, norm_a = self.attention_hc(src[:h], pre_mix=pre_mix[:h], pre_out=attn_mix_a)
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(
-                    norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0, pad_rows=wo_pad
+                    norm_a, metadata, selection, indices=indices, window_cache=wc, half_idx=0,
+                    pad_rows=wo_pad, **({} if lora_a is None else {"lora_params": lora_a}),
                 )
                 p_att_a = _start_concurrent(
                     self.cr_att_0,
@@ -10111,7 +10239,8 @@ class PreparedLayer:
                 attn_mix_b = torch.empty_like(pre_mix[h:])
                 res_b, post_b, comb_b, norm_b = self.attention_hc(src[h:], pre_mix=pre_mix[h:], pre_out=attn_mix_b)
                 out_b = self.attention.run_half(
-                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1, pad_rows=wo_pad
+                    norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1,
+                    pad_rows=wo_pad, **({} if lora_b is None else {"lora_params": lora_b}),
                 )
             records = (wc, None)
             if self.attention.mode == "prefill":
@@ -10170,9 +10299,13 @@ class PreparedLayer:
                 indices=indices,
                 window_cache=window_cache,
                 committed_selected_capture=committed_selected_capture,
+                **({} if lora_params is None else {"lora_params": lora_params}),
             )
             _, wc, kv_records, selection, _, _ = prefix_state
-            out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0, pad_rows=wo_pad)
+            out_a = self.attention.run_mla_wo_half(
+                prefix_state, metadata, indices=indices, half_idx=0, pad_rows=wo_pad,
+                **({} if lora_a is None else {"lora_params": lora_a}),
+            )
             att0_deps = ()
             if pending_engram is not None:
                 engram_chunk = cr_engram.finish(pending_engram, out_a)
@@ -10186,7 +10319,10 @@ class PreparedLayer:
                 copy_input=False,
                 anchors=att0_anchors,
             )
-            out_b = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=1, pad_rows=wo_pad)
+            out_b = self.attention.run_mla_wo_half(
+                prefix_state, metadata, indices=indices, half_idx=1, pad_rows=wo_pad,
+                **({} if lora_b is None else {"lora_params": lora_b}),
+            )
             records = (wc, kv_records)
             if self.attention.mode == "prefill":
                 self.attention.commit(metadata.lengths, records, metadata)
@@ -10332,6 +10468,7 @@ class PreparedLayer:
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
                     **({} if after_q_b is None else {"after_q_b": after_q_b}),
                     **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                     **cap_kw,
                 )
                 if defer_engram_side and side is None:
@@ -10344,6 +10481,7 @@ class PreparedLayer:
                     indices=indices,
                     window_cache=window_cache,
                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                     **cap_kw,
                 )
                 observations = {}
@@ -10413,10 +10551,11 @@ class PreparedLayer:
                 image_mask=mask_a,
                 **expert_kwargs_a,
             )
+            shared_lora_a = _shared_lora_kwargs(self, lora_a)
             if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
-                partial_a = self.shared(norm_a, residual=routed_a)
+                partial_a = self.shared(norm_a, residual=routed_a, **shared_lora_a)
             else:
-                shared_a = self.shared(norm_a)
+                shared_a = self.shared(norm_a, **shared_lora_a)
                 if steering is not None and h_pad == h:
                     partial_a = steer_shared_expert(
                         shared_a, steering, token_scale[:h], residual=routed_a
@@ -10455,10 +10594,11 @@ class PreparedLayer:
                 image_mask=mask_b,
                 **expert_kwargs_a,
             )
+            shared_lora_b = _shared_lora_kwargs(self, lora_b)
             if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
-                partial_b = self.shared(norm_b, residual=routed_b)
+                partial_b = self.shared(norm_b, residual=routed_b, **shared_lora_b)
             else:
-                shared_b = self.shared(norm_b)
+                shared_b = self.shared(norm_b, **shared_lora_b)
                 if steering is not None and h_pad == h:
                     partial_b = steer_shared_expert(
                         shared_b, steering, token_scale[h:], residual=routed_b
@@ -10477,7 +10617,7 @@ class PreparedLayer:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
             elif self.post is not None:
-                out_a = self.post(mlp_a, res_a, post_a, comb_a)
+                out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a))
                 finish_dep = out_a
                 if engram_project is not None:
                     consumer_engram, engram_state = engram_project
@@ -10486,7 +10626,7 @@ class PreparedLayer:
                     finish_dep = projected
                 next_mix = torch.cat((next_mix_a, next_mix_b), dim=0)
                 mlp_b = _unpad_rows(self.cr_mlp_1.finish(p_mlp_b, finish_dep), h)
-                out_b = self.post(mlp_b, res_b, post_b, comb_b)
+                out_b = _apply_post_steering(self, self.post(mlp_b, res_b, post_b, comb_b))
                 incoming = (torch.cat((out_a, out_b), dim=0),)
             else:
                 res_full = torch.cat((res_a, res_b), dim=0)
@@ -10666,6 +10806,7 @@ class PreparedLayer:
             **prequant_kw,
         )
         shared_kw = {} if shared_encoded_bases is None else {"encoded_bases": shared_encoded_bases}
+        shared_kw.update(_shared_lora_kwargs(self, lora_params))
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
@@ -10760,7 +10901,11 @@ class PreparedLayer:
                     )
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
-        incoming = (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
+        incoming = (
+            (_apply_post_steering(self, self.post(output, residual, post, comb)),)
+            if self.post is not None
+            else (output, residual, post, comb)
+        )
         observations = {"attention." + key: value for key, value in observations.items()}
         observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
         return incoming, next_mix, records, selection, observations
@@ -10907,6 +11052,10 @@ class PreparedDecoder:
     returns_context_angles = True
     _compact_logits_requested = False
     compact_logits = False
+    lora_overlay: LoraOverlayBuffers | None = None
+    dynamic_steering: DynamicSteeringBuffers | None = None
+    lexotomy: LexotomyBuffers | None = None
+    _lexotomy_vocab_offset = 0
 
     def __init__(
         self,
@@ -10941,6 +11090,9 @@ class PreparedDecoder:
         policy: DeepSeek41TP3Policy | None = None,
         global_kv_index_state=None,
         global_kv_sync_runtime=None,
+        lora_overlay: LoraOverlayBuffers | None = None,
+        dynamic_steering: DynamicSteeringBuffers | None = None,
+        lexotomy: LexotomyBuffers | None = None,
     ):
         if engram_gather_runtime is None and engram_runtime is not None:
             engram_gather_runtime = engram_runtime
@@ -10968,6 +11120,10 @@ class PreparedDecoder:
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
         self.mode = mode
         self.encoder_only = bool(encoder_only)
+        self.lora_overlay = lora_overlay
+        self.dynamic_steering = dynamic_steering
+        self.lexotomy = lexotomy
+        self._lexotomy_vocab_offset = 0
         self.global_kv_index_state = global_kv_index_state
         tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
         self.global_kv_index_layer = (
@@ -11704,7 +11860,8 @@ class PreparedDecoder:
                         },
                     )
             defer = (
-                index + 1 < len(weights.layers)
+                self.dynamic_steering is None
+                and index + 1 < len(weights.layers)
                 and weights.layers[index + 1].engram is None
                 and (defer_aux_mhc or index + 1 not in self.aux_layers)
             )
@@ -11723,7 +11880,8 @@ class PreparedDecoder:
             next_engram_defer = False
             engram_min_tokens = engram_allgather_min_tokens(scratch.residual.device, world_size=world)
             if (
-                layer_row_shard_dma
+                self.dynamic_steering is None
+                and layer_row_shard_dma
                 and not defer
                 and index + 1 < len(active_layers)
                 and weights.layers[index + 1].engram is not None
@@ -11927,6 +12085,8 @@ class PreparedDecoder:
                 encoder_only=self.encoder_only,
                 next_is_engram=next_is_engram,
                 ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
+                lora_overlay=self.lora_overlay,
+                dynamic_steering=self.dynamic_steering,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
@@ -12462,6 +12622,14 @@ class PreparedDecoder:
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
         scratch, weights = self.scratch, self.weights
+        if (
+            vocabulary_parallel
+            and getattr(weights, "shard", None) is not None
+            and weights.shard.world_size > 1
+        ):
+            self._lexotomy_vocab_offset, _ = weights.shard.padded_partition(129280, alignment=64)
+        else:
+            self._lexotomy_vocab_offset = 0
         self.compact_head = scratch.hidden.shape[0] > self.output_metadata.token_ids.numel()
         head_rows = self.output_metadata.token_ids.numel() if self.compact_head else scratch.hidden.shape[0]
         self.head_hidden = scratch.hidden[:head_rows]
@@ -12713,6 +12881,16 @@ class PreparedDecoder:
         if getattr(self.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         dev = metadata.token_ids.device
+        lora_params = (
+            gather_token_lora_params(
+                self.lora_overlay.lora_slots,
+                self.lora_overlay.lora_scales,
+                metadata.requests,
+                metadata.positions >= 0,
+            )
+            if self.lora_overlay is not None
+            else None
+        )
         offload_runtime = getattr(self, "_offload_runtime", None)
         has_draft_ctx = draft_ctx is not None
         defer_l15_publish = bool(getattr(self, "defer_l15_engram_publish", False))
@@ -12884,6 +13062,8 @@ class PreparedDecoder:
                     sh_pt = (pt_a, pt_b)
 
                 active_a = r2.lengths[: self.half_tokens].amax().view(1)
+            sh_lora_slots = _shard_pair(lora_params[0], realized=True) if lora_params is not None else None
+            sh_lora_scales = _shard_pair(lora_params[1], realized=True) if lora_params is not None else None
             shard_inputs = ShardAttentionInputs(
                 window_indices=_shard_pair(indices.window_indices, realized=False),
                 window_lengths=_shard_pair(indices.window_lengths, realized=True),
@@ -12893,6 +13073,8 @@ class PreparedDecoder:
                 page_table=sh_pt,
                 request_ids=sh_req_ids,
                 active_width_a=active_a,
+                lora_slots=sh_lora_slots,
+                lora_scales=sh_lora_scales,
             )
         elif getattr(self, "row_shard_roce_attn", False) and isinstance(indices, AttentionGeometry):
             rs = self.shard_rows
@@ -12910,6 +13092,8 @@ class PreparedDecoder:
                 for layer in self.layers[:decoder_start_r]
             )
             sh_req = torch.index_select(metadata.requests, 0, rs) if needs_req else None
+            sh_lora_slots = torch.index_select(lora_params[0], 0, rs) if lora_params is not None else None
+            sh_lora_scales = torch.index_select(lora_params[1], 0, rs) if lora_params is not None else None
             shard_inputs = ShardAttentionInputs(
                 window_indices=torch.index_select(indices.window_indices, 0, rs),
                 window_lengths=torch.index_select(indices.window_lengths, 0, rs),
@@ -12918,6 +13102,8 @@ class PreparedDecoder:
                 compressed_lengths=sh_comp_len,
                 page_table=sh_pt,
                 requests=sh_req,
+                lora_slots=sh_lora_slots,
+                lora_scales=sh_lora_scales,
             )
         deferred_src_b = None
 
@@ -12987,6 +13173,13 @@ class PreparedDecoder:
                 if token_scale is not None:
                     token_scale = suffix.gather(token_scale)
                 metadata = suffix.metadata
+                if self.lora_overlay is not None:
+                    lora_params = gather_token_lora_params(
+                        self.lora_overlay.lora_slots,
+                        self.lora_overlay.lora_scales,
+                        metadata.requests,
+                        metadata.positions >= 0,
+                    )
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
                 boundary = state, attn_mix
                 selection = (
@@ -13145,6 +13338,7 @@ class PreparedDecoder:
                 engram_partial=layer_engram_partial,
                 engram_stage1_handoff=stage1_handoff,
                 token_scale=token_scale,
+                **({} if lora_params is None else {"lora_params": lora_params}),
                 **layer_kw,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
@@ -13226,6 +13420,13 @@ class PreparedDecoder:
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples
             )
         logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
+        if self.lexotomy is not None:
+            apply_lexotomy(
+                logits,
+                self.lexotomy,
+                vocab_offset=self._lexotomy_vocab_offset,
+                vocab_size=129280,
+            )
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]
