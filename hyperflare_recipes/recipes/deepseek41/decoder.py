@@ -344,7 +344,12 @@ class _SteeredCarryMHC:
         self.inner_hc.dense_projection = value
 
     def __getattr__(self, name):
-        return getattr(self.inner_hc, name)
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        inner = self.__dict__.get("inner_hc")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
 
     def functional(self):
         self.carry_post.functional()
