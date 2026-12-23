@@ -735,6 +735,7 @@ def _lora_wo_a_mxfp8_stage1_kernel(
     SWIZZLED_SCALE: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    PROJ_WO_A_ID: tl.constexpr = 3,
 ):
     """Stage 1 for ``wo_a`` directly over pre-rotated MXFP8 ``x_q`` (grouped or flat)."""
     if tl.load(GlobalActivePtr) == 0:
@@ -744,7 +745,7 @@ def _lora_wo_a_mxfp8_stage1_kernel(
     scale = tl.load(TokenScalesPtr + m).to(tl.float32)
     if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
         return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_A
+    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_A_ID
     eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
     if eff_rank <= 0:
         return
@@ -1281,6 +1282,8 @@ def _lora_wo_b_stage1_kernel(
     HAS_DELTA_MID: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    PROJ_WO_A_ID: tl.constexpr = 3,
+    PROJ_WO_B_ID: tl.constexpr = 4,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
@@ -1289,7 +1292,7 @@ def _lora_wo_b_stage1_kernel(
     scale = tl.load(TokenScalesPtr + m).to(tl.float32)
     if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
         return
-    meta_b = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_B
+    meta_b = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_B_ID
     eff_rank = tl.load(ActiveMaskPtr + meta_b).to(tl.int32)
     if eff_rank <= 0:
         return
@@ -1298,12 +1301,12 @@ def _lora_wo_b_stage1_kernel(
     if eff_scale == 0.0:
         return
 
-    wo_a_active = False
+    wo_a_active = tl.zeros((), dtype=tl.int1)
     if HAS_DELTA_MID:
-        meta_a = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_A
+        meta_a = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_A_ID
         wo_a_active = (
-            tl.load(ActiveMaskPtr + meta_a).to(tl.int32) > 0
-            and tl.load(PeftScalePtr + meta_a).to(tl.float32) != 0.0
+            (tl.load(ActiveMaskPtr + meta_a).to(tl.int32) > 0)
+            & (tl.load(PeftScalePtr + meta_a).to(tl.float32) != 0.0)
         )
 
     r_offs = tl.arange(0, BLOCK_R)
@@ -1338,8 +1341,13 @@ def _lora_wo_b_stage1_kernel(
             else:
                 sc_u8 = tl.load(MidScalePtr + m * mid_scale_row_stride + kb, mask=k_mask, other=127)
             mv = mq * _ue8m0_to_f32(sc_u8)
-        if HAS_DELTA_MID and wo_a_active:
-            mv = mv + tl.load(DeltaMidPtr + m * dm_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        if HAS_DELTA_MID:
+            dm_v = tl.load(
+                DeltaMidPtr + m * dm_row_stride + k_offs,
+                mask=k_mask & wo_a_active,
+                other=0.0,
+            ).to(tl.float32)
+            mv = mv + dm_v
         av = tl.load(
             a_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
             mask=k_mask[:, None] & r_mask[None, :],
