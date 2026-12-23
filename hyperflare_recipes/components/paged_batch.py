@@ -205,11 +205,8 @@ def _metadata_pack_kernel(
     pos_t = tl.where(live, st_t + col_t, -1)
     tok_idx = tl.minimum(tl.maximum(req_t * WIDTH + col_t, 0), ROWS * WIDTH - 1)
     tok_t = tl.where(live, tl.load(Tokens + tok_idx, mask=live, other=0).to(tl.int64), 0)
-    req_valid = live & (pos_t >= 0) & (req_t >= 0) & (req_t < ROWS)
-    raw_slot_t = tl.load(RowSlotIds + req_t, mask=req_valid, other=-1).to(tl.int64)
     tl.store(RequestsOut + t, req_t, mask=in_t)
     tl.store(PositionsOut + t, pos_t, mask=in_t)
-    tl.store(RequestSlotsOut + t, tl.where(req_valid, raw_slot_t, -1), mask=in_t)
     tl.store(TokenIdsOut + t, tok_t, mask=in_t)
     if HAS_ROTARY:
         rot_t = tl.load(RotaryOffset + req_t, mask=live, other=0).to(tl.int64)
