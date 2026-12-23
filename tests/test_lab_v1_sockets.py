@@ -74,9 +74,13 @@ from hyperflare_recipes.components.lora_overlay import (
     apply_lora_shared_w13,
     apply_lora_swiglu_down,
     apply_lora_wo_ab,
+    apply_lora_wo_ab_from_scratch,
     clear_lora_slot,
+    compute_lora_wo_a_mxfp8_from_scratch,
     compute_lora_wo_a_mxfp8_hidden,
     compute_lora_wo_a_mxfp8_hidden_pair,
+    compute_lora_wo_a_mxfp8_pair_from_scratch,
+    extract_wo_mid_from_scratch,
     gather_token_lora_params,
     gather_token_span_lora_params,
     index_select_lora_params,
@@ -2445,3 +2449,284 @@ def test_p1_3a_fused_dual_lora_launch_efficiency_nan_scratch_safety_and_parity(m
     _run_all_fused_triton(1, 0)
     # Mode C: BOTH primary & span active simultaneously -> full parity incl. wo_ab cross-terms + zero poison reads!
     _run_all_fused_triton(1, 1)
+
+
+class _PicklableInnerHC:
+    def __init__(self, marker: str):
+        self.marker = marker
+        self.plan = "dummy-plan"
+        self.dense_projection = None
+
+
+def test_steered_carry_mhc_pickle_and_dunder_guard():
+    """_SteeredCarryMHC.__getattr__ guards dunders & uninitialized __dict__ for AOT pickle loading."""
+    import pickle
+    from hyperflare_recipes.recipes.deepseek41.decoder import _ObservatoryCarryMHC
+
+    assert _ObservatoryCarryMHC is _SteeredCarryMHC
+
+    # Uninitialized instance (as created by pickle.__new__) must raise AttributeError, never RecursionError.
+    empty = _SteeredCarryMHC.__new__(_SteeredCarryMHC)
+    for dunder in ("__setstate__", "__deepcopy__", "__copy__", "__getnewargs__"):
+        with pytest.raises(AttributeError):
+            getattr(empty, dunder)
+    with pytest.raises(AttributeError):
+        _ = empty.marker
+
+    # Round-trip pickle/unpickle succeeds cleanly and restores attribute delegation.
+    carry = _SteeredCarryMHC(
+        carry_post="post-stub",
+        inner_hc=_PicklableInnerHC("hc-ok"),
+        dynamic_steering=None,
+        layer_idx=3,
+    )
+    restored = pickle.loads(pickle.dumps(carry))
+    assert restored.layer_idx == 3
+    assert restored.marker == "hc-ok"
+    assert restored.plan == "dummy-plan"
+    with pytest.raises(AttributeError):
+        getattr(restored, "__setstate__")
+
+
+def test_wo_from_scratch_dynamo_custom_ops_single_and_dual_slot(monkeypatch):
+    """WO scratch LoRA wrappers use require_prepared + Dynamo-safe custom_ops with single/dual-slot parity."""
+    import b12x.gemm.wo_projection as b12x_wo
+    import b12x.preparation.types as b12x_prep_types
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    # 1. Verify extract_wo_mid_from_scratch resolves prepared state via require_prepared.
+    seen_calls: list[tuple[object, str, object]] = []
+    fake_plan = SimpleNamespace(handle=4242)
+    dummy_scratch = torch.zeros((128,), dtype=torch.uint8)
+    a16_tmp = torch.randn((4, 32), dtype=torch.bfloat16)
+    mxfp8_tmp_bf16 = torch.randn((4, 8, 4), dtype=torch.bfloat16)
+    mxfp8_tmp_q = SimpleNamespace(
+        values=torch.zeros((4, 32), dtype=torch.float8_e4m3fn),
+        scale_mma=torch.full((4, 1), 127, dtype=torch.uint8),
+    )
+
+    state_holder: list[object] = []
+
+    def _fake_require_prepared(plan, component_id, device=None):
+        seen_calls.append((plan, component_id, device))
+        return state_holder[0]
+
+    monkeypatch.setattr(b12x_prep_types, "require_prepared", _fake_require_prepared)
+
+    # (a) A16 path
+    state_holder[:] = [
+        SimpleNamespace(
+            a16_wo_a=object(),
+            _scratch_state=SimpleNamespace(
+                _slice_a16_views=lambda sc, toks, out, allocate_output=False: (a16_tmp[:toks],)
+            ),
+        )
+    ]
+    mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(fake_plan, dummy_scratch, 3)
+    assert seen_calls[-1] == (fake_plan, "gemm.wo_projection", dummy_scratch.device)
+    assert mid_bf16 is not None and mid_bf16.shape == (3, 32) and mid_mxfp8 is None
+
+    # (b) Ordinary MXFP8 with quantize_c=False -> BF16 views.tmp
+    state_holder[:] = [
+        SimpleNamespace(
+            a16_wo_a=None,
+            _scratch_state=SimpleNamespace(
+                _views_from_scratch=lambda scratch, tokens, out=None, allocate_output=False: SimpleNamespace(
+                    tmp=mxfp8_tmp_bf16[:tokens], tmp_q=None
+                )
+            ),
+        )
+    ]
+    mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(fake_plan, dummy_scratch, 2)
+    assert mid_bf16 is not None and mid_bf16.shape == (2, 8, 4) and mid_mxfp8 is None
+
+    # (c) Ordinary MXFP8 with quantize_c=True -> MXFP8 views.tmp_q
+    state_holder[:] = [
+        SimpleNamespace(
+            a16_wo_a=None,
+            _scratch_state=SimpleNamespace(
+                _views_from_scratch=lambda scratch, tokens, out=None, allocate_output=False: SimpleNamespace(
+                    tmp=None, tmp_q=mxfp8_tmp_q
+                )
+            ),
+        )
+    ]
+    mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(fake_plan, dummy_scratch, 4)
+    assert mid_bf16 is None and mid_mxfp8 == (mxfp8_tmp_q.values, mxfp8_tmp_q.scale_mma)
+
+    # 2. CPU bit-exact parity for single-slot, dual-slot (req + span), and 0-ULP idle!
+    dims = _small_lora_dims()
+    cfg = LoraOverlayConfig(slots=4, max_rank=16, layer_start=0, layer_end=0)
+    full_q_out = dims["num_heads"] * dims["head_dim"]
+    full_o_mid = dims["o_groups"] * dims["o_lora_rank"]
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=8, **dims)
+    gen = torch.Generator().manual_seed(20261225)
+    for slot_id, r, alpha in ((0, 6, 12.0), (2, 4, 8.0)):
+        sd = {}
+        for suffix, in_d, out_d in (
+            ("attn.linears.wo_a", full_q_out, full_o_mid),
+            ("attn.linears.wo_b", full_o_mid, dims["hidden_size"]),
+        ):
+            a, b = _make_peft_pair(in_d, out_d, r, gen, scale=0.05)
+            sd[f"layers.0.{suffix}.lora_A.weight"] = a
+            sd[f"layers.0.{suffix}.lora_B.weight"] = b
+        load_peft_lora_into_slot(bufs, slot_id, sd, {"r": r, "lora_alpha": alpha})
+
+    M = 4
+    req_slots = torch.tensor([0, 0, -1, -1], dtype=torch.int32)
+    req_scales = torch.tensor([1.0, 0.5, 0.0, 0.0], dtype=torch.float32)
+    span_slots = torch.tensor([-1, 2, 2, -1], dtype=torch.int32)
+    span_scales = torch.tensor([0.0, 0.75, -0.5, 0.0], dtype=torch.float32)
+    span_gate = torch.tensor([1], dtype=torch.int32)
+
+    att_in = torch.randn((M, dims["num_heads"], dims["head_dim"]), generator=gen, dtype=torch.bfloat16)
+    xq_wo, xsc_wo = _quantize_mxfp8_rowmajor(att_in.reshape(M, -1))
+    mid_in = torch.randn((M, full_o_mid), generator=gen, dtype=torch.bfloat16)
+    wb_bf16 = torch.randn((dims["hidden_size"], full_o_mid), generator=gen, dtype=torch.bfloat16) * 0.1
+    wb_q, wb_sc = _quantize_mxfp8_rowmajor(wb_bf16)
+    wb_obj = SimpleNamespace(values=wb_q, scale_rows=wb_sc, scale_mma=None)
+
+    monkeypatch.setattr(
+        b12x_wo, "prequantized_x_q_views", lambda plan, scratch, tokens: (xq_wo[:tokens], xsc_wo[:tokens])
+    )
+    state_holder[:] = [
+        SimpleNamespace(
+            a16_wo_a=object(),
+            _scratch_state=SimpleNamespace(
+                _slice_a16_views=lambda sc, toks, out, allocate_output=False: (mid_in[:toks],)
+            ),
+        )
+    ]
+
+    # Single-slot prequantized from_scratch == direct hidden + apply_lora_wo_ab
+    h_single_sc = compute_lora_wo_a_mxfp8_from_scratch(
+        dummy_scratch, fake_plan, bufs, 0, req_slots, req_scales, M
+    )
+    h_single_ref = compute_lora_wo_a_mxfp8_hidden(xq_wo, None, xsc_wo, bufs, 0, req_slots, req_scales)
+    assert torch.equal(h_single_sc, h_single_ref)
+
+    # Dual-slot prequantized pair from_scratch == direct hidden_pair
+    h1_sc, h2_sc = compute_lora_wo_a_mxfp8_pair_from_scratch(
+        dummy_scratch, fake_plan, bufs, 0, req_slots, req_scales, span_slots, span_scales, M,
+        span_active_flag=span_gate,
+    )
+    h1_ref, h2_ref = compute_lora_wo_a_mxfp8_hidden_pair(
+        xq_wo, None, xsc_wo, bufs, 0, req_slots, req_scales, span_slots, span_scales, span_active_flag=span_gate
+    )
+    assert torch.equal(h1_sc, h1_ref) and torch.equal(h2_sc, h2_ref)
+
+    out_base = torch.randn((M, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+    out_base[3] = _inject_bf16_sentinels(out_base[3])
+    out_dual_sc = out_base.clone()
+    out_dual_ref = out_base.clone()
+    apply_lora_wo_ab_from_scratch(
+        out_dual_sc, None, dummy_scratch, fake_plan, bufs, 0, req_slots, req_scales,
+        wo_b_weight=wb_obj, precomputed_wo_a_h=h1_sc,
+        span_token_slots=span_slots, span_token_scales=span_scales,
+        span_active_flag=span_gate, precomputed_span_wo_a_h=h2_sc,
+    )
+    apply_lora_wo_ab(
+        out_dual_ref, None, bufs, 0, req_slots, req_scales,
+        mid_bf16=mid_in, wo_b_weight=wb_obj, precomputed_wo_a_h=h1_ref,
+        span_token_slots=span_slots, span_token_scales=span_scales,
+        span_active_flag=span_gate, precomputed_span_wo_a_h=h2_ref,
+    )
+    assert torch.equal(_bf16_bits(out_dual_sc), _bf16_bits(out_dual_ref))
+    assert torch.equal(_bf16_bits(out_dual_sc[3]), _bf16_bits(out_base[3]))
+
+    # 0-ULP idle parity when lora_global_active == 0!
+    bufs.lora_global_active[0] = 0
+    idle_base = _inject_bf16_sentinels(out_base.clone())
+    idle_out = idle_base.clone()
+    h1_idle, h2_idle = compute_lora_wo_a_mxfp8_pair_from_scratch(
+        dummy_scratch, fake_plan, bufs, 0, req_slots, req_scales, span_slots, span_scales, M,
+        span_active_flag=span_gate,
+    )
+    apply_lora_wo_ab_from_scratch(
+        idle_out, None, dummy_scratch, fake_plan, bufs, 0, req_slots, req_scales,
+        wo_b_weight=wb_obj, precomputed_wo_a_h=h1_idle,
+        span_token_slots=span_slots, span_token_scales=span_scales,
+        span_active_flag=span_gate, precomputed_span_wo_a_h=h2_idle,
+    )
+    assert torch.equal(_bf16_bits(idle_out), _bf16_bits(idle_base))
+
+    # 3. FakeTensorMode CUDA + make_fx tracing verification (zero direct scratch carving, zero torch.zeros)!
+    def _forbid_direct_b12x(*args, **kwargs):
+        raise AssertionError("compiled/fake forward must NEVER invoke b12x scratch view carving directly")
+
+    monkeypatch.setattr(b12x_wo, "prequantized_x_q_views", _forbid_direct_b12x)
+    monkeypatch.setattr(b12x_prep_types, "require_prepared", _forbid_direct_b12x)
+
+    zero_calls: list[tuple] = []
+    real_zeros = torch.zeros
+
+    def _spy_zeros(*args, **kwargs):
+        zero_calls.append((args, kwargs))
+        return real_zeros(*args, **kwargs)
+
+    with FakeTensorMode():
+        f_bufs = LoraOverlayBuffers.allocate(cfg, "cuda", rank=0, world_size=1, request_capacity=8, **dims)
+        f_scratch = torch.empty((256,), dtype=torch.uint8, device="cuda")
+        f_out = torch.empty((M, dims["hidden_size"]), dtype=torch.bfloat16, device="cuda")
+        f_att = torch.empty((M, dims["num_heads"], dims["head_dim"]), dtype=torch.bfloat16, device="cuda")
+        f_angles = torch.empty((M, 64), dtype=torch.float32, device="cuda")
+        f_xq = torch.empty((M, full_q_out), dtype=torch.float8_e4m3fn, device="cuda")
+        f_xsc = torch.empty((1, M, full_q_out // 32), dtype=torch.float8_e8m0fnu, device="cuda")
+        f_wb = SimpleNamespace(
+            values=torch.empty((dims["hidden_size"], full_o_mid), dtype=torch.float8_e4m3fn, device="cuda"),
+            scale_rows=torch.empty((dims["hidden_size"], full_o_mid // 32), dtype=torch.float8_e8m0fnu, device="cuda"),
+            scale_mma=None,
+        )
+        f_req_s = torch.empty((M,), dtype=torch.int32, device="cuda")
+        f_req_c = torch.empty((M,), dtype=torch.float32, device="cuda")
+        f_sp_s = torch.empty((M,), dtype=torch.int32, device="cuda")
+        f_sp_c = torch.empty((M,), dtype=torch.float32, device="cuda")
+        f_gate = torch.empty((1,), dtype=torch.int32, device="cuda")
+
+        monkeypatch.setattr(torch, "zeros", _spy_zeros)
+
+        # (a) Direct fake execution of all wrappers + Attention callbacks (single & dual slot).
+        attn = PreparedAttention.__new__(PreparedAttention)
+        attn.lora_overlay = f_bufs
+        attn.layer = 0
+        attn._lora_full_attn = False
+        attn.angles = SimpleNamespace(split=True)
+        attn.output_projection = SimpleNamespace(plan=fake_plan)
+
+        for params in (
+            (f_req_s, f_req_c),
+            (f_req_s, f_req_c, f_sp_s, f_sp_c, f_gate),
+        ):
+            pre_fn, post_preq = attn._make_prequantized_wo_lora_callbacks(params)
+            assert pre_fn is not None and post_preq is not None
+            pre_fn(f_scratch, M)
+            post_preq(f_out, None, f_scratch, 0, M, f_wb)
+
+            post_bf16 = attn._make_wo_lora_post_chunk(f_angles, params)
+            assert post_bf16 is not None
+            post_bf16(f_out, f_att, f_scratch, 0, M, f_wb)
+            post_bf16(f_out, (f_xq, f_xsc, None), f_scratch, 0, M, f_wb)
+
+        assert len(zero_calls) == 0
+
+        # (b) Trace with make_fx to prove clean FX graph capture of both flare:: custom_ops!
+        def _traced_dual_wo(out_t, scratch_t):
+            h1, h2 = compute_lora_wo_a_mxfp8_pair_from_scratch(
+                scratch_t, fake_plan, f_bufs, 0, f_req_s, f_req_c, f_sp_s, f_sp_c, M,
+                span_active_flag=f_gate,
+            )
+            return apply_lora_wo_ab_from_scratch(
+                out_t, None, scratch_t, fake_plan, f_bufs, 0, f_req_s, f_req_c,
+                wo_b_weight=f_wb, precomputed_wo_a_h=h1,
+                span_token_slots=f_sp_s, span_token_scales=f_sp_c,
+                span_active_flag=f_gate, precomputed_span_wo_a_h=h2,
+            )
+
+        gm = make_fx(_traced_dual_wo)(f_out, f_scratch)
+        op_targets = {str(n.target) for n in gm.graph.nodes if n.op == "call_function"}
+        assert "flare.lora_prequantized_wo_a_from_scratch.default" in op_targets
+        assert "flare.lora_wo_ab_from_scratch.default" in op_targets
+        assert len(zero_calls) == 0
+
+    monkeypatch.setattr(torch, "zeros", real_zeros)

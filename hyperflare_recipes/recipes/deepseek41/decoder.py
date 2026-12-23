@@ -465,7 +465,12 @@ class _SteeredCarryMHC:
         self.inner_hc.dense_projection = value
 
     def __getattr__(self, name):
-        return getattr(self.inner_hc, name)
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        inner = self.__dict__.get("inner_hc")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
 
     def functional(self):
         self.carry_post.functional()
@@ -12152,7 +12157,7 @@ class PreparedDecoder:
     submission_sequence: torch.Tensor | None = None
     _obs_scored_prefill = False
     _obs_live_taps = False
-    _lexotomy_vocab_offset = 0
+    _lexotomy_vocab_bounds: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -12230,7 +12235,7 @@ class PreparedDecoder:
         self.submission_sequence = submission_sequence
         self._obs_scored_prefill = bool(observatory is not None and scoring is not None)
         self._obs_live_taps = False
-        self._lexotomy_vocab_offset = 0
+        self._lexotomy_vocab_bounds = None
         self.global_kv_index_state = global_kv_index_state
         tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
         self.global_kv_index_layer = (
@@ -13764,14 +13769,21 @@ class PreparedDecoder:
 
     def _prepare_head(self, *, vocabulary_parallel, vocabulary_runtime, coordinator, session, name, workspace=None):
         scratch, weights = self.scratch, self.weights
-        if (
-            vocabulary_parallel
-            and getattr(weights, "shard", None) is not None
-            and weights.shard.world_size > 1
-        ):
-            self._lexotomy_vocab_offset, _ = weights.shard.padded_partition(129280, alignment=64)
+        if self.lexotomy is not None:
+            if (
+                vocabulary_parallel
+                and getattr(weights, "shard", None) is not None
+                and weights.shard.world_size > 1
+            ):
+                lex_offset, lex_end = weights.shard.padded_partition(129280, alignment=64)
+                lex_valid_end = min(int(lex_end), 129280)
+            else:
+                lex_offset, lex_valid_end = 0, 129280
+            self._lexotomy_vocab_bounds = persistent_copy(
+                torch.tensor([int(lex_offset), int(lex_valid_end)], dtype=torch.int32, device=scratch.hidden.device)
+            )
         else:
-            self._lexotomy_vocab_offset = 0
+            self._lexotomy_vocab_bounds = None
         self.compact_head = scratch.hidden.shape[0] > self.output_metadata.token_ids.numel()
         head_rows = self.output_metadata.token_ids.numel() if self.compact_head else scratch.hidden.shape[0]
         self.head_hidden = scratch.hidden[:head_rows]
@@ -14671,8 +14683,7 @@ class PreparedDecoder:
             apply_lexotomy(
                 logits,
                 self.lexotomy,
-                vocab_offset=self._lexotomy_vocab_offset,
-                vocab_size=129280,
+                vocab_bounds=self._lexotomy_vocab_bounds,
             )
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:
