@@ -199,7 +199,7 @@ def _run_shared_expert(
             if use_ext:
                 bases0 = encoded[encoding_offsets[0] : encoding_offsets[1]]
                 lora_x = external_encoded[0]
-                if not lora_x.is_contiguous() and bases0:
+                if not lora_x.is_contiguous() and not getattr(gemm, "MXFP8_MM_BASES_SUPPORTS_STRIDED_A", False) and bases0:
                     lora_x = bases0[0]
                 x_sc_mma = (
                     external_encoded[2]

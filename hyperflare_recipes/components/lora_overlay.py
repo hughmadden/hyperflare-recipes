@@ -1371,7 +1371,7 @@ def _normalize_mxfp8_scale_mma(
     contiguous byte order, or ``None`` if ``scale_mma`` is not a swizzled MMA tile layout.
     """
     sc_u8 = scale_mma.view(torch.uint8) if scale_mma.dtype != torch.uint8 else scale_mma
-    if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4):
+    if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4) and sc_u8.shape[3] == 4:
         # CuTe MMA view: (32, 4, M_tiles, 4, K_tiles, L) -> (L, M_tiles, K_tiles, 32, 4, 4).
         groups = int(sc_u8.shape[5])
         m_tiles = int(sc_u8.shape[2])

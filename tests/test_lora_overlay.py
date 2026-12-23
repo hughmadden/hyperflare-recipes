@@ -1626,3 +1626,16 @@ def test_physical_6d_scale_mma_and_unwritten_query_low_guard():
     assert torch.equal(_bf16_bits(q_hook), _bf16_bits(q_cute))
     assert bool(torch.isfinite(q_hook).all())
 
+    # Regression for TP2 grouped wo_a shape collision: physical 6D (L=32, M_tiles=4, K_tiles=4, 32, 4, 4)
+    # shares shape[:2] == (32, 4) with CuTe 6D (32, 4, M_tiles, 4, K_tiles, L), but differs on shape[3] (32 vs 4).
+    from hyperflare_recipes.components.lora_overlay import _normalize_mxfp8_scale_mma
+
+    phys_tp2 = torch.arange(32 * 4 * 4 * 32 * 4 * 4, dtype=torch.int64).remainder(251).to(torch.uint8)
+    phys_tp2 = phys_tp2.view(32, 4, 4, 32, 4, 4)
+    cute_tp2 = phys_tp2.permute(3, 4, 1, 5, 2, 0)  # (32, 4, 4, 4, 4, 32)
+    flat_p, gp, mp, kp = _normalize_mxfp8_scale_mma(phys_tp2)
+    flat_c, gc, mc, kc = _normalize_mxfp8_scale_mma(cute_tp2)
+    assert (gp, mp, kp) == (32, 4, 4)
+    assert (gc, mc, kc) == (32, 4, 4)
+    assert torch.equal(flat_p, flat_c)
+
