@@ -504,7 +504,7 @@ class PreparedDraft:
         c = weights.config.draft
         s = (_draft_templates(weights.config.draft, weights.shard, scratch, embedding.device, examples=examples)
              if templates is None else templates)
-        if embedding.shape[-1] == s.embedding.shape[-1]:
+        if weights.shard.world_size > 1 and embedding.shape[-1] == s.embedding.shape[-1]:
             self.embedding = PreparedEmbedding(embedding, metadata.token_ids, s.embedding,
                 session=session, name=name + ".embedding",
                 num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
@@ -878,9 +878,14 @@ class PooledPreparedDraft:
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         c, s = weights.config.draft, scratch
         stages = buffers.fork()
-        self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
-            runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
-            num_rows=metadata.live_counts[:1])
+        if weights.shard.world_size > 1 and embedding.shape[-1] == s.embedding.shape[-1]:
+            self.embedding = PreparedEmbedding(embedding, metadata.token_ids, s.embedding,
+                session=session, name=name + ".embedding",
+                num_rows=metadata.live_counts[:1])
+        else:
+            self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
+                runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
+                num_rows=metadata.live_counts[:1])
         self.layers = []
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"

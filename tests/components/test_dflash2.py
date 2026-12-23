@@ -2059,3 +2059,128 @@ def test_resolve_draft_snapshot_repo_subdir(tmp_path, monkeypatch):
         == shared_subdir
     )
     assert len(calls) == 2
+
+
+def test_prepared_and_pooled_draft_replicated_embedding_tp_dispatch(monkeypatch):
+    """Both PreparedDraft and PooledPreparedDraft use PreparedEmbedding for replicated TP>1 weights."""
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.components import dflash2
+
+    hidden, vocab, block, tokens = 128, 256, 8, 16
+    cfg = SimpleNamespace(
+        text={
+            "hidden_size": hidden,
+            "intermediate_size": 256,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "dflash_config": {
+                "block_size": block,
+                "selector_top_k": 16,
+                "selector_rank": 32,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+            },
+        },
+        attention=SimpleNamespace(window=64, key_dim=32, value_dim=32, local=lambda shard: (4 // shard.world_size, 2 // shard.world_size)),
+        layers=0,
+        block_size=block,
+        target_layer_ids=(),
+    )
+
+    seen = []
+
+    class _FakeLocal:
+        def __init__(self, *args, **kwargs):
+            seen.append("local")
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeSharded:
+        def __init__(self, *args, **kwargs):
+            seen.append("sharded")
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeHead:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class _FakeSelector:
+        def __init__(self, *args, **kwargs):
+            self.projected = torch.empty(0)
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dflash2, "PreparedEmbedding", _FakeLocal)
+    monkeypatch.setattr(dflash2, "PreparedShardedEmbedding", _FakeSharded)
+    monkeypatch.setattr(dflash2, "PreparedVocabularyProjection", _FakeHead)
+    monkeypatch.setattr(dflash2, "PreparedCandidateSelector", _FakeSelector)
+
+    shard = SimpleNamespace(rank=0, world_size=2)
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=cfg),
+        shard=shard,
+        draft=SimpleNamespace(layers=(), norm=torch.ones(hidden, dtype=torch.bfloat16), selector={}),
+    )
+    metadata = SimpleNamespace(
+        starts=torch.zeros(tokens // block, dtype=torch.int64),
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+        live_counts=torch.tensor([tokens], dtype=torch.int32),
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+    )
+    scratch = SimpleNamespace(
+        tokens=tokens,
+        block_size=block,
+        hidden_size=hidden,
+        vocabulary_size=vocab,
+        local_vocabulary_size=vocab // 2,
+        local_embedding=torch.zeros((tokens, hidden // 2), dtype=torch.bfloat16),
+        embedding=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        hidden=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        local_logits=torch.zeros((tokens, vocab // 2), dtype=torch.bfloat16),
+        gathered_logits=torch.zeros((tokens, vocab), dtype=torch.bfloat16),
+        selectors={},
+        retained=[],
+    )
+    buffers = SimpleNamespace(fork=lambda: None)
+    head = torch.zeros((vocab // 2, hidden), dtype=torch.bfloat16)
+
+    # Replicated embedding at TP2 -> PreparedEmbedding for both PreparedDraft and PooledPreparedDraft
+    rep_emb = torch.zeros((vocab, hidden), dtype=torch.bfloat16)
+    dflash2.PreparedDraft(
+        weights, scratch, metadata, None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="rep", workspace=None,
+        embedding=rep_emb, head=head, output_multiplier=1.0, final_logit_softcapping=None,
+        templates=scratch,
+    )
+    dflash2.PooledPreparedDraft(
+        weights, scratch, metadata, None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="rep_pool", workspace=None, buffers=buffers,
+        embedding=rep_emb, head=head, output_multiplier=1.0, final_logit_softcapping=None,
+    )
+
+    # Column-sharded embedding at TP2 -> PreparedShardedEmbedding for both
+    sharded_emb = torch.zeros((vocab, hidden // 2), dtype=torch.bfloat16)
+    dflash2.PreparedDraft(
+        weights, scratch, metadata, None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="sharded", workspace=None,
+        embedding=sharded_emb, head=head, output_multiplier=1.0, final_logit_softcapping=None,
+        templates=scratch,
+    )
+    dflash2.PooledPreparedDraft(
+        weights, scratch, metadata, None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="sharded_pool", workspace=None, buffers=buffers,
+        embedding=sharded_emb, head=head, output_multiplier=1.0, final_logit_softcapping=None,
+    )
+    assert seen == ["local", "local", "sharded", "sharded"]
