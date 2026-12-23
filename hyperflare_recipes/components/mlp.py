@@ -18,10 +18,9 @@ from hyperflare_recipes.components.dense_epilogues import (
 )
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.lora_overlay import (
-    PROJ_SHARED_W1,
     PROJ_SHARED_W2,
-    PROJ_SHARED_W3,
     apply_lora_linear,
+    apply_lora_shared_w13,
     apply_lora_swiglu_down,
 )
 from hyperflare_recipes.components.weights import MLPWeights
@@ -173,28 +172,19 @@ class PreparedMLP:
         return self
 
     @staticmethod
-    def _apply_gate_up_lora(gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows):
+    def _apply_gate_up_lora(
+        gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma=None
+    ):
         token_slots, token_scales = lora_params
-        width = gate_up.shape[1] // 2
-        apply_lora_linear(
-            gate_up[:, :width],
+        apply_lora_shared_w13(
+            gate_up,
             source,
             lora_overlay,
             lora_layer,
-            PROJ_SHARED_W1,
             token_slots,
             token_scales,
             x_scale_rows=x_scale_rows,
-        )
-        apply_lora_linear(
-            gate_up[:, width:],
-            source,
-            lora_overlay,
-            lora_layer,
-            PROJ_SHARED_W3,
-            token_slots,
-            token_scales,
-            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
         )
 
     def __call__(
@@ -209,13 +199,27 @@ class PreparedMLP:
     ):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
         lora_active = lora_overlay is not None and lora_layer is not None and lora_params is not None
+        use_encoded_x = bool(
+            lora_active
+            and encoded_bases is not None
+            and (
+                source.dtype == torch.float8_e4m3fn
+                or getattr(self.up_projection, "quantizer_plan", None) is None
+            )
+        )
+        lora_x = encoded_bases[0] if use_encoded_x else source
         x_scale_rows = (
             encoded_bases[1]
+            if (use_encoded_x and len(encoded_bases) >= 2 and encoded_bases[1] is not None)
+            else None
+        )
+        x_scale_mma = (
+            encoded_bases[2]
             if (
-                lora_active
-                and source.dtype == torch.float8_e4m3fn
-                and encoded_bases is not None
-                and len(encoded_bases) >= 2
+                use_encoded_x
+                and x_scale_rows is None
+                and len(encoded_bases) >= 3
+                and encoded_bases[2] is not None
             )
             else None
         )
@@ -227,7 +231,9 @@ class PreparedMLP:
                 self.up_projection(source, **up_kwargs)
                 gate_up = self.gate_up
             if lora_active:
-                self._apply_gate_up_lora(gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows)
+                self._apply_gate_up_lora(
+                    gate_up, lora_x, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma
+                )
             result = fused_down(gate_up, residual=residual)
             if lora_active:
                 token_slots, token_scales = lora_params
@@ -249,7 +255,9 @@ class PreparedMLP:
             _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source, **up_kwargs)
             if lora_active:
-                self._apply_gate_up_lora(gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows)
+                self._apply_gate_up_lora(
+                    gate_up, lora_x, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma
+                )
             intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
                                                device=source.device)
             hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
@@ -270,7 +278,9 @@ class PreparedMLP:
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
         if lora_active:
-            self._apply_gate_up_lora(self.gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows)
+            self._apply_gate_up_lora(
+                self.gate_up, lora_x, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma
+            )
         hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
                                   round_silu=self.round_silu, out=self.intermediate,
                                   plan=self.activation_plan)

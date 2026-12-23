@@ -646,7 +646,9 @@ class PreparedGroupedOutputProjection:
             return False
         return hasattr(wo_projection, "run_wo_a")
 
-    def run_prequantized_split(self, scratch, *, wo_a, finish_wo_b_fn, pad_rows=None):
+    def run_prequantized_split(
+        self, scratch, *, wo_a, finish_wo_b_fn, pad_rows=None, pre_wo_a=None, post_chunk=None
+    ):
         if getattr(self, "micro_chunks", 1) != 1:
             raise ValueError(
                 f"run_prequantized_split requires micro_chunks == 1 (wo_micro_chunk=False), "
@@ -658,6 +660,8 @@ class PreparedGroupedOutputProjection:
             rows = int(shape[0])
         else:
             rows = int(output.shape[0])
+        if pre_wo_a is not None:
+            pre_wo_a(scratch, rows)
         wo_a_dep = _run_prequantized_scratch_wo_a(wo_a, scratch=scratch, rows=rows, plan=self.plan)
         wo_b = finish_wo_b_fn(wo_a_dep)
         if output is None:
@@ -666,9 +670,14 @@ class PreparedGroupedOutputProjection:
                 output = torch.empty((pad_rows, shape[1]), dtype=dtype, device=scratch.device)
             else:
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=scratch.device)
-        return _run_prequantized_scratch_wo_b(wo_a_dep, wo_b, out=output, scratch=scratch, rows=rows, plan=self.plan)
+        result = _run_prequantized_scratch_wo_b(wo_a_dep, wo_b, out=output, scratch=scratch, rows=rows, plan=self.plan)
+        if post_chunk is not None:
+            post_chunk(result[:rows], None, scratch, 0, rows, wo_b)
+        return result
 
-    def run_split(self, source, *, wo_a, finish_wo_b_fn, positions=None, cos_sin_cache=None, pad_rows=None):
+    def run_split(
+        self, source, *, wo_a, finish_wo_b_fn, positions=None, cos_sin_cache=None, pad_rows=None, post_chunk=None
+    ):
         if getattr(self, "micro_chunks", 1) != 1:
             raise ValueError(
                 f"run_split requires micro_chunks == 1 (wo_micro_chunk=False), "
@@ -701,9 +710,11 @@ class PreparedGroupedOutputProjection:
             rows = int(output.shape[0])
         dst = output[:rows] if output.shape[0] > rows else output
         wo_projection.run_wo_b(wo_a_dep, wo_b, out=dst, scratch=scratch, plan=self.plan, **wob_extra)
+        if post_chunk is not None:
+            post_chunk(dst, source, scratch, 0, rows, wo_b)
         return output
 
-    def run_prequantized(self, scratch, *, pad_rows=None, weights=None):
+    def run_prequantized(self, scratch, *, pad_rows=None, weights=None, pre_wo_a=None, post_chunk=None):
         if getattr(self, "micro_chunks", 1) != 1:
             raise ValueError(
                 f"run_prequantized requires micro_chunks == 1 (wo_micro_chunk=False), "
@@ -720,7 +731,12 @@ class PreparedGroupedOutputProjection:
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=scratch.device)
         else:
             rows = int(output.shape[0])
-        return _run_prequantized_scratch_out(w, out=output, scratch=scratch, rows=rows, plan=self.plan)
+        if pre_wo_a is not None:
+            pre_wo_a(scratch, rows)
+        result = _run_prequantized_scratch_out(w, out=output, scratch=scratch, rows=rows, plan=self.plan)
+        if post_chunk is not None:
+            post_chunk(result[:rows], None, scratch, 0, rows, w)
+        return result
 
     def functional(self, *, session, release_weight=False):
         self._release_weight = bool(release_weight)
