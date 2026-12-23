@@ -147,6 +147,80 @@ def _slice_lora_params(lora_params, sl):
     if lora_params is None:
         return None
     return (lora_params[0][sl], lora_params[1][sl])
+
+
+class _SteeredPost:
+    """Wrap ``PreparedMHCPost`` to apply post-layer dynamic steering immediately after post-mix."""
+
+    def __init__(self, post, dynamic_steering, layer_idx: int):
+        self.post = post
+        self.dynamic_steering = dynamic_steering
+        self.layer_idx = int(layer_idx)
+
+    @property
+    def plan(self):
+        return getattr(self.post, "plan", None)
+
+    def functional(self):
+        self.post.functional()
+        return self
+
+    def __call__(self, source, residual, post, comb, out=None):
+        result = self.post(source, residual, post, comb, out=out)
+        apply_dynamic_steering(result, self.dynamic_steering, layer_idx=self.layer_idx)
+        return result
+
+
+class _SteeredCarryMHC:
+    """Split fused ``post_pre`` into ``PreparedMHCPost -> apply_dynamic_steering(L-1) -> pre-only MHC``.
+
+    Preserves ``defer``, ``next_engram_defer``, ``defer_mlp_b``, ``pipelined_attn_hc``,
+    ``layer_kv_runtime``, ``pace_mlp_b``, ``split_mhc``, and ``attn_hc_emit_mxfp8``
+    while guaranteeing post-layer steering runs between layer ``L-1`` post-mix and
+    layer ``L`` pre-norm.
+    """
+
+    def __init__(self, carry_post, inner_hc, dynamic_steering, layer_idx: int):
+        self.carry_post = carry_post
+        self.inner_hc = inner_hc
+        self.dynamic_steering = dynamic_steering
+        self.layer_idx = int(layer_idx)
+
+    @property
+    def plan(self):
+        return getattr(self.inner_hc, "plan", None)
+
+    @property
+    def dense_projection(self):
+        return getattr(self.inner_hc, "dense_projection", None)
+
+    @dense_projection.setter
+    def dense_projection(self, value):
+        self.inner_hc.dense_projection = value
+
+    def __getattr__(self, name):
+        return getattr(self.inner_hc, name)
+
+    def functional(self):
+        self.carry_post.functional()
+        self.inner_hc.functional()
+        return self
+
+    def __call__(self, *inputs, pre_mix=None, pre_out=None, **kwargs):
+        if len(inputs) == 4:
+            mlp, prev_res, prev_post, prev_comb = inputs
+            res = self.carry_post(mlp, prev_res, prev_post, prev_comb)
+            apply_dynamic_steering(res, self.dynamic_steering, layer_idx=self.layer_idx)
+            return self.inner_hc(res, pre_mix=pre_mix, pre_out=pre_out, **kwargs)
+        return self.inner_hc(*inputs, pre_mix=pre_mix, pre_out=pre_out, **kwargs)
+
+    def post_y_norm(self, *inputs, pre_mix: torch.Tensor, mma_pads=None):
+        if len(inputs) == 4:
+            mlp, prev_res, prev_post, prev_comb = inputs
+            res = self.carry_post(mlp, prev_res, prev_post, prev_comb)
+            apply_dynamic_steering(res, self.dynamic_steering, layer_idx=self.layer_idx)
+            return self.inner_hc.post_y_norm(res, pre_mix=pre_mix, mma_pads=mma_pads)
+        return self.inner_hc.post_y_norm(*inputs, pre_mix=pre_mix, mma_pads=mma_pads)
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .trellismx import has_trellismx_p8_attachment
 
@@ -2728,6 +2802,7 @@ class PreparedDecoderBoundary:
         rank_row_splits=None,
         rank_row_offsets=None,
         policy: DeepSeek41TP3Policy | None = None,
+        dynamic_steering: DynamicSteeringBuffers | None = None,
     ):
         self.packing = packing
         self.suffix_tokens = 0 if packing is None else int(packing.metadata.positions.numel())
@@ -2778,12 +2853,13 @@ class PreparedDecoderBoundary:
             self.shard_offset_a_i64 = persistent_copy(torch.tensor([s0], dtype=torch.int64, device=dev))
             self.shard_offset_b_i64 = persistent_copy(torch.tensor([h + s0], dtype=torch.int64, device=dev))
             local_name = f"{name}.r{shard.rank}" if self.is_asym_row_shard else name
+            steered_carry = bool(dynamic_steering is not None and carry and index > 0)
             incoming = (
                 (source.mlp_output[:s], source.ffn_hc.residual[:s], source.ffn_hc.post[:s], source.ffn_hc.comb[:s])
-                if carry
+                if (carry and not steered_carry)
                 else (source.residual[:s],)
             )
-            self.mhc = PreparedMHC(
+            inner_mhc = PreparedMHC(
                 incoming,
                 _mhc_weights(weights, "attn", "attn_norm"),
                 source.attention_hc.rows(s),
@@ -2796,8 +2872,25 @@ class PreparedDecoderBoundary:
                 norm_eps=text["rms_norm_eps"],
                 hc_eps=text["hc_eps"],
                 sinkhorn_iters=text["hc_sinkhorn_iters"],
-                **({"in_place_post_pre": True} if carry and s >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
-            ).functional()
+                **(
+                    {"in_place_post_pre": True}
+                    if (carry and not steered_carry and s >= POST_PRE_INPLACE_MIN_TOKENS)
+                    else ({"in_place_pre": True} if (not carry or steered_carry) else {})
+                ),
+            )
+            if steered_carry:
+                carry_post = PreparedMHCPost(
+                    source.mlp_output[:s],
+                    source.ffn_hc.residual[:s],
+                    source.ffn_hc.post[:s],
+                    source.ffn_hc.comb[:s],
+                    source.residual[:s],
+                    session=session,
+                    name=local_name + ".carry_post",
+                )
+                self.mhc = _SteeredCarryMHC(carry_post, inner_mhc, dynamic_steering, index - 1).functional()
+            else:
+                self.mhc = inner_mhc.functional()
             if not self.shard_csa1:
                 if self.is_asym_row_shard:
                     n_in = declaration_tensor(
@@ -2880,12 +2973,13 @@ class PreparedDecoderBoundary:
             tokens = source.attention.output.shape[0]
             s = tokens // shard.world_size
             self.shard_tokens = s
+            steered_carry = bool(dynamic_steering is not None and carry and index > 0)
             incoming = (
                 (source.mlp_output[:s], source.ffn_hc.residual[:s], source.ffn_hc.post[:s], source.ffn_hc.comb[:s])
-                if carry
+                if (carry and not steered_carry)
                 else (source.residual[:s],)
             )
-            self.mhc = PreparedMHC(
+            inner_mhc = PreparedMHC(
                 incoming,
                 _mhc_weights(weights, "attn", "attn_norm"),
                 source.attention_hc.rows(s),
@@ -2898,8 +2992,25 @@ class PreparedDecoderBoundary:
                 norm_eps=text["rms_norm_eps"],
                 hc_eps=text["hc_eps"],
                 sinkhorn_iters=text["hc_sinkhorn_iters"],
-                **({"in_place_post_pre": True} if carry and s >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
-            ).functional()
+                **(
+                    {"in_place_post_pre": True}
+                    if (carry and not steered_carry and s >= POST_PRE_INPLACE_MIN_TOKENS)
+                    else ({"in_place_pre": True} if (not carry or steered_carry) else {})
+                ),
+            )
+            if steered_carry:
+                carry_post = PreparedMHCPost(
+                    source.mlp_output[:s],
+                    source.ffn_hc.residual[:s],
+                    source.ffn_hc.post[:s],
+                    source.ffn_hc.comb[:s],
+                    source.residual[:s],
+                    session=session,
+                    name=name + ".carry_post",
+                )
+                self.mhc = _SteeredCarryMHC(carry_post, inner_mhc, dynamic_steering, index - 1).functional()
+            else:
+                self.mhc = inner_mhc.functional()
             if packing is None:
                 global_kv_source = source.attention_hc.normalized[:s]
                 global_kv_row_shard = True
@@ -2935,12 +3046,13 @@ class PreparedDecoderBoundary:
                     name=name + ".boundary_state_gather",
                 ).functional(session=session)
         else:
+            steered_carry = bool(dynamic_steering is not None and carry and index > 0)
             incoming = (
                 (source.mlp_output, source.ffn_hc.residual, source.ffn_hc.post, source.ffn_hc.comb)
-                if carry
+                if (carry and not steered_carry)
                 else (source.residual,)
             )
-            self.mhc = PreparedMHC(
+            inner_mhc = PreparedMHC(
                 incoming,
                 _mhc_weights(weights, "attn", "attn_norm"),
                 source.attention_hc,
@@ -2953,8 +3065,25 @@ class PreparedDecoderBoundary:
                 norm_eps=text["rms_norm_eps"],
                 hc_eps=text["hc_eps"],
                 sinkhorn_iters=text["hc_sinkhorn_iters"],
-                **({"in_place_post_pre": True} if carry and source.residual.shape[0] >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
-            ).functional()
+                **(
+                    {"in_place_post_pre": True}
+                    if (carry and not steered_carry and source.residual.shape[0] >= POST_PRE_INPLACE_MIN_TOKENS)
+                    else ({"in_place_pre": True} if (not carry or steered_carry) else {})
+                ),
+            )
+            if steered_carry:
+                carry_post = PreparedMHCPost(
+                    source.mlp_output,
+                    source.ffn_hc.residual,
+                    source.ffn_hc.post,
+                    source.ffn_hc.comb,
+                    source.residual,
+                    session=session,
+                    name=name + ".carry_post",
+                )
+                self.mhc = _SteeredCarryMHC(carry_post, inner_mhc, dynamic_steering, index - 1).functional()
+            else:
+                self.mhc = inner_mhc.functional()
         gkv_name = f"{name}.r{shard.rank}.global_kv" if self.is_asym_row_shard else name + ".global_kv"
         self.global_kv = PreparedGlobalKV(
             index,
@@ -3859,11 +3988,12 @@ class PreparedLayer:
         self.prev_ffn_hc = None
         self.fused_mhc_runtime = None
         self.attn_hc_emit_mxfp8 = False
+        steered_carry = bool(self.dynamic_steering is not None and carry and self.index > 0)
         if self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = (
                 (s.mlp_output[:st], s.ffn_hc.residual[:st], s.ffn_hc.post[:st], s.ffn_hc.comb[:st])
-                if carry
+                if (carry and not steered_carry)
                 else (source[:st],)
             )
             attn_hc_mxfp8_kw = {}
@@ -3888,10 +4018,9 @@ class PreparedLayer:
                     _needs_bf16 = bool(
                         ("compressor" in weights.attention)
                         or ("index_q" in weights.attention)
-                        or self.lora_overlay is not None
                     )
                     attn_hc_mxfp8_kw = dict(emit_mxfp8=True, write_bf16=_needs_bf16, mxfp8_min_amax=1e-4)
-            self.attention_hc = PreparedMHC(
+            inner_attn_hc = PreparedMHC(
                 attn_incoming,
                 _mhc_weights(weights, "attn", "attn_norm"),
                 s.attention_hc.rows(st),
@@ -3900,17 +4029,34 @@ class PreparedLayer:
                 workspace=workspace,
                 pre_mix=s.pre_mix[:st],
                 pre_out=s.attn_mix[:st],
-                **({"in_place_post_pre": True} if carry and st >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
+                **(
+                    {"in_place_post_pre": True}
+                    if (carry and not steered_carry and st >= POST_PRE_INPLACE_MIN_TOKENS)
+                    else ({"in_place_pre": True} if (not carry or steered_carry) else {})
+                ),
                 **attn_hc_mxfp8_kw,
                 **options,
             )
+            if steered_carry:
+                carry_post = PreparedMHCPost(
+                    s.mlp_output[:st],
+                    s.ffn_hc.residual[:st],
+                    s.ffn_hc.post[:st],
+                    s.ffn_hc.comb[:st],
+                    source[:st],
+                    session=session,
+                    name=local_name + ".carry_post",
+                )
+                self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+            else:
+                self.attention_hc = inner_attn_hc
         elif self.pipelined_attn_hc or self.pipelined_attn == "full":
             attn_incoming = (
                 (s.mlp_output[:h], s.ffn_hc.residual[:h], s.ffn_hc.post[:h], s.ffn_hc.comb[:h])
-                if carry
+                if (carry and not steered_carry)
                 else (source[:h],)
             )
-            self.attention_hc = PreparedMHC(
+            inner_attn_hc = PreparedMHC(
                 attn_incoming,
                 _mhc_weights(weights, "attn", "attn_norm"),
                 s.attention_hc.rows(h),
@@ -3919,15 +4065,49 @@ class PreparedLayer:
                 workspace=workspace,
                 pre_mix=s.pre_mix[:h],
                 pre_out=s.attn_mix[:h],
-                **({"in_place_post_pre": True} if carry and h >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
+                **(
+                    {"in_place_post_pre": True}
+                    if (carry and not steered_carry and h >= POST_PRE_INPLACE_MIN_TOKENS)
+                    else ({"in_place_pre": True} if (not carry or steered_carry) else {})
+                ),
                 **options,
             )
+            if steered_carry:
+                carry_post = PreparedMHCPost(
+                    s.mlp_output[:h],
+                    s.ffn_hc.residual[:h],
+                    s.ffn_hc.post[:h],
+                    s.ffn_hc.comb[:h],
+                    source[:h],
+                    session=session,
+                    name=name + ".carry_post",
+                )
+                self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+            else:
+                self.attention_hc = inner_attn_hc
         elif self.split_mhc:
-            incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
-            self.attention_hc = SplitLaggedMHC(
+            incoming = (
+                (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb)
+                if (carry and not steered_carry)
+                else (source,)
+            )
+            inner_attn_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"), session=session, workspace=workspace, **options
             )
-            if carry and (
+            if steered_carry:
+                carry_post = PreparedMHCPost(
+                    s.mlp_output,
+                    s.ffn_hc.residual,
+                    s.ffn_hc.post,
+                    s.ffn_hc.comb,
+                    source,
+                    session=session,
+                    name=name + ".carry_post",
+                )
+                self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+            else:
+                self.attention_hc = inner_attn_hc
+            if carry and not steered_carry and (
                 require_fusion
                 or PreparedFusedMhcAllReducePostYNorm.fits(
                     runtime, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype, device=source.device
@@ -3954,11 +4134,15 @@ class PreparedLayer:
                     qkv_a_t = extract_linear_prefetch_tensors(weights.attention.get("qkv_a"))
                     self.attn_fused_mhc.set_l2_prefetch_tensors(tuple(qkv_a_t[:2]))
         else:
-            incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
-            self.attention_hc = (
-                None
-                if boundary is not None
-                else PreparedMHC(
+            incoming = (
+                (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb)
+                if (carry and not steered_carry)
+                else (source,)
+            )
+            if boundary is not None:
+                self.attention_hc = None
+            else:
+                inner_attn_hc = PreparedMHC(
                     incoming,
                     _mhc_weights(weights, "attn", "attn_norm"),
                     s.attention_hc,
@@ -3967,10 +4151,26 @@ class PreparedLayer:
                     workspace=workspace,
                     pre_mix=s.pre_mix,
                     pre_out=s.attn_mix,
-                    **({"in_place_post_pre": True} if carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS else ({"in_place_pre": True} if not carry else {})),
+                    **(
+                        {"in_place_post_pre": True}
+                        if (carry and not steered_carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS)
+                        else ({"in_place_pre": True} if (not carry or steered_carry) else {})
+                    ),
                     **options,
                 )
-            )
+                if steered_carry:
+                    carry_post = PreparedMHCPost(
+                        s.mlp_output,
+                        s.ffn_hc.residual,
+                        s.ffn_hc.post,
+                        s.ffn_hc.comb,
+                        source,
+                        session=session,
+                        name=name + ".carry_post",
+                    )
+                    self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+                else:
+                    self.attention_hc = inner_attn_hc
         attn_qkv_encoded = None
         attn_gather_in = None
         attn_gather_out = None
@@ -4747,7 +4947,7 @@ class PreparedLayer:
                 strided_a=bool(self._strided_ffn_a_requested and shared_native_strided_a),
             )
             self.concurrent_shared = None
-            if shared_overlap_active and self.lora_overlay is None:
+            if shared_overlap_active:
                 from hyperflare_recipes.components import side_streams
 
                 shared_parallel = tuple(
@@ -4763,6 +4963,11 @@ class PreparedLayer:
                         stream=side_streams.side_stream(device, "ds41-prefill-shared"),
                         accept_external_encoded=ffn_shared_encoded is not None,
                         stage_strided_external_a=bool(self._strided_ffn_a_requested and not shared_native_strided_a),
+                        **(
+                            {"lora_overlay": self.lora_overlay, "lora_layer": self.index}
+                            if self.lora_overlay is not None
+                            else {}
+                        ),
                     )
             self.mlp_reduce = None
             if self.is_asym_row_shard:
@@ -5692,7 +5897,10 @@ class PreparedLayer:
                         self.ffn_fused_mhc.set_l2_prefetch_tensors(
                             (*router_t[:1], *sh_t[:2])
                         )
-                    _link_fused_mhc_sublayer(self.attention_hc, self.ffn_fused_mhc)
+                    _link_fused_mhc_sublayer(
+                        getattr(self.attention_hc, "inner_hc", self.attention_hc),
+                        self.ffn_fused_mhc,
+                    )
                     self.attention_reduce = self.ffn_fused_mhc
                     self.fused_mhc_runtime = runtime
             else:
@@ -5726,8 +5934,7 @@ class PreparedLayer:
             self.concurrent_shared = None
             self._split_shared_after_route = False
             if (
-                self.lora_overlay is None
-                and mode in ("decode", "verify", "draft")
+                mode in ("decode", "verify", "draft")
                 and s.ffn_hc.normalized.shape[0] <= 128
                 and workspace.overlap
             ):
@@ -5778,11 +5985,15 @@ class PreparedLayer:
                     workspace=workspace,
                     defer_launch=False if use_split_down else ((rows <= 4) or (rows > 64)),
                     accept_external_encoded=self.ffn_shared_prequant,
+                    **(
+                        {"lora_overlay": self.lora_overlay, "lora_layer": self.index}
+                        if self.lora_overlay is not None
+                        else {}
+                    ),
                     **({"split_down": True, "stream": decode_shared_stream} if use_split_down else {}),
                 )
             elif (
-                self.lora_overlay is None
-                and mode == "prefill"
+                mode == "prefill"
                 and device.type == "cuda"
                 and prefill_pol.prefill_shared_overlap
                 and s.ffn_hc.normalized.shape[0] <= 128
@@ -5809,6 +6020,11 @@ class PreparedLayer:
                     workspace=workspace,
                     defer_launch=False,
                     stream=side_streams.side_stream(device, "ds41-prefill-shared"),
+                    **(
+                        {"lora_overlay": self.lora_overlay, "lora_layer": self.index}
+                        if self.lora_overlay is not None
+                        else {}
+                    ),
                 )
             if use_padded_dma:
                 self.mlp_reduce = PreparedAllReduce(
@@ -6334,7 +6550,11 @@ class PreparedLayer:
             if concurrent_shared is not None:
                 out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
                 pending_shared = concurrent_shared.start(
-                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **out_proj_kw
+                    full_vals,
+                    encoded_bases=ffn_encoded_bases,
+                    anchors=(route_ids,),
+                    **out_proj_kw,
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                 )
                 if preinit_scatter:
                     _join_pending_csf(pending_shared.outputs[2])
@@ -6399,7 +6619,11 @@ class PreparedLayer:
             if concurrent_shared is not None:
                 out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
                 pending_shared = concurrent_shared.start(
-                    full_vals, encoded_bases=ffn_encoded_bases, anchors=(route_ids,), **out_proj_kw
+                    full_vals,
+                    encoded_bases=ffn_encoded_bases,
+                    anchors=(route_ids,),
+                    **out_proj_kw,
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                 )
                 if preinit_scatter:
                     routed = _call_experts(
@@ -6449,7 +6673,12 @@ class PreparedLayer:
         route_weights = route_words[:, top_k:].contiguous().view(torch.float32)
         if concurrent_shared is not None:
             out_proj_kw = {"out_projected": out_partial} if (preinit_scatter and out_partial is not None) else {}
-            pending_shared = concurrent_shared.start(vals_full_bf16, anchors=(route_ids,), **out_proj_kw)
+            pending_shared = concurrent_shared.start(
+                vals_full_bf16,
+                anchors=(route_ids,),
+                **out_proj_kw,
+                **({} if lora_params is None else {"lora_params": lora_params}),
+            )
             if preinit_scatter:
                 routed = _call_experts(
                     vals_full_bf16,
@@ -6668,11 +6897,24 @@ class PreparedLayer:
         h = self.half_tokens
         lora_a = _slice_lora_params(lora_params, slice(0, h))
         lora_b = _slice_lora_params(lora_params, slice(h, 2 * h))
-        shard_lora_a = (
-            (shard_inputs.lora_slots[0], shard_inputs.lora_scales[0])
-            if (shard_inputs is not None and shard_inputs.lora_slots is not None and isinstance(shard_inputs.lora_slots, tuple))
-            else None
-        )
+        if shard_inputs is not None and shard_inputs.lora_slots is not None and isinstance(shard_inputs.lora_slots, tuple):
+            shard_lora_a = (shard_inputs.lora_slots[0], shard_inputs.lora_scales[0])
+            shard_lora_b = (shard_inputs.lora_slots[1], shard_inputs.lora_scales[1])
+            shard_lora_from_inputs = True
+        elif lora_params is not None and getattr(self, "shard_rows_a", None) is not None and getattr(self, "shard_rows_b", None) is not None:
+            shard_lora_a = (
+                torch.index_select(lora_params[0], 0, self.shard_rows_a),
+                torch.index_select(lora_params[1], 0, self.shard_rows_a),
+            )
+            shard_lora_b = (
+                torch.index_select(lora_params[0], 0, self.shard_rows_b),
+                torch.index_select(lora_params[1], 0, self.shard_rows_b),
+            )
+            shard_lora_from_inputs = False
+        else:
+            shard_lora_a = None
+            shard_lora_b = None
+            shard_lora_from_inputs = False
         steering = getattr(self, "steering", None)
         if token_scale is None:
             token_scale = getattr(metadata, "steering_scale", None)
@@ -6872,7 +7114,10 @@ class PreparedLayer:
                                         elif k == 1:
                                             mlp_b_ready_holder[0] = _finish_engram_mlp_b(p_mlp_b, dep)
 
-                                    use_fused_post_engram = bool(getattr(self.engram, "supports_fused_post_mix_half", False))
+                                    use_fused_post_engram = bool(
+                                        getattr(self.engram, "supports_fused_post_mix_half", False)
+                                        and getattr(self, "dynamic_steering", None) is None
+                                    )
 
                                     def _eng_after_prefetch_started(k, pending_dep):
                                         if (
@@ -6947,7 +7192,11 @@ class PreparedLayer:
                                 proj_a, proj_b = self.engram.stream_project_dual(full, **stream_kw)
                                 engram_prefetched_blk0 = engram_prefetched_blk1 = None
                                 full = None
-                                if deferred_post_a and getattr(self.engram, "supports_fused_post_mix_half", False):
+                                if (
+                                    deferred_post_a
+                                    and getattr(self.engram, "supports_fused_post_mix_half", False)
+                                    and getattr(self, "dynamic_steering", None) is None
+                                ):
                                     src_a = self.engram.mix_half_from_post(
                                         prev_mlp_a,
                                         prev_res_a,
@@ -6977,7 +7226,10 @@ class PreparedLayer:
                                         )
                                     else:
                                         mlp_b_loc = _finish_engram_mlp_b(p_mlp_b, src_a)
-                                    if getattr(self.engram, "supports_fused_post_mix_half", False):
+                                    if (
+                                        getattr(self.engram, "supports_fused_post_mix_half", False)
+                                        and getattr(self, "dynamic_steering", None) is None
+                                    ):
                                         src_b = self.engram.mix_half_from_post(
                                             mlp_b_loc,
                                             prev_res_b,
@@ -7018,7 +7270,11 @@ class PreparedLayer:
                                 proj_a, proj_b = self.engram.stream_project_dual(full, **stream_plain_kw)
                                 engram_prefetched_blk0 = engram_prefetched_blk1 = None
                                 full = None
-                                if deferred_post_a and getattr(self.engram, "supports_fused_post_mix_half", False):
+                                if (
+                                    deferred_post_a
+                                    and getattr(self.engram, "supports_fused_post_mix_half", False)
+                                    and getattr(self, "dynamic_steering", None) is None
+                                ):
                                     src_a = self.engram.mix_half_from_post(
                                         prev_mlp_a,
                                         prev_res_a,
@@ -7283,11 +7539,15 @@ class PreparedLayer:
             return self.cr_mlp_1.finish(pending_mlp, dep)
 
         if getattr(self, "row_shard_attention", False):
-            sh_kw_a = {"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
-            sh_kw_b = {"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}
+            sh_lora_a_kw = {} if (shard_lora_a is None or shard_lora_from_inputs) else {"lora_params": shard_lora_a}
+            sh_lora_b_kw = {} if (shard_lora_b is None or shard_lora_from_inputs) else {"lora_params": shard_lora_b}
+            sh_kw_a = {**({"half_idx": 0, "shard_inputs": shard_inputs} if shard_inputs is not None else {}), **sh_lora_a_kw}
+            sh_kw_b = {**({"half_idx": 1, "shard_inputs": shard_inputs} if shard_inputs is not None else {}), **sh_lora_b_kw}
             mla_kw = {"shard_inputs": shard_inputs} if shard_inputs is not None else {}
             if committed_selected_capture is not None:
                 mla_kw["committed_selected_capture"] = committed_selected_capture
+            mla_kw_a = {**mla_kw, **sh_lora_a_kw}
+            mla_kw_b = {**mla_kw, **sh_lora_b_kw}
             phased_cur_qb = attn_weights if isinstance(attn_weights, PhasedDS41Qb) else None
             cur_weights = None if phased_cur_qb is not None else attn_weights
 
@@ -7513,7 +7773,7 @@ class PreparedLayer:
                     if getattr(self.attention, "global_kv", None) is not None
                     else None
                 )
-                src_kw_a = {**mla_kw, **wo_kw, **wo_fn_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
+                src_kw_a = {**mla_kw_a, **wo_kw, **wo_fn_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
                 att_a, sel_a_sh = self.attention.run_shard_mla_wo_source(
                     q_a,
                     kv_a_full,
@@ -7585,7 +7845,7 @@ class PreparedLayer:
                 if defer_ffn_a:
                     p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_dep)
                 _maybe_start_blk0_mla((_ffn_pending_output(p_ffn_a), kv_b_dep))
-                src_kw_b = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
+                src_kw_b = {**mla_kw_b, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
                 att_b, sel_b_sh = self.attention.run_shard_mla_wo_source(
                     q_b,
                     kv_b_full,
@@ -7990,7 +8250,7 @@ class PreparedLayer:
                                 return wo
 
                             wo_dispatch_kw = {"output_weight_fn": _finish_ph_wo}
-                    src_kw_a = {**mla_kw, **wo_dispatch_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
+                    src_kw_a = {**mla_kw_a, **wo_dispatch_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
                     att_a, sel_a_sh = self.attention.run_shard_mla_wo_source(
                         q_a,
                         kv_a_full,
@@ -8051,12 +8311,12 @@ class PreparedLayer:
                             )
                     else:
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done,))
-                    src_kw_b = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
+                    src_kw_b = {**mla_kw_b, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
                 else:
-                    src_kw_a = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
+                    src_kw_a = {**mla_kw_a, **wo_kw, **({"iq_quant": iq_quant_a} if iq_quant_a is not None else {})}
                     if not defer_qb:
                         p_kv_b = _start_kv(1, kv_b_sh, (kv_a_done,))
-                        src_kw_b = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
+                        src_kw_b = {**mla_kw_b, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
                     att_a, sel_a_sh = self.attention.run_shard_mla_wo_source(
                         q_a,
                         kv_a_full,
@@ -8114,7 +8374,7 @@ class PreparedLayer:
                                 if p_kv_b_hoisted
                                 else _start_kv(1, kv_b_sh, (*kv_b_base_deps, _kv_t(kv_b_sh)))
                             )
-                        src_kw_b = {**mla_kw, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
+                        src_kw_b = {**mla_kw_b, **wo_kw, **({"iq_quant": iq_quant_b} if iq_quant_b is not None else {})}
                 if steering is not None:
                     att_a = steer_attention(att_a, steering, torch.index_select(token_scale, 0, self.shard_rows_a))
                 next_mix_a = torch.empty_like(attn_mix_a)
@@ -8502,7 +8762,7 @@ class PreparedLayer:
                     half_idx=0,
                     shard_rows=self.shard_rows_a,
                     layer_angles=angles_a,
-                    **mla_kw,
+                    **mla_kw_a,
                     **wo_kw,
                     **wo_fn_kw,
                 )
@@ -8539,6 +8799,8 @@ class PreparedLayer:
                     q_b = self.attention._project_q_b_with_rope(
                         q_low_b, angles_b, encoded_bases=q_enc_b, weight=qb_kw.get("q_b_weight")
                     )
+                    if shard_lora_b is not None and hasattr(self.attention, "_apply_qb_lora"):
+                        self.attention._apply_qb_lora(q_b, q_low_b, angles_b, shard_lora_b, encoded_bases=q_enc_b)
                     q_low_b = q_enc_b = None
                     if pending_kv_b_early is not None:
                         wv_sh_1, wv_cols_1, wv_b_full = pending_kv_b_early
@@ -8619,7 +8881,7 @@ class PreparedLayer:
                     half_idx=1,
                     shard_rows=self.shard_rows_b,
                     layer_angles=angles_b,
-                    **mla_kw,
+                    **mla_kw_b,
                     **wo_kw,
                 )
                 records = (wc, None)
@@ -8717,6 +8979,8 @@ class PreparedLayer:
                             q_a = self.attention._project_q_b_with_rope(
                                 q_low_a, angles_a, encoded_bases=q_enc_a, weight=l0_qb
                             )
+                            if shard_lora_a is not None and hasattr(self.attention, "_apply_qb_lora"):
+                                self.attention._apply_qb_lora(q_a, q_low_a, angles_a, shard_lora_a, encoded_bases=q_enc_a)
                             q_low_a = q_enc_a = None
                         else:
                             l0_qb = weight_gather.finish_qb(pending_attn_weights, [norm_a_sh])
@@ -8847,7 +9111,7 @@ class PreparedLayer:
                                         shard_rows=self.shard_rows_a,
                                         layer_angles=angles_a,
                                         split_output_weight_fns=(_finish_l0_woa, _finish_l0_wob, lambda: l0_wo_holder[0]),
-                                        **mla_kw,
+                                        **mla_kw_a,
                                     )
                                 else:
 
@@ -8869,7 +9133,7 @@ class PreparedLayer:
                                         shard_rows=self.shard_rows_a,
                                         layer_angles=angles_a,
                                         output_weight_fn=_finish_l0_wo,
-                                        **mla_kw,
+                                        **mla_kw_a,
                                     )
                                 l0_wo = l0_wo_holder[0]
                             else:
@@ -8900,6 +9164,7 @@ class PreparedLayer:
                                         finish_wo_b_fn=_finish_l0_wob,
                                         positions=self.attention.token_offsets[: self.shard_tokens],
                                         cos_sin_cache=angles_a,
+                                        **({} if shard_lora_a is None else {"lora_params": shard_lora_a}),
                                     )
                                     l0_wo = l0_wo_holder[0]
                                 else:
@@ -8953,7 +9218,7 @@ class PreparedLayer:
                                         shard_rows=self.shard_rows_a,
                                         layer_angles=angles_a,
                                         split_output_weight_fns=(_finish_l0_woa, _finish_l0_wob, lambda: l0_wo_holder[0]),
-                                        **mla_kw,
+                                        **mla_kw_a,
                                     )
                                 else:
 
@@ -8973,7 +9238,7 @@ class PreparedLayer:
                                         shard_rows=self.shard_rows_a,
                                         layer_angles=angles_a,
                                         output_weight_fn=_finish_l0_wo,
-                                        **mla_kw,
+                                        **mla_kw_a,
                                     )
                                 l0_wo = l0_wo_holder[0]
                             else:
@@ -9004,6 +9269,7 @@ class PreparedLayer:
                                         finish_wo_b_fn=_finish_l0_wob,
                                         positions=self.attention.token_offsets[: self.shard_tokens],
                                         cos_sin_cache=angles_a,
+                                        **({} if shard_lora_a is None else {"lora_params": shard_lora_a}),
                                     )
                                     l0_wo = l0_wo_holder[0]
                                 else:
@@ -9054,7 +9320,7 @@ class PreparedLayer:
                                     shard_rows=self.shard_rows_a,
                                     layer_angles=angles_a,
                                     split_output_weight_fns=(lambda _att: l0_wo_a, _finish_l0_wob, lambda: l0_wo_holder[0]),
-                                    **mla_kw,
+                                    **mla_kw_a,
                                 )
                             else:
 
@@ -9076,7 +9342,7 @@ class PreparedLayer:
                                     shard_rows=self.shard_rows_a,
                                     layer_angles=angles_a,
                                     output_weight_fn=_finish_l0_wo,
-                                    **mla_kw,
+                                    **mla_kw_a,
                                 )
                             l0_wo = l0_wo_holder[0]
                         else:
@@ -9109,6 +9375,7 @@ class PreparedLayer:
                                     finish_wo_b_fn=_finish_l0_wob,
                                     positions=self.attention.token_offsets[: self.shard_tokens],
                                     cos_sin_cache=angles_a,
+                                    **({} if shard_lora_a is None else {"lora_params": shard_lora_a}),
                                 )
                                 l0_wo = l0_wo_holder[0]
                             else:
@@ -9140,7 +9407,7 @@ class PreparedLayer:
                         half_idx=0,
                         shard_rows=self.shard_rows_a,
                         layer_angles=angles_a,
-                        **mla_kw,
+                        **mla_kw_a,
                         **wo_kw,
                     )
                 if l0_decouple_h2d_wob:
@@ -9213,7 +9480,7 @@ class PreparedLayer:
                     half_idx=1,
                     shard_rows=self.shard_rows_b,
                     layer_angles=angles_b,
-                    **mla_kw,
+                    **mla_kw_b,
                     **wo_kw,
                 )
                 records = (wc, None)
@@ -10757,7 +11024,8 @@ class PreparedLayer:
                        if shared_encoded_bases is not None
                        and getattr(self.concurrent_shared, "accept_external_encoded", False)
                        else {}),
-                    anchors=(router_logits, route.ids)
+                    anchors=(router_logits, route.ids),
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                 )
             )
         else:
@@ -10775,7 +11043,8 @@ class PreparedLayer:
                        if shared_encoded_bases is not None
                        and getattr(self.concurrent_shared, "accept_external_encoded", False)
                        else {}),
-                    anchors=(router_logits,)
+                    anchors=(router_logits,),
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                 )
             )
             route = self.router(router_logits, **router_kwargs)
@@ -10786,7 +11055,8 @@ class PreparedLayer:
                        if shared_encoded_bases is not None
                        and getattr(self.concurrent_shared, "accept_external_encoded", False)
                        else {}),
-                    anchors=(router_logits, route.ids)
+                    anchors=(router_logits, route.ids),
+                    **({} if lora_params is None else {"lora_params": lora_params}),
                 )
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
@@ -11850,6 +12120,7 @@ class PreparedDecoder:
                             else None
                         ),
                         policy=self.policy,
+                        dynamic_steering=self.dynamic_steering,
                     )
                     layer = replace(
                         layer,
@@ -11860,8 +12131,7 @@ class PreparedDecoder:
                         },
                     )
             defer = (
-                self.dynamic_steering is None
-                and index + 1 < len(weights.layers)
+                index + 1 < len(weights.layers)
                 and weights.layers[index + 1].engram is None
                 and (defer_aux_mhc or index + 1 not in self.aux_layers)
             )
@@ -11880,8 +12150,7 @@ class PreparedDecoder:
             next_engram_defer = False
             engram_min_tokens = engram_allgather_min_tokens(scratch.residual.device, world_size=world)
             if (
-                self.dynamic_steering is None
-                and layer_row_shard_dma
+                layer_row_shard_dma
                 and not defer
                 and index + 1 < len(active_layers)
                 and weights.layers[index + 1].engram is not None
@@ -11975,10 +12244,15 @@ class PreparedDecoder:
                 )
                 else None
             )
-            incoming_post = (
+            raw_incoming_post = (
                 self.layers[index - 1].post
                 if (pipelined_attn_hc and not carry and layer_row_shard_dma and layer.engram is not None)
                 else None
+            )
+            incoming_post = (
+                _SteeredPost(raw_incoming_post, self.dynamic_steering, index - 1)
+                if (raw_incoming_post is not None and self.dynamic_steering is not None and index > 0)
+                else raw_incoming_post
             )
             layer_rep_attn = None
             if self.row_shard_attention and layer_row_shard_dma and pipelined_attn in ("full", "mla_wo"):
@@ -12107,6 +12381,7 @@ class PreparedDecoder:
                     )
                 if (
                     incoming_post is not None
+                    and self.dynamic_steering is None
                     and prepared_layer.engram is not None
                     and prefill_pol.fused_post_engram_halfa
                     and getattr(prepared_layer.engram, "supports_fused_post_mix_half", False)

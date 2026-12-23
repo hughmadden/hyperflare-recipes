@@ -6778,6 +6778,15 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
 # ---------------------------------------------------------------------------
 
 
+def _decoder_has_runtime_overlays(decoder) -> bool:
+    """True when any fixed-address runtime overlay (LoRA, dynamic steering, Lexotomy) is bound."""
+    return (
+        getattr(decoder, "lora_overlay", None) is not None
+        or getattr(decoder, "dynamic_steering", None) is not None
+        or getattr(decoder, "lexotomy", None) is not None
+    )
+
+
 def wrap_staged_forward(
     forward,
     *,
@@ -6804,6 +6813,7 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or _decoder_has_runtime_overlays(decoder)
             or getattr(forward, "_can_defer_early_prefetch", False)
             or any(
                 getattr(subject, attribute, False)
@@ -6827,6 +6837,7 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or _decoder_has_runtime_overlays(decoder)
             or getattr(forward, "copy_drafting", False)
             or getattr(forward, "copy_only", False)
             or not getattr(forward, "generate_proposals", True)
@@ -6843,6 +6854,7 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or _decoder_has_runtime_overlays(decoder)
             or getattr(decoder, "row_shard_roce", False)
             or (
                 packing is not None

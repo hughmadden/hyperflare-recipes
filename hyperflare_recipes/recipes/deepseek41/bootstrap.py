@@ -188,8 +188,9 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None, *, conf
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
-    if config is not None and getattr(config, "effective_dynamic_overlays", False):
-        ns["dynamic_overlays"] = True
+    if config is not None:
+        if getattr(config, "effective_dynamic_overlays", False):
+            ns["dynamic_overlays"] = True
         lora_cfg = getattr(config, "lora_config", None)
         if lora_cfg is not None:
             ns["lora_overlay"] = (
@@ -209,23 +210,21 @@ def forward_namespace_exclude_for(
     config=None,
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
-    has_overlays = config is not None and getattr(config, "effective_dynamic_overlays", False)
-    has_lora = has_overlays and getattr(config, "lora_config", None) is not None
+    has_dyn = config is not None and getattr(config, "effective_dynamic_overlays", False)
+    has_lora = config is not None and getattr(config, "lora_config", None) is not None
     if kind in ("vision", "init", "restore", "snapshot"):
-        if not has_overlays:
+        if not has_dyn and not has_lora:
             return FORWARD_NAMESPACE_KEYS
         keys = list(FORWARD_NAMESPACE_KEYS)
-        keys.append("dynamic_overlays")
+        if has_dyn:
+            keys.append("dynamic_overlays")
         if has_lora:
             keys.append("lora_overlay")
         return tuple(keys)
     if kind == "resume":
-        if not has_overlays:
+        if not has_lora:
             return FORWARD_NAMESPACE_KEYS
-        keys = list(FORWARD_NAMESPACE_KEYS)
-        if has_lora:
-            keys.append("lora_overlay")
-        return tuple(keys)
+        return (*FORWARD_NAMESPACE_KEYS, "lora_overlay")
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         exclude: list[str] = []
         decoder_start = (
@@ -834,7 +833,7 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
-            if self.effective_dynamic_overlays:
+            if self.effective_dynamic_overlays or self.lora_slots > 0:
                 raise ValueError(
                     "reference SM103 preparation does not support --dynamic-overlays or --lora-slots"
                 )
@@ -2984,8 +2983,10 @@ def _validate_live_device_sm103_flags(config: "PreparationConfig", device: torch
         active.append("--copy-drafting")
     if getattr(config, "global_kv_tap_checkpoint", None) is not None:
         active.append("--global-kv-tap-checkpoint")
+    if getattr(config, "lora_slots", 0) > 0:
+        active.append("--lora-slots")
     if getattr(config, "effective_dynamic_overlays", False):
-        active.append("--lora-slots" if getattr(config, "lora_slots", 0) > 0 else "--dynamic-overlays")
+        active.append("--dynamic-overlays")
     if not active:
         return
     from hyperflare_recipes.components.sm103 import is_sm103
@@ -3376,21 +3377,21 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         if config.effective_dynamic_overlays:
             dynamic_steering = DynamicSteeringBuffers.allocate(device, persistent=True)
             lexotomy = LexotomyBuffers.allocate(device, persistent=True)
-            if config.lora_config is not None:
-                rsa_layers = (
-                    row_shard_attention_encoder_layers(weights.config)
-                    if config.row_shard_attention
-                    else ()
-                )
-                lora_overlay = LoraOverlayBuffers.allocate(
-                    config.lora_config,
-                    device,
-                    rank=shard.rank,
-                    world_size=shard.world_size,
-                    request_capacity=slots,
-                    rsa_layers=rsa_layers,
-                    persistent=True,
-                )
+        if config.lora_config is not None:
+            rsa_layers = (
+                row_shard_attention_encoder_layers(weights.config)
+                if config.row_shard_attention
+                else ()
+            )
+            lora_overlay = LoraOverlayBuffers.allocate(
+                config.lora_config,
+                device,
+                rank=shard.rank,
+                world_size=shard.world_size,
+                request_capacity=slots,
+                rsa_layers=rsa_layers,
+                persistent=True,
+            )
         admission, admission_host = _pack_dataclass_persistent(
             AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots),
             host_allocator=admission_host_alloc,
@@ -3809,7 +3810,14 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
-    if policy is not None and policy.prefill.staged_compile and global_kv_index_state is None:
+    if (
+        policy is not None
+        and policy.prefill.staged_compile
+        and global_kv_index_state is None
+        and lora_overlay is None
+        and dynamic_steering is None
+        and lexotomy is None
+    ):
         from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
@@ -4553,8 +4561,9 @@ def _finalize_prepared_rank_model(
         "tp3_policy": None if policy is None else policy.to_metadata()}
     if scoring is not None:
         memory.update(scoring.memory_report())
-    if getattr(config, "effective_dynamic_overlays", False):
-        memory["dynamic_overlays"] = True
+    if dynamic_steering is not None or lexotomy is not None or lora_overlay is not None:
+        if dynamic_steering is not None or lexotomy is not None:
+            memory["dynamic_overlays"] = True
         memory["dynamic_overlay_bytes"] = (
             (0 if dynamic_steering is None else dynamic_steering.nbytes)
             + (0 if lexotomy is None else lexotomy.nbytes)

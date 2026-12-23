@@ -570,8 +570,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     @property
     def effective_dynamic_overlays(self) -> bool:
-        """True when dynamic 4-stream steering and Lexotomy tables are enabled (directly or via LoRA)."""
-        return bool(self.dynamic_overlays or self.lora_slots > 0)
+        """True when dynamic 4-stream steering and Lexotomy tables are enabled."""
+        return bool(self.dynamic_overlays)
 
     @property
     def lora_config(self) -> LoraOverlayConfig | None:
@@ -793,7 +793,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
-        if self.effective_dynamic_overlays:
+        if self.effective_dynamic_overlays or self.lora_slots > 0:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError(
                     "reference SM103 preparation does not support --dynamic-overlays or --lora-slots"
@@ -1040,23 +1040,25 @@ class DeepSeek41Parameters(RecipeParameters):
                     multi_host=bool(self.multi_host),
                 ),
             )
+        overlay_bytes = 0
         if self.effective_dynamic_overlays:
-            overlay_bytes = estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
-            lora_cfg = self.lora_config
-            if lora_cfg is not None:
-                rsa_covered = 0
-                if self.row_shard_attention and context.world_size > 1:
-                    default_cfg = ModelConfig({**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE}, {})
-                    rsa_covered = sum(
-                        1
-                        for layer_idx in row_shard_attention_encoder_layers(default_cfg)
-                        if lora_cfg.contains_layer(layer_idx)
-                    )
-                overlay_bytes += lora_cfg.estimate_device_bytes(
-                    world_size=context.world_size,
-                    row_shard_attention_layers=rsa_covered,
-                    request_capacity=request_capacity(self.max_concurrency),
+            overlay_bytes += estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
+        lora_cfg = self.lora_config
+        if lora_cfg is not None:
+            rsa_covered = 0
+            if self.row_shard_attention and context.world_size > 1:
+                default_cfg = ModelConfig({**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE}, {})
+                rsa_covered = sum(
+                    1
+                    for layer_idx in row_shard_attention_encoder_layers(default_cfg)
+                    if lora_cfg.contains_layer(layer_idx)
                 )
+            overlay_bytes += lora_cfg.estimate_device_bytes(
+                world_size=context.world_size,
+                row_shard_attention_layers=rsa_covered,
+                request_capacity=request_capacity(self.max_concurrency),
+            )
+        if overlay_bytes > 0:
             costs = replace(costs, graph_bytes=costs.graph_bytes + overlay_bytes)
         return costs
 
@@ -1174,18 +1176,10 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         if not self.effective_dynamic_overlays:
-            entries = [
-                item
-                for item in entries
-                if item[0] not in ("lora_slots", "lora_max_rank", "lora_layers", "dynamic_overlays")
-            ]
-        elif self.lora_slots == 0:
+            entries = [item for item in entries if item[0] != "dynamic_overlays"]
+        if self.lora_slots == 0:
             entries = [
                 item for item in entries if item[0] not in ("lora_slots", "lora_max_rank", "lora_layers")
-            ]
-        else:
-            entries = [
-                (k, s, True if k == "dynamic_overlays" else v) for k, s, v in entries
             ]
         policy = self.resolve_policy(context)
         if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
@@ -1212,13 +1206,10 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.global_kv_tap_checkpoint is None:
             result.pop("global_kv_tap_checkpoint", None)
         if not self.effective_dynamic_overlays:
-            for key in ("lora_slots", "lora_max_rank", "lora_layers", "dynamic_overlays"):
-                result.pop(key, None)
-        elif self.lora_slots == 0:
+            result.pop("dynamic_overlays", None)
+        if self.lora_slots == 0:
             for key in ("lora_slots", "lora_max_rank", "lora_layers"):
                 result.pop(key, None)
-        else:
-            result["dynamic_overlays"] = True
         return result
 
 

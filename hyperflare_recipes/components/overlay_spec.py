@@ -73,11 +73,17 @@ PEFT_SUFFIX_TO_PROJ: Mapping[str, int] = MappingProxyType({
     "self_attn.o_proj": PROJ_WO_B,
     "attn.wo_b": PROJ_WO_B,
     "ffn.shared_experts.w1": PROJ_SHARED_W1,
+    "ffn.shared_experts.gate_proj": PROJ_SHARED_W1,
     "mlp.shared_experts.gate_proj": PROJ_SHARED_W1,
+    "mlp.shared_experts.w1": PROJ_SHARED_W1,
     "ffn.shared_experts.w3": PROJ_SHARED_W3,
+    "ffn.shared_experts.up_proj": PROJ_SHARED_W3,
     "mlp.shared_experts.up_proj": PROJ_SHARED_W3,
+    "mlp.shared_experts.w3": PROJ_SHARED_W3,
     "ffn.shared_experts.w2": PROJ_SHARED_W2,
+    "ffn.shared_experts.down_proj": PROJ_SHARED_W2,
     "mlp.shared_experts.down_proj": PROJ_SHARED_W2,
+    "mlp.shared_experts.w2": PROJ_SHARED_W2,
 })
 
 _DEFAULT_HIDDEN_SIZE = 5120
@@ -241,6 +247,7 @@ class LoraOverlayConfig:
 
         meta_bytes = (
             4  # lora_global_active: int32[1]
+            + 2 * 4  # lora_layer_range: int32[2]
             + k * layers * LORA_PROJECTION_COUNT * 4  # lora_active_mask: int32[K, L, 8]
             + k * layers * LORA_PROJECTION_COUNT * 4  # lora_slot_peft_scale: float32[K, L, 8]
         )

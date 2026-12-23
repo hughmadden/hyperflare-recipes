@@ -52,13 +52,13 @@ from hyperflare_recipes.components.linear import (
 )
 from hyperflare_recipes.components.lora_overlay import (
     LoraOverlayBuffers,
-    PROJ_WKV,
     PROJ_WO_A,
     PROJ_WO_B,
-    PROJ_WQ_A,
     apply_lora_linear,
     apply_lora_q_b,
+    apply_lora_qkv_a,
     apply_lora_wo_ab,
+    compute_lora_wo_a_mxfp8_hidden,
     extract_wo_mid_from_scratch,
 )
 from hyperflare_recipes.components.mla_norm_quant import (
@@ -3234,8 +3234,7 @@ class PreparedAttention:
         wo_hpg = local_heads // wo_groups if (query_buf.ndim == 3 and wo_groups > 0) else 0
         sm89_device = is_sm89(device)
         self._want_mxfp8_wo = bool(
-            self.lora_overlay is None
-            and has_valid_output_weight
+            has_valid_output_weight
             and not sm89_device
             and not isinstance(output_weight, dict)
             and supports_prefill_mg_mxfp8_inv_rope_out()
@@ -3254,8 +3253,7 @@ class PreparedAttention:
             and int(query_buf.shape[2]) == 512
         )
         self.fused_mxfp8_wo = bool(
-            self.lora_overlay is None
-            and not self._want_mxfp8_wo
+            not self._want_mxfp8_wo
             and has_valid_output_weight
             and _supports_fused_mxfp8_wo(
                 mode=mode, mla_tokens=mla_tokens, heads=local_heads,
@@ -3331,8 +3329,7 @@ class PreparedAttention:
             and idx_tokens > 28
         )
         norm_write_qbf = bool(
-            ("index_q" in weights and not index_q_will_use_norm_quant)
-            or self.lora_overlay is not None
+            "index_q" in weights and not index_q_will_use_norm_quant
         )
         norm_supports_fuse = getattr(PreparedMLANormQuant, "supports_fuse_kv_rope", lambda: False)()
         if norm_supports_fuse:
@@ -3957,49 +3954,51 @@ class PreparedAttention:
             return (shard_inputs.lora_slots[half_idx], shard_inputs.lora_scales[half_idx])
         return (shard_inputs.lora_slots, shard_inputs.lora_scales)
 
-    def _apply_qkv_lora(self, projected, source, lora_params, *, qkv_encoded=None):
+    def _apply_qkv_lora(
+        self, projected, source, lora_params, *, qkv_encoded=None, prequantized: bool = False
+    ):
         if self.lora_overlay is None or lora_params is None:
             return
         token_slots, token_scales = lora_params
-        x_scale_rows = (
-            qkv_encoded[1]
-            if (
-                source.dtype == torch.float8_e4m3fn
-                and qkv_encoded is not None
-                and len(qkv_encoded) >= 2
-                and qkv_encoded[1] is not None
-            )
-            else None
-        )
-        apply_lora_linear(
-            projected[:, :1280],
-            source,
+        x_in = source
+        x_scale_rows = None
+        x_scale_mma = None
+        if qkv_encoded is not None and (prequantized or source.dtype == torch.float8_e4m3fn):
+            x_in = qkv_encoded[0]
+            if len(qkv_encoded) >= 2 and qkv_encoded[1] is not None:
+                x_scale_rows = qkv_encoded[1]
+            elif len(qkv_encoded) >= 3 and qkv_encoded[2] is not None:
+                x_scale_mma = qkv_encoded[2]
+        apply_lora_qkv_a(
+            projected,
+            x_in,
             self.lora_overlay,
             self.layer,
-            PROJ_WQ_A,
             token_slots,
             token_scales,
             x_scale_rows=x_scale_rows,
-        )
-        apply_lora_linear(
-            projected[:, 1280:],
-            source,
-            self.lora_overlay,
-            self.layer,
-            PROJ_WKV,
-            token_slots,
-            token_scales,
-            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
         )
 
-    def _apply_qb_lora(self, query, query_low, layer_angles, lora_params):
+    def _apply_qb_lora(self, query, query_low, layer_angles, lora_params, *, encoded_bases=None):
         if self.lora_overlay is None or lora_params is None:
             return
         token_slots, token_scales = lora_params
+        x_in = query_low
+        x_scale_rows = None
+        x_scale_mma = None
+        if (x_in is None or x_in.dtype == torch.float8_e4m3fn) and encoded_bases is not None:
+            x_in = encoded_bases[0]
+            if len(encoded_bases) >= 2 and encoded_bases[1] is not None:
+                x_scale_rows = encoded_bases[1]
+            elif len(encoded_bases) >= 3 and encoded_bases[2] is not None:
+                x_scale_mma = encoded_bases[2]
+        if x_in is None:
+            return
         fused_rope = bool(self.angles is not None and not self.mla_fused_q_rope)
         apply_lora_q_b(
             query,
-            query_low,
+            x_in,
             self.lora_overlay,
             self.layer,
             token_slots,
@@ -4008,7 +4007,102 @@ class PreparedAttention:
             layer_angles=layer_angles if fused_rope else None,
             split_angles=bool(self.angles is not None and self.angles.split),
             full=self._lora_full_attn,
+            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
         )
+
+    def _make_wo_lora_post_chunk(self, cos_sin_cache, lora_params):
+        if self.lora_overlay is None or lora_params is None:
+            return None
+        token_slots, token_scales = lora_params
+        split_angles = bool(self.angles is not None and self.angles.split)
+        has_angles = self.angles is not None
+        full = self._lora_full_attn
+        layer_idx = self.layer
+        overlay = self.lora_overlay
+        plan = self.output_projection.plan
+
+        def _post_chunk(out_chunk, src_chunk, scratch, begin, end, w):
+            mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
+            attended_mxfp8 = None
+            bf16_src = src_chunk
+            if isinstance(src_chunk, tuple):
+                attended_mxfp8 = (
+                    src_chunk[0],
+                    src_chunk[1] if len(src_chunk) > 1 else None,
+                    src_chunk[2] if len(src_chunk) > 2 else None,
+                )
+                bf16_src = None
+            elif src_chunk is not None and not isinstance(src_chunk, torch.Tensor) and hasattr(src_chunk, "values"):
+                attended_mxfp8 = (
+                    src_chunk.values,
+                    getattr(src_chunk, "scale_rows", None),
+                    getattr(src_chunk, "scale_mma", None),
+                )
+                bf16_src = None
+            chunk_angles = (
+                None
+                if (attended_mxfp8 is not None or not has_angles or cos_sin_cache is None)
+                else cos_sin_cache[begin:end]
+            )
+            apply_lora_wo_ab(
+                out_chunk,
+                bf16_src,
+                overlay,
+                layer_idx,
+                token_slots[begin:end],
+                token_scales[begin:end],
+                layer_angles=chunk_angles,
+                split_angles=split_angles,
+                mid_bf16=mid_bf16,
+                mid_mxfp8=mid_mxfp8,
+                wo_b_weight=w,
+                full=full,
+                attended_mxfp8=attended_mxfp8,
+            )
+
+        return _post_chunk
+
+    def _make_prequantized_wo_lora_callbacks(self, lora_params):
+        if self.lora_overlay is None or lora_params is None:
+            return None, None
+        token_slots, token_scales = lora_params
+        full = self._lora_full_attn
+        layer_idx = self.layer
+        overlay = self.lora_overlay
+        plan = self.output_projection.plan
+        h_a_holder: list[torch.Tensor | None] = [None]
+
+        def _pre_wo_a(scratch, rows):
+            x_q_vals, x_q_smma = wo_projection.prequantized_x_q_views(plan, scratch=scratch, tokens=int(rows))
+            h_a_holder[0] = compute_lora_wo_a_mxfp8_hidden(
+                x_q_vals,
+                None,
+                x_q_smma,
+                overlay,
+                layer_idx,
+                token_slots[:rows],
+                token_scales[:rows],
+                full=full,
+            )
+
+        def _post_chunk(out_chunk, _src_chunk, scratch, begin, end, w):
+            mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
+            apply_lora_wo_ab(
+                out_chunk,
+                None,
+                overlay,
+                layer_idx,
+                token_slots[begin:end],
+                token_scales[begin:end],
+                mid_bf16=mid_bf16,
+                mid_mxfp8=mid_mxfp8,
+                wo_b_weight=w,
+                full=full,
+                precomputed_wo_a_h=h_a_holder[0],
+            )
+
+        return _pre_wo_a, _post_chunk
 
     def _call_output_projection(
         self,
@@ -4043,37 +4137,12 @@ class PreparedAttention:
                 lora_full=self._lora_full_attn,
                 **extra,
             )
-        token_slots, token_scales = lora_params
-        split_angles = bool(self.angles is not None and self.angles.split)
-        has_angles = self.angles is not None
-        full = self._lora_full_attn
-        layer_idx = self.layer
-        overlay = self.lora_overlay
-        plan = self.output_projection.plan
-
-        def _post_chunk(out_chunk, src_chunk, scratch, begin, end, w):
-            mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
-            chunk_angles = None if (not has_angles or cos_sin_cache is None) else cos_sin_cache[begin:end]
-            apply_lora_wo_ab(
-                out_chunk,
-                src_chunk,
-                overlay,
-                layer_idx,
-                token_slots[begin:end],
-                token_scales[begin:end],
-                layer_angles=chunk_angles,
-                split_angles=split_angles,
-                mid_bf16=mid_bf16,
-                mid_mxfp8=mid_mxfp8,
-                wo_b_weight=w,
-                full=full,
-            )
-
+        post_chunk = self._make_wo_lora_post_chunk(cos_sin_cache, lora_params)
         return self.output_projection(
             attended,
             positions=positions,
             cos_sin_cache=cos_sin_cache,
-            post_chunk=_post_chunk,
+            post_chunk=post_chunk,
             **extra,
         )
 
@@ -4091,7 +4160,17 @@ class PreparedAttention:
         else:
             projected = qkv(source_shard)
         active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
-        self._apply_qkv_lora(projected, source_shard, active_lora, qkv_encoded=qkv_encoded)
+        self._apply_qkv_lora(
+            projected,
+            source_shard,
+            active_lora,
+            qkv_encoded=qkv_encoded,
+            prequantized=bool(
+                qkv_encoded is not None
+                and _is_quantized_projection(qkv)
+                and getattr(qkv, "encoded_layout", None) is not None
+            ),
+        )
         encoded_bases = None
         angle_key = (bool(self.ratio), 0)
         layer_angles = (
@@ -4157,7 +4236,7 @@ class PreparedAttention:
         if before_q_b is not None:
             before_q_b(query_low, window_values)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
-        self._apply_qb_lora(query, query_low, layer_angles, active_lora)
+        self._apply_qb_lora(query, query_low, layer_angles, active_lora, encoded_bases=encoded_bases)
         return query, query_low, window_values, layer_angles, encoded_bases
 
     def run_shard_qkv_q(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
@@ -4277,7 +4356,8 @@ class PreparedAttention:
 
     def _attend_and_project(self, query, window_indices, window_lengths, *,
                             indexed_indices, indexed_lengths, page_table, window,
-                            positions, layer_angles, swa_history=None, swa_history_rows=None):
+                            positions, layer_angles, swa_history=None, swa_history_rows=None,
+                            lora_params=None):
         if self.fused_mxfp8_wo:
             attended = self.attention(
                 query, window_indices, window_lengths,
@@ -4285,7 +4365,10 @@ class PreparedAttention:
                 page_table=page_table, window=window,
                 positions=positions, cos_sin_cache=layer_angles,
             )
-            return attended, self.output_projection(attended)
+            post_chunk = self._make_wo_lora_post_chunk(None, lora_params)
+            return attended, self.output_projection(
+                attended, **({} if post_chunk is None else {"post_chunk": post_chunk})
+            )
         extra_kw: dict[str, object] = {}
         if swa_history is not None or swa_history_rows is not None:
             extra_kw["swa_history"] = swa_history
@@ -4295,7 +4378,9 @@ class PreparedAttention:
             indexed_indices=indexed_indices, indexed_lengths=indexed_lengths,
             page_table=page_table, window=window, **extra_kw,
         )
-        return attended, self.output_projection(attended, positions=positions, cos_sin_cache=layer_angles)
+        return attended, self._call_output_projection(
+            attended, positions=positions, cos_sin_cache=layer_angles, lora_params=lora_params
+        )
 
     def run_shard_mla_wo_local_pre_qb(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
                                       return_quantized=False, pack_kv=True, quantize_swa_kv: bool = False,
@@ -4364,7 +4449,7 @@ class PreparedAttention:
         query_low, encoded_bases, kv_pack_sh, iq_sh, iw_sh, layer_angles, idx_angles, iq_quant = pre_qb_state
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
         active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
-        self._apply_qb_lora(query, query_low, layer_angles, active_lora)
+        self._apply_qb_lora(query, query_low, layer_angles, active_lora, encoded_bases=encoded_bases)
         if self.selectors and iq_sh is None and iq_quant is None:
             iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
             iq_sh = self._project_index_q_with_rope(query_low, idx_angles, self.shard_tokens, encoded_bases=iq_bases)
@@ -4488,7 +4573,7 @@ class PreparedAttention:
 
     def supports_split_wo_wait(self) -> bool:
         """Return True when split wo_a / wo_b execution is supported on this layer."""
-        if self.lora_overlay is not None or self.output_projection is None or getattr(self, "fused_mxfp8_wo", False):
+        if self.output_projection is None or getattr(self, "fused_mxfp8_wo", False):
             return False
         return bool(
             self.output_projection.supports_split_wo_ab(
@@ -4497,28 +4582,36 @@ class PreparedAttention:
         )
 
     def run_output_projection_split(self, attended_or_scratch, *, wo_a, finish_wo_b_fn,
-                                    positions=None, cos_sin_cache=None, pad_rows=None):
+                                    positions=None, cos_sin_cache=None, pad_rows=None, lora_params=None):
         """Run WO-A, join ``wo_b`` via ``finish_wo_b_fn(wo_a_dep)``, then run WO-B."""
         if getattr(self, "mla_fuses_mxfp8_wo", False):
+            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
             return self.output_projection.run_prequantized_split(
                 attended_or_scratch, wo_a=wo_a, finish_wo_b_fn=finish_wo_b_fn, pad_rows=pad_rows,
+                **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
             )
+        post_chunk = self._make_wo_lora_post_chunk(cos_sin_cache, lora_params)
         return self.output_projection.run_split(
             attended_or_scratch, wo_a=wo_a, finish_wo_b_fn=finish_wo_b_fn,
             positions=positions, cos_sin_cache=cos_sin_cache, pad_rows=pad_rows,
+            **({} if post_chunk is None else {"post_chunk": post_chunk}),
         )
 
     def run_output_projection(self, attended_or_scratch, *, positions=None, cos_sin_cache=None,
                               pad_rows=None, weights=None, lora_params=None):
         """Run WO from BF16 ``attended`` or fused prequantized ``wo_scratch`` / MXFP8 bases."""
         if getattr(self, "fused_mxfp8_wo", False):
+            post_chunk = self._make_wo_lora_post_chunk(None, lora_params)
             return self.output_projection(
                 attended_or_scratch,
                 **({} if weights is None else {"weights": weights}),
+                **({} if post_chunk is None else {"post_chunk": post_chunk}),
             )
         if getattr(self, "mla_fuses_mxfp8_wo", False):
+            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
             return self.output_projection.run_prequantized(
                 attended_or_scratch, pad_rows=pad_rows, weights=weights,
+                **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
             )
         return self._call_output_projection(
             attended_or_scratch,
@@ -4548,6 +4641,7 @@ class PreparedAttention:
             return self.run_output_projection_split(
                 attended, wo_a=wo_a, finish_wo_b_fn=finish_wo_b_fn,
                 positions=self.token_offsets[: self.shard_tokens], cos_sin_cache=layer_angles,
+                lora_params=active_lora,
             )
         if output_weight is None and output_weight_fn is not None:
             output_weight = output_weight_fn(attended)
@@ -4735,7 +4829,7 @@ class PreparedAttention:
             if not fuse_kv:
                 self.angles.apply(window_values, layer_angles)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-        self._apply_qb_lora(query, query_low, layer_angles, lora_params)
+        self._apply_qb_lora(query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases)
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
         selected, _, _ = selection
         geometry = indices.compressed(self.ratio) if self.ratio else None
@@ -4751,6 +4845,7 @@ class PreparedAttention:
                 window=window_cache,
                 positions=self.token_offsets[:h],
                 layer_angles=layer_angles,
+                lora_params=lora_params,
             )
             return output
         use_req_pt = getattr(self, "mla_uses_request_page_table", False)
@@ -4768,7 +4863,11 @@ class PreparedAttention:
                 wo_handle=self.output_projection.plan.handle,
                 inv_rope_angles=layer_angles,
             )
-            return self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
+            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
+            return self.output_projection.run_prequantized(
+                wo_scratch, pad_rows=pad_rows,
+                **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
+            )
         attended = self.attention(
             query, indices.window_indices[sl], indices.window_lengths[sl],
             indexed_indices=selected[sl] if self.ratio else None,
@@ -4826,7 +4925,7 @@ class PreparedAttention:
             source, query_low, indices.angles[(True, 0)], encoded_bases=encoded_bases,
         )
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-        self._apply_qb_lora(query, query_low, layer_angles, lora_params)
+        self._apply_qb_lora(query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases)
         defer_window_write = side is not None and bool(self.ratio)
         if not defer_window_write:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
@@ -4930,6 +5029,7 @@ class PreparedAttention:
                 window=window_cache,
                 positions=self.token_offsets[:h],
                 layer_angles=layer_angles[sl],
+                lora_params=lora_params,
             )
             return output
         use_req_pt = getattr(self, "mla_uses_request_page_table", False)
@@ -4947,7 +5047,11 @@ class PreparedAttention:
                 wo_handle=self.output_projection.plan.handle,
                 inv_rope_angles=layer_angles[sl],
             )
-            return self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
+            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
+            return self.output_projection.run_prequantized(
+                wo_scratch, pad_rows=pad_rows,
+                **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
+            )
         attended = self.attention(
             query[sl], indices.window_indices[sl], indices.window_lengths[sl],
             indexed_indices=selected[sl] if self.ratio else None,
@@ -5087,7 +5191,13 @@ class PreparedAttention:
                         projected = qkv(source, encoded_bases=qkv_encoded_bases)
                 else:
                     projected = qkv(source)
-                self._apply_qkv_lora(projected, source, active_lora_params, qkv_encoded=qkv_encoded_bases)
+                self._apply_qkv_lora(
+                    projected,
+                    source,
+                    active_lora_params,
+                    qkv_encoded=qkv_encoded_bases,
+                    prequantized=bool(qkv_prequantized),
+                )
                 if self.fused_qkv_norm_rope:
                     query_low, window_values = _q_kv_norm_rope(
                         projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps,
@@ -5164,7 +5274,7 @@ class PreparedAttention:
                 win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
                 pending_window = cr_window_gather.start(window_values, anchors=win_anchors)
                 query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params)
+                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
                 window_values_full = cr_window_gather.finish(pending_window, query)
                 if after_q_b is not None:
                     after_q_b(query)
@@ -5172,7 +5282,7 @@ class PreparedAttention:
             else:
                 if self.concurrent_query is None:
                     query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-                    self._apply_qb_lora(query, query_low, layer_angles, active_lora_params)
+                    self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
                     if after_q_b is not None:
                         after_q_b(query)
                         after_q_b = None
@@ -5365,7 +5475,7 @@ class PreparedAttention:
 
             if self.concurrent_query is not None and not joined_query:
                 query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
-                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params)
+                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
             if after_q_b is not None:
                 after_q_b(query)
                 after_q_b = None
@@ -5410,6 +5520,7 @@ class PreparedAttention:
                     window=window_cache,
                     positions=self.token_offsets,
                     layer_angles=layer_angles,
+                    lora_params=active_lora_params,
                 )
             elif getattr(self, "mla_fuses_mxfp8_wo", False) and not self.external_tail:
                 wo_scratch = self.output_projection.allocate_scratch(query.device)
@@ -5429,7 +5540,11 @@ class PreparedAttention:
                 if wo_pf_token is not None:
                     wo_pf.finish(wo_pf_token, query, (wo_scratch,))
                 attended = None
-                output = self.output_projection.run_prequantized(wo_scratch, pad_rows=pad_rows)
+                pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(active_lora_params)
+                output = self.output_projection.run_prequantized(
+                    wo_scratch, pad_rows=pad_rows,
+                    **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
+                )
             else:
                 wo_pf_token = None if (wo_pf is None or self.external_tail) else wo_pf.start(query)
                 attended = self.attention(

@@ -48,10 +48,13 @@ from hyperflare_recipes.components.lora_overlay import (
     _swiglu_cpu,
     apply_lora_linear,
     apply_lora_q_b,
+    apply_lora_qkv_a,
+    apply_lora_shared_w13,
     apply_lora_swiglu_down,
     apply_lora_wo_ab,
     bind_lora_contract,
     clear_lora_slot,
+    compute_lora_wo_a_mxfp8_hidden,
     gather_token_lora_params,
     load_peft_lora_into_slot,
     pack_peft_lora_for_rank,
@@ -184,6 +187,9 @@ def test_buffer_allocation_exact_names_shapes_and_byte_estimate():
     assert named["lora_global_active"].shape == (1,)
     assert named["lora_global_active"].dtype == torch.int32
     assert int(named["lora_global_active"][0].item()) == 0
+    assert named["lora_layer_range"].shape == (2,)
+    assert named["lora_layer_range"].dtype == torch.int32
+    assert named["lora_layer_range"].tolist() == [2, 5]
     assert named["lora_active_mask"].shape == (3, 4, LORA_PROJECTION_COUNT)
     assert named["lora_slot_peft_scale"].shape == (3, 4, LORA_PROJECTION_COUNT)
     assert named[LORA_SLOTS_BUFFER].shape == (16,)
@@ -191,11 +197,11 @@ def test_buffer_allocation_exact_names_shapes_and_byte_estimate():
     assert bool((named[LORA_SLOTS_BUFFER] == LORA_SLOT_DEFAULT).all())
     assert bool((named[LORA_SCALES_BUFFER] == LORA_SCALE_DEFAULT).all())
 
-    # Full-size DS41 TP4 VRAM sanity check (4 slots, r=64, layers 0-39 -> 1,146,890,500 B ~ 1.07 GiB).
+    # Full-size DS41 TP4 VRAM sanity check (4 slots, r=64, layers 0-39 -> 1,146,890,508 B ~ 1.07 GiB).
     full_cfg = LoraOverlayConfig(slots=4, max_rank=64, layer_start=0, layer_end=39)
     tp4_bytes = full_cfg.estimate_device_bytes(world_size=4, request_capacity=32)
     tp8_bytes = full_cfg.estimate_device_bytes(world_size=8, request_capacity=32)
-    assert tp4_bytes == 1_146_890_500
+    assert tp4_bytes == 1_146_890_508
     assert tp8_bytes < tp4_bytes
 
 
@@ -830,50 +836,68 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
     for k in ("lora_slots", "lora_max_rank", "lora_layers", "dynamic_overlays"):
         assert k not in m_default
 
-    # 4. --lora-slots auto-enables effective_dynamic_overlays and accounts exact VRAM in adjust_rank_costs.
+    # 4. --lora-slots is decoupled from --dynamic-overlays; each accounts its own exact VRAM.
     p_lora = DeepSeek41Parameters(lora_slots=4, lora_max_rank=64, lora_layers="0-39")
-    assert p_lora.effective_dynamic_overlays
+    assert not p_lora.effective_dynamic_overlays
     assert p_lora.to_dict()["lora_slots"] == 4
-    assert p_lora.to_dict()["dynamic_overlays"] is True
+    assert "dynamic_overlays" not in p_lora.to_dict()
     m_lora = dict((k, v) for k, _, v in p_lora.manifest_parameters(ctx_tp4))
     assert m_lora["lora_slots"] == 4
     assert m_lora["lora_max_rank"] == 64
     assert m_lora["lora_layers"] == "0-39"
-    assert m_lora["dynamic_overlays"] is True
+    assert "dynamic_overlays" not in m_lora
+
+    p_both = DeepSeek41Parameters(lora_slots=4, lora_max_rank=64, lora_layers="0-39", dynamic_overlays=True)
+    assert p_both.effective_dynamic_overlays
+    assert p_both.to_dict()["dynamic_overlays"] is True
+    m_both = dict((k, v) for k, _, v in p_both.manifest_parameters(ctx_tp4))
+    assert m_both["dynamic_overlays"] is True
+    assert m_both["lora_slots"] == 4
 
     base_costs = RECIPE.ranks[4]
     costs_off = p_default.adjust_rank_costs(base_costs, ctx_tp4)
     costs_dyn = DeepSeek41Parameters(dynamic_overlays=True).adjust_rank_costs(base_costs, ctx_tp4)
     costs_lora = p_lora.adjust_rank_costs(base_costs, ctx_tp4)
-    assert costs_dyn.graph_bytes - costs_off.graph_bytes == (
-        estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
-    )
+    costs_both = p_both.adjust_rank_costs(base_costs, ctx_tp4)
+    dyn_bytes = estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
     expected_lora_bytes = p_lora.lora_config.estimate_device_bytes(
         world_size=4,
         row_shard_attention_layers=0,
         request_capacity=request_capacity(p_lora.max_concurrency),
     )
-    assert costs_lora.graph_bytes - costs_dyn.graph_bytes == expected_lora_bytes
+    assert costs_dyn.graph_bytes - costs_off.graph_bytes == dyn_bytes
+    assert costs_lora.graph_bytes - costs_off.graph_bytes == expected_lora_bytes
+    assert costs_both.graph_bytes - costs_off.graph_bytes == dyn_bytes + expected_lora_bytes
 
-    # 5. SM103 validation rejects overlays.
+    # 5. SM103 validation rejects overlays (both LoRA-only and dynamic-overlays).
     sm103_gpu = SimpleNamespace(index=0, name="SM103", capability=(10, 3), total_bytes=180 << 30, free_bytes=170 << 30)
     with pytest.raises(UsageError, match="SM103"):
         p_lora.validate(ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], gpus=(sm103_gpu,), world_size=1))
+    with pytest.raises(UsageError, match="SM103"):
+        DeepSeek41Parameters(dynamic_overlays=True).validate(
+            ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], gpus=(sm103_gpu,), world_size=1)
+        )
 
     # 6. Bootstrap namespace and identity payload stay unchanged when disabled, separate when enabled.
     weights_stub = SimpleNamespace(steering=None)
     cfg_off = PreparationConfig(parameters=p_default, devices=(0, 1, 2, 3))
-    cfg_on = PreparationConfig(parameters=p_lora, devices=(0, 1, 2, 3))
+    cfg_lora = PreparationConfig(parameters=p_lora, devices=(0, 1, 2, 3))
+    cfg_both = PreparationConfig(parameters=p_both, devices=(0, 1, 2, 3))
     assert build_forward_namespace(weights_stub, None, config=cfg_off) == {}
-    ns_on = build_forward_namespace(weights_stub, None, config=cfg_on)
-    assert ns_on["dynamic_overlays"] is True
-    assert ns_on["lora_overlay"] == (4, 64, 0, 39)
+    ns_lora = build_forward_namespace(weights_stub, None, config=cfg_lora)
+    assert "dynamic_overlays" not in ns_lora
+    assert ns_lora["lora_overlay"] == (4, 64, 0, 39)
+    ns_both = build_forward_namespace(weights_stub, None, config=cfg_both)
+    assert ns_both["dynamic_overlays"] is True
+    assert ns_both["lora_overlay"] == (4, 64, 0, 39)
     assert forward_namespace_exclude_for("vision") == ("steering",)
     assert forward_namespace_exclude_for("resume") == ("steering",)
-    assert "lora_overlay" in forward_namespace_exclude_for("vision", config=cfg_on)
-    assert "dynamic_overlays" in forward_namespace_exclude_for("vision", config=cfg_on)
-    assert "lora_overlay" in forward_namespace_exclude_for("resume", config=cfg_on)
-    assert "dynamic_overlays" not in forward_namespace_exclude_for("resume", config=cfg_on)
+    assert "lora_overlay" in forward_namespace_exclude_for("vision", config=cfg_lora)
+    assert "dynamic_overlays" not in forward_namespace_exclude_for("vision", config=cfg_lora)
+    assert "lora_overlay" in forward_namespace_exclude_for("vision", config=cfg_both)
+    assert "dynamic_overlays" in forward_namespace_exclude_for("vision", config=cfg_both)
+    assert "lora_overlay" in forward_namespace_exclude_for("resume", config=cfg_both)
+    assert "dynamic_overlays" not in forward_namespace_exclude_for("resume", config=cfg_both)
 
     id_off = _preparation_identity_payload({}, [], world_size=4)
     id_on = _preparation_identity_payload({}, [], world_size=4, dynamic_overlays=True, lora_config=p_lora.lora_config)
@@ -920,7 +944,7 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
 
 
 def test_prepared_attention_prepare_projection_norm_skips_split_k_with_lora():
-    """Verify PreparedAttention disables split_k_norm and split_wo_wait only when LoRA covers the layer."""
+    """Verify PreparedAttention skips split_k_norm when LoRA covers layer, while keeping split_wo_wait."""
     dims = _small_dims()
     cfg = LoraOverlayConfig(slots=1, max_rank=16, layer_start=0, layer_end=0)
     bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=4, **dims)
@@ -934,19 +958,367 @@ def test_prepared_attention_prepare_projection_norm_skips_split_k_with_lora():
     attn.prepare_projection_norm()
     assert attn.split_k_norm is False
     assert attn.fuse_window_writer is False
-    assert attn.supports_split_wo_wait() is False
+    assert attn.supports_split_wo_wait() is True
+
+
+def test_staged_compile_bypasses_when_overlays_present():
+    """Verify wrap_staged_forward returns forward untouched whenever any runtime overlay is bound."""
+    from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+    from hyperflare_recipes.components.paged_generation import PreparedGeneration
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _decoder_has_runtime_overlays,
+        wrap_staged_forward,
+    )
+
+    pol = SimpleNamespace(prefill=SimpleNamespace(staged_compile=True))
+
+    clean_dec = SimpleNamespace(lora_overlay=None, dynamic_steering=None, lexotomy=None)
+    assert _decoder_has_runtime_overlays(clean_dec) is False
+
+    for overlay_attr in ("lora_overlay", "dynamic_steering", "lexotomy"):
+        dec = SimpleNamespace(
+            scoring=None,
+            _offload_runtime=None,
+            dfly2_indices=False,
+            global_kv_index_layer=None,
+            global_kv_index_state=None,
+            row_shard_roce=False,
+            row_shard_dma=False,
+            encoder_only=False,
+            packing=None,
+            **{overlay_attr: object()},
+        )
+        assert _decoder_has_runtime_overlays(dec) is True
+        gen_fwd = object.__new__(PreparedGeneration)
+        gen_fwd.decoder = dec
+        assert wrap_staged_forward(gen_fwd, kind="decode", name="decode1", policy=pol) is gen_fwd
+        assert wrap_staged_forward(gen_fwd, kind="prefill", name="prefill128", policy=pol) is gen_fwd
+
+        par_fwd = object.__new__(PreparedParallelDraftRound)
+        par_fwd.decoder = dec
+        par_fwd.proposal_only = False
+        par_fwd.sparse_verification = False
+        par_fwd.copy_drafting = False
+        par_fwd.copy_only = False
+        par_fwd.generate_proposals = True
+        assert wrap_staged_forward(par_fwd, kind="speculative", name="spec2", policy=pol) is par_fwd
+
+        packed_fwd = object.__new__(PreparedPackedSpeculativeRound)
+        packed_fwd.target = SimpleNamespace(decoder=dec, copy_drafting=False, copy_only=False)
+        packed_fwd.source = SimpleNamespace(copy_drafting=False, copy_only=False)
+        packed_fwd._can_defer_early_prefetch = False
+        packed_fwd.copy_drafting = False
+        packed_fwd.copy_only = False
+        assert wrap_staged_forward(packed_fwd, kind="speculative", name="packed4", policy=pol) is packed_fwd
+
+
+def test_fused_dual_qkv_and_shared_w13_and_mxfp8_wo_a_parity():
+    """Verify fused apply_lora_qkv_a, apply_lora_shared_w13, swizzled scale_mma, and MXFP8 wo_a parity."""
+    dims = _small_dims()
+    cfg = LoraOverlayConfig(slots=2, max_rank=16, layer_start=0, layer_end=0)
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=4, **dims)
+    gen = torch.Generator().manual_seed(808)
+    r, alpha = 8, 16.0
+    peft_scale = alpha / r
+
+    full_q_out = dims["num_heads"] * dims["head_dim"]
+    full_o_mid = dims["o_groups"] * dims["o_lora_rank"]
+    a_qa, b_qa = _make_peft_pair(dims["hidden_size"], dims["q_lora_rank"], r, gen, scale=0.05)
+    a_kv, b_kv = _make_peft_pair(dims["hidden_size"], dims["kv_dim"], r, gen, scale=0.05)
+    a_w1, b_w1 = _make_peft_pair(dims["hidden_size"], dims["shared_intermediate"], r, gen, scale=0.05)
+    a_w3, b_w3 = _make_peft_pair(dims["hidden_size"], dims["shared_intermediate"], r, gen, scale=0.05)
+    a_oa, b_oa = _make_peft_pair(full_q_out, full_o_mid, r, gen, scale=0.05)
+    a_ob, b_ob = _make_peft_pair(full_o_mid, dims["hidden_size"], r, gen, scale=0.05)
+    load_peft_lora_into_slot(
+        bufs,
+        0,
+        {
+            "layers.0.attn.linears.wq_a.lora_A.weight": a_qa,
+            "layers.0.attn.linears.wq_a.lora_B.weight": b_qa,
+            "layers.0.attn.linears.wkv.lora_A.weight": a_kv,
+            "layers.0.attn.linears.wkv.lora_B.weight": b_kv,
+            "layers.0.ffn.shared_experts.w1.lora_A.weight": a_w1,
+            "layers.0.ffn.shared_experts.w1.lora_B.weight": b_w1,
+            "layers.0.ffn.shared_experts.w3.lora_A.weight": a_w3,
+            "layers.0.ffn.shared_experts.w3.lora_B.weight": b_w3,
+            "layers.0.attn.linears.wo_a.lora_A.weight": a_oa,
+            "layers.0.attn.linears.wo_a.lora_B.weight": b_oa,
+            "layers.0.attn.linears.wo_b.lora_A.weight": a_ob,
+            "layers.0.attn.linears.wo_b.lora_B.weight": b_ob,
+        },
+        {"r": r, "lora_alpha": alpha},
+    )
+
+    rows = 4
+    slots = torch.tensor([0, -1, 0, 0], dtype=torch.int32)
+    scales = torch.tensor([1.0, 1.0, 0.0, -0.75], dtype=torch.float32)
+
+    # 1. apply_lora_qkv_a with MXFP8 swizzled scale_mma (matching attn_hc_emit_mxfp8 write_bf16=False).
+    x_bf16 = torch.randn((rows, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+    x_q, x_sr = _quantize_mxfp8_rowmajor(x_bf16)
+    x_smma = _pack_swizzled_scale_mma(x_sr)
+    proj_base = torch.randn((rows, dims["q_lora_rank"] + dims["kv_dim"]), generator=gen, dtype=torch.bfloat16)
+    proj_out = proj_base.clone()
+    apply_lora_qkv_a(proj_out, x_q, bufs, 0, slots, scales, x_scale_mma=x_smma)
+    assert torch.equal(_bf16_bits(proj_out[1]), _bf16_bits(proj_base[1]))
+    assert torch.equal(_bf16_bits(proj_out[2]), _bf16_bits(proj_base[2]))
+    proj_ref = proj_base.clone()
+    apply_lora_linear(proj_ref[:, : dims["q_lora_rank"]], x_q, bufs, 0, PROJ_WQ_A, slots, scales, x_scale_rows=x_sr)
+    apply_lora_linear(proj_ref[:, dims["q_lora_rank"] :], x_q, bufs, 0, PROJ_WKV, slots, scales, x_scale_rows=x_sr)
+    assert torch.equal(_bf16_bits(proj_out), _bf16_bits(proj_ref))
+
+    # 2. apply_lora_shared_w13 with BF16 and MXFP8 swizzled scale_mma.
+    gu_base = torch.randn((rows, 2 * dims["shared_intermediate"]), generator=gen, dtype=torch.bfloat16)
+    gu_out = gu_base.clone()
+    apply_lora_shared_w13(gu_out, x_q, bufs, 0, slots, scales, x_scale_mma=x_smma)
+    gu_ref = gu_base.clone()
+    apply_lora_linear(gu_ref[:, : dims["shared_intermediate"]], x_q, bufs, 0, PROJ_SHARED_W1, slots, scales, x_scale_rows=x_sr)
+    apply_lora_linear(gu_ref[:, dims["shared_intermediate"] :], x_q, bufs, 0, PROJ_SHARED_W3, slots, scales, x_scale_rows=x_sr)
+    assert torch.equal(_bf16_bits(gu_out), _bf16_bits(gu_ref))
+
+    # 3. Grouped 3D MXFP8 x_q [M, GW, G] (fused_mxfp8_wo and mla_fuses_mxfp8_wo pre_wo_a path).
+    groups = dims["o_groups"]
+    gw = full_q_out // groups
+    x_inv_bf16 = torch.randn((rows, groups, gw), generator=gen, dtype=torch.bfloat16)
+    xq_list, sr_list, smma_list = [], [], []
+    for g in range(groups):
+        q_g, sr_g = _quantize_mxfp8_rowmajor(x_inv_bf16[:, g, :])
+        smma_g = _pack_swizzled_scale_mma(sr_g)
+        xq_list.append(q_g)
+        sr_list.append(sr_g[0])
+        smma_list.append(smma_g)
+    # Physical [G, M, GW] -> logical strided [M, GW, G] matching b12x MXFP8Rows!
+    x_q_3d = torch.stack(xq_list, dim=0).permute(1, 2, 0)
+    x_sr_3d = torch.stack(sr_list, dim=0)
+    x_smma_6d = torch.cat(smma_list, dim=5)
+
+    w_ob_bf16 = torch.randn((dims["hidden_size"], full_o_mid), generator=gen, dtype=torch.bfloat16) * 0.1
+    w_ob_q, w_ob_sc = _quantize_mxfp8_rowmajor(w_ob_bf16)
+    w_ob_smma = _pack_swizzled_scale_mma(w_ob_sc)
+    wo_b_obj = SimpleNamespace(values=w_ob_q, scale_rows=None, scale_mma=w_ob_smma)
+    mid_base = torch.randn((rows, full_o_mid), generator=gen, dtype=torch.bfloat16)
+    wo_base = torch.randn((rows, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+
+    # 3a. fused_mxfp8_wo path (attended_mxfp8=(x_q_3d, x_sr_3d, x_smma_6d)).
+    out_fused = wo_base.clone()
+    apply_lora_wo_ab(
+        out_fused, None, bufs, 0, slots, scales,
+        mid_bf16=mid_base, wo_b_weight=wo_b_obj,
+        attended_mxfp8=(x_q_3d, x_sr_3d, x_smma_6d),
+    )
+    # 3b. mla_fuses_mxfp8_wo path (compute h_a before alias_tmp_q overwrites x_q, then apply).
+    h_a_pre = compute_lora_wo_a_mxfp8_hidden(x_q_3d, None, x_smma_6d, bufs, 0, slots, scales)
+    out_pre = wo_base.clone()
+    apply_lora_wo_ab(
+        out_pre, None, bufs, 0, slots, scales,
+        mid_bf16=mid_base, wo_b_weight=wo_b_obj,
+        precomputed_wo_a_h=h_a_pre,
+    )
+    assert torch.equal(_bf16_bits(out_fused), _bf16_bits(out_pre))
+    assert torch.equal(_bf16_bits(out_fused[1]), _bf16_bits(wo_base[1]))
+    assert torch.equal(_bf16_bits(out_fused[2]), _bf16_bits(wo_base[2]))
+
+    # Compare against dense BF16 attended (no angles -> already inv-RoPE'd).
+    out_dense_ref = wo_base.clone()
+    apply_lora_wo_ab(
+        out_dense_ref,
+        x_inv_bf16.reshape(rows, dims["num_heads"], dims["head_dim"]),
+        bufs, 0, slots, scales,
+        layer_angles=None, mid_bf16=mid_base, wo_b_weight=wo_b_obj,
+    )
+    assert torch.allclose(out_fused.float(), out_dense_ref.float(), atol=8e-2, rtol=4e-2)
+
+
+def test_concurrent_shared_expert_lora_on_aux_stream(monkeypatch):
+    """Verify _run_shared_expert applies shared_w1/w3/w2 LoRA in phase=0 and split phase=1/2."""
+    from hyperflare_recipes.components import expert_overlap, sm103_projection
+
+    dims = _small_dims()
+    cfg = LoraOverlayConfig(slots=1, max_rank=16, layer_start=0, layer_end=0)
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=4, **dims)
+    gen = torch.Generator().manual_seed(616)
+    r, alpha = 8, 16.0
+
+    w1 = torch.randn((dims["shared_intermediate"], dims["hidden_size"]), generator=gen, dtype=torch.bfloat16) * 0.1
+    w3 = torch.randn((dims["shared_intermediate"], dims["hidden_size"]), generator=gen, dtype=torch.bfloat16) * 0.1
+    w2 = torch.randn((dims["hidden_size"], dims["shared_intermediate"]), generator=gen, dtype=torch.bfloat16) * 0.1
+    w13 = torch.cat((w1, w3), dim=0)
+
+    a1, b1 = _make_peft_pair(dims["hidden_size"], dims["shared_intermediate"], r, gen, scale=0.05)
+    a3, b3 = _make_peft_pair(dims["hidden_size"], dims["shared_intermediate"], r, gen, scale=0.05)
+    a2, b2 = _make_peft_pair(dims["shared_intermediate"], dims["hidden_size"], r, gen, scale=0.05)
+    load_peft_lora_into_slot(
+        bufs,
+        0,
+        {
+            "layers.0.ffn.shared_experts.w1.lora_A.weight": a1,
+            "layers.0.ffn.shared_experts.w1.lora_B.weight": b1,
+            "layers.0.ffn.shared_experts.w3.lora_A.weight": a3,
+            "layers.0.ffn.shared_experts.w3.lora_B.weight": b3,
+            "layers.0.ffn.shared_experts.w2.lora_A.weight": a2,
+            "layers.0.ffn.shared_experts.w2.lora_B.weight": b2,
+        },
+        {"r": r, "lora_alpha": alpha},
+    )
+
+    monkeypatch.setattr(expert_overlap, "is_fused_swiglu_down_plan", lambda _p: False)
+    monkeypatch.setattr(sm103_projection, "bf16_out", lambda src, w, out, _p, **kw: out.copy_((src.float() @ w.float().t()).to(torch.bfloat16)))
+    import b12x.preparation.types as b12x_types
+    monkeypatch.setattr(b12x_types, "plan_from_handle", lambda _h: SimpleNamespace(component_id=-1))
+    monkeypatch.setattr(
+        torch.ops.b12x,
+        "hyperconnection_swiglu",
+        lambda gu, inter, limit, round_silu, _p: inter.copy_(
+            _swiglu_cpu(gu, swiglu_limit=limit, round_silu=round_silu).to(torch.bfloat16)
+        ),
+        raising=False,
+    )
+
+    rows = 3
+    x = torch.randn((rows, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+    slots = torch.tensor([0, -1, 0], dtype=torch.int32)
+    scales = torch.tensor([1.0, 1.0, -0.5], dtype=torch.float32)
+
+    def _run_phase(phases):
+        gu = torch.empty((rows, 2 * dims["shared_intermediate"]), dtype=torch.bfloat16)
+        inter = torch.empty((rows, dims["shared_intermediate"]), dtype=torch.bfloat16)
+        proj = torch.empty((rows, dims["hidden_size"]), dtype=torch.bfloat16)
+        ws = torch.empty((0,), dtype=torch.uint8)
+        for ph in phases:
+            expert_overlap._run_shared_expert(
+                x, [w13, w2], [None, None], [None, None], [None, None], [0, 0],
+                [gu, inter, proj], ws, [1, 2, 3], "swiglu", float("inf"), False,
+                None, [], [0, 0, 0], [0, 0], phase=ph,
+                lora_ctx=(bufs, 0, slots, scales),
+            )
+        return proj
+
+    out_p0 = _run_phase((0,))
+    out_split = _run_phase((1, 2))
+    assert torch.equal(_bf16_bits(out_p0), _bf16_bits(out_split))
+
+    ref = torch.empty((rows, dims["hidden_size"]), dtype=torch.float32)
+    for m in range(rows):
+        s = (scales[m].item() * (alpha / r)) if slots[m] == 0 else 0.0
+        g = x[m : m + 1].float() @ (w1.float() + s * (b1.float() @ a1.float())).t()
+        u = x[m : m + 1].float() @ (w3.float() + s * (b3.float() @ a3.float())).t()
+        act = _swiglu_cpu(torch.cat((g, u), dim=1).to(torch.bfloat16), round_silu=False)
+        ref[m] = (act @ (w2.float() + s * (b2.float() @ a2.float())).t())[0]
+    assert torch.allclose(out_p0.float(), ref, atol=4e-2, rtol=2e-2)
+
+
+def test_row_shard_dma_decollide_qb_and_shard_inputs_none_fallback():
+    """Verify row-sharded DMA applies wq_b LoRA on decollide_l0_qb_h2d and shard_inputs=None fallback."""
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
+
+    dims = _small_dims()
+    cfg = LoraOverlayConfig(slots=1, max_rank=16, layer_start=0, layer_end=0)
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=8, **dims)
+    gen = torch.Generator().manual_seed(919)
+
+    full_q_out = dims["num_heads"] * dims["head_dim"]
+    a_qb, b_qb = _make_peft_pair(dims["q_lora_rank"], full_q_out, 8, gen, scale=0.05)
+    load_peft_lora_into_slot(
+        bufs,
+        0,
+        {
+            "layers.0.attn.linears.wq_b.lora_A.weight": a_qb,
+            "layers.0.attn.linears.wq_b.lora_B.weight": b_qb,
+        },
+        {"r": 8, "lora_alpha": 16.0},
+    )
+
+    # Verify shard_inputs=None resolves shard_lora_a/b via index_select(lora_params, 0, shard_rows_a/b).
+    tokens = 8
+    h = 4
+    s_tok = 2
+    shard_rows_a = torch.tensor([1, 3], dtype=torch.int64)
+    shard_rows_b = torch.tensor([5, 7], dtype=torch.int64)
+    all_slots = torch.tensor([-1, 0, -1, 0, -1, 0, -1, -1], dtype=torch.int32)
+    all_scales = torch.tensor([0.0, 1.0, 0.0, -0.5, 0.0, 0.75, 0.0, 0.0], dtype=torch.float32)
+
+    q_low = torch.randn((s_tok, dims["q_lora_rank"]), generator=gen, dtype=torch.bfloat16)
+    angles = _make_split_angles(s_tok, seed=71)
+    q_base = torch.randn((s_tok, dims["num_heads"], dims["head_dim"]), generator=gen, dtype=torch.bfloat16)
+
+    attn = object.__new__(PreparedAttention)
+    attn.lora_overlay = bufs
+    attn.layer = 0
+    attn.angles = SimpleNamespace(split=True)
+    attn.mla_fused_q_rope = False
+    attn._lora_full_attn = False
+
+    # Simulate decollide_l0_qb_h2d calling _apply_qb_lora before clearing q_low_a.
+    shard_lora_a = (torch.index_select(all_slots, 0, shard_rows_a), torch.index_select(all_scales, 0, shard_rows_a))
+    shard_lora_b = (torch.index_select(all_slots, 0, shard_rows_b), torch.index_select(all_scales, 0, shard_rows_b))
+    q_a = q_base.clone()
+    attn._apply_qb_lora(q_a, q_low, angles, shard_lora_a)
+    q_ref = q_base.clone()
+    apply_lora_q_b(q_ref, q_low, bufs, 0, shard_lora_a[0], shard_lora_a[1], fused_rope=True, layer_angles=angles)
+    assert torch.equal(_bf16_bits(q_a), _bf16_bits(q_ref))
+
+    # Row 1 of shard_lora_b has slot=-1 -> must be 0-ULP untouched; row 0 (slot=0, scale=0.75) adapted.
+    q_b = q_base.clone()
+    attn._apply_qb_lora(q_b, q_low, angles, shard_lora_b)
+    assert torch.equal(_bf16_bits(q_b[1]), _bf16_bits(q_base[1]))
+    assert not torch.equal(_bf16_bits(q_b[0]), _bf16_bits(q_base[0]))
+    assert PreparedLayer is not None
+
+
+def test_peft_aliases_language_model_prefix_and_rank_mismatch_validation():
+    """Verify shared-expert aliases, language_model. prefix, omitted r default, and r mismatch error."""
+    dims = _small_dims()
+    cfg = LoraOverlayConfig(slots=1, max_rank=64, layer_start=0, layer_end=0)
+    gen = torch.Generator().manual_seed(2026)
+    r = 16
+    alpha = 48.0
+
+    # 1. All 6 shared-expert aliases + language_model. prefix pack cleanly.
+    alias_sets = (
+        (
+            ("language_model.model.layers.0.ffn.shared_experts.gate_proj", dims["hidden_size"], dims["shared_intermediate"], PROJ_SHARED_W1),
+            ("base_model.model.language_model.layers.0.ffn.shared_experts.up_proj", dims["hidden_size"], dims["shared_intermediate"], PROJ_SHARED_W3),
+            ("model.language_model.model.layers.0.ffn.shared_experts.down_proj", dims["shared_intermediate"], dims["hidden_size"], PROJ_SHARED_W2),
+        ),
+        (
+            ("language_model.layers.0.mlp.shared_experts.w1", dims["hidden_size"], dims["shared_intermediate"], PROJ_SHARED_W1),
+            ("base_model.model.model.language_model.layers.0.mlp.shared_experts.w3", dims["hidden_size"], dims["shared_intermediate"], PROJ_SHARED_W3),
+            ("layers.0.mlp.shared_experts.w2", dims["shared_intermediate"], dims["hidden_size"], PROJ_SHARED_W2),
+        ),
+    )
+    for alias_group in alias_sets:
+        tensors = {}
+        for prefix, in_d, out_d, _ in alias_group:
+            a, b = _make_peft_pair(in_d, out_d, r, gen, scale=0.05)
+            tensors[f"{prefix}.lora_A.weight"] = a
+            tensors[f"{prefix}.lora_B.weight"] = b
+        # Omitted "r" must default to eff_rank (16), NOT config.max_rank (64)!
+        packed = pack_peft_lora_for_rank(tensors, {"lora_alpha": alpha}, config=cfg, rank=0, world_size=1, **dims)
+        for _, _, _, pid in alias_group:
+            assert int(packed["lora_active_mask"][0, pid].item()) == r
+            assert packed["lora_slot_peft_scale"][0, pid].item() == pytest.approx(alpha / r)
+        # Omitted "r" and "lora_alpha" defaults to scale = 1.0 (alpha == r).
+        packed_unit = pack_peft_lora_for_rank(tensors, {}, config=cfg, rank=0, world_size=1, **dims)
+        assert packed_unit["lora_slot_peft_scale"][0, PROJ_SHARED_W1].item() == pytest.approx(1.0)
+        # Explicit cfg_r != eff_rank must raise ValueError.
+        with pytest.raises(ValueError, match="rank mismatch"):
+            pack_peft_lora_for_rank(tensors, {"r": 32, "lora_alpha": alpha}, config=cfg, rank=0, world_size=1, **dims)
 
 
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires TRITON_INTERPRET=1")
 def test_triton_kernels_interpret_parity_and_zero_ulp():
     """Execute every LoRA Triton kernel on CPU via TRITON_INTERPRET=1 and prove parity with CPU ref."""
     from hyperflare_recipes.components.lora_overlay import (
+        _lora_dual_stage1_kernel,
+        _lora_dual_stage2_add_kernel,
         _lora_inv_rope_stage1_kernel,
         _lora_stage1_kernel,
         _lora_stage2_add_kernel,
         _lora_stage2_rope_add_kernel,
         _lora_stage2_write_kernel,
         _lora_swiglu_stage1_kernel,
+        _lora_wo_a_mxfp8_stage1_kernel,
         _lora_wo_b_stage1_kernel,
         _lora_wob_mxfp8_delta_add_kernel,
     )
@@ -1119,3 +1491,66 @@ def test_triton_kernels_interpret_parity_and_zero_ulp():
     # Triton's CPU interpreter truncates FP32->BF16 toward zero (1 ULP per store).
     assert torch.allclose(wo_tri.float(), wo_ref.float(), atol=4e-2, rtol=2e-2)
     assert torch.equal(_bf16_bits(wo_tri[1]), _bf16_bits(wo_base[1]))
+
+    # 5. Fused dual kernels (_lora_dual_stage1_kernel + _lora_dual_stage2_add_kernel) with swizzled scale_mma.
+    a_kv, b_kv = _make_peft_pair(dims["hidden_size"], dims["kv_dim"], r, gen, scale=0.05)
+    peft_tensors["layers.0.attn.linears.wkv.lora_A.weight"] = a_kv
+    peft_tensors["layers.0.attn.linears.wkv.lora_B.weight"] = b_kv
+    load_peft_lora_into_slot(bufs, 0, peft_tensors, {"r": r, "lora_alpha": alpha})
+    x_q, x_sr = _quantize_mxfp8_rowmajor(x)
+    x_smma = _pack_swizzled_scale_mma(x_sr)
+    x_smma_flat = x_smma.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
+    qkv_base = torch.randn((rows, dims["q_lora_rank"] + dims["kv_dim"]), generator=gen, dtype=torch.bfloat16)
+    qkv_ref = qkv_base.clone()
+    apply_lora_qkv_a(qkv_ref, x_q, bufs, 0, slots, scales, x_scale_mma=x_smma)
+    qkv_tri = qkv_base.clone()
+    h0 = torch.empty((rows, 16), dtype=torch.float32)
+    h1 = torch.empty((rows, 16), dtype=torch.float32)
+    _lora_dual_stage1_kernel[(rows,)](
+        bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+        slots, scales, x_q, x_smma_flat, bufs.lora_wq_a_a, bufs.lora_wkv_a, h0, h1,
+        x_q.stride(0), 0,
+        bufs.lora_wq_a_a.stride(0), bufs.lora_wq_a_a.stride(1), bufs.lora_wq_a_a.stride(2),
+        bufs.lora_wkv_a.stride(0), bufs.lora_wkv_a.stride(1), bufs.lora_wkv_a.stride(2),
+        bufs.lora_active_mask.stride(0), h0.stride(0), h1.stride(0), 0, PROJ_WQ_A, PROJ_WKV,
+        NUM_SLOTS=2, K_IN=dims["hidden_size"], BLOCK_K=128, BLOCK_R=16,
+        HAS_X_SCALE=True, SWIZZLED_X_SCALE=True, X_K_TILES=int(x_smma.shape[4]),
+    )
+    _lora_dual_stage2_add_kernel[(rows, triton.cdiv(dims["q_lora_rank"] + dims["kv_dim"], 64))](
+        bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+        slots, scales, h0, h1, bufs.lora_wq_a_b, bufs.lora_wkv_b, qkv_tri,
+        h0.stride(0), h1.stride(0),
+        bufs.lora_wq_a_b.stride(0), bufs.lora_wq_a_b.stride(1), bufs.lora_wq_a_b.stride(2),
+        bufs.lora_wkv_b.stride(0), bufs.lora_wkv_b.stride(1), bufs.lora_wkv_b.stride(2),
+        qkv_tri.stride(0), bufs.lora_active_mask.stride(0), 0, PROJ_WQ_A, PROJ_WKV,
+        NUM_SLOTS=2, N_OUT_0=dims["q_lora_rank"], N_OUT_1=dims["kv_dim"], BLOCK_R=16, BLOCK_N=64,
+    )
+    assert torch.allclose(qkv_tri.float(), qkv_ref.float(), atol=2e-2, rtol=1e-2)
+    assert torch.equal(_bf16_bits(qkv_tri[1]), _bf16_bits(qkv_base[1]))
+
+    # 6. Grouped 3D MXFP8 _lora_wo_a_mxfp8_stage1_kernel parity vs CPU reference.
+    groups = dims["o_groups"]
+    gw = full_q_out // groups
+    x_inv = torch.randn((rows, groups, gw), generator=gen, dtype=torch.bfloat16)
+    xq_l, smma_l = [], []
+    for g in range(groups):
+        qg, srg = _quantize_mxfp8_rowmajor(x_inv[:, g, :])
+        xq_l.append(qg)
+        smma_l.append(_pack_swizzled_scale_mma(srg))
+    x_q_3d = torch.stack(xq_l, dim=0).permute(1, 2, 0)
+    x_smma_6d = torch.cat(smma_l, dim=5)
+    x_smma_6d_flat = x_smma_6d.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
+    h_a_ref = compute_lora_wo_a_mxfp8_hidden(x_q_3d, None, x_smma_6d, bufs, 0, slots, scales)
+    h_a_tri = torch.zeros((rows, 16), dtype=torch.float32)
+    _lora_wo_a_mxfp8_stage1_kernel[(rows,)](
+        bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+        slots, scales, x_q_3d, x_smma_6d_flat, bufs.lora_wo_a_a, h_a_tri,
+        x_q_3d.stride(0), x_q_3d.stride(1), x_q_3d.stride(2), 0, 0,
+        bufs.lora_wo_a_a.stride(0), bufs.lora_wo_a_a.stride(1), bufs.lora_wo_a_a.stride(2),
+        bufs.lora_active_mask.stride(0), h_a_tri.stride(0), 0, 0,
+        NUM_SLOTS=2, GROUPS=groups, GROUP_WIDTH=gw,
+        X_M_TILES=int(x_smma_6d.shape[2]), X_K_TILES=int(x_smma_6d.shape[4]),
+        SWIZZLED_SCALE=True, BLOCK_K=128, BLOCK_R=16,
+    )
+    assert torch.allclose(h_a_tri[:, :r], h_a_ref[:, :r], atol=1e-4, rtol=1e-4)
+    assert torch.equal(h_a_tri[1], torch.zeros((16,), dtype=torch.float32))

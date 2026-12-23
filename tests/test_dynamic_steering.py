@@ -273,6 +273,76 @@ def test_prepared_layer_post_steering_hook():
     assert torch.allclose(steered.float(), torch.full_like(steered, 1.5, dtype=torch.float32))
 
 
+def test_steered_carry_mhc_and_steered_post_preserve_defer_pipeline():
+    """Verify _SteeredCarryMHC and _SteeredPost steer layer L-1 between carry_post and pre-only MHC."""
+    from hyperflare_recipes.recipes.deepseek41.decoder import _SteeredCarryMHC, _SteeredPost
+
+    hidden = 128
+    bufs = DynamicSteeringBuffers.allocate("cpu", num_layers=4, hidden_size=hidden)
+    bufs.obs_steer_add_plain[1].fill_(0.25)
+    bufs.obs_steer_add_mask[1] = ADD_MASK_PLAIN_BIT
+    bufs.obs_steer_flags[1] = 1
+
+    calls: list[str] = []
+
+    class _FakePost:
+        plan = "post_plan"
+
+        def functional(self):
+            calls.append("post.functional")
+            return self
+
+        def __call__(self, mlp, res, post, comb, out=None):
+            calls.append("post.call")
+            return (res.float() + mlp[:, None, :].float()).to(torch.bfloat16)
+
+    class _FakeInnerHC:
+        plan = "inner_plan"
+        dense_projection = None
+
+        def functional(self):
+            calls.append("inner.functional")
+            return self
+
+        def __call__(self, res, *, pre_mix=None, pre_out=None):
+            calls.append("inner.call")
+            return res, None, None, res.mean(dim=1)
+
+        def post_y_norm(self, res, *, pre_mix, mma_pads=None):
+            calls.append("inner.post_y_norm")
+            return res, res.mean(dim=1), None, None
+
+    wrapper = _SteeredCarryMHC(_FakePost(), _FakeInnerHC(), bufs, layer_idx=1)
+    wrapper.functional()
+    wrapper.dense_projection = "qkv_a"
+    assert wrapper.inner_hc.dense_projection == "qkv_a"
+    assert wrapper.plan == "inner_plan"
+
+    mlp = torch.full((2, hidden), 0.5, dtype=torch.bfloat16)
+    res_in = torch.ones((2, 4, hidden), dtype=torch.bfloat16)
+    res_out, _, _, norm = wrapper(mlp, res_in, None, None, pre_mix=None, pre_out=None)
+    assert calls == ["post.functional", "inner.functional", "post.call", "inner.call"]
+    assert torch.allclose(res_out.float(), torch.full_like(res_out, 1.75, dtype=torch.float32))
+    assert torch.allclose(norm.float(), torch.full_like(norm, 1.75, dtype=torch.float32))
+
+    # SplitLaggedMHC post_y_norm path steers layer L-1 before inner pre_only post_y_norm.
+    res_split, norm_split, _, _ = wrapper.post_y_norm(mlp, res_in, None, None, pre_mix=torch.zeros(1))
+    assert torch.allclose(res_split.float(), torch.full_like(res_split, 1.75, dtype=torch.float32))
+    assert torch.allclose(norm_split.float(), torch.full_like(norm_split, 1.75, dtype=torch.float32))
+
+    # _SteeredPost wraps Engram incoming_post cleanly.
+    sp = _SteeredPost(_FakePost(), bufs, layer_idx=1)
+    assert sp.plan == "post_plan"
+    sp_out = sp(mlp, res_in, None, None)
+    assert torch.allclose(sp_out.float(), torch.full_like(sp_out, 1.75, dtype=torch.float32))
+
+    # Clearing flags restores strict 0-ULP parity on carry path.
+    bufs.clear()
+    res_idle, _, _, _ = wrapper(mlp, res_in, None, None, pre_mix=None, pre_out=None)
+    expected_idle = (res_in.float() + mlp[:, None, :].float()).to(torch.bfloat16)
+    assert torch.equal(_bf16_bits(res_idle), _bf16_bits(expected_idle))
+
+
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires TRITON_INTERPRET=1")
 def test_dynamic_steering_triton_kernel_interpret_parity():
     """Execute _dynamic_steering_4stream_kernel on CPU via TRITON_INTERPRET=1."""
