@@ -107,16 +107,25 @@ def _lexotomy_f32_kernel(
     CountPtr,
     IdsPtr,
     BiasesPtr,
+    BoundsPtr,
     LogitsPtr,
     logits_row_stride,
     vocab_offset,
     local_valid_end,
+    LOCAL_VOCAB: tl.constexpr,
     MAX_RULES: tl.constexpr,
     BLOCK_I: tl.constexpr,
+    HAS_BOUNDS_TENSOR: tl.constexpr,
 ):
     count = tl.load(CountPtr).to(tl.int32)
     if count <= 0:
         return
+    if HAS_BOUNDS_TENSOR:
+        v_off = tl.load(BoundsPtr + 0).to(tl.int32)
+        v_end = tl.minimum(tl.load(BoundsPtr + 1).to(tl.int32), v_off + LOCAL_VOCAB)
+    else:
+        v_off = tl.cast(vocab_offset, tl.int32)
+        v_end = tl.minimum(tl.cast(local_valid_end, tl.int32), v_off + LOCAL_VOCAB)
     n = tl.minimum(count, MAX_RULES)
     row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1).to(tl.int32)
@@ -124,8 +133,8 @@ def _lexotomy_f32_kernel(
     in_rules = offs < n
     tid = tl.load(IdsPtr + offs, mask=in_rules, other=-1).to(tl.int32)
     bias = tl.load(BiasesPtr + offs, mask=in_rules, other=0.0).to(tl.float32)
-    in_shard = in_rules & (tid >= vocab_offset) & (tid < local_valid_end) & (bias != 0.0)
-    local_col = (tid - vocab_offset).to(tl.int64)
+    in_shard = in_rules & (tid >= v_off) & (tid < v_end) & (bias != 0.0)
+    local_col = (tid - v_off).to(tl.int64)
     tl.atomic_add(LogitsPtr + row * logits_row_stride + local_col, bias, mask=in_shard)
 
 
@@ -134,15 +143,24 @@ def _lexotomy_generic_kernel(
     CountPtr,
     IdsPtr,
     BiasesPtr,
+    BoundsPtr,
     LogitsPtr,
     logits_row_stride,
     vocab_offset,
     local_valid_end,
+    LOCAL_VOCAB: tl.constexpr,
     MAX_RULES: tl.constexpr,
+    HAS_BOUNDS_TENSOR: tl.constexpr,
 ):
     count = tl.load(CountPtr).to(tl.int32)
     if count <= 0:
         return
+    if HAS_BOUNDS_TENSOR:
+        v_off = tl.load(BoundsPtr + 0).to(tl.int32)
+        v_end = tl.minimum(tl.load(BoundsPtr + 1).to(tl.int32), v_off + LOCAL_VOCAB)
+    else:
+        v_off = tl.cast(vocab_offset, tl.int32)
+        v_end = tl.minimum(tl.cast(local_valid_end, tl.int32), v_off + LOCAL_VOCAB)
     n = tl.minimum(count, MAX_RULES)
     row = tl.program_id(0).to(tl.int64)
     row_base = LogitsPtr + row * logits_row_stride
@@ -150,8 +168,8 @@ def _lexotomy_generic_kernel(
         if i < n:
             tid = tl.load(IdsPtr + i).to(tl.int32)
             bias = tl.load(BiasesPtr + i).to(tl.float32)
-            if tid >= vocab_offset and tid < local_valid_end and bias != 0.0:
-                ptr = row_base + (tid - vocab_offset).to(tl.int64)
+            if tid >= v_off and tid < v_end and bias != 0.0:
+                ptr = row_base + (tid - v_off).to(tl.int64)
                 cur = tl.load(ptr).to(tl.float32)
                 tl.store(ptr, (cur + bias).to(LogitsPtr.dtype.element_ty))
 
@@ -162,29 +180,49 @@ def apply_lexotomy(
     *,
     vocab_offset: int = 0,
     vocab_size: int | None = None,
+    vocab_bounds: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply in-place sparse additive logit biases to ``logits [M, local_vocab]``."""
     if logits.ndim != 2 or logits.stride(1) != 1:
         raise ValueError("apply_lexotomy expects 2D logits [M, local_vocab] with unit inner stride")
     if logits.device != lexotomy.obs_lexotomy_count.device:
         raise ValueError("logits and Lexotomy buffers must reside on the same device")
-    offset = _check_nonbool_int(vocab_offset, "vocab_offset")
-    if offset < 0:
-        raise ValueError(f"vocab_offset must be non-negative, got {offset}")
     rows, local_vocab = logits.shape
-    local_valid_end = offset + local_vocab
-    if vocab_size is not None:
-        v_size = _check_nonbool_int(vocab_size, "vocab_size")
-        if v_size < 1:
-            raise ValueError(f"vocab_size must be positive, got {v_size}")
-        local_valid_end = min(local_valid_end, v_size)
-    if rows == 0 or local_valid_end <= offset:
+    if vocab_bounds is not None:
+        if (
+            vocab_bounds.ndim != 1
+            or vocab_bounds.numel() < 2
+            or vocab_bounds.dtype != torch.int32
+            or vocab_bounds.device != logits.device
+        ):
+            raise ValueError(
+                f"vocab_bounds must be int32[>=2] on {logits.device}, "
+                f"got {vocab_bounds.dtype}{tuple(vocab_bounds.shape)} on {vocab_bounds.device}"
+            )
+        offset = 0
+        local_valid_end = local_vocab
+    else:
+        offset = _check_nonbool_int(vocab_offset, "vocab_offset")
+        if offset < 0:
+            raise ValueError(f"vocab_offset must be non-negative, got {offset}")
+        local_valid_end = offset + local_vocab
+        if vocab_size is not None:
+            v_size = _check_nonbool_int(vocab_size, "vocab_size")
+            if v_size < 1:
+                raise ValueError(f"vocab_size must be positive, got {v_size}")
+            local_valid_end = min(local_valid_end, v_size)
+        if local_valid_end <= offset:
+            return logits
+    if rows == 0 or local_vocab == 0:
         return logits
 
     if logits.device.type != "cuda":
         count = int(lexotomy.obs_lexotomy_count[0].item())
         if count <= 0:
             return logits
+        if vocab_bounds is not None:
+            offset = int(vocab_bounds[0].item())
+            local_valid_end = min(int(vocab_bounds[1].item()), offset + local_vocab)
         n = min(count, MAX_LEXOTOMY)
         ids = lexotomy.obs_lexotomy_ids[:n]
         biases = lexotomy.obs_lexotomy_biases[:n]
@@ -196,18 +234,23 @@ def apply_lexotomy(
                 logits[:, col].copy_((logits[:, col].float() + bias).to(logits.dtype))
         return logits
 
+    has_bounds = vocab_bounds is not None
+    bounds_ptr = vocab_bounds if has_bounds else lexotomy.obs_lexotomy_count
     if logits.dtype == torch.float32:
         block_i = 64
         torch.library.wrap_triton(_lexotomy_f32_kernel)[(rows, triton.cdiv(MAX_LEXOTOMY, block_i))](
             lexotomy.obs_lexotomy_count,
             lexotomy.obs_lexotomy_ids,
             lexotomy.obs_lexotomy_biases,
+            bounds_ptr,
             logits,
             logits.stride(0),
             offset,
             local_valid_end,
+            LOCAL_VOCAB=local_vocab,
             MAX_RULES=MAX_LEXOTOMY,
             BLOCK_I=block_i,
+            HAS_BOUNDS_TENSOR=has_bounds,
             num_warps=2,
         )
     else:
@@ -215,11 +258,14 @@ def apply_lexotomy(
             lexotomy.obs_lexotomy_count,
             lexotomy.obs_lexotomy_ids,
             lexotomy.obs_lexotomy_biases,
+            bounds_ptr,
             logits,
             logits.stride(0),
             offset,
             local_valid_end,
+            LOCAL_VOCAB=local_vocab,
             MAX_RULES=MAX_LEXOTOMY,
+            HAS_BOUNDS_TENSOR=has_bounds,
             num_warps=1,
         )
     return logits
