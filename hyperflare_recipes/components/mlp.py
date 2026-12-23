@@ -208,18 +208,18 @@ class PreparedMLP:
             )
         )
         lora_x = encoded_bases[0] if use_encoded_x else source
-        x_scale_rows = (
-            encoded_bases[1]
-            if (use_encoded_x and len(encoded_bases) >= 2 and encoded_bases[1] is not None)
-            else None
-        )
         x_scale_mma = (
             encoded_bases[2]
+            if (use_encoded_x and len(encoded_bases) >= 3 and encoded_bases[2] is not None)
+            else None
+        )
+        x_scale_rows = (
+            encoded_bases[1]
             if (
                 use_encoded_x
-                and x_scale_rows is None
-                and len(encoded_bases) >= 3
-                and encoded_bases[2] is not None
+                and x_scale_mma is None
+                and len(encoded_bases) >= 2
+                and encoded_bases[1] is not None
             )
             else None
         )

@@ -152,6 +152,7 @@ def test_lexotomy_triton_kernels_interpret_parity():
 
     bufs = LexotomyBuffers.allocate("cpu")
     bufs.set_rules([(10, -5.0), (130, 3.25), (130, 0.75), (260, 9.0)])
+    vocab_bounds = torch.tensor([128, 256], dtype=torch.int32)
 
     # FP32 shard covering [128, 256).
     gen = torch.Generator().manual_seed(130)
@@ -163,12 +164,15 @@ def test_lexotomy_triton_kernels_interpret_parity():
         bufs.obs_lexotomy_count,
         bufs.obs_lexotomy_ids,
         bufs.obs_lexotomy_biases,
+        vocab_bounds,
         tri_f32,
         tri_f32.stride(0),
         128,
         256,
+        LOCAL_VOCAB=128,
         MAX_RULES=MAX_LEXOTOMY,
         BLOCK_I=64,
+        HAS_BOUNDS_TENSOR=True,
     )
     assert torch.equal(_bits(tri_f32), _bits(ref_f32))
 
@@ -182,11 +186,14 @@ def test_lexotomy_triton_kernels_interpret_parity():
         bufs.obs_lexotomy_count,
         bufs.obs_lexotomy_ids,
         bufs.obs_lexotomy_biases,
+        vocab_bounds,
         tri_bf16,
         tri_bf16.stride(0),
         128,
         256,
+        LOCAL_VOCAB=128,
         MAX_RULES=MAX_LEXOTOMY,
+        HAS_BOUNDS_TENSOR=False,
     )
     assert torch.equal(_bits(tri_bf16[:, :2]), _bits(base_bf16[:, :2]))
     assert torch.equal(_bits(tri_bf16[:, 3:]), _bits(base_bf16[:, 3:]))

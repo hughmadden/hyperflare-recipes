@@ -201,10 +201,14 @@ def _run_shared_expert(
                 lora_x = external_encoded[0]
                 if not lora_x.is_contiguous() and bases0:
                     lora_x = bases0[0]
-                x_sc_rows = external_encoded[1] if len(external_encoded) >= 2 and external_encoded[1] is not None else None
                 x_sc_mma = (
                     external_encoded[2]
-                    if (x_sc_rows is None and len(external_encoded) >= 3 and external_encoded[2] is not None)
+                    if (len(external_encoded) >= 3 and external_encoded[2] is not None)
+                    else None
+                )
+                x_sc_rows = (
+                    external_encoded[1]
+                    if (x_sc_mma is None and len(external_encoded) >= 2 and external_encoded[1] is not None)
                     else None
                 )
             else:

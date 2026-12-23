@@ -3964,10 +3964,10 @@ class PreparedAttention:
         x_scale_mma = None
         if qkv_encoded is not None and (prequantized or source.dtype == torch.float8_e4m3fn):
             x_in = qkv_encoded[0]
-            if len(qkv_encoded) >= 2 and qkv_encoded[1] is not None:
-                x_scale_rows = qkv_encoded[1]
-            elif len(qkv_encoded) >= 3 and qkv_encoded[2] is not None:
+            if len(qkv_encoded) >= 3 and qkv_encoded[2] is not None:
                 x_scale_mma = qkv_encoded[2]
+            elif len(qkv_encoded) >= 2 and qkv_encoded[1] is not None:
+                x_scale_rows = qkv_encoded[1]
         apply_lora_qkv_a(
             projected,
             x_in,
@@ -3986,12 +3986,22 @@ class PreparedAttention:
         x_in = query_low
         x_scale_rows = None
         x_scale_mma = None
-        if (x_in is None or x_in.dtype == torch.float8_e4m3fn) and encoded_bases is not None:
+        # When q_b consumes MXFP8 encoded_bases, norm_quant frequently runs with
+        # write_qbf=False and write_scale_rows=False, leaving query_low and scale_rows
+        # unwritten. Always read the authoritative MXFP8 (values, scale_mma) in that case.
+        projections = getattr(self, "projections", None)
+        q_b = projections.get("q_b") if projections is not None else None
+        use_encoded = encoded_bases is not None and (
+            x_in is None
+            or x_in.dtype == torch.float8_e4m3fn
+            or getattr(q_b, "encoded_layout", None) is not None
+        )
+        if use_encoded:
             x_in = encoded_bases[0]
-            if len(encoded_bases) >= 2 and encoded_bases[1] is not None:
-                x_scale_rows = encoded_bases[1]
-            elif len(encoded_bases) >= 3 and encoded_bases[2] is not None:
+            if len(encoded_bases) >= 3 and encoded_bases[2] is not None:
                 x_scale_mma = encoded_bases[2]
+            elif len(encoded_bases) >= 2 and encoded_bases[1] is not None:
+                x_scale_rows = encoded_bases[1]
         if x_in is None:
             return
         fused_rope = bool(self.angles is not None and not self.mla_fused_q_rope)

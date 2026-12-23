@@ -1554,3 +1554,75 @@ def test_triton_kernels_interpret_parity_and_zero_ulp():
     )
     assert torch.allclose(h_a_tri[:, :r], h_a_ref[:, :r], atol=1e-4, rtol=1e-4)
     assert torch.equal(h_a_tri[1], torch.zeros((16,), dtype=torch.float32))
+
+
+def test_physical_6d_scale_mma_and_unwritten_query_low_guard():
+    """Verify physical (L, M_tiles, K_tiles, 32, 4, 4) scale_mma and _apply_qb_lora guard against unwritten query_low."""
+    dims = _small_dims()
+    cfg = LoraOverlayConfig(slots=1, max_rank=16, layer_start=0, layer_end=0)
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=4, **dims)
+    gen = torch.Generator().manual_seed(20261224)
+
+    r = 8
+    alpha = 16.0
+    full_q_out = dims["num_heads"] * dims["head_dim"]
+    a_qb, b_qb = _make_peft_pair(dims["q_lora_rank"], full_q_out, r, gen, scale=0.05)
+    load_peft_lora_into_slot(
+        bufs,
+        0,
+        {
+            "layers.0.attn.linears.wq_b.lora_A.weight": a_qb,
+            "layers.0.attn.linears.wq_b.lora_B.weight": b_qb,
+        },
+        {"r": r, "lora_alpha": alpha},
+    )
+
+    rows = 18  # > 16 to match multi-token prefill/speculative M where norm_quant skips write_qbf
+    q_low = torch.randn((rows, dims["q_lora_rank"]), generator=gen, dtype=torch.bfloat16)
+    q_fp8, q_sr = _quantize_mxfp8_rowmajor(q_low)
+    q_smma_cute = _pack_swizzled_scale_mma(q_sr)  # CuTe 6D [32, 4, M_tiles, 4, K_tiles, 1]
+    q_smma_phys = q_smma_cute.permute(5, 2, 4, 0, 1, 3).contiguous()  # Physical 6D [1, M_tiles, K_tiles, 32, 4, 4]
+    poison_scale_rows = torch.full((1, 1), 0xFF, dtype=torch.uint8)
+    poison_query_low = torch.full((rows, dims["q_lora_rank"]), float("nan"), dtype=torch.bfloat16)
+
+    angles = _make_split_angles(rows, seed=99)
+    slots = torch.zeros((rows,), dtype=torch.int32)
+    scales = torch.ones((rows,), dtype=torch.float32)
+
+    q_base = torch.randn((rows, dims["num_heads"], dims["head_dim"]), generator=gen, dtype=torch.bfloat16)
+    q_cute = q_base.clone()
+    apply_lora_q_b(
+        q_cute, q_fp8, bufs, 0, slots, scales,
+        fused_rope=True, layer_angles=angles, split_angles=True,
+        x_scale_mma=q_smma_cute,
+    )
+    q_phys = q_base.clone()
+    apply_lora_q_b(
+        q_phys, q_fp8, bufs, 0, slots, scales,
+        fused_rope=True, layer_angles=angles, split_angles=True,
+        x_scale_rows=poison_scale_rows, x_scale_mma=q_smma_phys,
+    )
+    assert torch.equal(_bf16_bits(q_phys), _bf16_bits(q_cute))
+    assert bool(torch.isfinite(q_phys).all())
+
+    # Simulate PreparedAttention._apply_qb_lora with write_qbf=False (poisoned BF16 query_low)
+    # and write_scale_rows=False (poisoned 1x1 scale_rows) while q_b has encoded_layout set.
+    attn = object.__new__(PreparedAttention)
+    attn.lora_overlay = bufs
+    attn.layer = 0
+    attn._lora_full_attn = False
+    attn.angles = SimpleNamespace(split=True)
+    attn.mla_fused_q_rope = False
+    attn.projections = {"q_b": SimpleNamespace(encoded_layout="mxfp8")}
+
+    q_hook = q_base.clone()
+    attn._apply_qb_lora(
+        q_hook,
+        poison_query_low,
+        angles,
+        (slots, scales),
+        encoded_bases=(q_fp8, poison_scale_rows, q_smma_phys),
+    )
+    assert torch.equal(_bf16_bits(q_hook), _bf16_bits(q_cute))
+    assert bool(torch.isfinite(q_hook).all())
+

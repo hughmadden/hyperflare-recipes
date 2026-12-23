@@ -1362,18 +1362,54 @@ def _lora_wo_b_stage1_kernel(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_mxfp8_scale_mma(
+    scale_mma: torch.Tensor,
+) -> tuple[torch.Tensor, int, int, int] | None:
+    """Normalize CuTe 6D or physical storage 5D/6D MXFP8 ``scale_mma`` to flat swizzled uint8.
+
+    Returns ``(flat_u8, groups, m_tiles, k_tiles)`` in canonical ``(L, M_tiles, K_tiles, 32, 4, 4)``
+    contiguous byte order, or ``None`` if ``scale_mma`` is not a swizzled MMA tile layout.
+    """
+    sc_u8 = scale_mma.view(torch.uint8) if scale_mma.dtype != torch.uint8 else scale_mma
+    if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4):
+        # CuTe MMA view: (32, 4, M_tiles, 4, K_tiles, L) -> (L, M_tiles, K_tiles, 32, 4, 4).
+        groups = int(sc_u8.shape[5])
+        m_tiles = int(sc_u8.shape[2])
+        k_tiles = int(sc_u8.shape[4])
+        flat = sc_u8.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
+        return flat, groups, m_tiles, k_tiles
+    if sc_u8.ndim == 6 and sc_u8.shape[3:] == (32, 4, 4):
+        # Physical dense_rows_storage_shapes layout: (L, M_tiles, K_tiles, 32, 4, 4).
+        groups = int(sc_u8.shape[0])
+        m_tiles = int(sc_u8.shape[1])
+        k_tiles = int(sc_u8.shape[2])
+        flat = sc_u8.contiguous().reshape(-1)
+        return flat, groups, m_tiles, k_tiles
+    if sc_u8.ndim == 5 and sc_u8.shape[2:] == (32, 4, 4):
+        # Physical 5D layout without leading group dim: (M_tiles, K_tiles, 32, 4, 4).
+        m_tiles = int(sc_u8.shape[0])
+        k_tiles = int(sc_u8.shape[1])
+        flat = sc_u8.contiguous().reshape(-1)
+        return flat, 1, m_tiles, k_tiles
+    return None
+
+
 def _dequantize_mxfp8_cpu(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """Dequantize 2D MXFP8 ``[M, K]`` with row-major ``[1, M, K/32]`` or CuTe 6D ``scale_mma``."""
+    """Dequantize 2D MXFP8 ``[M, K]`` with row-major ``[1, M, K/32]`` or swizzled ``scale_mma``."""
     v2 = values[:, :, 0] if values.ndim == 3 and values.shape[2] == 1 else values
     if v2.ndim != 2:
         raise ValueError(f"expected 2D MXFP8 values, got shape {tuple(values.shape)}")
     m, k = v2.shape
     sc_u8 = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
-    if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4):
+    norm = _normalize_mxfp8_scale_mma(sc_u8)
+    if norm is not None:
+        flat, groups, m_tiles, k_tiles = norm
+        # (L, M_tiles, K_tiles, r32, r4, k4) -> (L, M_tiles, r4, r32, K_tiles, k4) -> [L, M_tiles*128, K_tiles*4]
         sc_rows = (
-            sc_u8.permute(5, 2, 1, 0, 4, 3)
+            flat.view(groups, m_tiles, k_tiles, 32, 4, 4)
+            .permute(0, 1, 4, 3, 2, 5)
             .contiguous()
-            .view(sc_u8.shape[5], sc_u8.shape[2] * 128, sc_u8.shape[4] * 4)[0, :m, : k // 32]
+            .view(groups, m_tiles * 128, k_tiles * 4)[0, :m, : k // 32]
         )
     elif sc_u8.ndim == 3 and sc_u8.shape[0] == 1:
         sc_rows = sc_u8[0, :m, : k // 32]
@@ -1494,15 +1530,26 @@ def _prepare_mxfp8_x_scale(
     rows: int,
     dummy: torch.Tensor,
 ) -> tuple[torch.Tensor, int, int, bool, bool]:
-    """Return ``(scale_ptr, scale_row_stride, k_tiles, has_scale, swizzled)`` for 2D MXFP8 ``x``."""
-    if x_scale_rows is not None:
-        sc_2d = x_scale_rows.view(torch.uint8).reshape(rows, -1).contiguous()
-        return sc_2d, sc_2d.stride(0), 0, True, False
+    """Return ``(scale_ptr, scale_row_stride, k_tiles, has_scale, swizzled)`` for 2D MXFP8 ``x``.
+
+    Always prefers ``x_scale_mma`` over ``x_scale_rows`` when both are present, because
+    ``b12x`` MXFP8 quantizers frequently run with ``write_scale_rows=False`` and leave a
+    minimal ``(1, 1)`` or unwritten placeholder in ``scale_rows``.
+    """
     if x_scale_mma is not None:
+        norm = _normalize_mxfp8_scale_mma(x_scale_mma)
+        if norm is not None:
+            sc_flat, _groups, _m_tiles, k_tiles = norm
+            return sc_flat, 0, k_tiles, True, True
         sc_u8 = x_scale_mma.view(torch.uint8)
-        if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4):
-            sc_flat = sc_u8.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
-            return sc_flat, 0, int(sc_u8.shape[4]), True, True
+        sc_2d = sc_u8.reshape(rows, -1).contiguous()
+        return sc_2d, sc_2d.stride(0), 0, True, False
+    if x_scale_rows is not None:
+        sc_u8 = x_scale_rows.view(torch.uint8)
+        if sc_u8.numel() < rows:
+            raise ValueError(
+                f"x_scale_rows placeholder shape {tuple(x_scale_rows.shape)} is too small for {rows} rows; pass x_scale_mma"
+            )
         sc_2d = sc_u8.reshape(rows, -1).contiguous()
         return sc_2d, sc_2d.stride(0), 0, True, False
     return dummy, 0, 0, False, False
@@ -1515,7 +1562,7 @@ def _dequantize_grouped_mxfp8_cpu(
 ) -> torch.Tensor:
     """Dequantize grouped ``[M, GW, G]`` (or flat ``[M, G*GW]``) MXFP8 into ``float32[M, G*GW]``."""
     if values.ndim == 2:
-        sc = scale_rows if scale_rows is not None else scale_mma
+        sc = scale_mma if scale_mma is not None else scale_rows
         if sc is None:
             raise ValueError("grouped MXFP8 dequantization requires scale_rows or scale_mma")
         return _dequantize_mxfp8_cpu(values, sc)
@@ -1523,7 +1570,19 @@ def _dequantize_grouped_mxfp8_cpu(
         raise ValueError(f"unsupported grouped MXFP8 values shape {tuple(values.shape)}")
     m, gw, groups = values.shape
     kb = gw // 32
-    if scale_rows is not None:
+    if scale_mma is not None:
+        norm = _normalize_mxfp8_scale_mma(scale_mma)
+        if norm is not None:
+            flat, sc_groups, m_tiles, k_tiles = norm
+            sc_gm = (
+                flat.view(sc_groups, m_tiles, k_tiles, 32, 4, 4)
+                .permute(0, 1, 4, 3, 2, 5)
+                .contiguous()
+                .view(sc_groups, m_tiles * 128, k_tiles * 4)[:groups, :m, :kb]
+            )
+        else:
+            raise ValueError(f"unsupported grouped MXFP8 scale_mma shape {tuple(scale_mma.shape)}")
+    elif scale_rows is not None:
         sc_u8 = scale_rows.view(torch.uint8)
         if sc_u8.ndim == 3 and sc_u8.shape[0] == groups:
             sc_gm = sc_u8[:, :m, :kb]
@@ -1531,16 +1590,6 @@ def _dequantize_grouped_mxfp8_cpu(
             sc_gm = sc_u8[:, :m, :kb]
         else:
             raise ValueError(f"unsupported grouped MXFP8 scale_rows shape {tuple(scale_rows.shape)}")
-    elif scale_mma is not None:
-        sc_u8 = scale_mma.view(torch.uint8)
-        if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4):
-            sc_gm = (
-                sc_u8.permute(5, 2, 1, 0, 4, 3)
-                .contiguous()
-                .view(sc_u8.shape[5], sc_u8.shape[2] * 128, sc_u8.shape[4] * 4)[:groups, :m, :kb]
-            )
-        else:
-            raise ValueError(f"unsupported grouped MXFP8 scale_mma shape {tuple(scale_mma.shape)}")
     else:
         raise ValueError("grouped MXFP8 dequantization requires scale_rows or scale_mma")
     sc_i32 = sc_gm.to(torch.int32)
@@ -1572,7 +1621,7 @@ def _apply_lora_linear_cpu(
         return out
     meta_off, a_off, b_off = _ab_layer_offsets(buffers, layer_idx, proj_id, full=full)
     a_buf, b_buf = buffers.proj_ab(proj_id, full=full)
-    x_scale = x_scale_rows if x_scale_rows is not None else x_scale_mma
+    x_scale = x_scale_mma if x_scale_mma is not None else x_scale_rows
     x_f32 = _dequantize_mxfp8_cpu(x, x_scale) if x_scale is not None else None
     num_slots = buffers.config.slots
     rows = out.shape[0]
@@ -1956,7 +2005,7 @@ def apply_lora_q_b(
     if query.device.type != "cuda":
         if int(buffers.lora_global_active[0].item()) == 0:
             return query
-        x_scale = x_scale_rows if x_scale_rows is not None else x_scale_mma
+        x_scale = x_scale_mma if x_scale_mma is not None else x_scale_rows
         ql_f32 = _dequantize_mxfp8_cpu(query_low, x_scale) if x_scale is not None else None
         num_slots = buffers.config.slots
         for m in range(rows):
@@ -2236,7 +2285,11 @@ def _unpack_wob_weight_parts(wo_b_weight: Any) -> tuple[torch.Tensor, torch.Tens
     if hasattr(wo_b_weight, "wo_b"):
         wo_b_weight = wo_b_weight.wo_b
     if hasattr(wo_b_weight, "values"):
-        scale = wo_b_weight.scale_rows if getattr(wo_b_weight, "scale_rows", None) is not None else wo_b_weight.scale_mma
+        scale = (
+            wo_b_weight.scale_mma
+            if getattr(wo_b_weight, "scale_mma", None) is not None
+            else getattr(wo_b_weight, "scale_rows", None)
+        )
         return wo_b_weight.values, scale
     raise TypeError(f"unsupported wo_b_weight type {type(wo_b_weight).__name__}")
 
@@ -2277,7 +2330,22 @@ def _launch_lora_wo_a_mxfp8_stage1_cuda(
     else:
         raise ValueError(f"unsupported MXFP8 wo_a input shape {tuple(x_q_values.shape)}")
 
-    if x_q_scale_rows is not None:
+    if x_q_scale_mma is not None:
+        norm = _normalize_mxfp8_scale_mma(x_q_scale_mma)
+        if norm is not None:
+            sc_ptr, _groups, x_m_tiles, x_k_tiles = norm
+            sc_g_stride = 0
+            sc_m_stride = 0
+            swizzled = True
+        else:
+            sc_3d = x_q_scale_mma.view(torch.uint8).contiguous().reshape(groups, rows, -1)
+            sc_ptr = sc_3d
+            sc_g_stride = sc_3d.stride(0)
+            sc_m_stride = sc_3d.stride(1)
+            x_m_tiles = 0
+            x_k_tiles = 0
+            swizzled = False
+    elif x_q_scale_rows is not None:
         sc_u8 = x_q_scale_rows.view(torch.uint8).contiguous()
         if sc_u8.ndim == 2:
             sc_u8 = sc_u8.unsqueeze(0)
@@ -2287,23 +2355,6 @@ def _launch_lora_wo_a_mxfp8_stage1_cuda(
         x_m_tiles = 0
         x_k_tiles = 0
         swizzled = False
-    elif x_q_scale_mma is not None:
-        sc_u8 = x_q_scale_mma.view(torch.uint8)
-        if sc_u8.ndim == 6 and sc_u8.shape[:2] == (32, 4):
-            sc_ptr = sc_u8.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
-            x_m_tiles = int(sc_u8.shape[2])
-            x_k_tiles = int(sc_u8.shape[4])
-            sc_g_stride = 0
-            sc_m_stride = 0
-            swizzled = True
-        else:
-            sc_3d = sc_u8.contiguous().reshape(groups, rows, -1)
-            sc_ptr = sc_3d
-            sc_g_stride = sc_3d.stride(0)
-            sc_m_stride = sc_3d.stride(1)
-            x_m_tiles = 0
-            x_k_tiles = 0
-            swizzled = False
     else:
         raise ValueError("compute_lora_wo_a_mxfp8_hidden requires x_q_scale_rows or x_q_scale_mma")
 
@@ -2676,14 +2727,14 @@ def _launch_lora_wo_ab_cuda(
         wb_2d = wb_val[:, :, 0] if wb_val.ndim == 3 and wb_val.shape[2] == 1 else wb_val
         if wb_sc is None:
             raise ValueError("CUDA fused apply_lora_wo_ab expects MXFP8 wo_b_weight; use unfused path for BF16 wo_b")
-        wb_sc_u8 = wb_sc.view(torch.uint8)
-        swizzled_wb = wb_sc_u8.ndim == 6 and wb_sc_u8.shape[:2] == (32, 4)
-        if swizzled_wb:
-            wb_sc_flat = wb_sc_u8.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
-            k_tiles = int(wb_sc_u8.shape[4])
+        wb_norm = _normalize_mxfp8_scale_mma(wb_sc)
+        if wb_norm is not None:
+            wb_sc_flat, _groups, _m_tiles, k_tiles = wb_norm
+            swizzled_wb = True
             wb_sc_row_stride = 0
         else:
-            wb_sc_flat = wb_sc_u8.contiguous().reshape(hidden, -1)
+            wb_sc_flat = wb_sc.view(torch.uint8).contiguous().reshape(hidden, -1)
+            swizzled_wb = False
             k_tiles = 0
             wb_sc_row_stride = wb_sc_flat.stride(0)
         block_n = 32
@@ -2748,15 +2799,14 @@ def _launch_lora_wo_ab_cuda(
             mid_col_stride = 1
             mid_group_stride = 0
             group_rank = local_mid
-            mq_u8 = mq_sc.view(torch.uint8)
-            if mq_u8.ndim == 6 and mq_u8.shape[:2] == (32, 4):
+            mq_norm = _normalize_mxfp8_scale_mma(mq_sc)
+            if mq_norm is not None:
                 mid_mode = 2
-                mid_sc_flat = mq_u8.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
-                mid_k_tiles = int(mq_u8.shape[4])
+                mid_sc_flat, _groups, _m_tiles, mid_k_tiles = mq_norm
                 mid_sc_row_stride = 0
             else:
                 mid_mode = 3
-                mid_sc_flat = mq_u8.contiguous().reshape(rows, -1)
+                mid_sc_flat = mq_sc.view(torch.uint8).contiguous().reshape(rows, -1)
                 mid_k_tiles = 0
                 mid_sc_row_stride = mid_sc_flat.stride(0)
 
