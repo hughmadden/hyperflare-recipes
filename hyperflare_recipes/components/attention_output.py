@@ -737,7 +737,16 @@ class PreparedGroupedOutputProjection:
             self.weights = None
             self.operands = None
 
-    def __call__(self, source, *, positions=None, cos_sin_cache=None, pad_rows=None, weights=None):
+    def __call__(
+        self,
+        source,
+        *,
+        positions=None,
+        cos_sin_cache=None,
+        pad_rows=None,
+        weights=None,
+        post_chunk=None,
+    ):
         w = self.weights if weights is None else weights
         output, scratch = self.output, self.scratch
         padded = False
@@ -756,6 +765,9 @@ class PreparedGroupedOutputProjection:
             scratch, = (torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self.scratch_layout)
         if self.prequantized:
             wo_projection.run_prequantized_out(source, w, out=output, scratch=scratch, plan=self.plan)
+            if post_chunk is not None:
+                rows = int(output.shape[0])
+                post_chunk(output[:rows], source, scratch, 0, rows, w)
             return output
         flag_kwargs = {}
         woa_flags = getattr(self, "woa_persistent_flags", None)
@@ -788,6 +800,8 @@ class PreparedGroupedOutputProjection:
                             plan=self.plan,
                             **flag_kwargs,
                         )
+                        if post_chunk is not None:
+                            post_chunk(output[begin:end], source[begin:end], scratch, begin, end, w)
                 else:
                     for chunk_idx in range(chunks):
                         begin = chunk_idx * step
@@ -800,6 +814,8 @@ class PreparedGroupedOutputProjection:
                             plan=self.plan,
                             **flag_kwargs,
                         )
+                        if post_chunk is not None:
+                            post_chunk(output[begin:end], source[begin:end], scratch, begin, end, w)
                 return output
             if source.shape[0] > self.micro_rows:
                 raise ValueError(
@@ -850,4 +866,7 @@ class PreparedGroupedOutputProjection:
             wo_projection.run_out(
                 source, w, out=output, scratch=scratch, plan=self.plan, **flag_kwargs
             )
+        if post_chunk is not None:
+            rows = int(source.shape[0])
+            post_chunk(output[:rows], source, scratch, 0, rows, w)
         return output
