@@ -57,9 +57,8 @@ from hyperflare_recipes.components.lora_overlay import (
     apply_lora_linear,
     apply_lora_q_b,
     apply_lora_qkv_a,
-    apply_lora_wo_ab,
-    compute_lora_wo_a_mxfp8_hidden,
-    extract_wo_mid_from_scratch,
+    apply_lora_wo_ab_from_scratch,
+    compute_lora_wo_a_mxfp8_from_scratch,
 )
 from hyperflare_recipes.components.mla_norm_quant import (
     PreparedMLANormQuant,
@@ -4023,7 +4022,6 @@ class PreparedAttention:
         plan = self.output_projection.plan
 
         def _post_chunk(out_chunk, src_chunk, scratch, begin, end, w):
-            mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
             attended_mxfp8 = None
             bf16_src = src_chunk
             if isinstance(src_chunk, tuple):
@@ -4045,17 +4043,17 @@ class PreparedAttention:
                 if (attended_mxfp8 is not None or not has_angles or cos_sin_cache is None)
                 else cos_sin_cache[begin:end]
             )
-            apply_lora_wo_ab(
+            apply_lora_wo_ab_from_scratch(
                 out_chunk,
                 bf16_src,
+                scratch,
+                plan,
                 overlay,
                 layer_idx,
                 token_slots[begin:end],
                 token_scales[begin:end],
                 layer_angles=chunk_angles,
                 split_angles=split_angles,
-                mid_bf16=mid_bf16,
-                mid_mxfp8=mid_mxfp8,
                 wo_b_weight=w,
                 full=full,
                 attended_mxfp8=attended_mxfp8,
@@ -4074,29 +4072,27 @@ class PreparedAttention:
         h_a_holder: list[torch.Tensor | None] = [None]
 
         def _pre_wo_a(scratch, rows):
-            x_q_vals, x_q_smma = wo_projection.prequantized_x_q_views(plan, scratch=scratch, tokens=int(rows))
-            h_a_holder[0] = compute_lora_wo_a_mxfp8_hidden(
-                x_q_vals,
-                None,
-                x_q_smma,
+            h_a_holder[0] = compute_lora_wo_a_mxfp8_from_scratch(
+                scratch,
+                plan,
                 overlay,
                 layer_idx,
                 token_slots[:rows],
                 token_scales[:rows],
+                int(rows),
                 full=full,
             )
 
         def _post_chunk(out_chunk, _src_chunk, scratch, begin, end, w):
-            mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
-            apply_lora_wo_ab(
+            apply_lora_wo_ab_from_scratch(
                 out_chunk,
                 None,
+                scratch,
+                plan,
                 overlay,
                 layer_idx,
                 token_slots[begin:end],
                 token_scales[begin:end],
-                mid_bf16=mid_bf16,
-                mid_mxfp8=mid_mxfp8,
                 wo_b_weight=w,
                 full=full,
                 precomputed_wo_a_h=h_a_holder[0],
