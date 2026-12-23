@@ -1590,3 +1590,155 @@ def test_triton_kernels_interpret_parity_and_zero_ulp():
     )
     assert torch.allclose(h_a_tri[:, :r], h_a_ref[:, :r], atol=1e-4, rtol=1e-4)
     assert torch.equal(h_a_tri[1], torch.zeros((16,), dtype=torch.float32))
+
+
+def test_physical_6d_scale_mma_and_unwritten_query_low_guard():
+    """Verify physical (L, M_tiles, K_tiles, 32, 4, 4) scale_mma and _apply_qb_lora guard against unwritten query_low."""
+    from hyperflare_recipes.components.lora_overlay import (
+        _normalize_mxfp8_scale_mma,
+        _prepare_mxfp8_x_scale,
+        _prepare_wo_a_mxfp8_args,
+    )
+
+    dims = _small_dims()
+    cfg = LoraOverlayConfig(slots=2, max_rank=16, layer_start=0, layer_end=0)
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=4, **dims)
+    gen = torch.Generator().manual_seed(20261224)
+
+    r = 8
+    alpha = 16.0
+    full_q_out = dims["num_heads"] * dims["head_dim"]
+    a_qb0, b_qb0 = _make_peft_pair(dims["q_lora_rank"], full_q_out, r, gen, scale=0.05)
+    a_qb1, b_qb1 = _make_peft_pair(dims["q_lora_rank"], full_q_out, r, gen, scale=0.05)
+    load_peft_lora_into_slot(
+        bufs,
+        0,
+        {
+            "layers.0.attn.linears.wq_b.lora_A.weight": a_qb0,
+            "layers.0.attn.linears.wq_b.lora_B.weight": b_qb0,
+        },
+        {"r": r, "lora_alpha": alpha},
+    )
+    load_peft_lora_into_slot(
+        bufs,
+        1,
+        {
+            "layers.0.attn.linears.wq_b.lora_A.weight": a_qb1,
+            "layers.0.attn.linears.wq_b.lora_B.weight": b_qb1,
+        },
+        {"r": r, "lora_alpha": alpha},
+    )
+
+    rows = 18  # > 16 to match multi-token prefill/speculative M where norm_quant skips write_qbf
+    q_low = torch.randn((rows, dims["q_lora_rank"]), generator=gen, dtype=torch.bfloat16)
+    q_fp8, q_sr = _quantize_mxfp8_rowmajor(q_low)
+    q_smma_cute = _pack_swizzled_scale_mma(q_sr)  # CuTe 6D [32, 4, M_tiles, 4, K_tiles, 1]
+    q_smma_phys = q_smma_cute.permute(5, 2, 4, 0, 1, 3).contiguous()  # Physical 6D [1, M_tiles, K_tiles, 32, 4, 4]
+    q_smma_phys5d = q_smma_phys[0]  # Physical 5D [M_tiles, K_tiles, 32, 4, 4]
+    poison_scale_rows = torch.full((1, 1), 0xFF, dtype=torch.uint8)
+    poison_query_low = torch.full((rows, dims["q_lora_rank"]), float("nan"), dtype=torch.bfloat16)
+
+    angles = _make_split_angles(rows, seed=99)
+    slots = torch.zeros((rows,), dtype=torch.int32)
+    scales = torch.ones((rows,), dtype=torch.float32)
+
+    q_base = torch.randn((rows, dims["num_heads"], dims["head_dim"]), generator=gen, dtype=torch.bfloat16)
+    q_cute = q_base.clone()
+    apply_lora_q_b(
+        q_cute, q_fp8, bufs, 0, slots, scales,
+        fused_rope=True, layer_angles=angles, split_angles=True,
+        x_scale_mma=q_smma_cute,
+    )
+    q_phys = q_base.clone()
+    apply_lora_q_b(
+        q_phys, q_fp8, bufs, 0, slots, scales,
+        fused_rope=True, layer_angles=angles, split_angles=True,
+        x_scale_rows=poison_scale_rows, x_scale_mma=q_smma_phys,
+    )
+    assert torch.equal(_bf16_bits(q_phys), _bf16_bits(q_cute))
+    assert bool(torch.isfinite(q_phys).all())
+
+    q_phys5d = q_base.clone()
+    apply_lora_q_b(
+        q_phys5d, q_fp8, bufs, 0, slots, scales,
+        fused_rope=True, layer_angles=angles, split_angles=True,
+        x_scale_rows=poison_scale_rows, x_scale_mma=q_smma_phys5d,
+    )
+    assert torch.equal(_bf16_bits(q_phys5d), _bf16_bits(q_cute))
+
+    # Verify CUDA prep helpers prefer authoritative scale_mma over placeholder scale_rows.
+    sc_flat_c, sc_stride_c, kt_c, has_c, sw_c = _prepare_mxfp8_x_scale(
+        None, q_smma_cute, rows, bufs.lora_global_active
+    )
+    sc_flat_p, sc_stride_p, kt_p, has_p, sw_p = _prepare_mxfp8_x_scale(
+        poison_scale_rows, q_smma_phys, rows, bufs.lora_global_active
+    )
+    assert (sc_stride_p, kt_p, has_p, sw_p) == (sc_stride_c, kt_c, has_c, sw_c) == (0, int(q_smma_cute.shape[4]), True, True)
+    assert torch.equal(sc_flat_p, sc_flat_c)
+    assert sc_flat_p.data_ptr() == q_smma_phys.data_ptr()  # zero-copy view for physical 6D
+    with pytest.raises(ValueError, match="placeholder"):
+        _prepare_mxfp8_x_scale(poison_scale_rows, None, rows, bufs.lora_global_active)
+
+    woa_c = _prepare_wo_a_mxfp8_args(q_fp8, None, q_smma_cute, rows)
+    woa_p = _prepare_wo_a_mxfp8_args(q_fp8, poison_scale_rows, q_smma_phys, rows)
+    assert woa_p[6:] == woa_c[6:] == (0, 0, int(q_smma_cute.shape[2]), int(q_smma_cute.shape[4]), True)
+    assert torch.equal(woa_p[5], woa_c[5])
+
+    # Simulate PreparedAttention._apply_qb_lora with write_qbf=False (poisoned BF16 query_low)
+    # and write_scale_rows=False (poisoned 1x1 scale_rows) while q_b has encoded_layout set.
+    attn = object.__new__(PreparedAttention)
+    attn.lora_overlay = bufs
+    attn.layer = 0
+    attn._lora_full_attn = False
+    attn.angles = SimpleNamespace(split=True)
+    attn.mla_fused_q_rope = False
+    attn.projections = {"q_b": SimpleNamespace(encoded_layout="mxfp8")}
+
+    q_hook = q_base.clone()
+    attn._apply_qb_lora(
+        q_hook,
+        poison_query_low,
+        angles,
+        (slots, scales),
+        encoded_bases=(q_fp8, poison_scale_rows, q_smma_phys),
+    )
+    assert torch.equal(_bf16_bits(q_hook), _bf16_bits(q_cute))
+    assert bool(torch.isfinite(q_hook).all())
+
+    # Verify dual-slot (req + span) wq_b LoRA also respects encoded_bases MXFP8 scale_mma.
+    span_slots = torch.tensor([1 if (i % 2 == 0) else -1 for i in range(rows)], dtype=torch.int32)
+    span_scales = torch.tensor([0.75 if (i % 2 == 0) else 0.0 for i in range(rows)], dtype=torch.float32)
+    span_active = torch.tensor([1], dtype=torch.int32)
+
+    q_dual_ref = q_base.clone()
+    apply_lora_q_b(
+        q_dual_ref, q_fp8, bufs, 0, slots, scales,
+        fused_rope=True, layer_angles=angles, split_angles=True,
+        x_scale_mma=q_smma_cute,
+        span_token_slots=span_slots, span_token_scales=span_scales, span_active_flag=span_active,
+    )
+    q_dual_hook = q_base.clone()
+    attn._apply_qb_lora(
+        q_dual_hook,
+        poison_query_low,
+        angles,
+        (slots, scales, span_slots, span_scales, span_active),
+        encoded_bases=(q_fp8, poison_scale_rows, q_smma_phys),
+    )
+    assert torch.equal(_bf16_bits(q_dual_hook), _bf16_bits(q_dual_ref))
+    assert bool(torch.isfinite(q_dual_hook).all())
+    assert not torch.equal(_bf16_bits(q_dual_hook[0]), _bf16_bits(q_cute[0]))  # span slot 1 active on even row
+    assert torch.equal(_bf16_bits(q_dual_hook[1]), _bf16_bits(q_cute[1]))  # span slot inactive on odd row
+
+    # Regression for TP2 grouped wo_a shape collision: physical 6D (L=32, M_tiles=4, K_tiles=4, 32, 4, 4)
+    # shares shape[:2] == (32, 4) with CuTe 6D (32, 4, M_tiles, 4, K_tiles, L), but differs on shape[3] (32 vs 4).
+    phys_tp2 = torch.arange(32 * 4 * 4 * 32 * 4 * 4, dtype=torch.int64).remainder(251).to(torch.uint8)
+    phys_tp2 = phys_tp2.view(32, 4, 4, 32, 4, 4)
+    cute_tp2 = phys_tp2.permute(3, 4, 1, 5, 2, 0)  # (32, 4, 4, 4, 4, 32)
+    flat_p, gp, mp, kp = _normalize_mxfp8_scale_mma(phys_tp2)
+    flat_c, gc, mc, kc = _normalize_mxfp8_scale_mma(cute_tp2)
+    assert (gp, mp, kp) == (32, 4, 4)
+    assert (gc, mc, kc) == (32, 4, 4)
+    assert torch.equal(flat_p, flat_c)
+    assert flat_p.data_ptr() == phys_tp2.data_ptr()  # zero-copy view
+    assert flat_c.data_ptr() == phys_tp2.data_ptr()  # zero-copy inverse-permute view
