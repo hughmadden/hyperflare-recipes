@@ -4029,7 +4029,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         metadata[name] = Metadata.allocate(
-                            capacity, rows, blocks, device, steering=has_steering,
+                            capacity, rows, blocks, device, steering=has_steering, request_slots=True,
                         )
                         storage = prefill_storage if mode == "prefill" else decoder_storage
                         if graph_kind == "scored_prefill":
@@ -4121,7 +4121,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
                 with packed_meta_ctx:
                     metadata[name] = Metadata.allocate(
                         packed_tokens, batch_rows, blocks, device, max_query_tokens=req_tokens,
-                        steering=has_steering,
+                        steering=has_steering, request_slots=True,
                     )
                 scratch[name] = prefill_storage.rows(packed_tokens, batch_rows)
                 from b12x.comm import pcie

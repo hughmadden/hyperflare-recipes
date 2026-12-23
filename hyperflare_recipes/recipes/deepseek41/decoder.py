@@ -220,7 +220,9 @@ def _apply_post_layer_hooks(
     """
     rows = int(residual.shape[0])
     pos_slice = (
-        metadata.positions[token_offset : token_offset + rows]
+        _resolve_hook_slice(
+            metadata.positions, rows, token_offset=token_offset, token_indices=token_indices
+        )
         if (observatory is not None and obs_scored_prefill and metadata is not None)
         else None
     )
@@ -242,6 +244,9 @@ def _apply_post_layer_hooks(
         )
         if metadata is not None:
             req_meta = getattr(metadata, "requests", None)
+            span_meta = getattr(metadata, "request_slots", None)
+            if span_meta is None:
+                span_meta = req_meta
             pos_meta = getattr(metadata, "positions", None)
             if prof_slice is None and dynamic_steering.steer_profiles is not None and req_meta is not None:
                 req_s = _resolve_hook_slice(req_meta, rows, token_offset=token_offset, token_indices=token_indices)
@@ -251,10 +256,10 @@ def _apply_post_layer_hooks(
                     req_s,
                     None if pos_s is None else (pos_s >= 0),
                 )
-            if untr_slice is None and untrusted_spans is not None and req_meta is not None and pos_meta is not None:
-                req_s = _resolve_hook_slice(req_meta, rows, token_offset=token_offset, token_indices=token_indices)
+            if untr_slice is None and untrusted_spans is not None and span_meta is not None and pos_meta is not None:
+                slot_s = _resolve_hook_slice(span_meta, rows, token_offset=token_offset, token_indices=token_indices)
                 pos_s = _resolve_hook_slice(pos_meta, rows, token_offset=token_offset, token_indices=token_indices)
-                untr_slice = compute_untrusted_token_mask(untrusted_spans, req_s, pos_s)
+                untr_slice = compute_untrusted_token_mask(untrusted_spans, slot_s, pos_s)
         apply_dynamic_steering(
             residual,
             dynamic_steering,
@@ -3167,6 +3172,9 @@ class PreparedDecoderBoundary:
         obs_live_taps: bool = False,
         mode: str = "prefill",
         untrusted_spans: UntrustedSpansBuffers | None = None,
+        shard_rows_a: torch.Tensor | None = None,
+        shard_rows_b: torch.Tensor | None = None,
+        shard_rows: torch.Tensor | None = None,
     ):
         self.packing = packing
         self.suffix_tokens = 0 if packing is None else int(packing.metadata.positions.numel())
@@ -3192,6 +3200,9 @@ class PreparedDecoderBoundary:
         self.rank_row_offsets: tuple[int, ...] = ()
         self.is_asym_row_shard = False
         self.max_shard_tokens = 0
+        self.shard_rows_a = None
+        self.shard_rows_b = None
+        self.shard_rows = None
         global_kv_source = source.attention_hc.normalized
         global_kv_row_shard = False
         if self.row_shard_dma:
@@ -3214,8 +3225,16 @@ class PreparedDecoderBoundary:
             self.is_asym_row_shard = len(set(self.rank_row_splits)) > 1
             dev = source.residual.device
             s0 = self.rank_row_offsets[shard.rank]
-            self._shard_offset_a_int = int(s0)
-            self._shard_offset_b_int = int(h + s0)
+            self.shard_rows_a = (
+                shard_rows_a
+                if shard_rows_a is not None
+                else persistent_copy(torch.arange(s0, s0 + s, dtype=torch.int64, device=dev))
+            )
+            self.shard_rows_b = (
+                shard_rows_b
+                if shard_rows_b is not None
+                else persistent_copy(torch.arange(h + s0, h + s0 + s, dtype=torch.int64, device=dev))
+            )
             self.shard_offset_a_i64 = persistent_copy(torch.tensor([s0], dtype=torch.int64, device=dev))
             self.shard_offset_b_i64 = persistent_copy(torch.tensor([h + s0], dtype=torch.int64, device=dev))
             local_name = f"{name}.r{shard.rank}" if self.is_asym_row_shard else name
@@ -3341,7 +3360,13 @@ class PreparedDecoderBoundary:
             tokens = source.attention.output.shape[0]
             s = tokens // shard.world_size
             self.shard_tokens = s
-            self._shard_offset_roce_int = int(shard.rank * s)
+            dev = source.residual.device
+            s0 = shard.rank * s
+            self.shard_rows = (
+                shard_rows
+                if shard_rows is not None
+                else persistent_copy(torch.arange(s0, s0 + s, dtype=torch.int64, device=dev))
+            )
             steered_carry = bool(dynamic_steering is not None and carry and index > 0)
             incoming = (
                 (source.mlp_output[:s], source.ffn_hc.residual[:s], source.ffn_hc.post[:s], source.ffn_hc.comb[:s])
@@ -3670,8 +3695,11 @@ class PreparedDecoderBoundary:
             else:
                 inc_a = (incoming[0],)
                 inc_b = (incoming[1],)
-            off_a = getattr(self, "_shard_offset_a_int", 0)
-            off_b = getattr(self, "_shard_offset_b_int", self.half_tokens)
+            s_tok = self.shard_tokens
+            shard_steer_a = _resolve_hook_slice(steer_token_profiles, s_tok, token_indices=self.shard_rows_a)
+            shard_steer_b = _resolve_hook_slice(steer_token_profiles, s_tok, token_indices=self.shard_rows_b)
+            shard_untr_a = _resolve_hook_slice(untrusted_mask, s_tok, token_indices=self.shard_rows_a)
+            shard_untr_b = _resolve_hook_slice(untrusted_mask, s_tok, token_indices=self.shard_rows_b)
             attn_mix_a = torch.empty_like(pre_mix_a)
             r_a, p_a, c_a, norm_a_sh = _call_hc(
                 self.mhc,
@@ -3679,9 +3707,9 @@ class PreparedDecoderBoundary:
                 pre_mix=pre_mix_a,
                 pre_out=attn_mix_a,
                 metadata=metadata,
-                token_offset=off_a,
-                steer_token_profiles=steer_token_profiles,
-                untrusted_mask=untrusted_mask,
+                token_indices=self.shard_rows_a,
+                steer_token_profiles=shard_steer_a,
+                untrusted_mask=shard_untr_a,
             )
             geometry = indices.compressed(self.global_kv.ratio)
 
@@ -3750,9 +3778,9 @@ class PreparedDecoderBoundary:
                         pre_mix=pre_mix_b,
                         pre_out=attn_mix_b,
                         metadata=metadata,
-                        token_offset=off_b,
-                        steer_token_profiles=steer_token_profiles,
-                        untrusted_mask=untrusted_mask,
+                        token_indices=self.shard_rows_b,
+                        steer_token_profiles=shard_steer_b,
+                        untrusted_mask=shard_untr_b,
                     )
                     val_b_sh, _ = self.global_kv.compressor.project_shard(norm_b_sh)
                     val_b = self.val_gather_1(val_b_sh, dependencies=(latent_a,))
@@ -3782,9 +3810,9 @@ class PreparedDecoderBoundary:
                         pre_mix=pre_mix_b,
                         pre_out=attn_mix_b,
                         metadata=metadata,
-                        token_offset=off_b,
-                        steer_token_profiles=steer_token_profiles,
-                        untrusted_mask=untrusted_mask,
+                        token_indices=self.shard_rows_b,
+                        steer_token_profiles=shard_steer_b,
+                        untrusted_mask=shard_untr_b,
                     )
                     val_b_sh, _ = self.global_kv.compressor.project_shard(norm_b_sh)
                     if p_val_a is not None:
@@ -3820,9 +3848,9 @@ class PreparedDecoderBoundary:
                     pre_mix=pre_mix_b,
                     pre_out=attn_mix_b,
                     metadata=metadata,
-                    token_offset=off_b,
-                    steer_token_profiles=steer_token_profiles,
-                    untrusted_mask=untrusted_mask,
+                    token_indices=self.shard_rows_b,
+                    steer_token_profiles=shard_steer_b,
+                    untrusted_mask=shard_untr_b,
                 )
                 norm_a = self.norm_gather_0(norm_a_sh)
                 norm_b = self.norm_gather_1(norm_b_sh, dependencies=(norm_a,))
@@ -3874,6 +3902,9 @@ class PreparedDecoderBoundary:
             attn_mix_suffix = state_f32[:, 20:24].contiguous()
             return suffix, (residual_suffix, post_suffix, comb_suffix, norm_suffix), attn_mix_suffix
         if getattr(self, "row_shard_roce", False):
+            s_tok = self.shard_tokens
+            shard_steer = _resolve_hook_slice(steer_token_profiles, s_tok, token_indices=self.shard_rows)
+            shard_untr = _resolve_hook_slice(untrusted_mask, s_tok, token_indices=self.shard_rows)
             attn_mix_sh = torch.empty_like(pre_mix)
             r_sh, p_sh, c_sh, norm_sh = _call_hc(
                 self.mhc,
@@ -3881,9 +3912,9 @@ class PreparedDecoderBoundary:
                 pre_mix=pre_mix,
                 pre_out=attn_mix_sh,
                 metadata=metadata,
-                token_offset=getattr(self, "_shard_offset_roce_int", 0),
-                steer_token_profiles=steer_token_profiles,
-                untrusted_mask=untrusted_mask,
+                token_indices=self.shard_rows,
+                steer_token_profiles=shard_steer,
+                untrusted_mask=shard_untr,
             )
             kv_kwargs = {} if kv_angles is None else {"angles": kv_angles}
             if suffix is None:
@@ -12939,6 +12970,9 @@ class PreparedDecoder:
                         obs_live_taps=self._obs_live_taps,
                         mode=mode,
                         untrusted_spans=self.untrusted_spans,
+                        shard_rows_a=self.shard_rows_a,
+                        shard_rows_b=self.shard_rows_b,
+                        shard_rows=self.shard_rows,
                     )
                     layer = replace(
                         layer,
@@ -13624,6 +13658,9 @@ class PreparedDecoder:
                 policy=self.policy,
                 dynamic_steering=self.dynamic_steering,
                 untrusted_spans=self.untrusted_spans,
+                shard_rows_a=self.shard_rows_a,
+                shard_rows_b=self.shard_rows_b,
+                shard_rows=self.shard_rows,
             )
             self.scoring = self.head = self.head_hidden = self.local_logits = None
             self.compact_head = False
@@ -13990,10 +14027,15 @@ class PreparedDecoder:
 
         def _gather_overlay_token_inputs(cur_meta):
             live_mask = cur_meta.positions >= 0
+            span_row_ids = (
+                cur_meta.request_slots
+                if getattr(cur_meta, "request_slots", None) is not None
+                else cur_meta.requests
+            )
             cur_untrusted_mask = (
                 compute_untrusted_token_mask(
                     self.untrusted_spans,
-                    cur_meta.requests,
+                    span_row_ids,
                     cur_meta.positions,
                 )
                 if self.untrusted_spans is not None

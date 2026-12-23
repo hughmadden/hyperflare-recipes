@@ -32,6 +32,7 @@ class PreparedCausalDraftRound:
         self.rows = torch.arange(b, device=device)
         self.metadata = Metadata.allocate(
             b * w, b, blocks, device, samples=b * w, steering=getattr(self.inputs, "steering_scales", None) is not None,
+            request_slots=True,
         )
         self.validator = PreparedBatch(o.inputs, o.requests, Metadata.allocate(b, b, blocks, device),
             mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w)
@@ -152,10 +153,12 @@ class PreparedCausalDraftRound:
         metadata = Metadata.allocate(
             b * w, b, self.blocks, slots.device, samples=b * w,
             steering=steering_scales is not None,
+            request_slots=True,
         )
         metadata.set(
             before, limits, states, self.inputs.page_tables[safe], candidates, self.inputs.live_rows,
             steering_scales=steering_scales,
+            row_slot_ids=self.inputs.row_slot_ids[:b],
         )
         gd = getattr(target, "grammar_delivery", None)
         row_offsets = metadata.query_start_loc[:b]

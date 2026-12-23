@@ -17,7 +17,9 @@ Covers:
 
 from __future__ import annotations
 
+import inspect
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +41,7 @@ from hyperflare_recipes.components.dynamic_steering import (
     estimate_dynamic_steering_bytes,
 )
 from hyperflare_recipes.components.lexotomy import estimate_lexotomy_bytes
+from hyperflare_recipes.components import lora_overlay as lora_overlay_mod
 from hyperflare_recipes.components.lora_overlay import (
     LORA_PROJECTION_COUNT,
     LoraOverlayBuffers,
@@ -51,7 +54,18 @@ from hyperflare_recipes.components.lora_overlay import (
     PROJ_WO_B,
     PROJ_WQ_A,
     PROJ_WQ_B,
+    _lora_dual_stage1_kernel,
+    _lora_dual_stage2_add_kernel,
+    _lora_inv_rope_stage1_kernel,
+    _lora_stage1_kernel,
+    _lora_stage2_add_kernel,
+    _lora_stage2_rope_add_kernel,
+    _lora_stage2_write_kernel,
+    _lora_swiglu_stage1_kernel,
+    _lora_wo_a_mxfp8_stage1_kernel,
     _lora_wo_b_dual_stage1_kernel,
+    _lora_wo_b_stage1_kernel,
+    _lora_wob_mxfp8_delta_add_kernel,
     _rotate_pairs_f32,
     _swiglu_cpu,
     apply_lora_linear,
@@ -62,11 +76,20 @@ from hyperflare_recipes.components.lora_overlay import (
     apply_lora_wo_ab,
     clear_lora_slot,
     compute_lora_wo_a_mxfp8_hidden,
+    compute_lora_wo_a_mxfp8_hidden_pair,
     gather_token_lora_params,
     gather_token_span_lora_params,
     index_select_lora_params,
     load_peft_lora_into_slot,
     slice_lora_params,
+)
+from hyperflare_recipes.components.mixed_batch import combine_mixed_metadata
+from hyperflare_recipes.components.paged_batch import (
+    Metadata,
+    _metadata_pack_kernel,
+    _paged_batch_begin_decode_meta_kernel,
+    _verify_metadata_pack_kernel,
+    gather_token_request_slots,
 )
 from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.overlay_spec import (
@@ -130,13 +153,16 @@ from hyperflare_recipes.recipes.deepseek41.bootstrap import (
 )
 from hyperflare_recipes.recipes.deepseek41.contract import prepare as prepare_ds41_contract
 from hyperflare_recipes.recipes.deepseek41.decoder import (
+    PreparedDecoderBoundary,
     PreparedLayer,
     _SteeredCarryMHC,
     _SteeredPost,
+    _apply_post_layer_hooks,
     _call_hc,
     _call_post,
     _can_use_fused_router_topk,
 )
+from hyperflare_recipes.recipes.deepseek41.decoder_prefill import PreparedDecoderSuffix
 from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
 from hyperflare_recipes.recipes.deepseek41.staged import (
     _decoder_has_runtime_overlays,
@@ -1519,3 +1545,903 @@ def test_lab_core_v1_contract_cli_vram_namespaces_and_staged_guard():
         gen_fwd.decoder = dec
         assert wrap_staged_forward(gen_fwd, kind="decode", name="decode1", policy=pol) is gen_fwd
         assert wrap_staged_forward(gen_fwd, kind="prefill", name="prefill128", policy=pol) is gen_fwd
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 1.1 regressions: [P0-1], [P0-2], [P1-3a]
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_untrusted_spans_request_row_slot_indexing_and_suffix_propagation():
+    """[P0-1] Untrusted spans index by REQUEST_ROW (request_slots), while core_parameters index by SUBMISSION_ROW."""
+    req_cap = 8
+    spans = UntrustedSpansBuffers.allocate(req_cap, "cpu")
+    spans.set_row_spans(0, [(5, 15)])
+    spans.set_row_spans(3, [(20, 30)])
+    # slot 1 has NO untrusted spans (clean request).
+
+    # 1. Single-row Prefill for slot 3 (cur_meta.requests == [0..0], row_slot_ids == [3]):
+    tok_cap = 40
+    live_len = 35
+    prefill_meta_s3 = Metadata.pack(
+        starts=torch.tensor([0], dtype=torch.int64),
+        lengths=torch.tensor([live_len], dtype=torch.int32),
+        state_rows=torch.tensor([1], dtype=torch.int64),
+        pages=torch.zeros((1, 2), dtype=torch.int32),
+        tokens=torch.arange(live_len, dtype=torch.int64).view(1, live_len),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        token_capacity=tok_cap,
+        sample_count=1,
+        max_query_tokens=tok_cap,
+        row_slot_ids=torch.tensor([3], dtype=torch.int32),
+    )
+    assert prefill_meta_s3.requests.tolist() == [0] * tok_cap
+    assert prefill_meta_s3.request_slots is not None
+    assert prefill_meta_s3.request_slots[:live_len].tolist() == [3] * live_len
+    assert prefill_meta_s3.request_slots[live_len:].tolist() == [-1] * (tok_cap - live_len)
+
+    mask_s3 = compute_untrusted_token_mask(spans, prefill_meta_s3.request_slots, prefill_meta_s3.positions)
+    expected_s3 = [1 if 20 <= pos < 30 else 0 for pos in range(live_len)] + [0] * (tok_cap - live_len)
+    assert mask_s3.tolist() == expected_s3
+    # Specifically verify slot 0's [5, 15) spans did NOT leak onto slot 3.
+    assert mask_s3[5:15].sum().item() == 0
+    assert mask_s3[20:30].sum().item() == 10
+
+    # Core parameters (lora_slots / span_lora_slots / steer_profiles / router_profiles)
+    # MUST still index by SUBMISSION_ROW (meta.requests == 0), NOT REQUEST_ROW (3)!
+    span_lora_slots_in = torch.full((req_cap,), -1.0, dtype=torch.float32)
+    span_lora_scales_in = torch.zeros((req_cap,), dtype=torch.float32)
+    span_lora_slots_in[0] = 6.0  # submission row 0
+    span_lora_scales_in[0] = 0.75
+    span_lora_slots_in[3] = 2.0  # different value at index 3 to prove submission-row indexing
+    span_lora_scales_in[3] = 0.25
+    sp_slots, sp_scales = gather_token_span_lora_params(
+        span_lora_slots_in,
+        span_lora_scales_in,
+        prefill_meta_s3.requests,
+        prefill_meta_s3.positions,
+        spans,
+        untrusted_mask=mask_s3,
+    )
+    assert sp_slots[20:30].tolist() == [6] * 10
+    assert sp_scales[20:30].tolist() == pytest.approx([0.75] * 10)
+    assert sp_slots[:20].tolist() == [-1] * 20
+    assert sp_slots[30:].tolist() == [-1] * 10
+
+    # 2. Clean slot 1 (untrusted_spans=[]) while slot 0 holds active spans [(5, 15)]:
+    prefill_meta_s1 = Metadata.pack(
+        starts=torch.tensor([0], dtype=torch.int64),
+        lengths=torch.tensor([32], dtype=torch.int32),
+        state_rows=torch.tensor([2], dtype=torch.int64),
+        pages=torch.zeros((1, 2), dtype=torch.int32),
+        tokens=torch.arange(32, dtype=torch.int64).view(1, 32),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        token_capacity=tok_cap,
+        sample_count=1,
+        max_query_tokens=tok_cap,
+        row_slot_ids=torch.tensor([1], dtype=torch.int32),
+    )
+    assert prefill_meta_s1.requests.tolist() == [0] * tok_cap
+    assert prefill_meta_s1.request_slots[:32].tolist() == [1] * 32
+    assert prefill_meta_s1.request_slots[32:].tolist() == [-1] * (tok_cap - 32)
+    mask_s1 = compute_untrusted_token_mask(spans, prefill_meta_s1.request_slots, prefill_meta_s1.positions)
+    assert mask_s1.tolist() == [0] * tok_cap
+
+    # Also verify _apply_post_layer_hooks uses metadata.request_slots and preserves 0-ULP on clean slot 1!
+    steer = DynamicSteeringBuffers.allocate("cpu", num_layers=2, hidden_size=32, num_profiles=4, request_capacity=req_cap)
+    steer.steer_profiles[0] = 0.0  # submission row 0 uses profile 0
+    _write_add_vector(steer, 0, torch.ones((4, 32), dtype=torch.float32) * 0.5, mode="plain", untrusted_only=True, profile=0)
+    res_s1 = _inject_bf16_sentinels(torch.randn((tok_cap, 4, 32), dtype=torch.bfloat16))
+    res_s1_bits = _bf16_bits(res_s1).clone()
+    _apply_post_layer_hooks(res_s1, layer_idx=0, dynamic_steering=steer, metadata=prefill_meta_s1, untrusted_spans=spans)
+    assert torch.equal(_bf16_bits(res_s1), res_s1_bits)
+
+    res_s3 = torch.zeros((tok_cap, 4, 32), dtype=torch.bfloat16)
+    _apply_post_layer_hooks(res_s3, layer_idx=0, dynamic_steering=steer, metadata=prefill_meta_s3, untrusted_spans=spans)
+    assert float(res_s3[5:15].abs().max().item()) == 0.0
+    assert float(res_s3[20:30].abs().min().item()) > 0.4
+    assert float(res_s3[30:].abs().max().item()) == 0.0
+
+    # 3. Multi-row batch with row_slot_ids=[2, 0] (requests=[0, 0, 1, 1, pad, pad]):
+    spans.set_row_spans(2, [(10, 12)])
+    spans.set_row_spans(0, [(100, 102)])
+    multi_meta = Metadata.pack(
+        starts=torch.tensor([9, 99], dtype=torch.int64),
+        lengths=torch.tensor([3, 3], dtype=torch.int32),
+        state_rows=torch.tensor([3, 1], dtype=torch.int64),
+        pages=torch.zeros((2, 2), dtype=torch.int32),
+        tokens=torch.arange(6, dtype=torch.int64).view(2, 3),
+        live_rows=torch.tensor([2], dtype=torch.int32),
+        token_capacity=8,
+        sample_count=6,
+        max_query_tokens=3,
+        row_slot_ids=torch.tensor([2, 0], dtype=torch.int32),
+    )
+    assert multi_meta.requests[:6].tolist() == [0, 0, 0, 1, 1, 1]
+    assert multi_meta.request_slots.tolist() == [2, 2, 2, 0, 0, 0, -1, -1]
+    assert multi_meta.positions.tolist() == [9, 10, 11, 99, 100, 101, -1, -1]
+    multi_mask = compute_untrusted_token_mask(spans, multi_meta.request_slots, multi_meta.positions)
+    # Row 0 (slot 2): pos 9->0, 10->1, 11->1; Row 1 (slot 0): pos 99->0, 100->1, 101->1; pad->0
+    assert multi_mask.tolist() == [0, 1, 1, 0, 1, 1, 0, 0]
+
+    # Swap starts so row 0 has pos [100, 101] (slot 0's span, NOT slot 2's) and row 1 has [10, 11] (slot 2's, NOT slot 0's):
+    cross_meta = Metadata.pack(
+        starts=torch.tensor([100, 10], dtype=torch.int64),
+        lengths=torch.tensor([2, 2], dtype=torch.int32),
+        state_rows=torch.tensor([3, 1], dtype=torch.int64),
+        pages=torch.zeros((2, 2), dtype=torch.int32),
+        tokens=torch.arange(4, dtype=torch.int64).view(2, 2),
+        live_rows=torch.tensor([2], dtype=torch.int32),
+        token_capacity=6,
+        sample_count=4,
+        max_query_tokens=2,
+        row_slot_ids=torch.tensor([2, 0], dtype=torch.int32),
+    )
+    assert cross_meta.request_slots.tolist() == [2, 2, 0, 0, -1, -1]
+    assert compute_untrusted_token_mask(spans, cross_meta.request_slots, cross_meta.positions).tolist() == [0] * 6
+
+    # 4. PreparedDecoderSuffix slicing preserves request_slots (and masks padded suffix rows to -1):
+    suffix_packer = PreparedDecoderSuffix(prefill_meta_s3, window=16)
+    suffix = suffix_packer.begin(prefill_meta_s3)
+    assert suffix.metadata.request_slots is not None
+    # prefill_meta_s3 has 35 live tokens at positions 0..34; suffix window=16 retains positions 19..34.
+    assert suffix.metadata.positions.tolist() == list(range(19, 35))
+    assert suffix.metadata.request_slots.tolist() == [3] * 16
+    suffix_mask = compute_untrusted_token_mask(spans, suffix.metadata.request_slots, suffix.metadata.positions)
+    assert suffix_mask.tolist() == [1 if 20 <= pos < 30 else 0 for pos in range(19, 35)]
+
+    # Truncated short chunk (< window): padded suffix tokens map to request_slots == -1.
+    short_meta = Metadata.pack(
+        starts=torch.tensor([0], dtype=torch.int64),
+        lengths=torch.tensor([6], dtype=torch.int32),
+        state_rows=torch.tensor([1], dtype=torch.int64),
+        pages=torch.zeros((1, 2), dtype=torch.int32),
+        tokens=torch.arange(6, dtype=torch.int64).view(1, 6),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        token_capacity=tok_cap,
+        sample_count=1,
+        max_query_tokens=tok_cap,
+        row_slot_ids=torch.tensor([3], dtype=torch.int32),
+    )
+    short_suffix = suffix_packer.begin(short_meta)
+    assert short_suffix.metadata.request_slots[:6].tolist() == [3] * 6
+    assert short_suffix.metadata.request_slots[6:].tolist() == [-1] * 10
+
+    # 5. combine_mixed_metadata propagates request_slots across prompt + decode roles:
+    prompt_m = Metadata.pack(
+        starts=torch.tensor([20], dtype=torch.int64),
+        lengths=torch.tensor([3], dtype=torch.int32),
+        state_rows=torch.tensor([4], dtype=torch.int64),
+        pages=torch.zeros((1, 2), dtype=torch.int32),
+        tokens=torch.arange(3, dtype=torch.int64).view(1, 3),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        token_capacity=4,
+        sample_count=1,
+        max_query_tokens=4,
+        row_slot_ids=torch.tensor([3], dtype=torch.int32),
+    )
+    decode_m = Metadata.pack(
+        starts=torch.tensor([10, 0, 100], dtype=torch.int64),
+        lengths=torch.tensor([1, 0, 1], dtype=torch.int32),
+        state_rows=torch.tensor([3, 0, 1], dtype=torch.int64),
+        pages=torch.zeros((3, 2), dtype=torch.int32),
+        tokens=torch.arange(3, dtype=torch.int64).view(3, 1),
+        live_rows=torch.tensor([3], dtype=torch.int32),
+        token_capacity=3,
+        sample_count=3,
+        max_query_tokens=1,
+        row_slot_ids=torch.tensor([2, -1, 0], dtype=torch.int32),
+    )
+    mixed_m, _ = combine_mixed_metadata(
+        prompt_m,
+        decode_m,
+        prompt_row=torch.tensor(1, dtype=torch.int64),
+        tokens=6,
+        width=1,
+        live_rows=torch.tensor([3], dtype=torch.int32),
+    )
+    assert mixed_m.request_slots.tolist() == [2, 3, 3, 3, 0, -1]
+    assert mixed_m.positions.tolist() == [10, 20, 21, 22, 100, -1]
+    assert compute_untrusted_token_mask(spans, mixed_m.request_slots, mixed_m.positions).tolist() == [1, 1, 1, 1, 1, 0]
+
+    # 6. Metadata.allocate(request_slots=True) + Metadata.set(row_slot_ids=...):
+    alloc_m = Metadata.allocate(6, 2, 2, "cpu", samples=4, max_query_tokens=2, request_slots=True)
+    alloc_m.set(
+        torch.tensor([10, 100], dtype=torch.int64),
+        torch.tensor([2, 2], dtype=torch.int32),
+        torch.tensor([3, 1], dtype=torch.int64),
+        torch.zeros((2, 2), dtype=torch.int32),
+        torch.arange(4, dtype=torch.int64).view(2, 2),
+        torch.tensor([2], dtype=torch.int32),
+        row_slot_ids=torch.tensor([2, 0], dtype=torch.int32),
+    )
+    assert alloc_m.request_slots.tolist() == [2, 2, 0, 0, -1, -1]
+
+    # 7. Fused Triton pack kernels emit exact RequestSlotsOut under TRITON_INTERPRET=1:
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        # (a) _paged_batch_begin_decode_meta_kernel
+        b_rows, b_toks, b_cap = 3, 4, 8
+        act_t = torch.tensor([1, 0, 1], dtype=torch.int32)
+        rs_t = torch.tensor([5, -1, 2], dtype=torch.int32)
+        rsr_t = torch.arange(b_cap * 2, dtype=torch.int64).view(b_cap, 2)
+        pend_t = torch.tensor([11, 22, 33], dtype=torch.int64)
+        pos_in = torch.tensor([10, 0, 20], dtype=torch.int64)
+        live_r = torch.tensor([3], dtype=torch.int32)
+        tids_o = torch.empty((b_toks,), dtype=torch.int64)
+        sidx_o = torch.empty((b_rows,), dtype=torch.int64)
+        qsl_o = torch.empty((b_rows + 1,), dtype=torch.int32)
+        sr_o = torch.empty((b_rows,), dtype=torch.int64)
+        len_o = torch.empty((b_rows,), dtype=torch.int32)
+        req_o = torch.empty((b_toks,), dtype=torch.int64)
+        pos_o = torch.empty((b_toks,), dtype=torch.int64)
+        rslot_o = torch.full((b_toks,), 999, dtype=torch.int64)
+        lc_o = torch.empty((2,), dtype=torch.int32)
+        safe_o = torch.empty((b_rows,), dtype=torch.int64)
+        _paged_batch_begin_decode_meta_kernel[(1,)](
+            act_t, rs_t, rsr_t, pend_t, pos_in, live_r, pos_in,
+            tids_o, sidx_o, qsl_o, sr_o, len_o, req_o, pos_o, rslot_o, lc_o, pos_o, safe_o,
+            rsr_t.stride(0), ROWS=b_rows, TOKENS=b_toks, CAP=b_cap, BLOCK_R=16, BLOCK_T=16, HAS_STEERING=False,
+        )
+        assert rslot_o.tolist() == [5, 2, -1, -1]
+        assert pos_o.tolist() == [10, 20, -1, -1]
+
+        # (b) _metadata_pack_kernel with HAS_REQUEST_SLOTS=True
+        starts_k = torch.tensor([10, 100], dtype=torch.int64)
+        lens_k = torch.tensor([2, 1], dtype=torch.int32)
+        st_k = torch.tensor([3, 1], dtype=torch.int64)
+        toks_k = torch.arange(4, dtype=torch.int64).view(2, 2)
+        rslots_k = torch.tensor([7, 4], dtype=torch.int32)
+        rslot_out_k = torch.full((5,), 999, dtype=torch.int64)
+        req_out_k = torch.empty((5,), dtype=torch.int64)
+        pos_out_k = torch.empty((5,), dtype=torch.int64)
+        _metadata_pack_kernel[(1,)](
+            starts_k, lens_k, st_k, toks_k, torch.tensor([2], dtype=torch.int32),
+            starts_k, starts_k,
+            torch.empty((5,), dtype=torch.int64), torch.empty((4,), dtype=torch.int64),
+            torch.empty((3,), dtype=torch.int32), torch.empty((2,), dtype=torch.int64),
+            torch.empty((2,), dtype=torch.int64), torch.empty((2,), dtype=torch.int32),
+            req_out_k, pos_out_k, torch.empty((2,), dtype=torch.int32), pos_out_k, pos_out_k,
+            ROWS=2, WIDTH=2, TOKENS=5, SAMPLE_COLS=2, BLOCK_R=16, BLOCK_T=16,
+            HAS_ROTARY=False, HAS_STEERING=False,
+            RowSlotIds=rslots_k, RequestSlotsOut=rslot_out_k, HAS_REQUEST_SLOTS=True,
+        )
+        assert rslot_out_k.tolist() == [7, 7, 4, -1, -1]
+
+        # (c) _verify_metadata_pack_kernel
+        rslot_v = torch.full((5,), 999, dtype=torch.int64)
+        _verify_metadata_pack_kernel[(1,)](
+            starts_k, rslots_k, torch.tensor([1, 1], dtype=torch.int32),
+            torch.tensor([1, 1], dtype=torch.int32), lens_k, rsr_t, toks_k,
+            torch.tensor([2], dtype=torch.int32), starts_k, starts_k,
+            torch.empty((2,), dtype=torch.int64), torch.empty((5,), dtype=torch.int64),
+            torch.empty((4,), dtype=torch.int64), torch.empty((3,), dtype=torch.int32),
+            torch.empty((2,), dtype=torch.int64), torch.empty((2,), dtype=torch.int64),
+            torch.empty((2,), dtype=torch.int32), torch.empty((5,), dtype=torch.int64),
+            torch.empty((5,), dtype=torch.int64), rslot_v, torch.empty((2,), dtype=torch.int32),
+            pos_out_k, pos_out_k, rsr_t.stride(0),
+            ROWS=2, CAPACITY=b_cap, WIDTH=2, TOKENS=5, SAMPLE_COLS=2, BLOCK_R=16, BLOCK_T=16,
+            HAS_PROPOSAL_VALID=True, HAS_ROTARY=False, HAS_STEERING=False,
+        )
+        assert rslot_v.tolist() == [7, 7, 4, -1, -1]
+
+    # 8. Backward compatibility: synthetic Metadata with request_slots=None falls back to requests.
+    synth_meta = SimpleNamespace(
+        requests=torch.tensor([0, 0], dtype=torch.int64),
+        positions=torch.tensor([100, 5], dtype=torch.int64),
+    )
+    res_synth = torch.zeros((2, 4, 32), dtype=torch.bfloat16)
+    _apply_post_layer_hooks(res_synth, layer_idx=0, dynamic_steering=steer, metadata=synth_meta, untrusted_spans=spans)
+    assert float(res_synth[0].abs().min().item()) > 0.4  # slot 0 has span [100, 102)
+    assert float(res_synth[1].abs().max().item()) == 0.0
+
+    # Direct gather_token_request_slots handles negative/OOB requests and negative positions safely.
+    assert gather_token_request_slots(
+        torch.tensor([4, 2], dtype=torch.int32),
+        torch.tensor([-1, 0, 1, 2, 0], dtype=torch.int64),
+        torch.tensor([5, 5, 5, 5, -1], dtype=torch.int64),
+    ).tolist() == [-1, 4, 2, -1, -1]
+
+
+def test_p0_2_decoder_boundary_no_rank_int_offsets_and_multirank_indexing():
+    """[P0-2] PreparedDecoderBoundary has zero rank-dependent Python int offsets across ranks (DMA & RoCE)."""
+    # Source-level invariant: deleted _shard_offset_{a,b,roce}_int must not exist on PreparedDecoderBoundary,
+    # and __init__ accepts persistent device index tensors shard_rows_a / shard_rows_b / shard_rows.
+    boundary_src = inspect.getsource(PreparedDecoderBoundary)
+    assert "_shard_offset_a_int" not in boundary_src
+    assert "_shard_offset_b_int" not in boundary_src
+    assert "_shard_offset_roce_int" not in boundary_src
+    init_params = set(inspect.signature(PreparedDecoderBoundary.__init__).parameters)
+    assert {"shard_rows_a", "shard_rows_b", "shard_rows"}.issubset(init_params)
+
+    world_size = 4
+    tokens = 16
+    H = 32
+    req_cap = 8
+    gen = torch.Generator().manual_seed(20261223)
+
+    spans = UntrustedSpansBuffers.allocate(req_cap, "cpu")
+    spans.set_row_spans(3, [(2, 7), (10, 14)])
+    steer = DynamicSteeringBuffers.allocate("cpu", num_layers=4, hidden_size=H, num_profiles=4, request_capacity=req_cap)
+    steer.steer_profiles[0] = 2.0  # submission row 0 -> profile 2
+    v_add = torch.randn((4, H), generator=gen, dtype=torch.float32) * 0.25
+    _write_add_vector(steer, 0, v_add, mode="plain", untrusted_only=True, profile=2)
+
+    meta = Metadata.pack(
+        starts=torch.tensor([0], dtype=torch.int64),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        state_rows=torch.tensor([1], dtype=torch.int64),
+        pages=torch.zeros((1, 2), dtype=torch.int32),
+        tokens=torch.arange(tokens, dtype=torch.int64).view(1, tokens),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        token_capacity=tokens,
+        sample_count=1,
+        max_query_tokens=tokens,
+        row_slot_ids=torch.tensor([3], dtype=torch.int32),
+    )
+    full_untr = compute_untrusted_token_mask(spans, meta.request_slots, meta.positions)
+    full_prof = gather_token_profile_ids(steer.steer_profiles, meta.requests, meta.positions >= 0)
+
+    full_res = torch.randn((tokens, 4, H), generator=gen, dtype=torch.bfloat16) * 0.5
+    # Place -0.0 / NaN sentinels on trusted tokens (outside [2,7) and [10,14)) to confirm 0-ULP!
+    for t in range(tokens):
+        if int(full_untr[t].item()) == 0:
+            full_res[t] = _inject_bf16_sentinels(full_res[t])
+
+    expected_full = full_res.clone()
+    apply_dynamic_steering(
+        expected_full, steer, layer_idx=0, token_profiles=full_prof, untrusted_mask=full_untr
+    )
+
+    def _build_boundary_stub(mode: str, rank: int):
+        b = object.__new__(PreparedDecoderBoundary)
+        b.packing = None
+        b.suffix_tokens = 0
+        b.row_shard_dma = mode == "dma"
+        b.row_shard_roce = mode == "roce"
+        b.deferred_mlp_reduce = None
+        b.shard_csa1 = False
+        b.world_size = world_size
+        b.is_asym_row_shard = False
+        b.indexer = None
+        captured_norm: list[torch.Tensor] = []
+
+        raw_post = lambda src, r, p_, c_, out=None: r.clone()
+        inner_hc = lambda r, pre_mix=None, pre_out=None, **kw: (
+            r,
+            torch.zeros((r.shape[0], 4), dtype=torch.float32),
+            torch.zeros((r.shape[0], 4, 4), dtype=torch.float32),
+            r.clone(),
+        )
+        b.mhc = _SteeredCarryMHC(raw_post, inner_hc, steer, 0, untrusted_spans=spans)
+
+        class _CaptureGlobalKV:
+            ratio = 1
+
+            def __call__(self, norm, *a, **kw):
+                captured_norm.append(norm.clone())
+
+        b.global_kv = _CaptureGlobalKV()
+        if mode == "roce":
+            s = tokens // world_size
+            b.shard_tokens = s
+            s0 = rank * s
+            b.shard_rows = torch.arange(s0, s0 + s, dtype=torch.int64)
+            b.shard_rows_a = b.shard_rows_b = None
+        else:
+            h = tokens // 2
+            s = h // world_size
+            b.half_tokens = h
+            b.shard_tokens = s
+            s0 = rank * s
+            b.shard_rows_a = torch.arange(s0, s0 + s, dtype=torch.int64)
+            b.shard_rows_b = torch.arange(h + s0, h + s0 + s, dtype=torch.int64)
+            b.shard_rows = None
+            b.norm_gather_0 = lambda x: x
+            b.norm_gather_1 = lambda x, dependencies=(): x
+        return b, captured_norm
+
+    dummy_indices = SimpleNamespace(angles=None, compressed=lambda _r: None)
+
+    for mode in ("roce", "dma"):
+        b0, cap0 = _build_boundary_stub(mode, rank=0)
+        b1, cap1 = _build_boundary_stub(mode, rank=1)
+
+        # Every plain Python int attribute MUST be rank-invariant (identical on rank 0 and rank 1).
+        int_attrs_0 = {k: v for k, v in b0.__dict__.items() if type(v) is int}
+        int_attrs_1 = {k: v for k, v in b1.__dict__.items() if type(v) is int}
+        assert int_attrs_0 == int_attrs_1
+        for forbidden in ("_shard_offset_a_int", "_shard_offset_b_int", "_shard_offset_roce_int"):
+            assert not hasattr(b0, forbidden)
+            assert not hasattr(b1, forbidden)
+
+        if mode == "roce":
+            assert b0.shard_rows.shape == b1.shard_rows.shape == (tokens // world_size,)
+            assert b0.shard_rows.tolist() == [0, 1, 2, 3]
+            assert b1.shard_rows.tolist() == [4, 5, 6, 7]
+        else:
+            assert b0.shard_rows_a.shape == b1.shard_rows_a.shape == (tokens // (2 * world_size),)
+            assert b0.shard_rows_b.shape == b1.shard_rows_b.shape == (tokens // (2 * world_size),)
+            assert b0.shard_rows_a.tolist() == [0, 1] and b0.shard_rows_b.tolist() == [8, 9]
+            assert b1.shard_rows_a.tolist() == [2, 3] and b1.shard_rows_b.tolist() == [10, 11]
+
+        # Test BOTH pre-gathered (steer_token_profiles/untrusted_mask provided) AND fallback (None) paths!
+        for pass_pregathered in (True, False):
+            kw = (
+                {"steer_token_profiles": full_prof, "untrusted_mask": full_untr}
+                if pass_pregathered
+                else {}
+            )
+            for b_rank, cap in ((b0, cap0), (b1, cap1)):
+                cap.clear()
+                if mode == "roce":
+                    rows_idx = b_rank.shard_rows
+                    sh_res = full_res.index_select(0, rows_idx)
+                    inc = (torch.zeros((sh_res.shape[0], H)), sh_res, None, None)
+                    pm = torch.zeros((sh_res.shape[0], 4), dtype=torch.float32)
+                    b_rank(inc, pm, meta, dummy_indices, **kw)
+                    assert len(cap) == 1
+                    ref_slice = expected_full.index_select(0, rows_idx)
+                    assert torch.equal(_bf16_bits(cap[0]), _bf16_bits(ref_slice))
+                else:
+                    sh_a = full_res.index_select(0, b_rank.shard_rows_a)
+                    sh_b = full_res.index_select(0, b_rank.shard_rows_b)
+                    inc = (
+                        torch.zeros((sh_a.shape[0], H)), sh_a, None, None,
+                        torch.zeros((sh_b.shape[0], H)), sh_b, None, None,
+                    )
+                    pm = (
+                        torch.zeros((sh_a.shape[0], 4), dtype=torch.float32),
+                        torch.zeros((sh_b.shape[0], 4), dtype=torch.float32),
+                    )
+                    b_rank(inc, pm, meta, dummy_indices, **kw)
+                    assert len(cap) == 1
+                    ref_a = expected_full.index_select(0, b_rank.shard_rows_a)
+                    ref_b = expected_full.index_select(0, b_rank.shard_rows_b)
+                    ref_cat = torch.cat((ref_a, ref_b), dim=0)
+                    assert torch.equal(_bf16_bits(cap[0]), _bf16_bits(ref_cat))
+
+
+def test_p1_3a_fused_dual_lora_launch_efficiency_nan_scratch_safety_and_parity(monkeypatch):
+    """[P1-3a] Zero _resolve_span_gate calls, zero CUDA memsets, zero extra idle launches, and NaN-poison scratch safety."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    dims = _small_lora_dims()
+    cfg = LoraOverlayConfig(slots=8, max_rank=16, layer_start=0, layer_end=0)
+    full_q_out = dims["num_heads"] * dims["head_dim"]
+    full_o_mid = dims["o_groups"] * dims["o_lora_rank"]
+
+    # --- Part A: Prove 0 _resolve_span_gate calls, 0 torch.zeros memsets, and +0 extra Triton launches on CUDA ---
+    resolve_calls = 0
+
+    def _forbid_resolve(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        raise AssertionError("_resolve_span_gate must not be called in hot LoRA projections")
+
+    monkeypatch.setattr(lora_overlay_mod, "_resolve_span_gate", _forbid_resolve)
+
+    launches: list[tuple[str, tuple]] = []
+
+    class _FakeWrappedKernel:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                launches.append((self.fn.__name__, grid))
+            return _launch
+
+    monkeypatch.setattr(torch.library, "wrap_triton", lambda fn: _FakeWrappedKernel(fn))
+
+    real_zeros = torch.zeros
+    zero_calls: list[tuple] = []
+
+    def _spy_zeros(*args, **kwargs):
+        zero_calls.append((args, kwargs))
+        return real_zeros(*args, **kwargs)
+
+    with FakeTensorMode():
+        f_bufs = LoraOverlayBuffers.allocate(cfg, "cuda", rank=0, world_size=1, request_capacity=8, **dims)
+        rows = 6
+        f_x = torch.empty((rows, dims["hidden_size"]), dtype=torch.bfloat16, device="cuda")
+        f_qlow = torch.empty((rows, dims["q_lora_rank"]), dtype=torch.bfloat16, device="cuda")
+        f_q = torch.empty((rows, dims["num_heads"], dims["head_dim"]), dtype=torch.bfloat16, device="cuda")
+        f_angles = torch.empty((rows, 64), dtype=torch.float32, device="cuda")
+        f_qkv = torch.empty((rows, dims["q_lora_rank"] + dims["kv_dim"]), dtype=torch.bfloat16, device="cuda")
+        f_gu = torch.empty((rows, 2 * dims["shared_intermediate"]), dtype=torch.bfloat16, device="cuda")
+        f_out = torch.empty((rows, dims["hidden_size"]), dtype=torch.bfloat16, device="cuda")
+        f_att = torch.empty((rows, dims["num_heads"], dims["head_dim"]), dtype=torch.bfloat16, device="cuda")
+        f_xq_wo = torch.empty((rows, full_q_out), dtype=torch.float8_e4m3fn, device="cuda")
+        f_xsc_wo = torch.empty((1, rows, full_q_out // 32), dtype=torch.uint8, device="cuda")
+        f_mid = torch.empty((rows, full_o_mid), dtype=torch.bfloat16, device="cuda")
+        f_wb = SimpleNamespace(
+            values=torch.empty((dims["hidden_size"], full_o_mid), dtype=torch.float8_e4m3fn, device="cuda"),
+            scale_rows=torch.empty((dims["hidden_size"], full_o_mid // 32), dtype=torch.uint8, device="cuda"),
+            scale_mma=None,
+        )
+        f_req_s = torch.empty((rows,), dtype=torch.int32, device="cuda")
+        f_req_c = torch.empty((rows,), dtype=torch.float32, device="cuda")
+        f_sp_s = torch.empty((rows,), dtype=torch.int32, device="cuda")
+        f_sp_c = torch.empty((rows,), dtype=torch.float32, device="cuda")
+        f_gate = torch.empty((1,), dtype=torch.int32, device="cuda")
+        f_pre_h1 = torch.empty((rows, cfg.max_rank), dtype=torch.float32, device="cuda")
+        f_pre_h2 = torch.empty((rows, cfg.max_rank), dtype=torch.float32, device="cuda")
+
+        monkeypatch.setattr(torch, "zeros", _spy_zeros)
+
+        def _count(fn):
+            launches.clear()
+            zero_calls.clear()
+            fn()
+            return len(launches), len(zero_calls)
+
+        # Single-slot vs Dual-slot MUST have IDENTICAL Triton launch counts and ZERO torch.zeros calls!
+        c1, z1 = _count(lambda: apply_lora_linear(f_out, f_x, f_bufs, 0, PROJ_SHARED_W2, f_req_s, f_req_c))
+        c2, z2 = _count(lambda: apply_lora_linear(
+            f_out, f_x, f_bufs, 0, PROJ_SHARED_W2, f_req_s, f_req_c,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 2 and z1 == z2 == 0
+
+        c1, z1 = _count(lambda: apply_lora_qkv_a(f_qkv, f_x, f_bufs, 0, f_req_s, f_req_c))
+        c2, z2 = _count(lambda: apply_lora_qkv_a(
+            f_qkv, f_x, f_bufs, 0, f_req_s, f_req_c,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 2 and z1 == z2 == 0
+
+        c1, z1 = _count(lambda: apply_lora_shared_w13(f_gu, f_x, f_bufs, 0, f_req_s, f_req_c))
+        c2, z2 = _count(lambda: apply_lora_shared_w13(
+            f_gu, f_x, f_bufs, 0, f_req_s, f_req_c,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 2 and z1 == z2 == 0
+
+        c1, z1 = _count(lambda: apply_lora_q_b(
+            f_q, f_qlow, f_bufs, 0, f_req_s, f_req_c, fused_rope=True, layer_angles=f_angles
+        ))
+        c2, z2 = _count(lambda: apply_lora_q_b(
+            f_q, f_qlow, f_bufs, 0, f_req_s, f_req_c, fused_rope=True, layer_angles=f_angles,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 2 and z1 == z2 == 0
+
+        c1, z1 = _count(lambda: apply_lora_swiglu_down(f_out, f_gu, f_bufs, 0, f_req_s, f_req_c))
+        c2, z2 = _count(lambda: apply_lora_swiglu_down(
+            f_out, f_gu, f_bufs, 0, f_req_s, f_req_c,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 2 and z1 == z2 == 0
+
+        # compute_lora_wo_a_mxfp8_hidden & _pair: 1 launch, 0 torch.zeros memsets!
+        c1, z1 = _count(lambda: compute_lora_wo_a_mxfp8_hidden(f_xq_wo, f_xsc_wo, None, f_bufs, 0, f_req_s, f_req_c))
+        c2, z2 = _count(lambda: compute_lora_wo_a_mxfp8_hidden_pair(
+            f_xq_wo, f_xsc_wo, None, f_bufs, 0, f_req_s, f_req_c, f_sp_s, f_sp_c, span_active_flag=f_gate
+        ))
+        assert c1 == c2 == 1 and z1 == z2 == 0
+
+        # apply_lora_wo_ab (precomputed h_a): 4 launches single == 4 launches dual, 0 torch.zeros!
+        c1, z1 = _count(lambda: apply_lora_wo_ab(
+            f_out, None, f_bufs, 0, f_req_s, f_req_c, mid_bf16=f_mid, wo_b_weight=f_wb,
+            precomputed_wo_a_h=f_pre_h1,
+        ))
+        c2, z2 = _count(lambda: apply_lora_wo_ab(
+            f_out, None, f_bufs, 0, f_req_s, f_req_c, mid_bf16=f_mid, wo_b_weight=f_wb,
+            precomputed_wo_a_h=f_pre_h1,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+            precomputed_span_wo_a_h=f_pre_h2,
+        ))
+        assert c1 == c2 == 4 and z1 == z2 == 0
+
+        # apply_lora_wo_ab (non-precomputed BF16 attended): 5 launches single == 5 launches dual, 0 torch.zeros!
+        c1, z1 = _count(lambda: apply_lora_wo_ab(
+            f_out, f_att, f_bufs, 0, f_req_s, f_req_c, layer_angles=f_angles, mid_bf16=f_mid, wo_b_weight=f_wb,
+        ))
+        c2, z2 = _count(lambda: apply_lora_wo_ab(
+            f_out, f_att, f_bufs, 0, f_req_s, f_req_c, layer_angles=f_angles, mid_bf16=f_mid, wo_b_weight=f_wb,
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 5 and z1 == z2 == 0
+
+        # apply_lora_wo_ab (non-precomputed MXFP8 attended): 5 launches single == 5 launches dual, 0 torch.zeros!
+        c1, z1 = _count(lambda: apply_lora_wo_ab(
+            f_out, None, f_bufs, 0, f_req_s, f_req_c, mid_bf16=f_mid, wo_b_weight=f_wb,
+            attended_mxfp8=(f_xq_wo, f_xsc_wo, None),
+        ))
+        c2, z2 = _count(lambda: apply_lora_wo_ab(
+            f_out, None, f_bufs, 0, f_req_s, f_req_c, mid_bf16=f_mid, wo_b_weight=f_wb,
+            attended_mxfp8=(f_xq_wo, f_xsc_wo, None),
+            span_token_slots=f_sp_s, span_token_scales=f_sp_c, span_active_flag=f_gate,
+        ))
+        assert c1 == c2 == 5 and z1 == z2 == 0
+
+    monkeypatch.setattr(torch, "zeros", real_zeros)
+    assert resolve_calls == 0
+
+    # --- Part B: Direct TRITON_INTERPRET=1 verification with NaN-poisoned scratch buffers ---
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        return
+
+    bufs = LoraOverlayBuffers.allocate(cfg, "cpu", rank=0, world_size=1, request_capacity=8, **dims)
+    gen = torch.Generator().manual_seed(20261224)
+    r_req, alpha_req = 6, 12.0
+    r_span, alpha_span = 4, 8.0
+
+    def _build_sd(r: int):
+        sd = {}
+        for suffix, in_d, out_d in (
+            ("attn.linears.wq_a", dims["hidden_size"], dims["q_lora_rank"]),
+            ("attn.linears.wkv", dims["hidden_size"], dims["kv_dim"]),
+            ("attn.linears.wq_b", dims["q_lora_rank"], full_q_out),
+            ("attn.linears.wo_a", full_q_out, full_o_mid),
+            ("attn.linears.wo_b", full_o_mid, dims["hidden_size"]),
+            ("ffn.shared_experts.w1", dims["hidden_size"], dims["shared_intermediate"]),
+            ("ffn.shared_experts.w3", dims["hidden_size"], dims["shared_intermediate"]),
+            ("ffn.shared_experts.w2", dims["shared_intermediate"], dims["hidden_size"]),
+        ):
+            a, b = _make_peft_pair(in_d, out_d, r, gen, scale=0.05)
+            sd[f"layers.0.{suffix}.lora_A.weight"] = a
+            sd[f"layers.0.{suffix}.lora_B.weight"] = b
+        return sd
+
+    load_peft_lora_into_slot(bufs, 1, _build_sd(r_req), {"r": r_req, "lora_alpha": alpha_req})
+    load_peft_lora_into_slot(bufs, 5, _build_sd(r_span), {"r": r_span, "lora_alpha": alpha_span})
+
+    # 5 tokens:
+    # t=0: primary only (slot 1, span -1)
+    # t=1: BOTH primary (slot 1) + span (slot 5) simultaneously!
+    # t=2: span only (primary -1, span 5)
+    # t=3: fully inactive (primary -1, span -1) -> sentinel 0-ULP check!
+    # t=4: primary active (slot 1, scale 0.0 -> inactive) + span active (slot 5, scale -0.5)
+    M = 5
+    req_slots = torch.tensor([1, 1, -1, -1, 1], dtype=torch.int32)
+    req_scales = torch.tensor([1.0, 0.75, 0.0, 0.0, 0.0], dtype=torch.float32)
+    span_slots = torch.tensor([-1, 5, 5, -1, 5], dtype=torch.int32)
+    span_scales = torch.tensor([0.0, 0.5, -0.75, 0.0, -0.5], dtype=torch.float32)
+
+    x_in = torch.randn((M, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+    q_low = torch.randn((M, dims["q_lora_rank"]), generator=gen, dtype=torch.bfloat16)
+    angles = _make_split_angles(M, 64, gen)
+    gu_in = torch.randn((M, 2 * dims["shared_intermediate"]), generator=gen, dtype=torch.bfloat16)
+    att_in = torch.randn((M, dims["num_heads"], dims["head_dim"]), generator=gen, dtype=torch.bfloat16)
+    mid_in = torch.randn((M, full_o_mid), generator=gen, dtype=torch.bfloat16)
+    wb_bf16 = torch.randn((dims["hidden_size"], full_o_mid), generator=gen, dtype=torch.bfloat16) * 0.1
+    wb_q, wb_sc = _quantize_mxfp8_rowmajor(wb_bf16)
+    wb_sc_2d = wb_sc.reshape(dims["hidden_size"], -1).contiguous()
+    wb_obj = SimpleNamespace(values=wb_q, scale_rows=wb_sc, scale_mma=None)
+    xq_wo, xsc_wo = _quantize_mxfp8_rowmajor(att_in.reshape(M, -1))
+    xsc_wo_3d = xsc_wo.contiguous()
+
+    def _nan_f32(*shape):
+        return torch.full(shape, float("nan"), dtype=torch.float32)
+
+    def _nan_bf16(*shape):
+        return torch.full(shape, float("nan"), dtype=torch.bfloat16)
+
+    def _run_all_fused_triton(global_active_val: int, span_gate_val: int):
+        bufs.lora_global_active[0] = global_active_val
+        sp_gate = torch.tensor([span_gate_val], dtype=torch.int32)
+        block_r = 16
+
+        # 1. Dual linear (wq_a + wkv) with NaN-poisoned h0, h1, h0_s, h1_s
+        qkv_base = torch.randn((M, dims["q_lora_rank"] + dims["kv_dim"]), generator=gen, dtype=torch.bfloat16)
+        qkv_base[3] = _inject_bf16_sentinels(qkv_base[3])
+        if global_active_val == 0:
+            qkv_base = _inject_bf16_sentinels(qkv_base)
+        qkv_tri = qkv_base.clone()
+        h0, h1, h0s, h1s = _nan_f32(M, 16), _nan_f32(M, 16), _nan_f32(M, 16), _nan_f32(M, 16)
+        _lora_dual_stage1_kernel[(M,)](
+            bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+            req_slots, req_scales, x_in, bufs.lora_global_active, bufs.lora_wq_a_a, bufs.lora_wkv_a, h0, h1,
+            x_in.stride(0), 0,
+            bufs.lora_wq_a_a.stride(0), bufs.lora_wq_a_a.stride(1), bufs.lora_wq_a_a.stride(2),
+            bufs.lora_wkv_a.stride(0), bufs.lora_wkv_a.stride(1), bufs.lora_wkv_a.stride(2),
+            bufs.lora_active_mask.stride(0), h0.stride(0), h1.stride(0), 0, PROJ_WQ_A, PROJ_WKV,
+            NUM_SLOTS=cfg.slots, K_IN=dims["hidden_size"], BLOCK_K=128, BLOCK_R=block_r, HAS_X_SCALE=False,
+            SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+            H0SPtr=h0s, H1SPtr=h1s, h0s_row_stride=h0s.stride(0), h1s_row_stride=h1s.stride(0), HAS_SPAN=True,
+        )
+        _lora_dual_stage2_add_kernel[(M, triton.cdiv(qkv_tri.shape[1], 64))](
+            bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+            req_slots, req_scales, h0, h1, bufs.lora_wq_a_b, bufs.lora_wkv_b, qkv_tri,
+            h0.stride(0), h1.stride(0),
+            bufs.lora_wq_a_b.stride(0), bufs.lora_wq_a_b.stride(1), bufs.lora_wq_a_b.stride(2),
+            bufs.lora_wkv_b.stride(0), bufs.lora_wkv_b.stride(1), bufs.lora_wkv_b.stride(2),
+            qkv_tri.stride(0), bufs.lora_active_mask.stride(0), 0, PROJ_WQ_A, PROJ_WKV,
+            NUM_SLOTS=cfg.slots, N_OUT_0=dims["q_lora_rank"], N_OUT_1=dims["kv_dim"], BLOCK_R=block_r, BLOCK_N=64,
+            SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+            H0SPtr=h0s, H1SPtr=h1s, h0s_row_stride=h0s.stride(0), h1s_row_stride=h1s.stride(0), HAS_SPAN=True,
+        )
+        qkv_ref = qkv_base.clone()
+        apply_lora_qkv_a(
+            qkv_ref, x_in, bufs, 0, req_slots, req_scales,
+            span_token_slots=span_slots, span_token_scales=span_scales, span_active_flag=sp_gate,
+        )
+        if global_active_val == 0:
+            assert torch.equal(_bf16_bits(qkv_tri), _bf16_bits(qkv_base))
+            assert torch.isnan(h0).all() and torch.isnan(h0s).all()
+        else:
+            assert torch.equal(_bf16_bits(qkv_tri[3]), _bf16_bits(qkv_base[3]))
+            for row_i in (0, 1, 2, 4):
+                torch.testing.assert_close(qkv_tri[row_i].float(), qkv_ref[row_i].float(), atol=2e-2, rtol=2e-2)
+
+        # 2. wq_b with fused RoPE + NaN-poisoned h_q, h_q2
+        q_base = torch.randn((M, dims["num_heads"], dims["head_dim"]), generator=gen, dtype=torch.bfloat16)
+        q_base[3] = _inject_bf16_sentinels(q_base[3])
+        if global_active_val == 0:
+            q_base = _inject_bf16_sentinels(q_base)
+        q_tri = q_base.clone()
+        hq, hq2 = _nan_f32(M, 16), _nan_f32(M, 16)
+        _lora_stage1_kernel[(M,)](
+            bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+            req_slots, req_scales, q_low, bufs.lora_global_active, bufs.lora_wq_b_a, hq,
+            q_low.stride(0), 0, bufs.lora_wq_b_a.stride(0), bufs.lora_wq_b_a.stride(1), bufs.lora_wq_b_a.stride(2),
+            bufs.lora_active_mask.stride(0), hq.stride(0), 0, 0, PROJ_WQ_B,
+            NUM_SLOTS=cfg.slots, K_IN=dims["q_lora_rank"], BLOCK_K=128, BLOCK_R=block_r, HAS_X_SCALE=False,
+            SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+            H2Ptr=hq2, h2_row_stride=hq2.stride(0), HAS_SPAN=True,
+        )
+        _lora_stage2_rope_add_kernel[(M, dims["num_heads"])](
+            bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+            req_slots, req_scales, hq, bufs.lora_wq_b_b, angles, q_tri,
+            hq.stride(0), bufs.lora_wq_b_b.stride(0), bufs.lora_wq_b_b.stride(1), bufs.lora_wq_b_b.stride(2),
+            angles.stride(0), q_tri.stride(0), q_tri.stride(1), bufs.lora_active_mask.stride(0),
+            0, 0, PROJ_WQ_B,
+            NUM_SLOTS=cfg.slots, HEAD_DIM=dims["head_dim"], NOPE_DIM=dims["head_dim"] - 64, ROPE_DIM=64,
+            SPLIT_ANGLES=True, BLOCK_R=block_r, BLOCK_NOPE=64,
+            SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+            H2Ptr=hq2, h2_row_stride=hq2.stride(0), HAS_SPAN=True,
+        )
+        q_ref = q_base.clone()
+        apply_lora_q_b(
+            q_ref, q_low, bufs, 0, req_slots, req_scales, fused_rope=True, layer_angles=angles,
+            span_token_slots=span_slots, span_token_scales=span_scales, span_active_flag=sp_gate,
+        )
+        if global_active_val == 0:
+            assert torch.equal(_bf16_bits(q_tri), _bf16_bits(q_base))
+            assert torch.isnan(hq).all() and torch.isnan(hq2).all()
+        else:
+            assert torch.equal(_bf16_bits(q_tri[3]), _bf16_bits(q_base[3]))
+            for row_i in (0, 1, 2, 4):
+                torch.testing.assert_close(q_tri[row_i].float(), q_ref[row_i].float(), atol=2e-2, rtol=2e-2)
+
+        # 3. shared_w2 SwiGLU down + NaN-poisoned h_s, h_s2
+        dn_base = torch.randn((M, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+        dn_base[3] = _inject_bf16_sentinels(dn_base[3])
+        if global_active_val == 0:
+            dn_base = _inject_bf16_sentinels(dn_base)
+        dn_tri = dn_base.clone()
+        hs, hs2 = _nan_f32(M, 16), _nan_f32(M, 16)
+        _lora_swiglu_stage1_kernel[(M,)](
+            bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+            req_slots, req_scales, gu_in, bufs.lora_shared_w2_a, hs,
+            gu_in.stride(0), bufs.lora_shared_w2_a.stride(0), bufs.lora_shared_w2_a.stride(1), bufs.lora_shared_w2_a.stride(2),
+            bufs.lora_active_mask.stride(0), hs.stride(0), 0, PROJ_SHARED_W2, 0.0, 1.0, 0.0,
+            NUM_SLOTS=cfg.slots, WIDTH=dims["shared_intermediate"], BLOCK_K=128, BLOCK_R=block_r,
+            HAS_LIMIT=False, ROUND_SILU=False, CLAMP_AFTER_SILU=False, HAS_ALPHA=False, HAS_BETA=False,
+            SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+            H2Ptr=hs2, h2_row_stride=hs2.stride(0), HAS_SPAN=True,
+        )
+        _lora_stage2_add_kernel[(M, triton.cdiv(dims["hidden_size"], 64))](
+            bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+            req_slots, req_scales, hs, bufs.lora_shared_w2_b, dn_tri,
+            hs.stride(0), bufs.lora_shared_w2_b.stride(0), bufs.lora_shared_w2_b.stride(1), bufs.lora_shared_w2_b.stride(2),
+            dn_tri.stride(0), bufs.lora_active_mask.stride(0), 0, 0, PROJ_SHARED_W2,
+            NUM_SLOTS=cfg.slots, N_OUT=dims["hidden_size"], BLOCK_R=block_r, BLOCK_N=64,
+            SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+            H2Ptr=hs2, h2_row_stride=hs2.stride(0), HAS_SPAN=True,
+        )
+        dn_ref = dn_base.clone()
+        apply_lora_swiglu_down(
+            dn_ref, gu_in, bufs, 0, req_slots, req_scales,
+            span_token_slots=span_slots, span_token_scales=span_scales, span_active_flag=sp_gate,
+        )
+        if global_active_val == 0:
+            assert torch.equal(_bf16_bits(dn_tri), _bf16_bits(dn_base))
+            assert torch.isnan(hs).all() and torch.isnan(hs2).all()
+        else:
+            assert torch.equal(_bf16_bits(dn_tri[3]), _bf16_bits(dn_base[3]))
+            for row_i in (0, 1, 2, 4):
+                torch.testing.assert_close(dn_tri[row_i].float(), dn_ref[row_i].float(), atol=2e-2, rtol=2e-2)
+
+        # 4. Composite wo_a + wo_b (both MXFP8 wo_a AND inv-RoPE wo_a paths) with ALL scratch NaN-poisoned!
+        wo_base = torch.randn((M, dims["hidden_size"]), generator=gen, dtype=torch.bfloat16)
+        wo_base[3] = _inject_bf16_sentinels(wo_base[3])
+        if global_active_val == 0:
+            wo_base = _inject_bf16_sentinels(wo_base)
+        for use_mxfp8_wo_a in (True, False):
+            wo_tri = wo_base.clone()
+            ha1, ha2 = _nan_f32(M, 16), _nan_f32(M, 16)
+            dm_tot = _nan_bf16(M, full_o_mid)
+            hb1, hb2 = _nan_f32(M, 16), _nan_f32(M, 16)
+            if use_mxfp8_wo_a:
+                _lora_wo_a_mxfp8_stage1_kernel[(M,)](
+                    bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+                    req_slots, req_scales, xq_wo, xsc_wo_3d, bufs.lora_wo_a_a, ha1,
+                    xq_wo.stride(0), xq_wo.stride(1), 0, xsc_wo_3d.stride(0), xsc_wo_3d.stride(1),
+                    bufs.lora_wo_a_a.stride(0), bufs.lora_wo_a_a.stride(1), bufs.lora_wo_a_a.stride(2),
+                    bufs.lora_active_mask.stride(0), ha1.stride(0), 0, 0,
+                    NUM_SLOTS=cfg.slots, GROUPS=1, GROUP_WIDTH=full_q_out, X_M_TILES=0, X_K_TILES=0,
+                    SWIZZLED_SCALE=False, BLOCK_K=128, BLOCK_R=block_r,
+                    SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+                    H2Ptr=ha2, h2_row_stride=ha2.stride(0), HAS_SPAN=True,
+                )
+            else:
+                _lora_inv_rope_stage1_kernel[(M,)](
+                    bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+                    req_slots, req_scales, att_in, angles, bufs.lora_wo_a_a, ha1,
+                    att_in.stride(0), att_in.stride(1), angles.stride(0),
+                    bufs.lora_wo_a_a.stride(0), bufs.lora_wo_a_a.stride(1), bufs.lora_wo_a_a.stride(2),
+                    bufs.lora_active_mask.stride(0), ha1.stride(0), 0, 0, PROJ_WO_A,
+                    NUM_SLOTS=cfg.slots, NUM_HEADS=dims["num_heads"], HEAD_DIM=dims["head_dim"],
+                    NOPE_DIM=dims["head_dim"] - 64, SPLIT_ANGLES=True, HAS_ANGLES=True,
+                    BLOCK_R=block_r, BLOCK_NOPE=64,
+                    SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+                    H2Ptr=ha2, h2_row_stride=ha2.stride(0), HAS_SPAN=True,
+                )
+            _lora_stage2_write_kernel[(M, triton.cdiv(full_o_mid, 64))](
+                bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+                req_slots, req_scales, ha1, bufs.lora_wo_a_b, dm_tot,
+                ha1.stride(0), bufs.lora_wo_a_b.stride(0), bufs.lora_wo_a_b.stride(1), bufs.lora_wo_a_b.stride(2),
+                dm_tot.stride(0), bufs.lora_active_mask.stride(0), 0, 0, PROJ_WO_A,
+                NUM_SLOTS=cfg.slots, N_OUT=full_o_mid, BLOCK_R=block_r, BLOCK_N=64,
+                SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+                H2Ptr=ha2, h2_row_stride=ha2.stride(0), HAS_SPAN=True,
+            )
+            _lora_wob_mxfp8_delta_add_kernel[(M, triton.cdiv(dims["hidden_size"], 32))](
+                bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+                req_slots, req_scales, dm_tot, wb_q, wb_sc_2d, wo_tri,
+                dm_tot.stride(0), wb_q.stride(0), wb_sc_2d.stride(0), wo_tri.stride(0),
+                bufs.lora_active_mask.stride(0), 0, PROJ_WO_A,
+                NUM_SLOTS=cfg.slots, HIDDEN=dims["hidden_size"], MID_DIM=full_o_mid,
+                K_TILES=0, SWIZZLED_SCALE=False, BLOCK_N=32, BLOCK_K=64,
+                SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales, HAS_SPAN=True,
+            )
+            _lora_wo_b_stage1_kernel[(M,)](
+                bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+                req_slots, req_scales, mid_in, bufs.lora_global_active, dm_tot, bufs.lora_wo_b_a, hb1,
+                mid_in.stride(0), mid_in.stride(1), 0, 0, dm_tot.stride(0),
+                bufs.lora_wo_b_a.stride(0), bufs.lora_wo_b_a.stride(1), bufs.lora_wo_b_a.stride(2),
+                bufs.lora_active_mask.stride(0), hb1.stride(0), 0, 0,
+                NUM_SLOTS=cfg.slots, MID_DIM=full_o_mid, GROUP_RANK=full_o_mid, MID_K_TILES=0,
+                MID_MODE=0, HAS_DELTA_MID=True, BLOCK_K=128, BLOCK_R=block_r,
+                SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+                H2Ptr=hb2, h2_row_stride=hb2.stride(0), HAS_SPAN=True, HAS_SPAN_WO_A=True,
+            )
+            _lora_stage2_add_kernel[(M, triton.cdiv(dims["hidden_size"], 64))](
+                bufs.lora_global_active, bufs.lora_active_mask, bufs.lora_slot_peft_scale,
+                req_slots, req_scales, hb1, bufs.lora_wo_b_b, wo_tri,
+                hb1.stride(0), bufs.lora_wo_b_b.stride(0), bufs.lora_wo_b_b.stride(1), bufs.lora_wo_b_b.stride(2),
+                wo_tri.stride(0), bufs.lora_active_mask.stride(0), 0, 0, PROJ_WO_B,
+                NUM_SLOTS=cfg.slots, N_OUT=dims["hidden_size"], BLOCK_R=block_r, BLOCK_N=64,
+                SpanGatePtr=sp_gate, SpanSlotsPtr=span_slots, SpanScalesPtr=span_scales,
+                H2Ptr=hb2, h2_row_stride=hb2.stride(0), HAS_SPAN=True,
+            )
+            wo_ref = wo_base.clone()
+            if use_mxfp8_wo_a:
+                apply_lora_wo_ab(
+                    wo_ref, None, bufs, 0, req_slots, req_scales, mid_bf16=mid_in, wo_b_weight=wb_obj,
+                    attended_mxfp8=(xq_wo, xsc_wo, None),
+                    span_token_slots=span_slots, span_token_scales=span_scales, span_active_flag=sp_gate,
+                )
+            else:
+                apply_lora_wo_ab(
+                    wo_ref, att_in, bufs, 0, req_slots, req_scales, layer_angles=angles, split_angles=True,
+                    mid_bf16=mid_in, wo_b_weight=wb_obj,
+                    span_token_slots=span_slots, span_token_scales=span_scales, span_active_flag=sp_gate,
+                )
+            if global_active_val == 0:
+                assert torch.equal(_bf16_bits(wo_tri), _bf16_bits(wo_base))
+                assert torch.isnan(ha1).all() and torch.isnan(ha2).all()
+                assert torch.isnan(dm_tot).all() and torch.isnan(hb1).all() and torch.isnan(hb2).all()
+            else:
+                assert torch.equal(_bf16_bits(wo_tri[3]), _bf16_bits(wo_base[3]))
+                for row_i in (0, 1, 2, 4):
+                    torch.testing.assert_close(wo_tri[row_i].float(), wo_ref[row_i].float(), atol=5e-2, rtol=3e-2)
+
+    # Mode A: idle (global_active == 0) even with uncombined span_gate == 1 -> 0-ULP + zero poison reads!
+    _run_all_fused_triton(0, 1)
+    # Mode B: primary active, span gate off -> primary-only parity + zero poison reads!
+    _run_all_fused_triton(1, 0)
+    # Mode C: BOTH primary & span active simultaneously -> full parity incl. wo_ab cross-terms + zero poison reads!
+    _run_all_fused_triton(1, 1)

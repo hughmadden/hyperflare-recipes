@@ -46,6 +46,7 @@ class PreparedDecoderSuffix:
             samples=metadata.sample_indices.numel(),
             max_query_tokens=window,
             steering=getattr(metadata, "steering_scale", None) is not None,
+            request_slots=getattr(metadata, "request_slots", None) is not None,
         )
         self.replay_start = torch.zeros_like(metadata.starts)
 
@@ -131,6 +132,11 @@ class PreparedDecoderSuffix:
                 None
                 if getattr(source, "steering_scale", None) is None
                 else torch.where(live[:, None], source.steering_scale[indices], 0.0)
+            ),
+            request_slots=(
+                None
+                if getattr(source, "request_slots", None) is None
+                else torch.where(live, source.request_slots[indices], -1)
             ),
         )
         return DecoderSuffix(metadata, indices, live, replay_start)

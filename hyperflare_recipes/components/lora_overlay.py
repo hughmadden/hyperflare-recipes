@@ -291,11 +291,17 @@ def index_select_lora_params(
     )
 
 
-def _resolve_span_gate(
+def _validate_span_gate(
     buffers: LoraOverlayBuffers,
     span_active_flag: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Return a 1-element int32 gate tensor active iff both LoRA and span gate are non-zero."""
+    """Validate optional ``int32[>=1]`` span gate tensor with zero ATen kernel launches.
+
+    Because every fused Triton kernel checks ``buffers.lora_global_active[0] != 0``
+    before inspecting ``SpanGatePtr``, passing ``span_active_flag`` directly
+    (whether pre-combined or raw ``obs_untrusted_active``) is exact with zero
+    per-layer ATen gate ops.
+    """
     if span_active_flag is None:
         return buffers.lora_global_active
     if span_active_flag.ndim != 1 or span_active_flag.numel() < 1 or span_active_flag.dtype != torch.int32:
@@ -304,6 +310,17 @@ def _resolve_span_gate(
         )
     if span_active_flag.device != buffers.lora_global_active.device:
         raise ValueError("span_active_flag must reside on the same device as LoRA buffers")
+    return span_active_flag
+
+
+def _resolve_span_gate(
+    buffers: LoraOverlayBuffers,
+    span_active_flag: torch.Tensor | None,
+) -> torch.Tensor:
+    """Return a 1-element int32 gate tensor active iff both LoRA and span gate are non-zero."""
+    if span_active_flag is None:
+        return buffers.lora_global_active
+    _validate_span_gate(buffers, span_active_flag)
     return ((buffers.lora_global_active[:1] != 0) & (span_active_flag[:1] != 0)).to(torch.int32)
 
 
@@ -625,28 +642,52 @@ def _lora_stage1_kernel(
     HAS_X_SCALE: tl.constexpr,
     SWIZZLED_X_SCALE: tl.constexpr = False,
     X_K_TILES: tl.constexpr = 0,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    peft_scale = tl.load(PeftScalePtr + meta_idx).to(tl.float32)
-    eff_scale = scale * peft_scale
-    if eff_scale == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_eff_scale = p_scale * p_peft
+    p_active = p_valid & (p_eff_rank > 0) & (p_eff_scale != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_eff_scale = s_scale * s_peft
+        s_active = s_valid & (s_eff_rank > 0) & (s_eff_scale != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    p_r_mask = r_offs < p_eff_rank
+    acc_p = tl.zeros((BLOCK_R,), dtype=tl.float32)
     x_base = XPtr + m * x_row_stride
-    a_base = APtr + slot.to(tl.int64) * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    a_p_base = APtr + p_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    if HAS_SPAN:
+        s_r_mask = r_offs < s_eff_rank
+        acc_s = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        a_s_base = APtr + s_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
     if HAS_X_SCALE and SWIZZLED_X_SCALE:
         m_tile = m // 128
         m_inner = m % 128
@@ -670,13 +711,26 @@ def _lora_stage1_kernel(
                     other=127,
                 )
             xv = xv * _ue8m0_to_f32(sc_u8)
-        av = tl.load(
-            a_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
-            mask=k_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(xv[:, None] * av, axis=0)
-    tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
+        if p_active:
+            av = tl.load(
+                a_p_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+                mask=k_mask[:, None] & p_r_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc_p += tl.sum(xv[:, None] * av, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                av_s = tl.load(
+                    a_s_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+                    mask=k_mask[:, None] & s_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_s += tl.sum(xv[:, None] * av_s, axis=0)
+    if p_active:
+        tl.store(HPtr + m * h_row_stride + r_offs, acc_p * p_eff_scale, mask=p_r_mask)
+    if HAS_SPAN:
+        if s_active:
+            tl.store(H2Ptr + m * h2_row_stride + r_offs, acc_s * s_eff_scale, mask=s_r_mask)
 
 
 @triton.jit
@@ -713,24 +767,49 @@ def _lora_dual_stage1_kernel(
     HAS_X_SCALE: tl.constexpr,
     SWIZZLED_X_SCALE: tl.constexpr = False,
     X_K_TILES: tl.constexpr = 0,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H0SPtr=None,
+    H1SPtr=None,
+    h0s_row_stride=0,
+    h1s_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     """Single-launch stage 1 for paired projections sharing input ``x`` (``wq_a+wkv`` or ``shared_w1+w3``)."""
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_base = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
-    eff_r0 = tl.load(ActiveMaskPtr + meta_base + proj_id_0).to(tl.int32)
-    eff_r1 = tl.load(ActiveMaskPtr + meta_base + proj_id_1).to(tl.int32)
-    s0 = scale * tl.load(PeftScalePtr + meta_base + proj_id_0).to(tl.float32)
-    s1 = scale * tl.load(PeftScalePtr + meta_base + proj_id_1).to(tl.float32)
-    active0 = eff_r0 > 0 and s0 != 0.0
-    active1 = eff_r1 > 0 and s1 != 0.0
-    if not active0 and not active1:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta_base = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
+    eff_r0 = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta_base + proj_id_0, mask=p_valid, other=0).to(tl.int32), 0)
+    eff_r1 = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta_base + proj_id_1, mask=p_valid, other=0).to(tl.int32), 0)
+    s0 = p_scale * tl.load(PeftScalePtr + p_meta_base + proj_id_0, mask=p_valid, other=0.0).to(tl.float32)
+    s1 = p_scale * tl.load(PeftScalePtr + p_meta_base + proj_id_1, mask=p_valid, other=0.0).to(tl.float32)
+    active0 = p_valid & (eff_r0 > 0) & (s0 != 0.0)
+    active1 = p_valid & (eff_r1 > 0) & (s1 != 0.0)
+
+    if HAS_SPAN:
+        sp_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        sp_slot = tl.load(SpanSlotsPtr + m, mask=sp_gate, other=-1).to(tl.int32)
+        sp_scale = tl.load(SpanScalesPtr + m, mask=sp_gate, other=0.0).to(tl.float32)
+        sp_valid = sp_gate & (sp_slot >= 0) & (sp_slot < NUM_SLOTS) & (sp_scale != 0.0)
+        sp_safe_slot = tl.where(sp_valid, sp_slot, 0).to(tl.int64)
+        sp_meta_base = sp_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
+        sp_r0 = tl.where(sp_valid, tl.load(ActiveMaskPtr + sp_meta_base + proj_id_0, mask=sp_valid, other=0).to(tl.int32), 0)
+        sp_r1 = tl.where(sp_valid, tl.load(ActiveMaskPtr + sp_meta_base + proj_id_1, mask=sp_valid, other=0).to(tl.int32), 0)
+        sp_s0 = sp_scale * tl.load(PeftScalePtr + sp_meta_base + proj_id_0, mask=sp_valid, other=0.0).to(tl.float32)
+        sp_s1 = sp_scale * tl.load(PeftScalePtr + sp_meta_base + proj_id_1, mask=sp_valid, other=0.0).to(tl.float32)
+        sp_active0 = sp_valid & (sp_r0 > 0) & (sp_s0 != 0.0)
+        sp_active1 = sp_valid & (sp_r1 > 0) & (sp_s1 != 0.0)
+        if not (active0 or active1 or sp_active0 or sp_active1):
+            return
+    else:
+        if not active0 and not active1:
+            return
 
     r_offs = tl.arange(0, BLOCK_R)
     r0_mask = r_offs < eff_r0
@@ -738,8 +817,15 @@ def _lora_dual_stage1_kernel(
     acc0 = tl.zeros((BLOCK_R,), dtype=tl.float32)
     acc1 = tl.zeros((BLOCK_R,), dtype=tl.float32)
     x_base = XPtr + m * x_row_stride
-    a0_base = A0Ptr + slot.to(tl.int64) * a0_slot_stride + tl.cast(layer_offset, tl.int64) * a0_layer_stride
-    a1_base = A1Ptr + slot.to(tl.int64) * a1_slot_stride + tl.cast(layer_offset, tl.int64) * a1_layer_stride
+    a0_base = A0Ptr + p_safe_slot * a0_slot_stride + tl.cast(layer_offset, tl.int64) * a0_layer_stride
+    a1_base = A1Ptr + p_safe_slot * a1_slot_stride + tl.cast(layer_offset, tl.int64) * a1_layer_stride
+    if HAS_SPAN:
+        sp_r0_mask = r_offs < sp_r0
+        sp_r1_mask = r_offs < sp_r1
+        sp_acc0 = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        sp_acc1 = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        sp_a0_base = A0Ptr + sp_safe_slot * a0_slot_stride + tl.cast(layer_offset, tl.int64) * a0_layer_stride
+        sp_a1_base = A1Ptr + sp_safe_slot * a1_slot_stride + tl.cast(layer_offset, tl.int64) * a1_layer_stride
     if HAS_X_SCALE and SWIZZLED_X_SCALE:
         m_tile = m // 128
         m_inner = m % 128
@@ -773,10 +859,30 @@ def _lora_dual_stage1_kernel(
                 other=0.0,
             ).to(tl.float32)
             acc1 += tl.sum(xv[:, None] * a1v, axis=0)
+        if HAS_SPAN:
+            if sp_active0:
+                sp_a0v = tl.load(
+                    sp_a0_base + k_offs[:, None] * a0_k_stride + r_offs[None, :],
+                    mask=k_mask[:, None] & sp_r0_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                sp_acc0 += tl.sum(xv[:, None] * sp_a0v, axis=0)
+            if sp_active1:
+                sp_a1v = tl.load(
+                    sp_a1_base + k_offs[:, None] * a1_k_stride + r_offs[None, :],
+                    mask=k_mask[:, None] & sp_r1_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                sp_acc1 += tl.sum(xv[:, None] * sp_a1v, axis=0)
     if active0:
         tl.store(H0Ptr + m * h0_row_stride + r_offs, acc0 * s0, mask=r0_mask)
     if active1:
         tl.store(H1Ptr + m * h1_row_stride + r_offs, acc1 * s1, mask=r1_mask)
+    if HAS_SPAN:
+        if sp_active0:
+            tl.store(H0SPtr + m * h0s_row_stride + r_offs, sp_acc0 * sp_s0, mask=sp_r0_mask)
+        if sp_active1:
+            tl.store(H1SPtr + m * h1s_row_stride + r_offs, sp_acc1 * sp_s1, mask=sp_r1_mask)
 
 
 @triton.jit
@@ -809,52 +915,113 @@ def _lora_dual_stage2_add_kernel(
     N_OUT_1: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H0SPtr=None,
+    H1SPtr=None,
+    h0s_row_stride=0,
+    h1s_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     """Single-launch stage 2 add for concatenated dual output ``[M, N_OUT_0 + N_OUT_1]``."""
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta_base = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
+
+    if HAS_SPAN:
+        sp_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        sp_slot = tl.load(SpanSlotsPtr + m, mask=sp_gate, other=-1).to(tl.int32)
+        sp_scale = tl.load(SpanScalesPtr + m, mask=sp_gate, other=0.0).to(tl.float32)
+        sp_valid = sp_gate & (sp_slot >= 0) & (sp_slot < NUM_SLOTS) & (sp_scale != 0.0)
+        sp_safe_slot = tl.where(sp_valid, sp_slot, 0).to(tl.int64)
+        sp_meta_base = sp_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
+
     n_block = tl.program_id(1).to(tl.int64)
     col_start = n_block * BLOCK_N
-    meta_base = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
     r_offs = tl.arange(0, BLOCK_R)
     if col_start < N_OUT_0:
-        eff_rank = tl.load(ActiveMaskPtr + meta_base + proj_id_0).to(tl.int32)
-        if eff_rank <= 0 or tl.load(PeftScalePtr + meta_base + proj_id_0).to(tl.float32) == 0.0:
-            return
+        p_r = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta_base + proj_id_0, mask=p_valid, other=0).to(tl.int32), 0)
+        p_s = p_scale * tl.load(PeftScalePtr + p_meta_base + proj_id_0, mask=p_valid, other=0.0).to(tl.float32)
+        p_active = p_valid & (p_r > 0) & (p_s != 0.0)
+        if HAS_SPAN:
+            s_r = tl.where(sp_valid, tl.load(ActiveMaskPtr + sp_meta_base + proj_id_0, mask=sp_valid, other=0).to(tl.int32), 0)
+            s_s = sp_scale * tl.load(PeftScalePtr + sp_meta_base + proj_id_0, mask=sp_valid, other=0.0).to(tl.float32)
+            s_active = sp_valid & (s_r > 0) & (s_s != 0.0)
+            if not p_active and not s_active:
+                return
+        else:
+            if not p_active:
+                return
         local_offs = col_start + tl.arange(0, BLOCK_N)
         n_mask = local_offs < N_OUT_0
-        r_mask = r_offs < eff_rank
-        hv = tl.load(H0Ptr + m * h0_row_stride + r_offs, mask=r_mask, other=0.0).to(tl.float32)
-        b_base = B0Ptr + slot.to(tl.int64) * b0_slot_stride + tl.cast(layer_offset, tl.int64) * b0_layer_stride
-        bv = tl.load(
-            b_base + r_offs[:, None] * b0_r_stride + local_offs[None, :],
-            mask=r_mask[:, None] & n_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        delta = tl.sum(hv[:, None] * bv, axis=0)
+        delta = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        if p_active:
+            p_r_mask = r_offs < p_r
+            hv = tl.load(H0Ptr + m * h0_row_stride + r_offs, mask=p_r_mask, other=0.0).to(tl.float32)
+            b_base = B0Ptr + p_safe_slot * b0_slot_stride + tl.cast(layer_offset, tl.int64) * b0_layer_stride
+            bv = tl.load(
+                b_base + r_offs[:, None] * b0_r_stride + local_offs[None, :],
+                mask=p_r_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            delta += tl.sum(hv[:, None] * bv, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                s_r_mask = r_offs < s_r
+                hv_s = tl.load(H0SPtr + m * h0s_row_stride + r_offs, mask=s_r_mask, other=0.0).to(tl.float32)
+                b_s_base = B0Ptr + sp_safe_slot * b0_slot_stride + tl.cast(layer_offset, tl.int64) * b0_layer_stride
+                bv_s = tl.load(
+                    b_s_base + r_offs[:, None] * b0_r_stride + local_offs[None, :],
+                    mask=s_r_mask[:, None] & n_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                delta += tl.sum(hv_s[:, None] * bv_s, axis=0)
         out_ptrs = OutPtr + m * out_row_stride + local_offs
         cur = tl.load(out_ptrs, mask=n_mask, other=0.0).to(tl.float32)
         tl.store(out_ptrs, (cur + delta).to(OutPtr.dtype.element_ty), mask=n_mask)
     else:
-        eff_rank = tl.load(ActiveMaskPtr + meta_base + proj_id_1).to(tl.int32)
-        if eff_rank <= 0 or tl.load(PeftScalePtr + meta_base + proj_id_1).to(tl.float32) == 0.0:
-            return
+        p_r = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta_base + proj_id_1, mask=p_valid, other=0).to(tl.int32), 0)
+        p_s = p_scale * tl.load(PeftScalePtr + p_meta_base + proj_id_1, mask=p_valid, other=0.0).to(tl.float32)
+        p_active = p_valid & (p_r > 0) & (p_s != 0.0)
+        if HAS_SPAN:
+            s_r = tl.where(sp_valid, tl.load(ActiveMaskPtr + sp_meta_base + proj_id_1, mask=sp_valid, other=0).to(tl.int32), 0)
+            s_s = sp_scale * tl.load(PeftScalePtr + sp_meta_base + proj_id_1, mask=sp_valid, other=0.0).to(tl.float32)
+            s_active = sp_valid & (s_r > 0) & (s_s != 0.0)
+            if not p_active and not s_active:
+                return
+        else:
+            if not p_active:
+                return
         local_offs = (col_start - N_OUT_0) + tl.arange(0, BLOCK_N)
         n_mask = local_offs < N_OUT_1
-        r_mask = r_offs < eff_rank
-        hv = tl.load(H1Ptr + m * h1_row_stride + r_offs, mask=r_mask, other=0.0).to(tl.float32)
-        b_base = B1Ptr + slot.to(tl.int64) * b1_slot_stride + tl.cast(layer_offset, tl.int64) * b1_layer_stride
-        bv = tl.load(
-            b_base + r_offs[:, None] * b1_r_stride + local_offs[None, :],
-            mask=r_mask[:, None] & n_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        delta = tl.sum(hv[:, None] * bv, axis=0)
+        delta = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        if p_active:
+            p_r_mask = r_offs < p_r
+            hv = tl.load(H1Ptr + m * h1_row_stride + r_offs, mask=p_r_mask, other=0.0).to(tl.float32)
+            b_base = B1Ptr + p_safe_slot * b1_slot_stride + tl.cast(layer_offset, tl.int64) * b1_layer_stride
+            bv = tl.load(
+                b_base + r_offs[:, None] * b1_r_stride + local_offs[None, :],
+                mask=p_r_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            delta += tl.sum(hv[:, None] * bv, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                s_r_mask = r_offs < s_r
+                hv_s = tl.load(H1SPtr + m * h1s_row_stride + r_offs, mask=s_r_mask, other=0.0).to(tl.float32)
+                b_s_base = B1Ptr + sp_safe_slot * b1_slot_stride + tl.cast(layer_offset, tl.int64) * b1_layer_stride
+                bv_s = tl.load(
+                    b_s_base + r_offs[:, None] * b1_r_stride + local_offs[None, :],
+                    mask=s_r_mask[:, None] & n_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                delta += tl.sum(hv_s[:, None] * bv_s, axis=0)
         out_ptrs = OutPtr + m * out_row_stride + (N_OUT_0 + local_offs)
         cur = tl.load(out_ptrs, mask=n_mask, other=0.0).to(tl.float32)
         tl.store(out_ptrs, (cur + delta).to(OutPtr.dtype.element_ty), mask=n_mask)
@@ -891,28 +1058,57 @@ def _lora_wo_a_mxfp8_stage1_kernel(
     SWIZZLED_SCALE: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    ExtraGatePtr=None,
+    HAS_EXTRA_GATE: tl.constexpr = False,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     """Stage 1 for ``wo_a`` directly over pre-rotated MXFP8 ``x_q`` (grouped or flat)."""
     if tl.load(GlobalActivePtr) == 0:
         return
+    if HAS_EXTRA_GATE:
+        if tl.load(ExtraGatePtr) == 0:
+            return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_A
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    peft_scale = tl.load(PeftScalePtr + meta_idx).to(tl.float32)
-    eff_scale = scale * peft_scale
-    if eff_scale == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + 3  # PROJ_WO_A
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_eff_scale = p_scale * p_peft
+    p_active = p_valid & (p_eff_rank > 0) & (p_eff_scale != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + 3  # PROJ_WO_A
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_eff_scale = s_scale * s_peft
+        s_active = s_valid & (s_eff_rank > 0) & (s_eff_scale != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
-    a_base = APtr + slot.to(tl.int64) * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    p_r_mask = r_offs < p_eff_rank
+    acc_p = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    a_p_base = APtr + p_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    if HAS_SPAN:
+        s_r_mask = r_offs < s_eff_rank
+        acc_s = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        a_s_base = APtr + s_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
     if SWIZZLED_SCALE:
         m_tile = m // 128
         m_inner = m % 128
@@ -934,13 +1130,26 @@ def _lora_wo_a_mxfp8_stage1_kernel(
             else:
                 sc_u8 = tl.load(XScalePtr + g * sc_g_stride + m * sc_m_stride + kb, mask=k_mask, other=127)
             xv = xq * _ue8m0_to_f32(sc_u8)
-            av = tl.load(
-                a_base + (col_g_base + k_offs)[:, None] * a_k_stride + r_offs[None, :],
-                mask=k_mask[:, None] & r_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            acc += tl.sum(xv[:, None] * av, axis=0)
-    tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
+            if p_active:
+                av = tl.load(
+                    a_p_base + (col_g_base + k_offs)[:, None] * a_k_stride + r_offs[None, :],
+                    mask=k_mask[:, None] & p_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_p += tl.sum(xv[:, None] * av, axis=0)
+            if HAS_SPAN:
+                if s_active:
+                    av_s = tl.load(
+                        a_s_base + (col_g_base + k_offs)[:, None] * a_k_stride + r_offs[None, :],
+                        mask=k_mask[:, None] & s_r_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc_s += tl.sum(xv[:, None] * av_s, axis=0)
+    if p_active:
+        tl.store(HPtr + m * h_row_stride + r_offs, acc_p * p_eff_scale, mask=p_r_mask)
+    if HAS_SPAN:
+        if s_active:
+            tl.store(H2Ptr + m * h2_row_stride + r_offs, acc_s * s_eff_scale, mask=s_r_mask)
 
 
 @triton.jit
@@ -966,34 +1175,67 @@ def _lora_stage2_add_kernel(
     N_OUT: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    if tl.load(PeftScalePtr + meta_idx).to(tl.float32) == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_active = p_valid & (p_eff_rank > 0) & ((p_scale * p_peft) != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_active = s_valid & (s_eff_rank > 0) & ((s_scale * s_peft) != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     n_block = tl.program_id(1).to(tl.int64)
     n_offs = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
     n_mask = n_offs < N_OUT
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    hv = tl.load(HPtr + m * h_row_stride + r_offs, mask=r_mask, other=0.0).to(tl.float32)
-    b_base = BPtr + slot.to(tl.int64) * b_slot_stride + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
-    bv = tl.load(
-        b_base + r_offs[:, None] * b_r_stride + n_offs[None, :],
-        mask=r_mask[:, None] & n_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    delta = tl.sum(hv[:, None] * bv, axis=0)
+    delta = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    if p_active:
+        p_r_mask = r_offs < p_eff_rank
+        hv = tl.load(HPtr + m * h_row_stride + r_offs, mask=p_r_mask, other=0.0).to(tl.float32)
+        b_base = BPtr + p_safe_slot * b_slot_stride + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
+        bv = tl.load(
+            b_base + r_offs[:, None] * b_r_stride + n_offs[None, :],
+            mask=p_r_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        delta += tl.sum(hv[:, None] * bv, axis=0)
+    if HAS_SPAN:
+        if s_active:
+            s_r_mask = r_offs < s_eff_rank
+            hv_s = tl.load(H2Ptr + m * h2_row_stride + r_offs, mask=s_r_mask, other=0.0).to(tl.float32)
+            b_s_base = BPtr + s_safe_slot * b_slot_stride + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
+            bv_s = tl.load(
+                b_s_base + r_offs[:, None] * b_r_stride + n_offs[None, :],
+                mask=s_r_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            delta += tl.sum(hv_s[:, None] * bv_s, axis=0)
     out_ptrs = OutPtr + m * out_row_stride + n_offs
     cur = tl.load(out_ptrs, mask=n_mask, other=0.0).to(tl.float32)
     tl.store(out_ptrs, (cur + delta).to(OutPtr.dtype.element_ty), mask=n_mask)
@@ -1028,42 +1270,81 @@ def _lora_stage2_rope_add_kernel(
     SPLIT_ANGLES: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    if tl.load(PeftScalePtr + meta_idx).to(tl.float32) == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_active = p_valid & (p_eff_rank > 0) & ((p_scale * p_peft) != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_active = s_valid & (s_eff_rank > 0) & ((s_scale * s_peft) != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     head = tl.program_id(1).to(tl.int64)
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    hv = tl.load(HPtr + m * h_row_stride + r_offs, mask=r_mask, other=0.0).to(tl.float32)
-    b_head_base = (
+    p_r_mask = r_offs < p_eff_rank
+    hv_p = tl.load(HPtr + m * h_row_stride + r_offs, mask=p_r_mask & p_active, other=0.0).to(tl.float32)
+    b_p_head_base = (
         BPtr
-        + slot.to(tl.int64) * b_slot_stride
+        + p_safe_slot * b_slot_stride
         + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
         + head * HEAD_DIM
     )
+    if HAS_SPAN:
+        s_r_mask = r_offs < s_eff_rank
+        hv_s = tl.load(H2Ptr + m * h2_row_stride + r_offs, mask=s_r_mask & s_active, other=0.0).to(tl.float32)
+        b_s_head_base = (
+            BPtr
+            + s_safe_slot * b_slot_stride
+            + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
+            + head * HEAD_DIM
+        )
     q_head_base = QueryPtr + m * q_row_stride + head * q_head_stride
 
     for c0 in range(0, NOPE_DIM, BLOCK_NOPE):
         c_offs = c0 + tl.arange(0, BLOCK_NOPE)
         c_mask = c_offs < NOPE_DIM
-        bv = tl.load(
-            b_head_base + r_offs[:, None] * b_r_stride + c_offs[None, :],
-            mask=r_mask[:, None] & c_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        delta = tl.sum(hv[:, None] * bv, axis=0)
+        delta = tl.zeros((BLOCK_NOPE,), dtype=tl.float32)
+        if p_active:
+            bv = tl.load(
+                b_p_head_base + r_offs[:, None] * b_r_stride + c_offs[None, :],
+                mask=p_r_mask[:, None] & c_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            delta += tl.sum(hv_p[:, None] * bv, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                bv_s = tl.load(
+                    b_s_head_base + r_offs[:, None] * b_r_stride + c_offs[None, :],
+                    mask=s_r_mask[:, None] & c_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                delta += tl.sum(hv_s[:, None] * bv_s, axis=0)
         q_ptrs = q_head_base + c_offs
         cur = tl.load(q_ptrs, mask=c_mask, other=0.0).to(tl.float32)
         tl.store(q_ptrs, (cur + delta).to(QueryPtr.dtype.element_ty), mask=c_mask)
@@ -1071,18 +1352,35 @@ def _lora_stage2_rope_add_kernel(
     pair = tl.arange(0, 32)
     even_col = NOPE_DIM + 2 * pair
     odd_col = even_col + 1
-    b_even = tl.load(
-        b_head_base + r_offs[:, None] * b_r_stride + even_col[None, :],
-        mask=r_mask[:, None],
-        other=0.0,
-    ).to(tl.float32)
-    b_odd = tl.load(
-        b_head_base + r_offs[:, None] * b_r_stride + odd_col[None, :],
-        mask=r_mask[:, None],
-        other=0.0,
-    ).to(tl.float32)
-    da = tl.sum(hv[:, None] * b_even, axis=0)
-    db = tl.sum(hv[:, None] * b_odd, axis=0)
+    da = tl.zeros((32,), dtype=tl.float32)
+    db = tl.zeros((32,), dtype=tl.float32)
+    if p_active:
+        b_even = tl.load(
+            b_p_head_base + r_offs[:, None] * b_r_stride + even_col[None, :],
+            mask=p_r_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        b_odd = tl.load(
+            b_p_head_base + r_offs[:, None] * b_r_stride + odd_col[None, :],
+            mask=p_r_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        da += tl.sum(hv_p[:, None] * b_even, axis=0)
+        db += tl.sum(hv_p[:, None] * b_odd, axis=0)
+    if HAS_SPAN:
+        if s_active:
+            bs_even = tl.load(
+                b_s_head_base + r_offs[:, None] * b_r_stride + even_col[None, :],
+                mask=s_r_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            bs_odd = tl.load(
+                b_s_head_base + r_offs[:, None] * b_r_stride + odd_col[None, :],
+                mask=s_r_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            da += tl.sum(hv_s[:, None] * bs_even, axis=0)
+            db += tl.sum(hv_s[:, None] * bs_odd, axis=0)
     if SPLIT_ANGLES:
         cos = tl.load(AnglesPtr + m * angles_row_stride + pair).to(tl.float32)
         sin = tl.load(AnglesPtr + m * angles_row_stride + 32 + pair).to(tl.float32)
@@ -1127,29 +1425,53 @@ def _lora_swiglu_stage1_kernel(
     CLAMP_AFTER_SILU: tl.constexpr,
     HAS_ALPHA: tl.constexpr,
     HAS_BETA: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    peft_scale = tl.load(PeftScalePtr + meta_idx).to(tl.float32)
-    eff_scale = scale * peft_scale
-    if eff_scale == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_eff_scale = p_scale * p_peft
+    p_active = p_valid & (p_eff_rank > 0) & (p_eff_scale != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_eff_scale = s_scale * s_peft
+        s_active = s_valid & (s_eff_rank > 0) & (s_eff_scale != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    p_r_mask = r_offs < p_eff_rank
+    acc_p = tl.zeros((BLOCK_R,), dtype=tl.float32)
     gate_base = GateUpPtr + m * gu_row_stride
     up_base = gate_base + WIDTH
-    a_base = APtr + slot.to(tl.int64) * a_slot_stride + tl.cast(layer_offset, tl.int64) * a_layer_stride
+    a_p_base = APtr + p_safe_slot * a_slot_stride + tl.cast(layer_offset, tl.int64) * a_layer_stride
+    if HAS_SPAN:
+        s_r_mask = r_offs < s_eff_rank
+        acc_s = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        a_s_base = APtr + s_safe_slot * a_slot_stride + tl.cast(layer_offset, tl.int64) * a_layer_stride
     for k0 in range(0, WIDTH, BLOCK_K):
         k_offs = k0 + tl.arange(0, BLOCK_K)
         k_mask = k_offs < WIDTH
@@ -1167,13 +1489,26 @@ def _lora_swiglu_stage1_kernel(
             act = act.to(tl.bfloat16).to(tl.float32)
         up_term = (up + swiglu_beta) if HAS_BETA else up
         xv = (act * up_term).to(tl.bfloat16).to(tl.float32)
-        av = tl.load(
-            a_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
-            mask=k_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(xv[:, None] * av, axis=0)
-    tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
+        if p_active:
+            av = tl.load(
+                a_p_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+                mask=k_mask[:, None] & p_r_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc_p += tl.sum(xv[:, None] * av, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                av_s = tl.load(
+                    a_s_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+                    mask=k_mask[:, None] & s_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_s += tl.sum(xv[:, None] * av_s, axis=0)
+    if p_active:
+        tl.store(HPtr + m * h_row_stride + r_offs, acc_p * p_eff_scale, mask=p_r_mask)
+    if HAS_SPAN:
+        if s_active:
+            tl.store(H2Ptr + m * h2_row_stride + r_offs, acc_s * s_eff_scale, mask=s_r_mask)
 
 
 @triton.jit
@@ -1206,26 +1541,46 @@ def _lora_inv_rope_stage1_kernel(
     HAS_ANGLES: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    peft_scale = tl.load(PeftScalePtr + meta_idx).to(tl.float32)
-    eff_scale = scale * peft_scale
-    if eff_scale == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_eff_scale = p_scale * p_peft
+    p_active = p_valid & (p_eff_rank > 0) & (p_eff_scale != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_eff_scale = s_scale * s_peft
+        s_active = s_valid & (s_eff_rank > 0) & (s_eff_scale != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    p_r_mask = r_offs < p_eff_rank
+    acc_p = tl.zeros((BLOCK_R,), dtype=tl.float32)
     pair = tl.arange(0, 32)
     if HAS_ANGLES:
         if SPLIT_ANGLES:
@@ -1234,7 +1589,11 @@ def _lora_inv_rope_stage1_kernel(
         else:
             cos = tl.load(AnglesPtr + m * angles_row_stride + 2 * pair).to(tl.float32)
             sin = tl.load(AnglesPtr + m * angles_row_stride + 2 * pair + 1).to(tl.float32)
-    a_base = APtr + slot.to(tl.int64) * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    a_p_base = APtr + p_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    if HAS_SPAN:
+        s_r_mask = r_offs < s_eff_rank
+        acc_s = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        a_s_base = APtr + s_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
     att_row = AttendedPtr + m * att_row_stride
     for head in range(0, NUM_HEADS):
         head_ptr = att_row + head * att_head_stride
@@ -1243,12 +1602,21 @@ def _lora_inv_rope_stage1_kernel(
             c_offs = c0 + tl.arange(0, BLOCK_NOPE)
             c_mask = c_offs < NOPE_DIM
             xv = tl.load(head_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-            av = tl.load(
-                a_base + (k_head + c_offs)[:, None] * a_k_stride + r_offs[None, :],
-                mask=c_mask[:, None] & r_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            acc += tl.sum(xv[:, None] * av, axis=0)
+            if p_active:
+                av = tl.load(
+                    a_p_base + (k_head + c_offs)[:, None] * a_k_stride + r_offs[None, :],
+                    mask=c_mask[:, None] & p_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_p += tl.sum(xv[:, None] * av, axis=0)
+            if HAS_SPAN:
+                if s_active:
+                    av_s = tl.load(
+                        a_s_base + (k_head + c_offs)[:, None] * a_k_stride + r_offs[None, :],
+                        mask=c_mask[:, None] & s_r_mask[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc_s += tl.sum(xv[:, None] * av_s, axis=0)
         even_col = NOPE_DIM + 2 * pair
         odd_col = even_col + 1
         xa = tl.load(head_ptr + even_col).to(tl.float32)
@@ -1260,18 +1628,36 @@ def _lora_inv_rope_stage1_kernel(
         else:
             ra = xa
             rb = xb
-        a_even = tl.load(
-            a_base + (k_head + even_col)[:, None] * a_k_stride + r_offs[None, :],
-            mask=r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        a_odd = tl.load(
-            a_base + (k_head + odd_col)[:, None] * a_k_stride + r_offs[None, :],
-            mask=r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(ra[:, None] * a_even + rb[:, None] * a_odd, axis=0)
-    tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
+        if p_active:
+            a_even = tl.load(
+                a_p_base + (k_head + even_col)[:, None] * a_k_stride + r_offs[None, :],
+                mask=p_r_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            a_odd = tl.load(
+                a_p_base + (k_head + odd_col)[:, None] * a_k_stride + r_offs[None, :],
+                mask=p_r_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc_p += tl.sum(ra[:, None] * a_even + rb[:, None] * a_odd, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                as_even = tl.load(
+                    a_s_base + (k_head + even_col)[:, None] * a_k_stride + r_offs[None, :],
+                    mask=s_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                as_odd = tl.load(
+                    a_s_base + (k_head + odd_col)[:, None] * a_k_stride + r_offs[None, :],
+                    mask=s_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_s += tl.sum(ra[:, None] * as_even + rb[:, None] * as_odd, axis=0)
+    if p_active:
+        tl.store(HPtr + m * h_row_stride + r_offs, acc_p * p_eff_scale, mask=p_r_mask)
+    if HAS_SPAN:
+        if s_active:
+            tl.store(H2Ptr + m * h2_row_stride + r_offs, acc_s * s_eff_scale, mask=s_r_mask)
 
 
 @triton.jit
@@ -1297,34 +1683,67 @@ def _lora_stage2_write_kernel(
     N_OUT: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    eff_rank = tl.load(ActiveMaskPtr + meta_idx).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    if tl.load(PeftScalePtr + meta_idx).to(tl.float32) == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_active = p_valid & (p_eff_rank > 0) & ((p_scale * p_peft) != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_active = s_valid & (s_eff_rank > 0) & ((s_scale * s_peft) != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     n_block = tl.program_id(1).to(tl.int64)
     n_offs = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
     n_mask = n_offs < N_OUT
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    hv = tl.load(HPtr + m * h_row_stride + r_offs, mask=r_mask, other=0.0).to(tl.float32)
-    b_base = BPtr + slot.to(tl.int64) * b_slot_stride + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
-    bv = tl.load(
-        b_base + r_offs[:, None] * b_r_stride + n_offs[None, :],
-        mask=r_mask[:, None] & n_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    delta = tl.sum(hv[:, None] * bv, axis=0)
+    delta = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    if p_active:
+        p_r_mask = r_offs < p_eff_rank
+        hv = tl.load(HPtr + m * h_row_stride + r_offs, mask=p_r_mask, other=0.0).to(tl.float32)
+        b_base = BPtr + p_safe_slot * b_slot_stride + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
+        bv = tl.load(
+            b_base + r_offs[:, None] * b_r_stride + n_offs[None, :],
+            mask=p_r_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        delta += tl.sum(hv[:, None] * bv, axis=0)
+    if HAS_SPAN:
+        if s_active:
+            s_r_mask = r_offs < s_eff_rank
+            hv_s = tl.load(H2Ptr + m * h2_row_stride + r_offs, mask=s_r_mask, other=0.0).to(tl.float32)
+            b_s_base = BPtr + s_safe_slot * b_slot_stride + tl.cast(b_layer_offset, tl.int64) * b_layer_stride
+            bv_s = tl.load(
+                b_s_base + r_offs[:, None] * b_r_stride + n_offs[None, :],
+                mask=s_r_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            delta += tl.sum(hv_s[:, None] * bv_s, axis=0)
     tl.store(DeltaPtr + m * delta_row_stride + n_offs, delta.to(DeltaPtr.dtype.element_ty), mask=n_mask)
 
 
@@ -1353,20 +1772,39 @@ def _lora_wob_mxfp8_delta_add_kernel(
     SWIZZLED_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    HAS_SPAN: tl.constexpr = False,
 ):
     """Add ``DeltaMid @ W_b^T`` into ``Out`` using exact MXFP8 dequantization, gated on ``wo_a`` activity."""
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_idx = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
-    if tl.load(ActiveMaskPtr + meta_idx).to(tl.int32) <= 0:
-        return
-    if tl.load(PeftScalePtr + meta_idx).to(tl.float32) == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta, mask=p_valid, other=0).to(tl.int32), 0)
+    p_peft = tl.load(PeftScalePtr + p_meta, mask=p_valid, other=0.0).to(tl.float32)
+    p_active = p_valid & (p_eff_rank > 0) & ((p_scale * p_peft) != 0.0)
+
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + proj_id
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta, mask=s_valid, other=0).to(tl.int32), 0)
+        s_peft = tl.load(PeftScalePtr + s_meta, mask=s_valid, other=0.0).to(tl.float32)
+        s_active = s_valid & (s_eff_rank > 0) & ((s_scale * s_peft) != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
 
     n_block = tl.program_id(1).to(tl.int64)
     n_offs = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1437,35 +1875,64 @@ def _lora_wo_b_stage1_kernel(
     HAS_DELTA_MID: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    SpanGatePtr=None,
+    SpanSlotsPtr=None,
+    SpanScalesPtr=None,
+    H2Ptr=None,
+    h2_row_stride=0,
+    HAS_SPAN: tl.constexpr = False,
+    HAS_SPAN_WO_A: tl.constexpr = False,
+    HAS_PRIMARY_WO_A: tl.constexpr = True,
 ):
     if tl.load(GlobalActivePtr) == 0:
         return
     m = tl.program_id(0).to(tl.int64)
-    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
-    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
-    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
-        return
-    meta_b = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_B
-    eff_rank = tl.load(ActiveMaskPtr + meta_b).to(tl.int32)
-    if eff_rank <= 0:
-        return
-    peft_scale = tl.load(PeftScalePtr + meta_b).to(tl.float32)
-    eff_scale = scale * peft_scale
-    if eff_scale == 0.0:
-        return
+    p_slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    p_scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    p_valid = (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+    p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+    p_meta_base = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
+    p_eff_rank = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta_base + 4, mask=p_valid, other=0).to(tl.int32), 0)  # PROJ_WO_B
+    p_peft = tl.load(PeftScalePtr + p_meta_base + 4, mask=p_valid, other=0.0).to(tl.float32)  # PROJ_WO_B
+    p_eff_scale = p_scale * p_peft
+    p_active = p_valid & (p_eff_rank > 0) & (p_eff_scale != 0.0)
 
-    wo_a_active = False
+    if HAS_SPAN:
+        s_gate = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate, other=0.0).to(tl.float32)
+        s_valid = s_gate & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        s_meta_base = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8
+        s_eff_rank = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta_base + 4, mask=s_valid, other=0).to(tl.int32), 0)  # PROJ_WO_B
+        s_peft = tl.load(PeftScalePtr + s_meta_base + 4, mask=s_valid, other=0.0).to(tl.float32)  # PROJ_WO_B
+        s_eff_scale = s_scale * s_peft
+        s_active = s_valid & (s_eff_rank > 0) & (s_eff_scale != 0.0)
+        if not p_active and not s_active:
+            return
+    else:
+        if not p_active:
+            return
+
     if HAS_DELTA_MID:
-        meta_a = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_A
-        wo_a_active = (
-            tl.load(ActiveMaskPtr + meta_a).to(tl.int32) > 0
-            and tl.load(PeftScalePtr + meta_a).to(tl.float32) != 0.0
-        )
+        if HAS_PRIMARY_WO_A:
+            p_ra = tl.where(p_valid, tl.load(ActiveMaskPtr + p_meta_base + 3, mask=p_valid, other=0).to(tl.int32), 0)  # PROJ_WO_A
+            p_pa = tl.load(PeftScalePtr + p_meta_base + 3, mask=p_valid, other=0.0).to(tl.float32)  # PROJ_WO_A
+            wo_a_active = p_valid & (p_ra > 0) & ((p_scale * p_pa) != 0.0)
+        if HAS_SPAN and HAS_SPAN_WO_A:
+            s_ra = tl.where(s_valid, tl.load(ActiveMaskPtr + s_meta_base + 3, mask=s_valid, other=0).to(tl.int32), 0)  # PROJ_WO_A
+            s_pa = tl.load(PeftScalePtr + s_meta_base + 3, mask=s_valid, other=0.0).to(tl.float32)  # PROJ_WO_A
+            s_a_active = s_valid & (s_ra > 0) & ((s_scale * s_pa) != 0.0)
+            wo_a_active = (wo_a_active | s_a_active) if HAS_PRIMARY_WO_A else s_a_active
 
     r_offs = tl.arange(0, BLOCK_R)
-    r_mask = r_offs < eff_rank
-    acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
-    a_base = APtr + slot.to(tl.int64) * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    p_r_mask = r_offs < p_eff_rank
+    acc_p = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    a_p_base = APtr + p_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    if HAS_SPAN:
+        s_r_mask = r_offs < s_eff_rank
+        acc_s = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        a_s_base = APtr + s_safe_slot * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
     for k0 in range(0, MID_DIM, BLOCK_K):
         k_offs = k0 + tl.arange(0, BLOCK_K)
         k_mask = k_offs < MID_DIM
@@ -1494,15 +1961,29 @@ def _lora_wo_b_stage1_kernel(
             else:
                 sc_u8 = tl.load(MidScalePtr + m * mid_scale_row_stride + kb, mask=k_mask, other=127)
             mv = mq * _ue8m0_to_f32(sc_u8)
-        if HAS_DELTA_MID and wo_a_active:
-            mv = mv + tl.load(DeltaMidPtr + m * dm_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-        av = tl.load(
-            a_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
-            mask=k_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(mv[:, None] * av, axis=0)
-    tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
+        if HAS_DELTA_MID:
+            if wo_a_active:
+                mv = mv + tl.load(DeltaMidPtr + m * dm_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        if p_active:
+            av = tl.load(
+                a_p_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+                mask=k_mask[:, None] & p_r_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc_p += tl.sum(mv[:, None] * av, axis=0)
+        if HAS_SPAN:
+            if s_active:
+                av_s = tl.load(
+                    a_s_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+                    mask=k_mask[:, None] & s_r_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_s += tl.sum(mv[:, None] * av_s, axis=0)
+    if p_active:
+        tl.store(HPtr + m * h_row_stride + r_offs, acc_p * p_eff_scale, mask=p_r_mask)
+    if HAS_SPAN:
+        if s_active:
+            tl.store(H2Ptr + m * h2_row_stride + r_offs, acc_s * s_eff_scale, mask=s_r_mask)
 
 
 @triton.jit
@@ -1555,7 +2036,7 @@ def _lora_wo_b_dual_stage1_kernel(
     scale = tl.load(TokenScalesPtr + m).to(tl.float32)
     if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
         return
-    meta_b = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_B
+    meta_b = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + 4  # PROJ_WO_B
     eff_rank = tl.load(ActiveMaskPtr + meta_b).to(tl.int32)
     if eff_rank <= 0:
         return
@@ -1564,37 +2045,27 @@ def _lora_wo_b_dual_stage1_kernel(
     if eff_scale == 0.0:
         return
 
-    wo_a_1_active = False
     if HAS_DELTA_MID_1:
-        if tl.load(PrimaryGatePtr) != 0:
-            p_slot = tl.load(PrimarySlotsPtr + m).to(tl.int32)
-            p_scale = tl.load(PrimaryScalesPtr + m).to(tl.float32)
-            if p_slot >= 0 and p_slot < NUM_SLOTS and p_scale != 0.0:
-                meta_a1 = (
-                    p_slot.to(tl.int64) * mask_slot_stride
-                    + tl.cast(layer_offset, tl.int64) * 8
-                    + PROJ_WO_A
-                )
-                wo_a_1_active = (
-                    tl.load(ActiveMaskPtr + meta_a1).to(tl.int32) > 0
-                    and tl.load(PeftScalePtr + meta_a1).to(tl.float32) != 0.0
-                )
+        p_gate_on = tl.load(PrimaryGatePtr).to(tl.int32) != 0
+        p_slot = tl.load(PrimarySlotsPtr + m, mask=p_gate_on, other=-1).to(tl.int32)
+        p_scale = tl.load(PrimaryScalesPtr + m, mask=p_gate_on, other=0.0).to(tl.float32)
+        p_valid = p_gate_on & (p_slot >= 0) & (p_slot < NUM_SLOTS) & (p_scale != 0.0)
+        p_safe_slot = tl.where(p_valid, p_slot, 0).to(tl.int64)
+        meta_a1 = p_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + 3  # PROJ_WO_A
+        p_ra = tl.where(p_valid, tl.load(ActiveMaskPtr + meta_a1, mask=p_valid, other=0).to(tl.int32), 0)
+        p_pa = tl.load(PeftScalePtr + meta_a1, mask=p_valid, other=0.0).to(tl.float32)
+        wo_a_1_active = p_valid & (p_ra > 0) & ((p_scale * p_pa) != 0.0)
 
-    wo_a_2_active = False
     if HAS_DELTA_MID_2:
-        if tl.load(SpanGatePtr) != 0:
-            s_slot = tl.load(SpanSlotsPtr + m).to(tl.int32)
-            s_scale = tl.load(SpanScalesPtr + m).to(tl.float32)
-            if s_slot >= 0 and s_slot < NUM_SLOTS and s_scale != 0.0:
-                meta_a2 = (
-                    s_slot.to(tl.int64) * mask_slot_stride
-                    + tl.cast(layer_offset, tl.int64) * 8
-                    + PROJ_WO_A
-                )
-                wo_a_2_active = (
-                    tl.load(ActiveMaskPtr + meta_a2).to(tl.int32) > 0
-                    and tl.load(PeftScalePtr + meta_a2).to(tl.float32) != 0.0
-                )
+        s_gate_on = tl.load(SpanGatePtr).to(tl.int32) != 0
+        s_slot = tl.load(SpanSlotsPtr + m, mask=s_gate_on, other=-1).to(tl.int32)
+        s_scale = tl.load(SpanScalesPtr + m, mask=s_gate_on, other=0.0).to(tl.float32)
+        s_valid = s_gate_on & (s_slot >= 0) & (s_slot < NUM_SLOTS) & (s_scale != 0.0)
+        s_safe_slot = tl.where(s_valid, s_slot, 0).to(tl.int64)
+        meta_a2 = s_safe_slot * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + 3  # PROJ_WO_A
+        s_ra = tl.where(s_valid, tl.load(ActiveMaskPtr + meta_a2, mask=s_valid, other=0).to(tl.int32), 0)
+        s_pa = tl.load(PeftScalePtr + meta_a2, mask=s_valid, other=0.0).to(tl.float32)
+        wo_a_2_active = s_valid & (s_ra > 0) & ((s_scale * s_pa) != 0.0)
 
     r_offs = tl.arange(0, BLOCK_R)
     r_mask = r_offs < eff_rank
@@ -1628,10 +2099,12 @@ def _lora_wo_b_dual_stage1_kernel(
             else:
                 sc_u8 = tl.load(MidScalePtr + m * mid_scale_row_stride + kb, mask=k_mask, other=127)
             mv = mq * _ue8m0_to_f32(sc_u8)
-        if HAS_DELTA_MID_1 and wo_a_1_active:
-            mv = mv + tl.load(DeltaMid1Ptr + m * dm1_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-        if HAS_DELTA_MID_2 and wo_a_2_active:
-            mv = mv + tl.load(DeltaMid2Ptr + m * dm2_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        if HAS_DELTA_MID_1:
+            if wo_a_1_active:
+                mv = mv + tl.load(DeltaMid1Ptr + m * dm1_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        if HAS_DELTA_MID_2:
+            if wo_a_2_active:
+                mv = mv + tl.load(DeltaMid2Ptr + m * dm2_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
         av = tl.load(
             a_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
             mask=k_mask[:, None] & r_mask[None, :],
@@ -1896,10 +2369,20 @@ def _apply_lora_linear_single(
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
     gate_ptr: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, n_out = out.shape
     k_in = x.shape[1]
     _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
+    has_span = span_token_slots is not None and span_token_scales is not None
+    if has_span:
+        assert span_token_slots is not None and span_token_scales is not None
+        _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, out.device)
+        span_gate = _validate_span_gate(buffers, span_active_flag)
+    else:
+        span_gate = None
     meta_off, a_off, b_off = _ab_layer_offsets(buffers, layer_idx, proj_id, full=full)
     a_buf, b_buf = buffers.proj_ab(proj_id, full=full)
     if a_buf.shape[2] != k_in or b_buf.shape[3] != n_out:
@@ -1910,7 +2393,7 @@ def _apply_lora_linear_single(
     if rows == 0:
         return out
     if out.device.type != "cuda":
-        return _apply_lora_linear_cpu(
+        _apply_lora_linear_cpu(
             out,
             x,
             buffers,
@@ -1923,11 +2406,32 @@ def _apply_lora_linear_single(
             x_scale_mma=x_scale_mma,
             gate_flag=gate_ptr,
         )
+        if has_span:
+            assert span_token_slots is not None and span_token_scales is not None
+            _apply_lora_linear_cpu(
+                out,
+                x,
+                buffers,
+                layer_idx,
+                proj_id,
+                span_token_slots,
+                span_token_scales,
+                full=full,
+                x_scale_rows=x_scale_rows,
+                x_scale_mma=x_scale_mma,
+                gate_flag=span_gate,
+            )
+        return out
 
     active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
     h_buf = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+    h2_buf = (
+        torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+        if has_span
+        else torch.empty((1, 1), dtype=torch.float32, device=out.device)
+    )
     x_sc_ptr, x_sc_stride, x_k_tiles, has_x_scale, swizzled_x = _prepare_mxfp8_x_scale(
         x_scale_rows, x_scale_mma, rows, buffers.lora_global_active
     )
@@ -1958,6 +2462,12 @@ def _apply_lora_linear_single(
         HAS_X_SCALE=has_x_scale,
         SWIZZLED_X_SCALE=swizzled_x,
         X_K_TILES=x_k_tiles,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H2Ptr=h2_buf,
+        h2_row_stride=h2_buf.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     block_n = 64
@@ -1983,6 +2493,12 @@ def _apply_lora_linear_single(
         N_OUT=n_out,
         BLOCK_R=block_r,
         BLOCK_N=block_n,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H2Ptr=h2_buf,
+        h2_row_stride=h2_buf.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     return out
@@ -2009,7 +2525,7 @@ def apply_lora_linear(
         raise ValueError("apply_lora_linear expects 2D out [M, N] and x [M, K] with matching rows")
     if out.stride(1) != 1 or x.stride(1) != 1:
         raise ValueError("apply_lora_linear requires unit inner stride on out and x")
-    _apply_lora_linear_single(
+    return _apply_lora_linear_single(
         out,
         x,
         buffers,
@@ -2020,23 +2536,10 @@ def apply_lora_linear(
         full=full,
         x_scale_rows=x_scale_rows,
         x_scale_mma=x_scale_mma,
+        span_token_slots=span_token_slots,
+        span_token_scales=span_token_scales,
+        span_active_flag=span_active_flag,
     )
-    if span_token_slots is not None and span_token_scales is not None:
-        span_gate = _resolve_span_gate(buffers, span_active_flag)
-        _apply_lora_linear_single(
-            out,
-            x,
-            buffers,
-            layer_idx,
-            proj_id,
-            span_token_slots,
-            span_token_scales,
-            full=full,
-            x_scale_rows=x_scale_rows,
-            x_scale_mma=x_scale_mma,
-            gate_ptr=span_gate,
-        )
-    return out
 
 
 def _apply_lora_dual_linear_single(
@@ -2052,10 +2555,20 @@ def _apply_lora_dual_linear_single(
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
     gate_ptr: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, total_out = out.shape
     k_in = x.shape[1]
     meta_off = _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
+    has_span = span_token_slots is not None and span_token_scales is not None
+    if has_span:
+        assert span_token_slots is not None and span_token_scales is not None
+        _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, out.device)
+        span_gate = _validate_span_gate(buffers, span_active_flag)
+    else:
+        span_gate = None
     a0, b0 = buffers.proj_ab(proj_id_0)
     a1, b1 = buffers.proj_ab(proj_id_1)
     n0 = int(b0.shape[3])
@@ -2092,6 +2605,32 @@ def _apply_lora_dual_linear_single(
             x_scale_mma=x_scale_mma,
             gate_flag=gate_ptr,
         )
+        if has_span:
+            assert span_token_slots is not None and span_token_scales is not None
+            _apply_lora_linear_cpu(
+                out[:, :n0],
+                x,
+                buffers,
+                layer_idx,
+                proj_id_0,
+                span_token_slots,
+                span_token_scales,
+                x_scale_rows=x_scale_rows,
+                x_scale_mma=x_scale_mma,
+                gate_flag=span_gate,
+            )
+            _apply_lora_linear_cpu(
+                out[:, n0:],
+                x,
+                buffers,
+                layer_idx,
+                proj_id_1,
+                span_token_slots,
+                span_token_scales,
+                x_scale_rows=x_scale_rows,
+                x_scale_mma=x_scale_mma,
+                gate_flag=span_gate,
+            )
         return out
 
     block_n = 64 if (n0 % 64 == 0 and n1 % 64 == 0) else (32 if (n0 % 32 == 0 and n1 % 32 == 0) else 16)
@@ -2099,10 +2638,14 @@ def _apply_lora_dual_linear_single(
         _apply_lora_linear_single(
             out[:, :n0], x, buffers, layer_idx, proj_id_0, token_slots, token_scales,
             x_scale_rows=x_scale_rows, x_scale_mma=x_scale_mma, gate_ptr=gate_ptr,
+            span_token_slots=span_token_slots, span_token_scales=span_token_scales,
+            span_active_flag=span_active_flag,
         )
         _apply_lora_linear_single(
             out[:, n0:], x, buffers, layer_idx, proj_id_1, token_slots, token_scales,
             x_scale_rows=x_scale_rows, x_scale_mma=x_scale_mma, gate_ptr=gate_ptr,
+            span_token_slots=span_token_slots, span_token_scales=span_token_scales,
+            span_active_flag=span_active_flag,
         )
         return out
 
@@ -2111,6 +2654,16 @@ def _apply_lora_dual_linear_single(
     block_r = max(16, triton.next_power_of_2(max_rank))
     h0 = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
     h1 = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+    h0_s = (
+        torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+        if has_span
+        else torch.empty((1, 1), dtype=torch.float32, device=out.device)
+    )
+    h1_s = (
+        torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+        if has_span
+        else torch.empty((1, 1), dtype=torch.float32, device=out.device)
+    )
     x_sc_ptr, x_sc_stride, x_k_tiles, has_x_scale, swizzled_x = _prepare_mxfp8_x_scale(
         x_scale_rows, x_scale_mma, rows, buffers.lora_global_active
     )
@@ -2147,6 +2700,14 @@ def _apply_lora_dual_linear_single(
         HAS_X_SCALE=has_x_scale,
         SWIZZLED_X_SCALE=swizzled_x,
         X_K_TILES=x_k_tiles,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H0SPtr=h0_s,
+        H1SPtr=h1_s,
+        h0s_row_stride=h0_s.stride(0) if has_span else 0,
+        h1s_row_stride=h1_s.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     torch.library.wrap_triton(_lora_dual_stage2_add_kernel)[(rows, triton.cdiv(total_out, block_n))](
@@ -2178,6 +2739,14 @@ def _apply_lora_dual_linear_single(
         N_OUT_1=n1,
         BLOCK_R=block_r,
         BLOCK_N=block_n,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H0SPtr=h0_s,
+        H1SPtr=h1_s,
+        h0s_row_stride=h0_s.stride(0) if has_span else 0,
+        h1s_row_stride=h1_s.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     return out
@@ -2204,7 +2773,7 @@ def _apply_lora_dual_linear(
         raise ValueError("dual LoRA expects 2D out [M, N0+N1] and x [M, K] with matching rows")
     if out.stride(1) != 1 or x.stride(1) != 1:
         raise ValueError("dual LoRA requires unit inner stride on out and x")
-    _apply_lora_dual_linear_single(
+    return _apply_lora_dual_linear_single(
         out,
         x,
         buffers,
@@ -2215,23 +2784,10 @@ def _apply_lora_dual_linear(
         token_scales,
         x_scale_rows=x_scale_rows,
         x_scale_mma=x_scale_mma,
+        span_token_slots=span_token_slots,
+        span_token_scales=span_token_scales,
+        span_active_flag=span_active_flag,
     )
-    if span_token_slots is not None and span_token_scales is not None:
-        span_gate = _resolve_span_gate(buffers, span_active_flag)
-        _apply_lora_dual_linear_single(
-            out,
-            x,
-            buffers,
-            layer_idx,
-            proj_id_0,
-            proj_id_1,
-            span_token_slots,
-            span_token_scales,
-            x_scale_rows=x_scale_rows,
-            x_scale_mma=x_scale_mma,
-            gate_ptr=span_gate,
-        )
-    return out
 
 
 def apply_lora_qkv_a(
@@ -2313,6 +2869,9 @@ def _apply_lora_q_b_single(
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
     gate_ptr: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, num_heads, head_dim = query.shape
     if not fused_rope:
@@ -2328,6 +2887,9 @@ def _apply_lora_q_b_single(
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
             gate_ptr=gate_ptr,
+            span_token_slots=span_token_slots,
+            span_token_scales=span_token_scales,
+            span_active_flag=span_active_flag,
         )
         return query
     if layer_angles is None:
@@ -2335,6 +2897,13 @@ def _apply_lora_q_b_single(
     if layer_angles.shape[0] != rows:
         raise ValueError("layer_angles row count must match query rows")
     _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, query.device)
+    has_span = span_token_slots is not None and span_token_scales is not None
+    if has_span:
+        assert span_token_slots is not None and span_token_scales is not None
+        _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, query.device)
+        span_gate = _validate_span_gate(buffers, span_active_flag)
+    else:
+        span_gate = None
     meta_off, a_off, b_off = _ab_layer_offsets(buffers, layer_idx, PROJ_WQ_B, full=full)
     a_buf, b_buf = buffers.proj_ab(PROJ_WQ_B, full=full)
     if a_buf.shape[2] != query_low.shape[1] or b_buf.shape[3] != num_heads * head_dim:
@@ -2348,39 +2917,53 @@ def _apply_lora_q_b_single(
             return query
         if gate_ptr is not None and int(gate_ptr[0].item()) == 0:
             return query
+        span_gate_on = has_span and (span_gate is None or int(span_gate[0].item()) != 0)
         x_scale = x_scale_rows if x_scale_rows is not None else x_scale_mma
         ql_f32 = _dequantize_mxfp8_cpu(query_low, x_scale) if x_scale is not None else None
         num_slots = buffers.config.slots
         for m in range(rows):
-            slot = int(token_slots[m].item())
-            scale = float(token_scales[m].item())
-            if slot < 0 or slot >= num_slots or scale == 0.0:
-                continue
-            eff_rank = int(buffers.lora_active_mask[slot, meta_off, PROJ_WQ_B].item())
-            if eff_rank <= 0:
-                continue
-            peft_scale = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_WQ_B].item())
-            eff_scale = scale * peft_scale
-            if eff_scale == 0.0:
-                continue
-            a_mat = a_buf[slot, a_off, :, :eff_rank].float()
-            b_mat = b_buf[slot, b_off, :eff_rank, :].float()
+            delta_total: torch.Tensor | None = None
+            passes: list[tuple[torch.Tensor, torch.Tensor]] = [(token_slots, token_scales)]
+            if span_gate_on:
+                assert span_token_slots is not None and span_token_scales is not None
+                passes.append((span_token_slots, span_token_scales))
             ql_row = ql_f32[m] if ql_f32 is not None else query_low[m].float()
-            delta = ((ql_row @ a_mat) @ b_mat * eff_scale).view(1, num_heads, head_dim)
-            delta_rot = _rotate_pairs_f32(
-                delta,
-                layer_angles[m : m + 1],
-                split_angles=split_angles,
-                inverse=False,
-                nope_dim=nope_dim,
-            )[0]
-            query[m].copy_((query[m].float() + delta_rot).to(query.dtype))
+            for cur_slots, cur_scales in passes:
+                slot = int(cur_slots[m].item())
+                scale = float(cur_scales[m].item())
+                if slot < 0 or slot >= num_slots or scale == 0.0:
+                    continue
+                eff_rank = int(buffers.lora_active_mask[slot, meta_off, PROJ_WQ_B].item())
+                if eff_rank <= 0:
+                    continue
+                peft_scale = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_WQ_B].item())
+                eff_scale = scale * peft_scale
+                if eff_scale == 0.0:
+                    continue
+                a_mat = a_buf[slot, a_off, :, :eff_rank].float()
+                b_mat = b_buf[slot, b_off, :eff_rank, :].float()
+                delta = ((ql_row @ a_mat) @ b_mat * eff_scale).view(1, num_heads, head_dim)
+                delta_total = delta if delta_total is None else (delta_total + delta)
+            if delta_total is not None:
+                delta_rot = _rotate_pairs_f32(
+                    delta_total,
+                    layer_angles[m : m + 1],
+                    split_angles=split_angles,
+                    inverse=False,
+                    nope_dim=nope_dim,
+                )[0]
+                query[m].copy_((query[m].float() + delta_rot).to(query.dtype))
         return query
 
     active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
     h_buf = torch.empty((rows, max_rank), dtype=torch.float32, device=query.device)
+    h2_buf = (
+        torch.empty((rows, max_rank), dtype=torch.float32, device=query.device)
+        if has_span
+        else torch.empty((1, 1), dtype=torch.float32, device=query.device)
+    )
     x_sc_ptr, x_sc_stride, x_k_tiles, has_x_scale, swizzled_x = _prepare_mxfp8_x_scale(
         x_scale_rows, x_scale_mma, rows, buffers.lora_global_active
     )
@@ -2411,6 +2994,12 @@ def _apply_lora_q_b_single(
         HAS_X_SCALE=has_x_scale,
         SWIZZLED_X_SCALE=swizzled_x,
         X_K_TILES=x_k_tiles,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H2Ptr=h2_buf,
+        h2_row_stride=h2_buf.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     angles_2d = layer_angles.reshape(rows, 64).contiguous()
@@ -2442,6 +3031,12 @@ def _apply_lora_q_b_single(
         SPLIT_ANGLES=split_angles,
         BLOCK_R=block_r,
         BLOCK_NOPE=64,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H2Ptr=h2_buf,
+        h2_row_stride=h2_buf.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     return query
@@ -2470,7 +3065,7 @@ def apply_lora_q_b(
         raise ValueError("apply_lora_q_b expects 3D query [M, heads, head_dim] with unit inner stride")
     if query.shape[2] < 64:
         raise ValueError(f"apply_lora_q_b requires head_dim >= 64, got {query.shape[2]}")
-    _apply_lora_q_b_single(
+    return _apply_lora_q_b_single(
         query,
         query_low,
         buffers,
@@ -2483,25 +3078,10 @@ def apply_lora_q_b(
         full=full,
         x_scale_rows=x_scale_rows,
         x_scale_mma=x_scale_mma,
+        span_token_slots=span_token_slots,
+        span_token_scales=span_token_scales,
+        span_active_flag=span_active_flag,
     )
-    if span_token_slots is not None and span_token_scales is not None:
-        span_gate = _resolve_span_gate(buffers, span_active_flag)
-        _apply_lora_q_b_single(
-            query,
-            query_low,
-            buffers,
-            layer_idx,
-            span_token_slots,
-            span_token_scales,
-            fused_rope=fused_rope,
-            layer_angles=layer_angles,
-            split_angles=split_angles,
-            full=full,
-            x_scale_rows=x_scale_rows,
-            x_scale_mma=x_scale_mma,
-            gate_ptr=span_gate,
-        )
-    return query
 
 
 def _apply_lora_swiglu_down_single(
@@ -2518,10 +3098,20 @@ def _apply_lora_swiglu_down_single(
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
     gate_ptr: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, hidden = out.shape
     width = gate_up.shape[1] // 2
     meta_off = _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
+    has_span = span_token_slots is not None and span_token_scales is not None
+    if has_span:
+        assert span_token_slots is not None and span_token_scales is not None
+        _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, out.device)
+        span_gate = _validate_span_gate(buffers, span_active_flag)
+    else:
+        span_gate = None
     a_buf, b_buf = buffers.proj_ab(PROJ_SHARED_W2)
     if a_buf.shape[2] != width or b_buf.shape[3] != hidden:
         raise ValueError(
@@ -2535,31 +3125,42 @@ def _apply_lora_swiglu_down_single(
             return out
         if gate_ptr is not None and int(gate_ptr[0].item()) == 0:
             return out
+        span_gate_on = has_span and (span_gate is None or int(span_gate[0].item()) != 0)
         num_slots = buffers.config.slots
         for m in range(rows):
-            slot = int(token_slots[m].item())
-            scale = float(token_scales[m].item())
-            if slot < 0 or slot >= num_slots or scale == 0.0:
-                continue
-            eff_rank = int(buffers.lora_active_mask[slot, meta_off, PROJ_SHARED_W2].item())
-            if eff_rank <= 0:
-                continue
-            peft_scale = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_SHARED_W2].item())
-            eff_scale = scale * peft_scale
-            if eff_scale == 0.0:
-                continue
-            act = _swiglu_cpu(
-                gate_up[m : m + 1],
-                swiglu_limit=swiglu_limit,
-                round_silu=round_silu,
-                clamp_after_silu=clamp_after_silu,
-                swiglu_alpha=swiglu_alpha,
-                swiglu_beta=swiglu_beta,
-            )[0]
-            a_mat = a_buf[slot, meta_off, :, :eff_rank].float()
-            b_mat = b_buf[slot, meta_off, :eff_rank, :].float()
-            delta = (act @ a_mat) @ b_mat * eff_scale
-            out[m].copy_((out[m].float() + delta).to(out.dtype))
+            passes: list[tuple[torch.Tensor, torch.Tensor]] = [(token_slots, token_scales)]
+            if span_gate_on:
+                assert span_token_slots is not None and span_token_scales is not None
+                passes.append((span_token_slots, span_token_scales))
+            act: torch.Tensor | None = None
+            delta_total: torch.Tensor | None = None
+            for cur_slots, cur_scales in passes:
+                slot = int(cur_slots[m].item())
+                scale = float(cur_scales[m].item())
+                if slot < 0 or slot >= num_slots or scale == 0.0:
+                    continue
+                eff_rank = int(buffers.lora_active_mask[slot, meta_off, PROJ_SHARED_W2].item())
+                if eff_rank <= 0:
+                    continue
+                peft_scale = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_SHARED_W2].item())
+                eff_scale = scale * peft_scale
+                if eff_scale == 0.0:
+                    continue
+                if act is None:
+                    act = _swiglu_cpu(
+                        gate_up[m : m + 1],
+                        swiglu_limit=swiglu_limit,
+                        round_silu=round_silu,
+                        clamp_after_silu=clamp_after_silu,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_beta=swiglu_beta,
+                    )[0]
+                a_mat = a_buf[slot, meta_off, :, :eff_rank].float()
+                b_mat = b_buf[slot, meta_off, :eff_rank, :].float()
+                delta = (act @ a_mat) @ b_mat * eff_scale
+                delta_total = delta if delta_total is None else (delta_total + delta)
+            if delta_total is not None:
+                out[m].copy_((out[m].float() + delta_total).to(out.dtype))
         return out
 
     active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
@@ -2567,6 +3168,11 @@ def _apply_lora_swiglu_down_single(
     block_r = max(16, triton.next_power_of_2(max_rank))
     has_limit = math.isfinite(swiglu_limit)
     h_buf = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+    h2_buf = (
+        torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+        if has_span
+        else torch.empty((1, 1), dtype=torch.float32, device=out.device)
+    )
     torch.library.wrap_triton(_lora_swiglu_stage1_kernel)[(rows,)](
         active_gate,
         buffers.lora_active_mask,
@@ -2596,6 +3202,12 @@ def _apply_lora_swiglu_down_single(
         CLAMP_AFTER_SILU=bool(clamp_after_silu),
         HAS_ALPHA=float(swiglu_alpha) != 1.0,
         HAS_BETA=float(swiglu_beta) != 0.0,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H2Ptr=h2_buf,
+        h2_row_stride=h2_buf.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     block_n = 64
@@ -2621,6 +3233,12 @@ def _apply_lora_swiglu_down_single(
         N_OUT=hidden,
         BLOCK_R=block_r,
         BLOCK_N=block_n,
+        SpanGatePtr=span_gate if has_span else buffers.lora_global_active,
+        SpanSlotsPtr=span_token_slots if has_span else token_slots,
+        SpanScalesPtr=span_token_scales if has_span else token_scales,
+        H2Ptr=h2_buf,
+        h2_row_stride=h2_buf.stride(0) if has_span else 0,
+        HAS_SPAN=has_span,
         num_warps=4,
     )
     return out
@@ -2648,7 +3266,7 @@ def apply_lora_swiglu_down(
         raise ValueError("apply_lora_swiglu_down expects 2D out [M, H] and gate_up [M, 2*I]")
     if gate_up.shape[1] % 2 != 0:
         raise ValueError("gate_up width must be even")
-    _apply_lora_swiglu_down_single(
+    return _apply_lora_swiglu_down_single(
         out,
         gate_up,
         buffers,
@@ -2660,24 +3278,10 @@ def apply_lora_swiglu_down(
         clamp_after_silu=clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        span_token_slots=span_token_slots,
+        span_token_scales=span_token_scales,
+        span_active_flag=span_active_flag,
     )
-    if span_token_slots is not None and span_token_scales is not None:
-        span_gate = _resolve_span_gate(buffers, span_active_flag)
-        _apply_lora_swiglu_down_single(
-            out,
-            gate_up,
-            buffers,
-            layer_idx,
-            span_token_slots,
-            span_token_scales,
-            swiglu_limit=swiglu_limit,
-            round_silu=round_silu,
-            clamp_after_silu=clamp_after_silu,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            gate_ptr=span_gate,
-        )
-    return out
 
 
 def extract_wo_mid_from_scratch(
@@ -2739,56 +3343,12 @@ def _unpack_wob_weight_parts(wo_b_weight: Any) -> tuple[torch.Tensor, torch.Tens
     raise TypeError(f"unsupported wo_b_weight type {type(wo_b_weight).__name__}")
 
 
-def compute_lora_wo_a_mxfp8_hidden(
+def _prepare_wo_a_mxfp8_args(
     x_q_values: torch.Tensor,
     x_q_scale_rows: torch.Tensor | None,
     x_q_scale_mma: torch.Tensor | None,
-    buffers: LoraOverlayBuffers,
-    layer_idx: int,
-    token_slots: torch.Tensor,
-    token_scales: torch.Tensor,
-    *,
-    full: bool = False,
-    gate_flag: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Compute gated stage-1 hidden ``h_a = (x_q @ A_oa) * eff_scale`` from MXFP8 pre-rotated ``wo_a`` input.
-
-    Used on ``mla_fuses_mxfp8_wo`` (before ``wo_a`` runs, because ``wo_projection``
-    scratch sets ``alias_tmp_q=True`` and overwrites ``x_q`` with ``tmp_q``) and on
-    ``fused_mxfp8_wo`` (where MLA emits external MXFP8 ``(values, scale_rows, scale_mma)``).
-    """
-    rows = int(x_q_values.shape[0])
-    _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, x_q_values.device)
-    meta_off, a_a_off, _ = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_A, full=full)
-    wo_a_a, _ = buffers.proj_ab(PROJ_WO_A, full=full)
-    max_rank = buffers.config.max_rank
-    h_a = torch.zeros((rows, max_rank), dtype=torch.float32, device=x_q_values.device)
-    if rows == 0:
-        return h_a
-    if x_q_values.device.type != "cuda":
-        if int(buffers.lora_global_active[0].item()) == 0:
-            return h_a
-        if gate_flag is not None and int(gate_flag[0].item()) == 0:
-            return h_a
-        x_f32 = _dequantize_grouped_mxfp8_cpu(x_q_values, x_q_scale_rows, x_q_scale_mma)
-        num_slots = buffers.config.slots
-        for m in range(rows):
-            slot = int(token_slots[m].item())
-            scale = float(token_scales[m].item())
-            if slot < 0 or slot >= num_slots or scale == 0.0:
-                continue
-            eff_rank = int(buffers.lora_active_mask[slot, meta_off, PROJ_WO_A].item())
-            if eff_rank <= 0:
-                continue
-            peft_scale = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_WO_A].item())
-            eff_scale = scale * peft_scale
-            if eff_scale == 0.0:
-                continue
-            h_a[m, :eff_rank] = (x_f32[m] @ wo_a_a[slot, a_a_off, :, :eff_rank].float()) * eff_scale
-        return h_a
-
-    active_gate = _resolve_span_gate(buffers, gate_flag) if gate_flag is not None else buffers.lora_global_active
-
+    rows: int,
+):
     if x_q_values.ndim == 2:
         groups = 1
         group_width = int(x_q_values.shape[1])
@@ -2834,9 +3394,89 @@ def compute_lora_wo_a_mxfp8_hidden(
     else:
         raise ValueError("compute_lora_wo_a_mxfp8_hidden requires x_q_scale_rows or x_q_scale_mma")
 
+    return (
+        groups,
+        group_width,
+        x_m_stride,
+        x_k_stride,
+        x_g_stride,
+        sc_ptr,
+        sc_g_stride,
+        sc_m_stride,
+        x_m_tiles,
+        x_k_tiles,
+        swizzled,
+    )
+
+
+def compute_lora_wo_a_mxfp8_hidden(
+    x_q_values: torch.Tensor,
+    x_q_scale_rows: torch.Tensor | None,
+    x_q_scale_mma: torch.Tensor | None,
+    buffers: LoraOverlayBuffers,
+    layer_idx: int,
+    token_slots: torch.Tensor,
+    token_scales: torch.Tensor,
+    *,
+    full: bool = False,
+    gate_flag: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute gated stage-1 hidden ``h_a = (x_q @ A_oa) * eff_scale`` from MXFP8 pre-rotated ``wo_a`` input.
+
+    On CUDA, scratch ``h_a`` is allocated with ``torch.empty`` (zero idle memset)
+    because downstream stage-2 kernels read ``h_a[m, :eff_rank]`` strictly under
+    the identical active guard that writes it.
+    """
+    rows = int(x_q_values.shape[0])
+    _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, x_q_values.device)
+    extra_gate = _validate_span_gate(buffers, gate_flag) if gate_flag is not None else None
+    meta_off, a_a_off, _ = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_A, full=full)
+    wo_a_a, _ = buffers.proj_ab(PROJ_WO_A, full=full)
+    max_rank = buffers.config.max_rank
+    if x_q_values.device.type != "cuda":
+        h_a = torch.zeros((rows, max_rank), dtype=torch.float32, device=x_q_values.device)
+        if rows == 0 or int(buffers.lora_global_active[0].item()) == 0:
+            return h_a
+        if extra_gate is not None and int(extra_gate[0].item()) == 0:
+            return h_a
+        x_f32 = _dequantize_grouped_mxfp8_cpu(x_q_values, x_q_scale_rows, x_q_scale_mma)
+        num_slots = buffers.config.slots
+        for m in range(rows):
+            slot = int(token_slots[m].item())
+            scale = float(token_scales[m].item())
+            if slot < 0 or slot >= num_slots or scale == 0.0:
+                continue
+            eff_rank = int(buffers.lora_active_mask[slot, meta_off, PROJ_WO_A].item())
+            if eff_rank <= 0:
+                continue
+            peft_scale = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_WO_A].item())
+            eff_scale = scale * peft_scale
+            if eff_scale == 0.0:
+                continue
+            h_a[m, :eff_rank] = (x_f32[m] @ wo_a_a[slot, a_a_off, :, :eff_rank].float()) * eff_scale
+        return h_a
+
+    h_a = torch.empty((rows, max_rank), dtype=torch.float32, device=x_q_values.device)
+    if rows == 0:
+        return h_a
+    (
+        groups,
+        group_width,
+        x_m_stride,
+        x_k_stride,
+        x_g_stride,
+        sc_ptr,
+        sc_g_stride,
+        sc_m_stride,
+        x_m_tiles,
+        x_k_tiles,
+        swizzled,
+    ) = _prepare_wo_a_mxfp8_args(x_q_values, x_q_scale_rows, x_q_scale_mma, rows)
+
+    h2_dummy = torch.empty((1, 1), dtype=torch.float32, device=x_q_values.device)
     block_r = max(16, triton.next_power_of_2(max_rank))
     torch.library.wrap_triton(_lora_wo_a_mxfp8_stage1_kernel)[(rows,)](
-        active_gate,
+        buffers.lora_global_active,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -2865,9 +3505,119 @@ def compute_lora_wo_a_mxfp8_hidden(
         SWIZZLED_SCALE=swizzled,
         BLOCK_K=128,
         BLOCK_R=block_r,
+        ExtraGatePtr=extra_gate if extra_gate is not None else buffers.lora_global_active,
+        HAS_EXTRA_GATE=extra_gate is not None,
+        SpanGatePtr=buffers.lora_global_active,
+        SpanSlotsPtr=token_slots,
+        SpanScalesPtr=token_scales,
+        H2Ptr=h2_dummy,
+        h2_row_stride=0,
+        HAS_SPAN=False,
         num_warps=4,
     )
     return h_a
+
+
+def compute_lora_wo_a_mxfp8_hidden_pair(
+    x_q_values: torch.Tensor,
+    x_q_scale_rows: torch.Tensor | None,
+    x_q_scale_mma: torch.Tensor | None,
+    buffers: LoraOverlayBuffers,
+    layer_idx: int,
+    token_slots: torch.Tensor,
+    token_scales: torch.Tensor,
+    span_token_slots: torch.Tensor,
+    span_token_scales: torch.Tensor,
+    *,
+    full: bool = False,
+    span_active_flag: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute primary and span ``wo_a`` MXFP8 stage-1 hiddens in ONE gated Triton launch (0 memsets)."""
+    rows = int(x_q_values.shape[0])
+    _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, x_q_values.device)
+    _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, x_q_values.device)
+    span_gate = _validate_span_gate(buffers, span_active_flag)
+    if x_q_values.device.type != "cuda":
+        h1 = compute_lora_wo_a_mxfp8_hidden(
+            x_q_values, x_q_scale_rows, x_q_scale_mma, buffers, layer_idx, token_slots, token_scales, full=full
+        )
+        h2 = compute_lora_wo_a_mxfp8_hidden(
+            x_q_values,
+            x_q_scale_rows,
+            x_q_scale_mma,
+            buffers,
+            layer_idx,
+            span_token_slots,
+            span_token_scales,
+            full=full,
+            gate_flag=span_gate,
+        )
+        return h1, h2
+
+    meta_off, a_a_off, _ = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_A, full=full)
+    wo_a_a, _ = buffers.proj_ab(PROJ_WO_A, full=full)
+    max_rank = buffers.config.max_rank
+    h_a1 = torch.empty((rows, max_rank), dtype=torch.float32, device=x_q_values.device)
+    h_a2 = torch.empty((rows, max_rank), dtype=torch.float32, device=x_q_values.device)
+    if rows == 0:
+        return h_a1, h_a2
+
+    (
+        groups,
+        group_width,
+        x_m_stride,
+        x_k_stride,
+        x_g_stride,
+        sc_ptr,
+        sc_g_stride,
+        sc_m_stride,
+        x_m_tiles,
+        x_k_tiles,
+        swizzled,
+    ) = _prepare_wo_a_mxfp8_args(x_q_values, x_q_scale_rows, x_q_scale_mma, rows)
+
+    block_r = max(16, triton.next_power_of_2(max_rank))
+    torch.library.wrap_triton(_lora_wo_a_mxfp8_stage1_kernel)[(rows,)](
+        buffers.lora_global_active,
+        buffers.lora_active_mask,
+        buffers.lora_slot_peft_scale,
+        token_slots,
+        token_scales,
+        x_q_values,
+        sc_ptr,
+        wo_a_a,
+        h_a1,
+        x_m_stride,
+        x_k_stride,
+        x_g_stride,
+        sc_g_stride,
+        sc_m_stride,
+        wo_a_a.stride(0),
+        wo_a_a.stride(1),
+        wo_a_a.stride(2),
+        buffers.lora_active_mask.stride(0),
+        h_a1.stride(0),
+        meta_off,
+        a_a_off,
+        NUM_SLOTS=buffers.config.slots,
+        GROUPS=groups,
+        GROUP_WIDTH=group_width,
+        X_M_TILES=x_m_tiles,
+        X_K_TILES=x_k_tiles,
+        SWIZZLED_SCALE=swizzled,
+        BLOCK_K=128,
+        BLOCK_R=block_r,
+        ExtraGatePtr=buffers.lora_global_active,
+        HAS_EXTRA_GATE=False,
+        SpanGatePtr=span_gate,
+        SpanSlotsPtr=span_token_slots,
+        SpanScalesPtr=span_token_scales,
+        H2Ptr=h_a2,
+        h2_row_stride=h_a2.stride(0),
+        HAS_SPAN=True,
+        num_warps=4,
+    )
+    return h_a1, h_a2
 
 
 def apply_lora_wo_ab(
@@ -2912,6 +3662,9 @@ def apply_lora_wo_ab(
     if has_span:
         assert span_token_slots is not None and span_token_scales is not None
         _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, out.device)
+        span_gate = _validate_span_gate(buffers, span_active_flag)
+    else:
+        span_gate = None
     meta_off, a_a_off, b_a_off = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_A, full=full)
     _, a_b_off, b_b_off = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_B, full=full)
     wo_a_a, wo_a_b = buffers.proj_ab(PROJ_WO_A, full=full)
@@ -2925,7 +3678,7 @@ def apply_lora_wo_ab(
     if out.device.type != "cuda":
         if int(buffers.lora_global_active[0].item()) == 0:
             return out
-        span_gate_on = has_span and (span_active_flag is None or int(span_active_flag[0].item()) != 0)
+        span_gate_on = has_span and (span_gate is None or int(span_gate[0].item()) != 0)
         num_slots = buffers.config.slots
         wb_dense = None
         if wo_b_weight is not None:
@@ -3030,108 +3783,16 @@ def apply_lora_wo_ab(
 
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
-    span_gate = _resolve_span_gate(buffers, span_active_flag) if has_span else None
+    eff_span_gate = span_gate if has_span else buffers.lora_global_active
+    eff_span_slots = span_token_slots if has_span else token_slots
+    eff_span_scales = span_token_scales if has_span else token_scales
 
-    def _run_wo_a_cuda(
-        gate: torch.Tensor,
-        slots_t: torch.Tensor,
-        scales_t: torch.Tensor,
-        pre_h: torch.Tensor | None,
-    ) -> torch.Tensor:
-        if pre_h is not None:
-            h_a = pre_h
-        elif attended_mxfp8 is not None:
-            h_a = compute_lora_wo_a_mxfp8_hidden(
-                attended_mxfp8[0],
-                attended_mxfp8[1],
-                attended_mxfp8[2],
-                buffers,
-                layer_idx,
-                slots_t,
-                scales_t,
-                full=full,
-                gate_flag=gate,
-            )
-        else:
-            assert attended is not None
-            if attended.ndim != 3 or attended.shape[0] != rows:
-                raise ValueError("attended must be 3D [M, local_heads, head_dim]")
-            local_heads, head_dim = attended.shape[1], attended.shape[2]
-            h_a = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
-            has_angles = layer_angles is not None
-            angles_2d = (
-                layer_angles.reshape(rows, 64).contiguous()
-                if has_angles
-                else buffers.lora_global_active
-            )
-            torch.library.wrap_triton(_lora_inv_rope_stage1_kernel)[(rows,)](
-                gate,
-                buffers.lora_active_mask,
-                buffers.lora_slot_peft_scale,
-                slots_t,
-                scales_t,
-                attended,
-                angles_2d,
-                wo_a_a,
-                h_a,
-                attended.stride(0),
-                attended.stride(1),
-                angles_2d.stride(0) if has_angles else 0,
-                wo_a_a.stride(0),
-                wo_a_a.stride(1),
-                wo_a_a.stride(2),
-                buffers.lora_active_mask.stride(0),
-                h_a.stride(0),
-                meta_off,
-                a_a_off,
-                PROJ_WO_A,
-                NUM_SLOTS=buffers.config.slots,
-                NUM_HEADS=local_heads,
-                HEAD_DIM=head_dim,
-                NOPE_DIM=head_dim - 64,
-                SPLIT_ANGLES=split_angles,
-                HAS_ANGLES=has_angles,
-                BLOCK_R=block_r,
-                BLOCK_NOPE=64,
-                num_warps=4,
-            )
-        dm_buf = torch.empty((rows, local_mid), dtype=torch.bfloat16, device=out.device)
-        block_mid = 64
-        torch.library.wrap_triton(_lora_stage2_write_kernel)[(rows, triton.cdiv(local_mid, block_mid))](
-            gate,
-            buffers.lora_active_mask,
-            buffers.lora_slot_peft_scale,
-            slots_t,
-            scales_t,
-            h_a,
-            wo_a_b,
-            dm_buf,
-            h_a.stride(0),
-            wo_a_b.stride(0),
-            wo_a_b.stride(1),
-            wo_a_b.stride(2),
-            dm_buf.stride(0),
-            buffers.lora_active_mask.stride(0),
-            meta_off,
-            b_a_off,
-            PROJ_WO_A,
-            NUM_SLOTS=buffers.config.slots,
-            N_OUT=local_mid,
-            BLOCK_R=block_r,
-            BLOCK_N=block_mid,
-            num_warps=4,
-        )
-        return dm_buf
-
-    delta_mid_1: torch.Tensor | None = None
-    delta_mid_2: torch.Tensor | None = None
-    has_wo_a_src = (
-        precomputed_wo_a_h is not None
-        or precomputed_span_wo_a_h is not None
-        or attended_mxfp8 is not None
-        or attended is not None
+    delta_mid: torch.Tensor | None = None
+    has_wo_a_p = precomputed_wo_a_h is not None or attended_mxfp8 is not None or attended is not None
+    has_wo_a_span = bool(
+        has_span and (precomputed_span_wo_a_h is not None or attended_mxfp8 is not None or attended is not None)
     )
-    if has_wo_a_src and wo_b_weight is not None:
+    if (has_wo_a_p or has_wo_a_span) and wo_b_weight is not None:
         wb_val, wb_sc = _unpack_wob_weight_parts(wo_b_weight)
         wb_2d = wb_val[:, :, 0] if wb_val.ndim == 3 and wb_val.shape[2] == 1 else wb_val
         if wb_sc is None:
@@ -3146,66 +3807,323 @@ def apply_lora_wo_ab(
             wb_sc_flat = wb_sc_u8.contiguous().reshape(hidden, -1)
             k_tiles = 0
             wb_sc_row_stride = wb_sc_flat.stride(0)
-        block_n = 32
 
-        if precomputed_wo_a_h is not None or attended_mxfp8 is not None or attended is not None:
-            delta_mid_1 = _run_wo_a_cuda(buffers.lora_global_active, token_slots, token_scales, precomputed_wo_a_h)
-            torch.library.wrap_triton(_lora_wob_mxfp8_delta_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-                buffers.lora_global_active,
-                buffers.lora_active_mask,
-                buffers.lora_slot_peft_scale,
-                token_slots,
-                token_scales,
-                delta_mid_1,
-                wb_2d,
-                wb_sc_flat,
-                out,
-                delta_mid_1.stride(0),
-                wb_2d.stride(0),
-                wb_sc_row_stride,
-                out.stride(0),
-                buffers.lora_active_mask.stride(0),
-                meta_off,
-                PROJ_WO_A,
-                NUM_SLOTS=buffers.config.slots,
-                HIDDEN=hidden,
-                MID_DIM=local_mid,
-                K_TILES=k_tiles,
-                SWIZZLED_SCALE=swizzled_wb,
-                BLOCK_N=block_n,
-                BLOCK_K=64,
-                num_warps=4,
-            )
+        # Stage 1 for wo_a (fused primary + span in a single Triton launch whenever not precomputed).
+        if has_wo_a_p and has_wo_a_span:
+            assert span_token_slots is not None and span_token_scales is not None
+            if precomputed_wo_a_h is not None and precomputed_span_wo_a_h is not None:
+                h_a1, h_a2 = precomputed_wo_a_h, precomputed_span_wo_a_h
+            elif attended_mxfp8 is not None and precomputed_wo_a_h is None and precomputed_span_wo_a_h is None:
+                h_a1, h_a2 = compute_lora_wo_a_mxfp8_hidden_pair(
+                    attended_mxfp8[0],
+                    attended_mxfp8[1],
+                    attended_mxfp8[2],
+                    buffers,
+                    layer_idx,
+                    token_slots,
+                    token_scales,
+                    span_token_slots,
+                    span_token_scales,
+                    full=full,
+                    span_active_flag=span_gate,
+                )
+            elif attended is not None and precomputed_wo_a_h is None and precomputed_span_wo_a_h is None:
+                if attended.ndim != 3 or attended.shape[0] != rows:
+                    raise ValueError("attended must be 3D [M, local_heads, head_dim]")
+                local_heads, head_dim = attended.shape[1], attended.shape[2]
+                h_a1 = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+                h_a2 = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+                has_angles = layer_angles is not None
+                angles_2d = (
+                    layer_angles.reshape(rows, 64).contiguous()
+                    if has_angles
+                    else buffers.lora_global_active
+                )
+                torch.library.wrap_triton(_lora_inv_rope_stage1_kernel)[(rows,)](
+                    buffers.lora_global_active,
+                    buffers.lora_active_mask,
+                    buffers.lora_slot_peft_scale,
+                    token_slots,
+                    token_scales,
+                    attended,
+                    angles_2d,
+                    wo_a_a,
+                    h_a1,
+                    attended.stride(0),
+                    attended.stride(1),
+                    angles_2d.stride(0) if has_angles else 0,
+                    wo_a_a.stride(0),
+                    wo_a_a.stride(1),
+                    wo_a_a.stride(2),
+                    buffers.lora_active_mask.stride(0),
+                    h_a1.stride(0),
+                    meta_off,
+                    a_a_off,
+                    PROJ_WO_A,
+                    NUM_SLOTS=buffers.config.slots,
+                    NUM_HEADS=local_heads,
+                    HEAD_DIM=head_dim,
+                    NOPE_DIM=head_dim - 64,
+                    SPLIT_ANGLES=split_angles,
+                    HAS_ANGLES=has_angles,
+                    BLOCK_R=block_r,
+                    BLOCK_NOPE=64,
+                    SpanGatePtr=eff_span_gate,
+                    SpanSlotsPtr=span_token_slots,
+                    SpanScalesPtr=span_token_scales,
+                    H2Ptr=h_a2,
+                    h2_row_stride=h_a2.stride(0),
+                    HAS_SPAN=True,
+                    num_warps=4,
+                )
+            else:
+                # Asymmetric precomputed case (one precomputed, one from attended/attended_mxfp8).
+                def _single_wo_a_h(slots_t, scales_t, pre_h, extra_gate_t):
+                    if pre_h is not None:
+                        return pre_h
+                    if attended_mxfp8 is not None:
+                        return compute_lora_wo_a_mxfp8_hidden(
+                            attended_mxfp8[0],
+                            attended_mxfp8[1],
+                            attended_mxfp8[2],
+                            buffers,
+                            layer_idx,
+                            slots_t,
+                            scales_t,
+                            full=full,
+                            gate_flag=extra_gate_t,
+                        )
+                    assert attended is not None
+                    if attended.ndim != 3 or attended.shape[0] != rows:
+                        raise ValueError("attended must be 3D [M, local_heads, head_dim]")
+                    local_heads, head_dim = attended.shape[1], attended.shape[2]
+                    h_out = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+                    h_dum = torch.empty((1, 1), dtype=torch.float32, device=out.device)
+                    has_angles = layer_angles is not None
+                    angles_2d = (
+                        layer_angles.reshape(rows, 64).contiguous()
+                        if has_angles
+                        else buffers.lora_global_active
+                    )
+                    if extra_gate_t is None:
+                        torch.library.wrap_triton(_lora_inv_rope_stage1_kernel)[(rows,)](
+                            buffers.lora_global_active,
+                            buffers.lora_active_mask,
+                            buffers.lora_slot_peft_scale,
+                            slots_t,
+                            scales_t,
+                            attended,
+                            angles_2d,
+                            wo_a_a,
+                            h_out,
+                            attended.stride(0),
+                            attended.stride(1),
+                            angles_2d.stride(0) if has_angles else 0,
+                            wo_a_a.stride(0),
+                            wo_a_a.stride(1),
+                            wo_a_a.stride(2),
+                            buffers.lora_active_mask.stride(0),
+                            h_out.stride(0),
+                            meta_off,
+                            a_a_off,
+                            PROJ_WO_A,
+                            NUM_SLOTS=buffers.config.slots,
+                            NUM_HEADS=local_heads,
+                            HEAD_DIM=head_dim,
+                            NOPE_DIM=head_dim - 64,
+                            SPLIT_ANGLES=split_angles,
+                            HAS_ANGLES=has_angles,
+                            BLOCK_R=block_r,
+                            BLOCK_NOPE=64,
+                            SpanGatePtr=buffers.lora_global_active,
+                            SpanSlotsPtr=slots_t,
+                            SpanScalesPtr=scales_t,
+                            H2Ptr=h_dum,
+                            h2_row_stride=0,
+                            HAS_SPAN=False,
+                            num_warps=4,
+                        )
+                    else:
+                        disabled_slots = torch.full((rows,), -1, dtype=torch.int32, device=out.device)
+                        torch.library.wrap_triton(_lora_inv_rope_stage1_kernel)[(rows,)](
+                            buffers.lora_global_active,
+                            buffers.lora_active_mask,
+                            buffers.lora_slot_peft_scale,
+                            disabled_slots,
+                            scales_t,
+                            attended,
+                            angles_2d,
+                            wo_a_a,
+                            h_dum,
+                            attended.stride(0),
+                            attended.stride(1),
+                            angles_2d.stride(0) if has_angles else 0,
+                            wo_a_a.stride(0),
+                            wo_a_a.stride(1),
+                            wo_a_a.stride(2),
+                            buffers.lora_active_mask.stride(0),
+                            0,
+                            meta_off,
+                            a_a_off,
+                            PROJ_WO_A,
+                            NUM_SLOTS=buffers.config.slots,
+                            NUM_HEADS=local_heads,
+                            HEAD_DIM=head_dim,
+                            NOPE_DIM=head_dim - 64,
+                            SPLIT_ANGLES=split_angles,
+                            HAS_ANGLES=has_angles,
+                            BLOCK_R=block_r,
+                            BLOCK_NOPE=64,
+                            SpanGatePtr=extra_gate_t,
+                            SpanSlotsPtr=slots_t,
+                            SpanScalesPtr=scales_t,
+                            H2Ptr=h_out,
+                            h2_row_stride=h_out.stride(0),
+                            HAS_SPAN=True,
+                            num_warps=4,
+                        )
+                    return h_out
 
-        if has_span and (precomputed_span_wo_a_h is not None or attended_mxfp8 is not None or attended is not None):
-            assert span_gate is not None and span_token_slots is not None and span_token_scales is not None
-            delta_mid_2 = _run_wo_a_cuda(span_gate, span_token_slots, span_token_scales, precomputed_span_wo_a_h)
-            torch.library.wrap_triton(_lora_wob_mxfp8_delta_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-                span_gate,
-                buffers.lora_active_mask,
-                buffers.lora_slot_peft_scale,
-                span_token_slots,
-                span_token_scales,
-                delta_mid_2,
-                wb_2d,
-                wb_sc_flat,
-                out,
-                delta_mid_2.stride(0),
-                wb_2d.stride(0),
-                wb_sc_row_stride,
-                out.stride(0),
-                buffers.lora_active_mask.stride(0),
-                meta_off,
-                PROJ_WO_A,
-                NUM_SLOTS=buffers.config.slots,
-                HIDDEN=hidden,
-                MID_DIM=local_mid,
-                K_TILES=k_tiles,
-                SWIZZLED_SCALE=swizzled_wb,
-                BLOCK_N=block_n,
-                BLOCK_K=64,
-                num_warps=4,
-            )
+                h_a1 = _single_wo_a_h(token_slots, token_scales, precomputed_wo_a_h, None)
+                h_a2 = _single_wo_a_h(span_token_slots, span_token_scales, precomputed_span_wo_a_h, span_gate)
+        else:
+            # Single-pass wo_a (primary only, or span-only when only precomputed_span_wo_a_h was provided).
+            h_a2 = torch.empty((1, 1), dtype=torch.float32, device=out.device)
+            if precomputed_wo_a_h is not None:
+                h_a1 = precomputed_wo_a_h
+            elif attended_mxfp8 is not None:
+                h_a1 = compute_lora_wo_a_mxfp8_hidden(
+                    attended_mxfp8[0],
+                    attended_mxfp8[1],
+                    attended_mxfp8[2],
+                    buffers,
+                    layer_idx,
+                    token_slots,
+                    token_scales,
+                    full=full,
+                )
+            elif attended is not None:
+                if attended.ndim != 3 or attended.shape[0] != rows:
+                    raise ValueError("attended must be 3D [M, local_heads, head_dim]")
+                local_heads, head_dim = attended.shape[1], attended.shape[2]
+                h_a1 = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+                has_angles = layer_angles is not None
+                angles_2d = (
+                    layer_angles.reshape(rows, 64).contiguous()
+                    if has_angles
+                    else buffers.lora_global_active
+                )
+                torch.library.wrap_triton(_lora_inv_rope_stage1_kernel)[(rows,)](
+                    buffers.lora_global_active,
+                    buffers.lora_active_mask,
+                    buffers.lora_slot_peft_scale,
+                    token_slots,
+                    token_scales,
+                    attended,
+                    angles_2d,
+                    wo_a_a,
+                    h_a1,
+                    attended.stride(0),
+                    attended.stride(1),
+                    angles_2d.stride(0) if has_angles else 0,
+                    wo_a_a.stride(0),
+                    wo_a_a.stride(1),
+                    wo_a_a.stride(2),
+                    buffers.lora_active_mask.stride(0),
+                    h_a1.stride(0),
+                    meta_off,
+                    a_a_off,
+                    PROJ_WO_A,
+                    NUM_SLOTS=buffers.config.slots,
+                    NUM_HEADS=local_heads,
+                    HEAD_DIM=head_dim,
+                    NOPE_DIM=head_dim - 64,
+                    SPLIT_ANGLES=split_angles,
+                    HAS_ANGLES=has_angles,
+                    BLOCK_R=block_r,
+                    BLOCK_NOPE=64,
+                    SpanGatePtr=buffers.lora_global_active,
+                    SpanSlotsPtr=token_slots,
+                    SpanScalesPtr=token_scales,
+                    H2Ptr=h_a2,
+                    h2_row_stride=0,
+                    HAS_SPAN=False,
+                    num_warps=4,
+                )
+            else:
+                assert precomputed_span_wo_a_h is not None
+                h_a1 = torch.empty((1, 1), dtype=torch.float32, device=out.device)
+                h_a2 = precomputed_span_wo_a_h
+
+        # Stage 2 of wo_a: ONE combined delta_mid = delta_1a + delta_2a (1 launch!).
+        delta_mid = torch.empty((rows, local_mid), dtype=torch.bfloat16, device=out.device)
+        p_wo_a_slots = (
+            token_slots if has_wo_a_p else torch.full((rows,), -1, dtype=torch.int32, device=out.device)
+        )
+        block_mid = 64
+        torch.library.wrap_triton(_lora_stage2_write_kernel)[(rows, triton.cdiv(local_mid, block_mid))](
+            buffers.lora_global_active,
+            buffers.lora_active_mask,
+            buffers.lora_slot_peft_scale,
+            p_wo_a_slots,
+            token_scales,
+            h_a1,
+            wo_a_b,
+            delta_mid,
+            h_a1.stride(0) if has_wo_a_p else 0,
+            wo_a_b.stride(0),
+            wo_a_b.stride(1),
+            wo_a_b.stride(2),
+            delta_mid.stride(0),
+            buffers.lora_active_mask.stride(0),
+            meta_off,
+            b_a_off,
+            PROJ_WO_A,
+            NUM_SLOTS=buffers.config.slots,
+            N_OUT=local_mid,
+            BLOCK_R=block_r,
+            BLOCK_N=block_mid,
+            SpanGatePtr=eff_span_gate,
+            SpanSlotsPtr=eff_span_slots,
+            SpanScalesPtr=eff_span_scales,
+            H2Ptr=h_a2,
+            h2_row_stride=h_a2.stride(0) if has_wo_a_span else 0,
+            HAS_SPAN=has_wo_a_span,
+            num_warps=4,
+        )
+
+        # Stage 3 of wo_a: ONE W_b(delta_mid) kernel (1 launch!).
+        block_n_wb = 32
+        torch.library.wrap_triton(_lora_wob_mxfp8_delta_add_kernel)[(rows, triton.cdiv(hidden, block_n_wb))](
+            buffers.lora_global_active,
+            buffers.lora_active_mask,
+            buffers.lora_slot_peft_scale,
+            p_wo_a_slots,
+            token_scales,
+            delta_mid,
+            wb_2d,
+            wb_sc_flat,
+            out,
+            delta_mid.stride(0),
+            wb_2d.stride(0),
+            wb_sc_row_stride,
+            out.stride(0),
+            buffers.lora_active_mask.stride(0),
+            meta_off,
+            PROJ_WO_A,
+            NUM_SLOTS=buffers.config.slots,
+            HIDDEN=hidden,
+            MID_DIM=local_mid,
+            K_TILES=k_tiles,
+            SWIZZLED_SCALE=swizzled_wb,
+            BLOCK_N=block_n_wb,
+            BLOCK_K=64,
+            SpanGatePtr=eff_span_gate,
+            SpanSlotsPtr=eff_span_slots,
+            SpanScalesPtr=eff_span_scales,
+            HAS_SPAN=has_wo_a_span,
+            num_warps=4,
+        )
 
     if mid_bf16 is not None or mid_mxfp8 is not None:
         if mid_bf16 is not None:
@@ -3248,147 +4166,87 @@ def apply_lora_wo_ab(
                 mid_k_tiles = 0
                 mid_sc_row_stride = mid_sc_flat.stride(0)
 
+        # Fused wo_b stage 1 + stage 2 (2 launches total for single OR dual slot!).
         block_n = 64
-        if not has_span:
-            h_b = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
-            has_dm = delta_mid_1 is not None
-            dm_ptr = delta_mid_1 if has_dm else buffers.lora_global_active
-            torch.library.wrap_triton(_lora_wo_b_stage1_kernel)[(rows,)](
-                buffers.lora_global_active,
-                buffers.lora_active_mask,
-                buffers.lora_slot_peft_scale,
-                token_slots,
-                token_scales,
-                mid_ptr,
-                mid_sc_flat,
-                dm_ptr,
-                wo_b_a,
-                h_b,
-                mid_row_stride,
-                mid_col_stride,
-                mid_group_stride,
-                mid_sc_row_stride,
-                delta_mid_1.stride(0) if has_dm else 0,
-                wo_b_a.stride(0),
-                wo_b_a.stride(1),
-                wo_b_a.stride(2),
-                buffers.lora_active_mask.stride(0),
-                h_b.stride(0),
-                meta_off,
-                a_b_off,
-                NUM_SLOTS=buffers.config.slots,
-                MID_DIM=local_mid,
-                GROUP_RANK=group_rank,
-                MID_K_TILES=mid_k_tiles,
-                MID_MODE=mid_mode,
-                HAS_DELTA_MID=has_dm,
-                BLOCK_K=128,
-                BLOCK_R=block_r,
-                num_warps=4,
-            )
-            torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-                buffers.lora_global_active,
-                buffers.lora_active_mask,
-                buffers.lora_slot_peft_scale,
-                token_slots,
-                token_scales,
-                h_b,
-                wo_b_b,
-                out,
-                h_b.stride(0),
-                wo_b_b.stride(0),
-                wo_b_b.stride(1),
-                wo_b_b.stride(2),
-                out.stride(0),
-                buffers.lora_active_mask.stride(0),
-                meta_off,
-                b_b_off,
-                PROJ_WO_B,
-                NUM_SLOTS=buffers.config.slots,
-                N_OUT=hidden,
-                BLOCK_R=block_r,
-                BLOCK_N=block_n,
-                num_warps=4,
-            )
-        else:
-            assert span_gate is not None and span_token_slots is not None and span_token_scales is not None
-            has_dm1 = delta_mid_1 is not None
-            has_dm2 = delta_mid_2 is not None
-            dm1_ptr = delta_mid_1 if has_dm1 else buffers.lora_global_active
-            dm2_ptr = delta_mid_2 if has_dm2 else buffers.lora_global_active
-            dm1_stride = delta_mid_1.stride(0) if has_dm1 else 0
-            dm2_stride = delta_mid_2.stride(0) if has_dm2 else 0
-            for cur_gate, cur_slots, cur_scales in (
-                (buffers.lora_global_active, token_slots, token_scales),
-                (span_gate, span_token_slots, span_token_scales),
-            ):
-                h_b = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
-                torch.library.wrap_triton(_lora_wo_b_dual_stage1_kernel)[(rows,)](
-                    cur_gate,
-                    buffers.lora_active_mask,
-                    buffers.lora_slot_peft_scale,
-                    cur_slots,
-                    cur_scales,
-                    buffers.lora_global_active,
-                    token_slots,
-                    token_scales,
-                    dm1_ptr,
-                    span_gate,
-                    span_token_slots,
-                    span_token_scales,
-                    dm2_ptr,
-                    mid_ptr,
-                    mid_sc_flat,
-                    wo_b_a,
-                    h_b,
-                    mid_row_stride,
-                    mid_col_stride,
-                    mid_group_stride,
-                    mid_sc_row_stride,
-                    dm1_stride,
-                    dm2_stride,
-                    wo_b_a.stride(0),
-                    wo_b_a.stride(1),
-                    wo_b_a.stride(2),
-                    buffers.lora_active_mask.stride(0),
-                    h_b.stride(0),
-                    meta_off,
-                    a_b_off,
-                    NUM_SLOTS=buffers.config.slots,
-                    MID_DIM=local_mid,
-                    GROUP_RANK=group_rank,
-                    MID_K_TILES=mid_k_tiles,
-                    MID_MODE=mid_mode,
-                    HAS_DELTA_MID_1=has_dm1,
-                    HAS_DELTA_MID_2=has_dm2,
-                    BLOCK_K=128,
-                    BLOCK_R=block_r,
-                    num_warps=4,
-                )
-                torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-                    cur_gate,
-                    buffers.lora_active_mask,
-                    buffers.lora_slot_peft_scale,
-                    cur_slots,
-                    cur_scales,
-                    h_b,
-                    wo_b_b,
-                    out,
-                    h_b.stride(0),
-                    wo_b_b.stride(0),
-                    wo_b_b.stride(1),
-                    wo_b_b.stride(2),
-                    out.stride(0),
-                    buffers.lora_active_mask.stride(0),
-                    meta_off,
-                    b_b_off,
-                    PROJ_WO_B,
-                    NUM_SLOTS=buffers.config.slots,
-                    N_OUT=hidden,
-                    BLOCK_R=block_r,
-                    BLOCK_N=block_n,
-                    num_warps=4,
-                )
+        h_b = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+        h_b2 = (
+            torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+            if has_span
+            else torch.empty((1, 1), dtype=torch.float32, device=out.device)
+        )
+        has_dm = delta_mid is not None
+        dm_ptr = delta_mid if has_dm else buffers.lora_global_active
+        torch.library.wrap_triton(_lora_wo_b_stage1_kernel)[(rows,)](
+            buffers.lora_global_active,
+            buffers.lora_active_mask,
+            buffers.lora_slot_peft_scale,
+            token_slots,
+            token_scales,
+            mid_ptr,
+            mid_sc_flat,
+            dm_ptr,
+            wo_b_a,
+            h_b,
+            mid_row_stride,
+            mid_col_stride,
+            mid_group_stride,
+            mid_sc_row_stride,
+            delta_mid.stride(0) if has_dm else 0,
+            wo_b_a.stride(0),
+            wo_b_a.stride(1),
+            wo_b_a.stride(2),
+            buffers.lora_active_mask.stride(0),
+            h_b.stride(0),
+            meta_off,
+            a_b_off,
+            NUM_SLOTS=buffers.config.slots,
+            MID_DIM=local_mid,
+            GROUP_RANK=group_rank,
+            MID_K_TILES=mid_k_tiles,
+            MID_MODE=mid_mode,
+            HAS_DELTA_MID=has_dm,
+            BLOCK_K=128,
+            BLOCK_R=block_r,
+            SpanGatePtr=eff_span_gate,
+            SpanSlotsPtr=eff_span_slots,
+            SpanScalesPtr=eff_span_scales,
+            H2Ptr=h_b2,
+            h2_row_stride=h_b2.stride(0) if has_span else 0,
+            HAS_SPAN=has_span,
+            HAS_SPAN_WO_A=bool(has_dm and has_wo_a_span),
+            HAS_PRIMARY_WO_A=bool(has_dm and has_wo_a_p),
+            num_warps=4,
+        )
+        torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
+            buffers.lora_global_active,
+            buffers.lora_active_mask,
+            buffers.lora_slot_peft_scale,
+            token_slots,
+            token_scales,
+            h_b,
+            wo_b_b,
+            out,
+            h_b.stride(0),
+            wo_b_b.stride(0),
+            wo_b_b.stride(1),
+            wo_b_b.stride(2),
+            out.stride(0),
+            buffers.lora_active_mask.stride(0),
+            meta_off,
+            b_b_off,
+            PROJ_WO_B,
+            NUM_SLOTS=buffers.config.slots,
+            N_OUT=hidden,
+            BLOCK_R=block_r,
+            BLOCK_N=block_n,
+            SpanGatePtr=eff_span_gate,
+            SpanSlotsPtr=eff_span_slots,
+            SpanScalesPtr=eff_span_scales,
+            H2Ptr=h_b2,
+            h2_row_stride=h_b2.stride(0) if has_span else 0,
+            HAS_SPAN=has_span,
+            num_warps=4,
+        )
     return out
 
 

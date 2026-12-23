@@ -468,6 +468,7 @@ class PreparedParallelDraftRound:
         self.metadata = Metadata.allocate(
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
+            request_slots=True,
         )
         self.validator = prepare_batch(
             o.inputs,
@@ -531,7 +532,8 @@ class PreparedParallelDraftRound:
         block = o.block_size if draft_block is None else draft_block
         self.draft_block = block
         self.draft_metadata = Metadata.allocate(
-            b * block, b, blocks, device, samples=b * block, max_query_tokens=block
+            b * block, b, blocks, device, samples=b * block, max_query_tokens=block,
+            request_slots=True,
         )
         if w == 1 or not generate_proposals:
             self.draft = None
@@ -1536,7 +1538,7 @@ class PreparedParallelDraftRound:
             draft_metadata = Metadata.pack(before, draft_lengths, states,
                 o.inputs.page_tables, draft_inputs, o.inputs.live_rows,
                 token_capacity=b * block, sample_count=b * block, max_query_tokens=block,
-                rotary_offset=offsets, page_row_indices=safe,
+                rotary_offset=offsets, row_slot_ids=row_slots, page_row_indices=safe,
                 fuse_decode_prologue=self.fuse_decode_prologue)
             result = self.draft(draft_metadata)
             draft_output, selector_features = result[:2]
@@ -1933,6 +1935,7 @@ class PreparedParallelDraftRound:
                 proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
                 sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
                 steering_scales=steering_scales,
+                row_slot_ids=row_slots,
                 page_row_indices=safe,
                 fuse_decode_prologue=self.fuse_decode_prologue)
         gd = getattr(target, "grammar_delivery", None)
