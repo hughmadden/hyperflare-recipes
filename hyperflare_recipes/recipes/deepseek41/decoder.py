@@ -51,6 +51,16 @@ from hyperflare_recipes.components.lora_overlay import (
     LoraOverlayBuffers,
     gather_token_lora_params,
 )
+from hyperflare_recipes.components.observatory import (
+    OBS_LIVE_TAP_LAYERS,
+    ObservatoryBuffers,
+    apply_obs_patch,
+    capture_obs_live_tap_final,
+    capture_obs_live_tap_layer,
+    capture_obs_probe_final,
+    capture_obs_probe_layer,
+    select_live_tap_indices,
+)
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
     MHCWeights,
@@ -136,11 +146,107 @@ def _shared_lora_kwargs(layer, lora_params):
     }
 
 
-def _apply_post_steering(layer, residual):
-    steering = getattr(layer, "dynamic_steering", None)
-    if steering is not None:
-        apply_dynamic_steering(residual, steering, layer_idx=layer.index)
+def _needs_post_layer_hook(
+    *,
+    layer_idx: int,
+    dynamic_steering: DynamicSteeringBuffers | None = None,
+    observatory: ObservatoryBuffers | None = None,
+    obs_scored_prefill: bool = False,
+    obs_live_taps: bool = False,
+) -> bool:
+    """True when post-layer ``layer_idx`` requires a materialized 4-stream residual boundary."""
+    if dynamic_steering is not None:
+        return True
+    if observatory is None:
+        return False
+    if obs_scored_prefill:
+        return True
+    return bool(obs_live_taps and layer_idx in OBS_LIVE_TAP_LAYERS)
+
+
+def _apply_post_layer_hooks(
+    residual: torch.Tensor,
+    *,
+    layer_idx: int,
+    dynamic_steering: DynamicSteeringBuffers | None = None,
+    observatory: ObservatoryBuffers | None = None,
+    obs_scored_prefill: bool = False,
+    obs_live_taps: bool = False,
+    mode: str = "decode",
+    metadata=None,
+    token_offset: int = 0,
+) -> torch.Tensor:
+    """Execute ordered post-layer hooks on the materialized 4-stream residual ``[T, 4, H]``.
+
+    Order:
+    1. ``apply_obs_patch(layer_idx)`` (``ScoredPrefill`` only)
+    2. ``apply_dynamic_steering(layer_idx, suppress_flag=...)`` (``suppress_flag`` on ``ScoredPrefill`` only)
+    3. ``capture_obs_probe_layer(layer_idx)`` (``ScoredPrefill`` only)
+    4. ``capture_obs_live_tap_layer(layer_idx)`` (non-row-sharded live tap layers only)
+    """
+    rows = int(residual.shape[0])
+    pos_slice = (
+        metadata.positions[token_offset : token_offset + rows]
+        if (observatory is not None and obs_scored_prefill and metadata is not None)
+        else None
+    )
+    if observatory is not None and obs_scored_prefill:
+        if pos_slice is None:
+            raise ValueError("observatory scored-prefill hooks require metadata.positions")
+        apply_obs_patch(residual, pos_slice, layer_idx, observatory)
+    if dynamic_steering is not None:
+        suppress_flag = (
+            observatory.suppress_steering_flag
+            if (observatory is not None and obs_scored_prefill)
+            else None
+        )
+        apply_dynamic_steering(
+            residual,
+            dynamic_steering,
+            layer_idx=layer_idx,
+            suppress_flag=suppress_flag,
+        )
+    if observatory is not None and obs_scored_prefill:
+        capture_obs_probe_layer(residual, pos_slice, layer_idx, observatory)
+    if observatory is not None and obs_live_taps:
+        tap_idx = observatory.live_tap_index(layer_idx)
+        if tap_idx is not None:
+            if metadata is None:
+                raise ValueError("observatory live-tap hooks require metadata")
+            tap_indices, num_rows = select_live_tap_indices(
+                metadata,
+                mode=mode,
+                request_capacity=observatory.request_capacity,
+            )
+            capture_obs_live_tap_layer(
+                residual,
+                tap_indices,
+                num_rows,
+                tap_idx,
+                observatory,
+                token_offset=token_offset,
+            )
     return residual
+
+
+def _apply_post_steering(layer, residual, metadata=None, *, token_offset: int = 0):
+    steering = getattr(layer, "dynamic_steering", None)
+    observatory = getattr(layer, "observatory", None)
+    obs_scored_prefill = bool(getattr(layer, "obs_scored_prefill", False))
+    obs_live_taps = bool(getattr(layer, "obs_live_taps", False))
+    if steering is None and (observatory is None or (not obs_scored_prefill and not obs_live_taps)):
+        return residual
+    return _apply_post_layer_hooks(
+        residual,
+        layer_idx=layer.index,
+        dynamic_steering=steering,
+        observatory=observatory,
+        obs_scored_prefill=obs_scored_prefill,
+        obs_live_taps=obs_live_taps,
+        mode=getattr(layer, "mode", "decode"),
+        metadata=metadata,
+        token_offset=token_offset,
+    )
 
 
 def _slice_lora_params(lora_params, sl):
@@ -150,11 +256,25 @@ def _slice_lora_params(lora_params, sl):
 
 
 class _SteeredPost:
-    """Wrap ``PreparedMHCPost`` to apply post-layer dynamic steering immediately after post-mix."""
+    """Wrap ``PreparedMHCPost`` to apply post-layer steering/observatory hooks immediately after post-mix."""
 
-    def __init__(self, post, dynamic_steering, layer_idx: int):
+    def __init__(
+        self,
+        post,
+        dynamic_steering,
+        layer_idx: int,
+        *,
+        observatory: ObservatoryBuffers | None = None,
+        obs_scored_prefill: bool = False,
+        obs_live_taps: bool = False,
+        mode: str = "decode",
+    ):
         self.post = post
         self.dynamic_steering = dynamic_steering
+        self.observatory = observatory
+        self.obs_scored_prefill = bool(obs_scored_prefill)
+        self.obs_live_taps = bool(obs_live_taps)
+        self.mode = mode
         self.layer_idx = int(layer_idx)
 
     @property
@@ -165,25 +285,50 @@ class _SteeredPost:
         self.post.functional()
         return self
 
-    def __call__(self, source, residual, post, comb, out=None):
+    def __call__(self, source, residual, post, comb, out=None, *, metadata=None, token_offset: int = 0):
         result = self.post(source, residual, post, comb, out=out)
-        apply_dynamic_steering(result, self.dynamic_steering, layer_idx=self.layer_idx)
+        _apply_post_layer_hooks(
+            result,
+            layer_idx=self.layer_idx,
+            dynamic_steering=self.dynamic_steering,
+            observatory=self.observatory,
+            obs_scored_prefill=self.obs_scored_prefill,
+            obs_live_taps=self.obs_live_taps,
+            mode=self.mode,
+            metadata=metadata,
+            token_offset=token_offset,
+        )
         return result
 
 
 class _SteeredCarryMHC:
-    """Split fused ``post_pre`` into ``PreparedMHCPost -> apply_dynamic_steering(L-1) -> pre-only MHC``.
+    """Split fused ``post_pre`` into ``PreparedMHCPost -> post-layer(L-1) hooks -> pre-only MHC``.
 
     Preserves ``defer``, ``next_engram_defer``, ``defer_mlp_b``, ``pipelined_attn_hc``,
     ``layer_kv_runtime``, ``pace_mlp_b``, ``split_mhc``, and ``attn_hc_emit_mxfp8``
-    while guaranteeing post-layer steering runs between layer ``L-1`` post-mix and
-    layer ``L`` pre-norm.
+    while guaranteeing post-layer patch, steering, probe, and live tap hooks run
+    between layer ``L-1`` post-mix and layer ``L`` pre-norm.
     """
 
-    def __init__(self, carry_post, inner_hc, dynamic_steering, layer_idx: int):
+    def __init__(
+        self,
+        carry_post,
+        inner_hc,
+        dynamic_steering,
+        layer_idx: int,
+        *,
+        observatory: ObservatoryBuffers | None = None,
+        obs_scored_prefill: bool = False,
+        obs_live_taps: bool = False,
+        mode: str = "decode",
+    ):
         self.carry_post = carry_post
         self.inner_hc = inner_hc
         self.dynamic_steering = dynamic_steering
+        self.observatory = observatory
+        self.obs_scored_prefill = bool(obs_scored_prefill)
+        self.obs_live_taps = bool(obs_live_taps)
+        self.mode = mode
         self.layer_idx = int(layer_idx)
 
     @property
@@ -206,21 +351,56 @@ class _SteeredCarryMHC:
         self.inner_hc.functional()
         return self
 
-    def __call__(self, *inputs, pre_mix=None, pre_out=None, **kwargs):
+    def __call__(self, *inputs, pre_mix=None, pre_out=None, metadata=None, token_offset: int = 0, **kwargs):
         if len(inputs) == 4:
             mlp, prev_res, prev_post, prev_comb = inputs
             res = self.carry_post(mlp, prev_res, prev_post, prev_comb)
-            apply_dynamic_steering(res, self.dynamic_steering, layer_idx=self.layer_idx)
+            _apply_post_layer_hooks(
+                res,
+                layer_idx=self.layer_idx,
+                dynamic_steering=self.dynamic_steering,
+                observatory=self.observatory,
+                obs_scored_prefill=self.obs_scored_prefill,
+                obs_live_taps=self.obs_live_taps,
+                mode=self.mode,
+                metadata=metadata,
+                token_offset=token_offset,
+            )
             return self.inner_hc(res, pre_mix=pre_mix, pre_out=pre_out, **kwargs)
         return self.inner_hc(*inputs, pre_mix=pre_mix, pre_out=pre_out, **kwargs)
 
-    def post_y_norm(self, *inputs, pre_mix: torch.Tensor, mma_pads=None):
+    def post_y_norm(self, *inputs, pre_mix: torch.Tensor, mma_pads=None, metadata=None, token_offset: int = 0):
         if len(inputs) == 4:
             mlp, prev_res, prev_post, prev_comb = inputs
             res = self.carry_post(mlp, prev_res, prev_post, prev_comb)
-            apply_dynamic_steering(res, self.dynamic_steering, layer_idx=self.layer_idx)
+            _apply_post_layer_hooks(
+                res,
+                layer_idx=self.layer_idx,
+                dynamic_steering=self.dynamic_steering,
+                observatory=self.observatory,
+                obs_scored_prefill=self.obs_scored_prefill,
+                obs_live_taps=self.obs_live_taps,
+                mode=self.mode,
+                metadata=metadata,
+                token_offset=token_offset,
+            )
             return self.inner_hc.post_y_norm(res, pre_mix=pre_mix, mma_pads=mma_pads)
         return self.inner_hc.post_y_norm(*inputs, pre_mix=pre_mix, mma_pads=mma_pads)
+
+
+_ObservatoryCarryMHC = _SteeredCarryMHC
+
+
+def _call_hc(hc, *inputs, metadata=None, token_offset: int = 0, **kwargs):
+    if isinstance(hc, _SteeredCarryMHC):
+        return hc(*inputs, metadata=metadata, token_offset=token_offset, **kwargs)
+    return hc(*inputs, **kwargs)
+
+
+def _call_hc_post_y_norm(hc, *inputs, metadata=None, token_offset: int = 0, **kwargs):
+    if isinstance(hc, _SteeredCarryMHC):
+        return hc.post_y_norm(*inputs, metadata=metadata, token_offset=token_offset, **kwargs)
+    return hc.post_y_norm(*inputs, **kwargs)
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .trellismx import has_trellismx_p8_attachment
 
@@ -2803,6 +2983,10 @@ class PreparedDecoderBoundary:
         rank_row_offsets=None,
         policy: DeepSeek41TP3Policy | None = None,
         dynamic_steering: DynamicSteeringBuffers | None = None,
+        observatory: ObservatoryBuffers | None = None,
+        obs_scored_prefill: bool = False,
+        obs_live_taps: bool = False,
+        mode: str = "prefill",
     ):
         self.packing = packing
         self.suffix_tokens = 0 if packing is None else int(packing.metadata.positions.numel())
@@ -3046,7 +3230,17 @@ class PreparedDecoderBoundary:
                     name=name + ".boundary_state_gather",
                 ).functional(session=session)
         else:
-            steered_carry = bool(dynamic_steering is not None and carry and index > 0)
+            steered_carry = bool(
+                carry
+                and index > 0
+                and _needs_post_layer_hook(
+                    layer_idx=index - 1,
+                    dynamic_steering=dynamic_steering,
+                    observatory=observatory,
+                    obs_scored_prefill=obs_scored_prefill,
+                    obs_live_taps=obs_live_taps,
+                )
+            )
             incoming = (
                 (source.mlp_output, source.ffn_hc.residual, source.ffn_hc.post, source.ffn_hc.comb)
                 if (carry and not steered_carry)
@@ -3081,7 +3275,16 @@ class PreparedDecoderBoundary:
                     session=session,
                     name=name + ".carry_post",
                 )
-                self.mhc = _SteeredCarryMHC(carry_post, inner_mhc, dynamic_steering, index - 1).functional()
+                self.mhc = _SteeredCarryMHC(
+                    carry_post,
+                    inner_mhc,
+                    dynamic_steering,
+                    index - 1,
+                    observatory=observatory,
+                    obs_scored_prefill=obs_scored_prefill,
+                    obs_live_taps=obs_live_taps,
+                    mode=mode,
+                ).functional()
             else:
                 self.mhc = inner_mhc.functional()
         gkv_name = f"{name}.r{shard.rank}.global_kv" if self.is_asym_row_shard else name + ".global_kv"
@@ -3456,7 +3659,9 @@ class PreparedDecoderBoundary:
                 suffix.gather(attn_mix),
             )
         attn_mix = torch.empty_like(pre_mix)
-        residual, post, comb, normalized = self.mhc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+        residual, post, comb, normalized = _call_hc(
+            self.mhc, *incoming, pre_mix=pre_mix, pre_out=attn_mix, metadata=metadata, token_offset=0
+        )
         kv_kwargs = {} if kv_angles is None else {"angles": kv_angles}
         self.global_kv(normalized, active_indexer, metadata, indices.compressed(self.global_kv.ratio), **kv_kwargs)
         if suffix is None:
@@ -3638,6 +3843,9 @@ class PreparedLayer:
     _prev_mlp_1b_rs_handle = -1
     lora_overlay: LoraOverlayBuffers | None = None
     dynamic_steering: DynamicSteeringBuffers | None = None
+    observatory: ObservatoryBuffers | None = None
+    obs_scored_prefill: bool = False
+    obs_live_taps: bool = False
 
     def __init__(
         self,
@@ -3693,6 +3901,9 @@ class PreparedLayer:
         ffn_overlaps_roce: bool | None = None,
         lora_overlay: LoraOverlayBuffers | None = None,
         dynamic_steering: DynamicSteeringBuffers | None = None,
+        observatory: ObservatoryBuffers | None = None,
+        obs_scored_prefill: bool = False,
+        obs_live_taps: bool = False,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -3723,6 +3934,11 @@ class PreparedLayer:
         self.dynamic_steering = (
             dynamic_steering if (dynamic_steering is not None and mode != "draft") else None
         )
+        self.observatory = (
+            observatory if (observatory is not None and mode != "draft") else None
+        )
+        self.obs_scored_prefill = bool(self.observatory is not None and obs_scored_prefill)
+        self.obs_live_taps = bool(self.observatory is not None and obs_live_taps)
         self.image_mask = (
             torch.zeros(metadata.token_ids.shape, dtype=torch.bool, device=metadata.token_ids.device)
             if mode == "prefill" and weights.experts.vision_correction is not None
@@ -3988,7 +4204,27 @@ class PreparedLayer:
         self.prev_ffn_hc = None
         self.fused_mhc_runtime = None
         self.attn_hc_emit_mxfp8 = False
-        steered_carry = bool(self.dynamic_steering is not None and carry and self.index > 0)
+        steered_carry = bool(
+            carry
+            and self.index > 0
+            and _needs_post_layer_hook(
+                layer_idx=self.index - 1,
+                dynamic_steering=self.dynamic_steering,
+                observatory=self.observatory,
+                obs_scored_prefill=self.obs_scored_prefill,
+                obs_live_taps=self.obs_live_taps,
+            )
+        )
+        carry_obs_kw = (
+            {
+                "observatory": self.observatory,
+                "obs_scored_prefill": self.obs_scored_prefill,
+                "obs_live_taps": self.obs_live_taps,
+                "mode": self.mode,
+            }
+            if self.observatory is not None
+            else {}
+        )
         if self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = (
@@ -4047,7 +4283,9 @@ class PreparedLayer:
                     session=session,
                     name=local_name + ".carry_post",
                 )
-                self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+                self.attention_hc = _SteeredCarryMHC(
+                    carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1, **carry_obs_kw
+                )
             else:
                 self.attention_hc = inner_attn_hc
         elif self.pipelined_attn_hc or self.pipelined_attn == "full":
@@ -4082,7 +4320,9 @@ class PreparedLayer:
                     session=session,
                     name=name + ".carry_post",
                 )
-                self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+                self.attention_hc = _SteeredCarryMHC(
+                    carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1, **carry_obs_kw
+                )
             else:
                 self.attention_hc = inner_attn_hc
         elif self.split_mhc:
@@ -4104,7 +4344,9 @@ class PreparedLayer:
                     session=session,
                     name=name + ".carry_post",
                 )
-                self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+                self.attention_hc = _SteeredCarryMHC(
+                    carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1, **carry_obs_kw
+                )
             else:
                 self.attention_hc = inner_attn_hc
             if carry and not steered_carry and (
@@ -4168,7 +4410,9 @@ class PreparedLayer:
                         session=session,
                         name=name + ".carry_post",
                     )
-                    self.attention_hc = _SteeredCarryMHC(carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1)
+                    self.attention_hc = _SteeredCarryMHC(
+                        carry_post, inner_attn_hc, self.dynamic_steering, self.index - 1, **carry_obs_kw
+                    )
                 else:
                     self.attention_hc = inner_attn_hc
         attn_qkv_encoded = None
@@ -6243,8 +6487,8 @@ class PreparedLayer:
     def _shared_lora_kwargs(self, lora_params):
         return _shared_lora_kwargs(self, lora_params)
 
-    def _apply_post_steering(self, residual):
-        return _apply_post_steering(self, residual)
+    def _apply_post_steering(self, residual, metadata=None, *, token_offset: int = 0):
+        return _apply_post_steering(self, residual, metadata, token_offset=token_offset)
 
     @staticmethod
     def _slice_lora_params(lora_params, sl):
@@ -10462,8 +10706,10 @@ class PreparedLayer:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
                 attn_mix_a = torch.empty_like(pre_mix_a)
-                res_a, post_a, comb_a, norm_a = self.attention_hc(
-                    mlp_a, prev_res_a, prev_post_a, prev_comb_a, pre_mix=pre_mix_a, pre_out=attn_mix_a
+                res_a, post_a, comb_a, norm_a = _call_hc(
+                    self.attention_hc,
+                    mlp_a, prev_res_a, prev_post_a, prev_comb_a,
+                    pre_mix=pre_mix_a, pre_out=attn_mix_a, metadata=metadata, token_offset=0,
                 )
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(
@@ -10480,8 +10726,10 @@ class PreparedLayer:
                     anchors=(mlp_b,),
                 )
                 attn_mix_b = torch.empty_like(pre_mix_b)
-                res_b, post_b, comb_b, norm_b = self.attention_hc(
-                    mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b
+                res_b, post_b, comb_b, norm_b = _call_hc(
+                    self.attention_hc,
+                    mlp_b, prev_res_b, prev_post_b, prev_comb_b,
+                    pre_mix=pre_mix_b, pre_out=attn_mix_b, metadata=metadata, token_offset=h,
                 )
                 out_b = self.attention.run_half(
                     norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1,
@@ -10522,18 +10770,24 @@ class PreparedLayer:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
                 attn_mix_a = torch.empty_like(pre_mix_a)
-                res_a, post_a, comb_a, norm_a = self.attention_hc(
-                    mlp_a, prev_res_a, prev_post_a, prev_comb_a, pre_mix=pre_mix_a, pre_out=attn_mix_a
+                res_a, post_a, comb_a, norm_a = _call_hc(
+                    self.attention_hc,
+                    mlp_a, prev_res_a, prev_post_a, prev_comb_a,
+                    pre_mix=pre_mix_a, pre_out=attn_mix_a, metadata=metadata, token_offset=0,
                 )
                 mlp_b = _unpad_rows(self.cr_att_0.finish(p_mlp_b, norm_a), h)
                 attn_mix_b = torch.empty_like(pre_mix_b)
-                res_b, post_b, comb_b, norm_b = self.attention_hc(
-                    mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b
+                res_b, post_b, comb_b, norm_b = _call_hc(
+                    self.attention_hc,
+                    mlp_b, prev_res_b, prev_post_b, prev_comb_b,
+                    pre_mix=pre_mix_b, pre_out=attn_mix_b, metadata=metadata, token_offset=h,
                 )
                 normalized = torch.cat((norm_a, norm_b), dim=0)
             else:
                 attn_mix = torch.empty_like(pre_mix)
-                residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+                residual, post, comb, normalized = _call_hc(
+                    self.attention_hc, *incoming, pre_mix=pre_mix, pre_out=attn_mix, metadata=metadata, token_offset=0
+                )
                 res_a, res_b = residual[:h], residual[h:]
                 post_a, post_b = post[:h], post[h:]
                 comb_a, comb_b = comb[:h], comb[h:]
@@ -10603,13 +10857,17 @@ class PreparedLayer:
                 mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
                 pre_mix_a, pre_mix_b = pre_mix
                 attn_mix_a = torch.empty_like(pre_mix_a)
-                res_a, post_a, comb_a, norm_a = self.attention_hc(
-                    mlp_a, prev_res_a, prev_post_a, prev_comb_a, pre_mix=pre_mix_a, pre_out=attn_mix_a
+                res_a, post_a, comb_a, norm_a = _call_hc(
+                    self.attention_hc,
+                    mlp_a, prev_res_a, prev_post_a, prev_comb_a,
+                    pre_mix=pre_mix_a, pre_out=attn_mix_a, metadata=metadata, token_offset=0,
                 )
                 mlp_b = _unpad_rows(self.cr_att_1.finish(p_mlp_b, norm_a), h)
                 attn_mix_b = torch.empty_like(pre_mix_b)
-                res_b, post_b, comb_b, norm_b = self.attention_hc(
-                    mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b
+                res_b, post_b, comb_b, norm_b = _call_hc(
+                    self.attention_hc,
+                    mlp_b, prev_res_b, prev_post_b, prev_comb_b,
+                    pre_mix=pre_mix_b, pre_out=attn_mix_b, metadata=metadata, token_offset=h,
                 )
                 normalized = torch.cat((norm_a, norm_b), dim=0)
                 residual = post = comb = attn_mix = None
@@ -10653,8 +10911,13 @@ class PreparedLayer:
                             prev_routed, prev_res, prev_post, prev_comb, pre_mix=pre_mix, input_addend=prev_shared
                         )
                     else:
-                        residual, normalized, attn_pq_0, attn_pq_1 = self.attention_hc.post_y_norm(
-                            *incoming, pre_mix=pre_mix, **({} if mma_pads is None else {"mma_pads": mma_pads})
+                        residual, normalized, attn_pq_0, attn_pq_1 = _call_hc_post_y_norm(
+                            self.attention_hc,
+                            *incoming,
+                            pre_mix=pre_mix,
+                            metadata=metadata,
+                            token_offset=0,
+                            **({} if mma_pads is None else {"mma_pads": mma_pads}),
                         )
                     post = comb = attn_mix = None
                     ffn_fused = getattr(self, "ffn_fused_mhc", None)
@@ -10683,7 +10946,14 @@ class PreparedLayer:
                         prequant_qkv_bases = (attn_pq_0.view(torch.float8_e4m3fn), qkv_srows, qkv_smma)
                 else:
                     attn_mix = torch.empty_like(pre_mix)
-                    residual, post, comb, normalized = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+                    residual, post, comb, normalized = _call_hc(
+                        self.attention_hc,
+                        *incoming,
+                        pre_mix=pre_mix,
+                        pre_out=attn_mix,
+                        metadata=metadata,
+                        token_offset=0,
+                    )
             else:
                 (residual, post, comb, normalized), attn_mix = boundary
             if residual_handoff is not None:
@@ -10884,7 +11154,7 @@ class PreparedLayer:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
             elif self.post is not None:
-                out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a))
+                out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a), metadata, token_offset=0)
                 finish_dep = out_a
                 if engram_project is not None:
                     consumer_engram, engram_state = engram_project
@@ -10893,7 +11163,7 @@ class PreparedLayer:
                     finish_dep = projected
                 next_mix = torch.cat((next_mix_a, next_mix_b), dim=0)
                 mlp_b = _unpad_rows(self.cr_mlp_1.finish(p_mlp_b, finish_dep), h)
-                out_b = _apply_post_steering(self, self.post(mlp_b, res_b, post_b, comb_b))
+                out_b = _apply_post_steering(self, self.post(mlp_b, res_b, post_b, comb_b), metadata, token_offset=h)
                 incoming = (torch.cat((out_a, out_b), dim=0),)
             else:
                 res_full = torch.cat((res_a, res_b), dim=0)
@@ -11172,7 +11442,7 @@ class PreparedLayer:
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
         incoming = (
-            (_apply_post_steering(self, self.post(output, residual, post, comb)),)
+            (_apply_post_steering(self, self.post(output, residual, post, comb), metadata, token_offset=0),)
             if self.post is not None
             else (output, residual, post, comb)
         )
@@ -11325,6 +11595,10 @@ class PreparedDecoder:
     lora_overlay: LoraOverlayBuffers | None = None
     dynamic_steering: DynamicSteeringBuffers | None = None
     lexotomy: LexotomyBuffers | None = None
+    observatory: ObservatoryBuffers | None = None
+    submission_sequence: torch.Tensor | None = None
+    _obs_scored_prefill = False
+    _obs_live_taps = False
     _lexotomy_vocab_offset = 0
 
     def __init__(
@@ -11363,6 +11637,8 @@ class PreparedDecoder:
         lora_overlay: LoraOverlayBuffers | None = None,
         dynamic_steering: DynamicSteeringBuffers | None = None,
         lexotomy: LexotomyBuffers | None = None,
+        observatory: ObservatoryBuffers | None = None,
+        submission_sequence: torch.Tensor | None = None,
     ):
         if engram_gather_runtime is None and engram_runtime is not None:
             engram_gather_runtime = engram_runtime
@@ -11393,6 +11669,10 @@ class PreparedDecoder:
         self.lora_overlay = lora_overlay
         self.dynamic_steering = dynamic_steering
         self.lexotomy = lexotomy
+        self.observatory = observatory
+        self.submission_sequence = submission_sequence
+        self._obs_scored_prefill = bool(observatory is not None and scoring is not None)
+        self._obs_live_taps = False
         self._lexotomy_vocab_offset = 0
         self.global_kv_index_state = global_kv_index_state
         tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
@@ -11725,6 +12005,13 @@ class PreparedDecoder:
             and PreparedReduceScatter.fits(runtime, scratch.attention.output, scratch.attention_output[:roce_shard_tokens])
             and PreparedGatherShards.fits(runtime, scratch.attention_hc.normalized[:roce_shard_tokens], scratch.attention_hc.normalized)
             and PreparedChunkedGatherShards.fits(runtime, scratch.residual[:roce_shard_tokens], scratch.residual)
+        )
+        self._obs_live_taps = bool(
+            self.observatory is not None
+            and not self.encoder_only
+            and not self.row_shard_dma
+            and not self.row_shard_roce
+            and mode != "draft"
         )
         self.world_size = world
         self.half_tokens = encoder_tokens // 2
@@ -12121,6 +12408,10 @@ class PreparedDecoder:
                         ),
                         policy=self.policy,
                         dynamic_steering=self.dynamic_steering,
+                        observatory=self.observatory,
+                        obs_scored_prefill=self._obs_scored_prefill,
+                        obs_live_taps=self._obs_live_taps,
+                        mode=mode,
                     )
                     layer = replace(
                         layer,
@@ -12361,6 +12652,9 @@ class PreparedDecoder:
                 ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
                 lora_overlay=self.lora_overlay,
                 dynamic_steering=self.dynamic_steering,
+                observatory=self.observatory,
+                obs_scored_prefill=self._obs_scored_prefill,
+                obs_live_taps=self._obs_live_taps,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
@@ -12794,6 +13088,7 @@ class PreparedDecoder:
                     else None
                 ),
                 policy=self.policy,
+                dynamic_steering=self.dynamic_steering,
             )
             self.scoring = self.head = self.head_hidden = self.local_logits = None
             self.compact_head = False
@@ -13150,6 +13445,7 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        sequence: torch.Tensor | None = None,
     ):
         source_metadata = metadata
         token_scale = getattr(metadata, "steering_scale", None)
@@ -13684,6 +13980,20 @@ class PreparedDecoder:
             )
             if tuple(auxiliary.shape) != self.auxiliary_shape:
                 raise ValueError("concatenated draft feedback must match the auxiliary rows")
+        obs = getattr(self, "observatory", None)
+        if obs is not None:
+            if self.scoring is not None:
+                capture_obs_probe_final(residual, pre_mix, metadata.positions, obs)
+            if getattr(self, "_obs_live_taps", False):
+                seq = sequence if sequence is not None else getattr(self, "submission_sequence", None)
+                if seq is None:
+                    raise ValueError("observatory live tap capture requires submission_sequence")
+                tap_indices, num_rows = select_live_tap_indices(
+                    metadata,
+                    mode=self.mode,
+                    request_capacity=obs.request_capacity,
+                )
+                capture_obs_live_tap_final(residual, pre_mix, tap_indices, num_rows, seq, obs)
         samples = metadata.sample_indices
         eps = self.weights.config.text["rms_norm_eps"]
         if self.scoring is not None:

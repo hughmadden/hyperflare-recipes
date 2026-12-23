@@ -374,6 +374,7 @@ def test_dynamic_steering_triton_kernel_interpret_parity():
     out_tri = res.clone()
     _dynamic_steering_4stream_kernel[(4, 3)](
         bufs.obs_steer_flags,
+        bufs.obs_steer_flags,
         bufs.obs_steer_ablate_dirs,
         bufs.obs_steer_ablate_meta,
         bufs.obs_steer_ablate_betas,
@@ -387,6 +388,7 @@ def test_dynamic_steering_triton_kernel_interpret_parity():
         HIDDEN=hidden,
         MAX_ABLATE=MAX_DYNAMIC_ABLATE,
         BLOCK_D=128,
+        HAS_SUPPRESS=False,
     )
     # Three sequential BF16 stages (ablation, plain add, RMS add) under Triton's CPU
     # interpreter truncate FP32->BF16 toward zero (1 ULP per stage; 1 ULP at 25.0 = 0.125).
@@ -402,6 +404,7 @@ def test_dynamic_steering_triton_kernel_interpret_parity():
     sink_before = _bf16_bits(out_sink_only[0]).clone()
     _dynamic_steering_4stream_kernel[(4, 3)](
         bufs.obs_steer_flags,
+        bufs.obs_steer_flags,
         bufs.obs_steer_ablate_dirs,
         bufs.obs_steer_ablate_meta,
         bufs.obs_steer_ablate_betas,
@@ -415,14 +418,41 @@ def test_dynamic_steering_triton_kernel_interpret_parity():
         HIDDEN=hidden,
         MAX_ABLATE=MAX_DYNAMIC_ABLATE,
         BLOCK_D=128,
+        HAS_SUPPRESS=False,
     )
     assert torch.equal(_bf16_bits(out_sink_only[0]), sink_before)
+
+    # Active suppress_flag=1 bypasses steering bit-exact without modifying obs_steer_flags.
+    suppress_on = torch.tensor([1], dtype=torch.int32)
+    out_suppressed = res.clone()
+    bits_sup_before = _bf16_bits(out_suppressed).clone()
+    _dynamic_steering_4stream_kernel[(4, 3)](
+        bufs.obs_steer_flags,
+        suppress_on,
+        bufs.obs_steer_ablate_dirs,
+        bufs.obs_steer_ablate_meta,
+        bufs.obs_steer_ablate_betas,
+        bufs.obs_steer_add_mask,
+        bufs.obs_steer_add_plain,
+        bufs.obs_steer_add_rms,
+        out_suppressed,
+        out_suppressed.stride(0),
+        out_suppressed.stride(1),
+        1,
+        HIDDEN=hidden,
+        MAX_ABLATE=MAX_DYNAMIC_ABLATE,
+        BLOCK_D=128,
+        HAS_SUPPRESS=True,
+    )
+    assert torch.equal(_bf16_bits(out_suppressed), bits_sup_before)
+    assert bufs.obs_steer_flags.tolist() == [1, 1]
 
     # Inactive flags -> 0-ULP bit-exact.
     bufs.clear()
     out_idle = res.clone()
     bits_before = _bf16_bits(out_idle).clone()
     _dynamic_steering_4stream_kernel[(4, 3)](
+        bufs.obs_steer_flags,
         bufs.obs_steer_flags,
         bufs.obs_steer_ablate_dirs,
         bufs.obs_steer_ablate_meta,
@@ -437,5 +467,6 @@ def test_dynamic_steering_triton_kernel_interpret_parity():
         HIDDEN=hidden,
         MAX_ABLATE=MAX_DYNAMIC_ABLATE,
         BLOCK_D=128,
+        HAS_SUPPRESS=False,
     )
     assert torch.equal(_bf16_bits(out_idle), bits_before)

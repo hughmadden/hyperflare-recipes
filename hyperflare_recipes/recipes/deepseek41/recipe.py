@@ -36,6 +36,7 @@ from hyperflare_recipes.components.overlay_spec import (
     LoraOverlayConfig,
     estimate_dynamic_steering_bytes,
     estimate_lexotomy_bytes,
+    estimate_observatory_bytes,
     parse_lora_layers,
 )
 from hyperflare_recipes.parameters import (
@@ -397,7 +398,7 @@ class DeepSeek41Parameters(RecipeParameters):
         group="advanced options",
         scope=ParameterScope.COMBINE,
         default_label="off",
-        help="allocate K fixed-address hot-swappable GPU LoRA overlay slots (auto-enables --dynamic-overlays)",
+        help="allocate K fixed-address hot-swappable GPU LoRA overlay slots",
         status_label=lambda v: f"{v} LoRA overlay slots" if v else None,
     )
     lora_max_rank: int = param(
@@ -431,6 +432,16 @@ class DeepSeek41Parameters(RecipeParameters):
         default_label="off",
         help="allocate fixed-address mutable dynamic 4-stream steering/ablation and Lexotomy logit-bias tables",
         status_label=lambda v: "dynamic overlays" if v else None,
+    )
+    observatory: bool = param(
+        False,
+        flag="--observatory",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="allocate fixed-address observatory probe, patch, live 8-depth tap, and residual-to-logit projection buffers (enables --prompt-logprobs)",
+        status_label=lambda v: "observatory" if v else None,
     )
     packed_prefill: bool = param(
         False,
@@ -546,6 +557,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("copy_drafting must be a boolean")
         if type(self.dynamic_overlays) is not bool:
             raise TypeError("dynamic_overlays must be a boolean")
+        if type(self.observatory) is not bool:
+            raise TypeError("observatory must be a boolean")
+        if self.observatory and not (self.prompt_logprobs and self.prompt_logprobs.enabled):
+            object.__setattr__(self, "prompt_logprobs", PromptLogprobsParameters(enabled=True))
         if isinstance(self.lora_slots, bool) or not isinstance(self.lora_slots, int) or self.lora_slots < 0:
             raise ValueError("lora_slots must be a non-negative integer")
         layer_start, layer_end = parse_lora_layers(self.lora_layers)
@@ -793,10 +808,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
-        if self.effective_dynamic_overlays or self.lora_slots > 0:
+        if self.effective_dynamic_overlays or self.lora_slots > 0 or self.observatory:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError(
-                    "reference SM103 preparation does not support --dynamic-overlays or --lora-slots"
+                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, or --observatory"
                 )
         if self.copy_drafting:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
@@ -1043,6 +1058,8 @@ class DeepSeek41Parameters(RecipeParameters):
         overlay_bytes = 0
         if self.effective_dynamic_overlays:
             overlay_bytes += estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
+        if self.observatory:
+            overlay_bytes += estimate_observatory_bytes(request_capacity(self.max_concurrency))
         lora_cfg = self.lora_config
         if lora_cfg is not None:
             rsa_covered = 0
@@ -1177,6 +1194,8 @@ class DeepSeek41Parameters(RecipeParameters):
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         if not self.effective_dynamic_overlays:
             entries = [item for item in entries if item[0] != "dynamic_overlays"]
+        if not self.observatory:
+            entries = [item for item in entries if item[0] != "observatory"]
         if self.lora_slots == 0:
             entries = [
                 item for item in entries if item[0] not in ("lora_slots", "lora_max_rank", "lora_layers")
@@ -1207,6 +1226,8 @@ class DeepSeek41Parameters(RecipeParameters):
             result.pop("global_kv_tap_checkpoint", None)
         if not self.effective_dynamic_overlays:
             result.pop("dynamic_overlays", None)
+        if not self.observatory:
+            result.pop("observatory", None)
         if self.lora_slots == 0:
             for key in ("lora_slots", "lora_max_rank", "lora_layers"):
                 result.pop(key, None)

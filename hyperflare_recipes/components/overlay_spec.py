@@ -130,6 +130,44 @@ LEXOTOMY_COUNT_BUFFER = "obs_lexotomy_count"
 LEXOTOMY_IDS_BUFFER = "obs_lexotomy_ids"
 LEXOTOMY_BIASES_BUFFER = "obs_lexotomy_biases"
 
+# ---------------------------------------------------------------------------
+# Observatory probe, patch, live tap, and residual-to-logit projection constants
+# ---------------------------------------------------------------------------
+
+OBS_NUM_LAYERS = _DEFAULT_NUM_LAYERS
+OBS_HIDDEN_DIM = _DEFAULT_HIDDEN_SIZE
+OBS_VOCAB_SIZE = 129280
+OBS_PROBE_MAX_TOKENS = 512
+OBS_LIVE_TAP_LAYERS: tuple[int, ...] = (4, 9, 14, 19, 24, 29, 34)
+OBS_NUM_LIVE_TAPS = len(OBS_LIVE_TAP_LAYERS) + 1
+OBS_LIVE_TAP_INDEX_BY_LAYER: Mapping[int, int] = MappingProxyType({
+    layer_idx: tap_idx for tap_idx, layer_idx in enumerate(OBS_LIVE_TAP_LAYERS)
+})
+
+OBS_PATCH_MODE_NONE = 0
+OBS_PATCH_MODE_ADDITIVE = 1
+OBS_PATCH_MODE_RMS_MATCHED = 2
+OBS_PATCH_MODE_DIRECTIONAL_ABLATE = 3
+
+OBSERVATORY_BUFFER_NAMES: tuple[str, ...] = (
+    "obs_tap_enable",
+    "obs_tap_written_seq",
+    "obs_tap_buf",
+    "obs_probe_enable",
+    "obs_probe_pos_start",
+    "obs_probe_layer_mask",
+    "obs_probe_capture_final",
+    "obs_probe_layers",
+    "obs_probe_final",
+    "obs_patch_enable",
+    "obs_patch_meta",
+    "obs_patch_params",
+    "obs_patch_vec",
+    "obs_proj_enable",
+    "obs_proj_in",
+    "obs_proj_logits",
+)
+
 
 def _check_nonbool_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
@@ -300,3 +338,48 @@ def estimate_dynamic_steering_bytes(
 def estimate_lexotomy_bytes() -> int:
     """Return exact per-rank persistent device bytes for Lexotomy buffers."""
     return 4 + MAX_LEXOTOMY * 4 + MAX_LEXOTOMY * 4
+
+
+def estimate_observatory_bytes(
+    request_capacity: int,
+    *,
+    num_layers: int = OBS_NUM_LAYERS,
+    hidden_size: int = OBS_HIDDEN_DIM,
+    vocab_size: int = OBS_VOCAB_SIZE,
+    probe_max_tokens: int = OBS_PROBE_MAX_TOKENS,
+) -> int:
+    """Return exact per-rank persistent device bytes for all observatory buffers."""
+    req_cap = _check_nonbool_int(request_capacity, "request_capacity")
+    layers = _check_nonbool_int(num_layers, "num_layers")
+    hidden = _check_nonbool_int(hidden_size, "hidden_size")
+    vocab = _check_nonbool_int(vocab_size, "vocab_size")
+    max_toks = _check_nonbool_int(probe_max_tokens, "probe_max_tokens")
+    if req_cap < 1 or layers < 1 or hidden < 1 or vocab < 1 or max_toks < 1:
+        raise ValueError(
+            "observatory geometry parameters must all be positive integers"
+        )
+    tap_bytes = (
+        4  # obs_tap_enable: int32[1]
+        + 8  # obs_tap_written_seq: int64[1]
+        + req_cap * OBS_NUM_LIVE_TAPS * hidden * 2  # obs_tap_buf: bf16[B, 8, H]
+    )
+    probe_bytes = (
+        4  # obs_probe_enable: int32[1]
+        + 4  # obs_probe_pos_start: int32[1]
+        + layers * 4  # obs_probe_layer_mask: int32[L]
+        + 4  # obs_probe_capture_final: int32[1]
+        + layers * max_toks * hidden * 2  # obs_probe_layers: bf16[L, 512, H]
+        + max_toks * hidden * 2  # obs_probe_final: bf16[512, H]
+    )
+    patch_bytes = (
+        4  # obs_patch_enable: int32[1]
+        + 5 * 4  # obs_patch_meta: int32[5]
+        + 2 * 4  # obs_patch_params: float32[2]
+        + hidden * 4  # obs_patch_vec: float32[H]
+    )
+    proj_bytes = (
+        4  # obs_proj_enable: int32[1]
+        + req_cap * hidden * 4  # obs_proj_in: float32[B, H]
+        + req_cap * vocab * 4  # obs_proj_logits: float32[B, V]
+    )
+    return tap_bytes + probe_bytes + patch_bytes + proj_bytes
