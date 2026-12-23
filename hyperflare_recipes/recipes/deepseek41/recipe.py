@@ -37,6 +37,8 @@ from hyperflare_recipes.components.overlay_spec import (
     estimate_dynamic_steering_bytes,
     estimate_lexotomy_bytes,
     estimate_observatory_bytes,
+    estimate_router_bias_bytes,
+    estimate_untrusted_spans_bytes,
     parse_lora_layers,
 )
 from hyperflare_recipes.parameters import (
@@ -433,6 +435,28 @@ class DeepSeek41Parameters(RecipeParameters):
         help="allocate fixed-address mutable dynamic 4-stream steering/ablation and Lexotomy logit-bias tables",
         status_label=lambda v: "dynamic overlays" if v else None,
     )
+    steering_profiles: int = param(
+        1,
+        flag="--steering-profiles",
+        metavar="P",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="1",
+        help="number of concurrent 4-stream dynamic steering profiles (P > 1 enables --dynamic-overlays)",
+        status_label=lambda v: f"{v} steering profiles" if v > 1 else None,
+    )
+    router_bias_profiles: int = param(
+        0,
+        flag="--router-bias-profiles",
+        metavar="P",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="allocate P fixed-address hot MoE router logit bias profiles",
+        status_label=lambda v: f"{v} router bias profiles" if v else None,
+    )
     observatory: bool = param(
         False,
         flag="--observatory",
@@ -559,6 +583,20 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("dynamic_overlays must be a boolean")
         if type(self.observatory) is not bool:
             raise TypeError("observatory must be a boolean")
+        if (
+            isinstance(self.steering_profiles, bool)
+            or not isinstance(self.steering_profiles, int)
+            or self.steering_profiles < 1
+        ):
+            raise ValueError("steering_profiles must be a positive integer")
+        if (
+            isinstance(self.router_bias_profiles, bool)
+            or not isinstance(self.router_bias_profiles, int)
+            or self.router_bias_profiles < 0
+        ):
+            raise ValueError("router_bias_profiles must be a non-negative integer")
+        if self.steering_profiles > 1 and not self.dynamic_overlays:
+            object.__setattr__(self, "dynamic_overlays", True)
         if self.observatory and not (self.prompt_logprobs and self.prompt_logprobs.enabled):
             object.__setattr__(self, "prompt_logprobs", PromptLogprobsParameters(enabled=True))
         if isinstance(self.lora_slots, bool) or not isinstance(self.lora_slots, int) or self.lora_slots < 0:
@@ -586,7 +624,21 @@ class DeepSeek41Parameters(RecipeParameters):
     @property
     def effective_dynamic_overlays(self) -> bool:
         """True when dynamic 4-stream steering and Lexotomy tables are enabled."""
-        return bool(self.dynamic_overlays)
+        return bool(self.dynamic_overlays) or self.steering_profiles > 1
+
+    @property
+    def effective_steering_profiles(self) -> int:
+        """Number of dynamic steering profiles to bind (0 when dynamic overlays are disabled)."""
+        return self.steering_profiles if self.effective_dynamic_overlays else 0
+
+    @property
+    def needs_untrusted_spans(self) -> bool:
+        """True when fixed-address per-token untrusted-span buffers must be allocated."""
+        return (
+            self.lora_slots > 0
+            or self.effective_dynamic_overlays
+            or self.router_bias_profiles > 0
+        )
 
     @property
     def lora_config(self) -> LoraOverlayConfig | None:
@@ -808,10 +860,16 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
-        if self.effective_dynamic_overlays or self.lora_slots > 0 or self.observatory:
+        if (
+            self.effective_dynamic_overlays
+            or self.lora_slots > 0
+            or self.observatory
+            or self.router_bias_profiles > 0
+        ):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError(
-                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, or --observatory"
+                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, "
+                    "--steering-profiles, --router-bias-profiles, or --observatory"
                 )
         if self.copy_drafting:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
@@ -1055,11 +1113,25 @@ class DeepSeek41Parameters(RecipeParameters):
                     multi_host=bool(self.multi_host),
                 ),
             )
+        req_cap = request_capacity(self.max_concurrency)
         overlay_bytes = 0
         if self.effective_dynamic_overlays:
-            overlay_bytes += estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
+            overlay_bytes += (
+                estimate_dynamic_steering_bytes(
+                    num_profiles=self.steering_profiles,
+                    request_capacity=req_cap,
+                )
+                + estimate_lexotomy_bytes()
+            )
+        if self.router_bias_profiles > 0:
+            overlay_bytes += estimate_router_bias_bytes(
+                self.router_bias_profiles,
+                request_capacity=req_cap,
+            )
+        if self.needs_untrusted_spans:
+            overlay_bytes += estimate_untrusted_spans_bytes(req_cap)
         if self.observatory:
-            overlay_bytes += estimate_observatory_bytes(request_capacity(self.max_concurrency))
+            overlay_bytes += estimate_observatory_bytes(req_cap)
         lora_cfg = self.lora_config
         if lora_cfg is not None:
             rsa_covered = 0
@@ -1073,7 +1145,7 @@ class DeepSeek41Parameters(RecipeParameters):
             overlay_bytes += lora_cfg.estimate_device_bytes(
                 world_size=context.world_size,
                 row_shard_attention_layers=rsa_covered,
-                request_capacity=request_capacity(self.max_concurrency),
+                request_capacity=req_cap,
             )
         if overlay_bytes > 0:
             costs = replace(costs, graph_bytes=costs.graph_bytes + overlay_bytes)
@@ -1194,6 +1266,10 @@ class DeepSeek41Parameters(RecipeParameters):
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         if not self.effective_dynamic_overlays:
             entries = [item for item in entries if item[0] != "dynamic_overlays"]
+        if self.steering_profiles == 1:
+            entries = [item for item in entries if item[0] != "steering_profiles"]
+        if self.router_bias_profiles == 0:
+            entries = [item for item in entries if item[0] != "router_bias_profiles"]
         if not self.observatory:
             entries = [item for item in entries if item[0] != "observatory"]
         if self.lora_slots == 0:
@@ -1226,6 +1302,10 @@ class DeepSeek41Parameters(RecipeParameters):
             result.pop("global_kv_tap_checkpoint", None)
         if not self.effective_dynamic_overlays:
             result.pop("dynamic_overlays", None)
+        if self.steering_profiles == 1:
+            result.pop("steering_profiles", None)
+        if self.router_bias_profiles == 0:
+            result.pop("router_bias_profiles", None)
         if not self.observatory:
             result.pop("observatory", None)
         if self.lora_slots == 0:

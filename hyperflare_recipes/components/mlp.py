@@ -22,6 +22,7 @@ from hyperflare_recipes.components.lora_overlay import (
     apply_lora_linear,
     apply_lora_shared_w13,
     apply_lora_swiglu_down,
+    unpack_lora_params,
 )
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.tuning import declare
@@ -175,7 +176,7 @@ class PreparedMLP:
     def _apply_gate_up_lora(
         gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma=None
     ):
-        token_slots, token_scales = lora_params
+        token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
         apply_lora_shared_w13(
             gate_up,
             source,
@@ -185,6 +186,9 @@ class PreparedMLP:
             token_scales,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            span_token_slots=span_slots,
+            span_token_scales=span_scales,
+            span_active_flag=span_active,
         )
 
     def __call__(
@@ -236,7 +240,7 @@ class PreparedMLP:
                 )
             result = fused_down(gate_up, residual=residual)
             if lora_active:
-                token_slots, token_scales = lora_params
+                token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
                 apply_lora_swiglu_down(
                     result,
                     gate_up,
@@ -249,6 +253,9 @@ class PreparedMLP:
                     clamp_after_silu=self.clamp_after_silu,
                     swiglu_alpha=self.swiglu_alpha,
                     swiglu_beta=self.swiglu_beta,
+                    span_token_slots=span_slots,
+                    span_token_scales=span_scales,
+                    span_active_flag=span_active,
                 )
             return result
         if self._functional_layout is not None:
@@ -265,7 +272,7 @@ class PreparedMLP:
                                       plan=self.activation_plan)
             result = self.down_projection(intermediate)
             if lora_active:
-                token_slots, token_scales = lora_params
+                token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
                 apply_lora_linear(
                     result,
                     intermediate,
@@ -274,6 +281,9 @@ class PreparedMLP:
                     PROJ_SHARED_W2,
                     token_slots,
                     token_scales,
+                    span_token_slots=span_slots,
+                    span_token_scales=span_scales,
+                    span_active_flag=span_active,
                 )
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
@@ -286,7 +296,7 @@ class PreparedMLP:
                                   plan=self.activation_plan)
         result = self.down_projection(self.intermediate)
         if lora_active:
-            token_slots, token_scales = lora_params
+            token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
             apply_lora_linear(
                 result,
                 self.intermediate,
@@ -295,6 +305,9 @@ class PreparedMLP:
                 PROJ_SHARED_W2,
                 token_slots,
                 token_scales,
+                span_token_slots=span_slots,
+                span_token_scales=span_scales,
+                span_active_flag=span_active,
             )
         return result if residual is None else result + residual
 

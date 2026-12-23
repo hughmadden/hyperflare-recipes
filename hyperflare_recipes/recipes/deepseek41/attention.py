@@ -60,6 +60,7 @@ from hyperflare_recipes.components.lora_overlay import (
     apply_lora_wo_ab,
     compute_lora_wo_a_mxfp8_hidden,
     extract_wo_mid_from_scratch,
+    unpack_lora_params,
 )
 from hyperflare_recipes.components.mla_norm_quant import (
     PreparedMLANormQuant,
@@ -348,6 +349,9 @@ class ShardAttentionInputs:
     requests: torch.Tensor | None = None
     lora_slots: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
     lora_scales: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
+    span_lora_slots: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
+    span_lora_scales: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None
+    span_lora_active: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -2770,7 +2774,7 @@ class PreparedBF16GroupedOutputProjection:
         grouped = x.reshape(tokens, self.groups, -1).transpose(0, 1).contiguous()
         mid = self.wo_a(grouped).transpose(0, 1).contiguous().reshape(tokens, -1)
         if lora_overlay is not None and lora_layer is not None and lora_params is not None:
-            token_slots, token_scales = lora_params
+            token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
             apply_lora_linear(
                 mid,
                 x.contiguous().view(tokens, -1),
@@ -2780,10 +2784,13 @@ class PreparedBF16GroupedOutputProjection:
                 token_slots,
                 token_scales,
                 full=lora_full,
+                span_token_slots=span_slots,
+                span_token_scales=span_scales,
+                span_active_flag=span_active,
             )
         out = self.wo_b(mid)
         if lora_overlay is not None and lora_layer is not None and lora_params is not None:
-            token_slots, token_scales = lora_params
+            token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
             apply_lora_linear(
                 out,
                 mid,
@@ -2793,6 +2800,9 @@ class PreparedBF16GroupedOutputProjection:
                 token_slots,
                 token_scales,
                 full=lora_full,
+                span_token_slots=span_slots,
+                span_token_scales=span_scales,
+                span_active_flag=span_active,
             )
         return out
 
@@ -3951,7 +3961,29 @@ class PreparedAttention:
         if shard_inputs is None or shard_inputs.lora_slots is None or shard_inputs.lora_scales is None:
             return None
         if half_idx is not None and isinstance(shard_inputs.lora_slots, tuple):
-            return (shard_inputs.lora_slots[half_idx], shard_inputs.lora_scales[half_idx])
+            req_slots = shard_inputs.lora_slots[half_idx]
+            req_scales = shard_inputs.lora_scales[half_idx]
+            if (
+                shard_inputs.span_lora_slots is not None
+                and shard_inputs.span_lora_scales is not None
+                and isinstance(shard_inputs.span_lora_slots, tuple)
+            ):
+                return (
+                    req_slots,
+                    req_scales,
+                    shard_inputs.span_lora_slots[half_idx],
+                    shard_inputs.span_lora_scales[half_idx],
+                    shard_inputs.span_lora_active,
+                )
+            return (req_slots, req_scales)
+        if shard_inputs.span_lora_slots is not None and shard_inputs.span_lora_scales is not None:
+            return (
+                shard_inputs.lora_slots,
+                shard_inputs.lora_scales,
+                shard_inputs.span_lora_slots,
+                shard_inputs.span_lora_scales,
+                shard_inputs.span_lora_active,
+            )
         return (shard_inputs.lora_slots, shard_inputs.lora_scales)
 
     def _apply_qkv_lora(
@@ -3959,7 +3991,7 @@ class PreparedAttention:
     ):
         if self.lora_overlay is None or lora_params is None:
             return
-        token_slots, token_scales = lora_params
+        token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
         x_in = source
         x_scale_rows = None
         x_scale_mma = None
@@ -3978,12 +4010,15 @@ class PreparedAttention:
             token_scales,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            span_token_slots=span_slots,
+            span_token_scales=span_scales,
+            span_active_flag=span_active,
         )
 
     def _apply_qb_lora(self, query, query_low, layer_angles, lora_params, *, encoded_bases=None):
         if self.lora_overlay is None or lora_params is None:
             return
-        token_slots, token_scales = lora_params
+        token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
         x_in = query_low
         x_scale_rows = None
         x_scale_mma = None
@@ -4009,12 +4044,15 @@ class PreparedAttention:
             full=self._lora_full_attn,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            span_token_slots=span_slots,
+            span_token_scales=span_scales,
+            span_active_flag=span_active,
         )
 
     def _make_wo_lora_post_chunk(self, cos_sin_cache, lora_params):
         if self.lora_overlay is None or lora_params is None:
             return None
-        token_slots, token_scales = lora_params
+        token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
         split_angles = bool(self.angles is not None and self.angles.split)
         has_angles = self.angles is not None
         full = self._lora_full_attn
@@ -4059,6 +4097,9 @@ class PreparedAttention:
                 wo_b_weight=w,
                 full=full,
                 attended_mxfp8=attended_mxfp8,
+                span_token_slots=None if span_slots is None else span_slots[begin:end],
+                span_token_scales=None if span_scales is None else span_scales[begin:end],
+                span_active_flag=span_active,
             )
 
         return _post_chunk
@@ -4066,12 +4107,12 @@ class PreparedAttention:
     def _make_prequantized_wo_lora_callbacks(self, lora_params):
         if self.lora_overlay is None or lora_params is None:
             return None, None
-        token_slots, token_scales = lora_params
+        token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
         full = self._lora_full_attn
         layer_idx = self.layer
         overlay = self.lora_overlay
         plan = self.output_projection.plan
-        h_a_holder: list[torch.Tensor | None] = [None]
+        h_a_holder: list[torch.Tensor | None] = [None, None]
 
         def _pre_wo_a(scratch, rows):
             x_q_vals, x_q_smma = wo_projection.prequantized_x_q_views(plan, scratch=scratch, tokens=int(rows))
@@ -4085,6 +4126,18 @@ class PreparedAttention:
                 token_scales[:rows],
                 full=full,
             )
+            if span_slots is not None and span_scales is not None:
+                h_a_holder[1] = compute_lora_wo_a_mxfp8_hidden(
+                    x_q_vals,
+                    None,
+                    x_q_smma,
+                    overlay,
+                    layer_idx,
+                    span_slots[:rows],
+                    span_scales[:rows],
+                    full=full,
+                    gate_flag=span_active,
+                )
 
         def _post_chunk(out_chunk, _src_chunk, scratch, begin, end, w):
             mid_bf16, mid_mxfp8 = extract_wo_mid_from_scratch(plan, scratch, end - begin)
@@ -4100,6 +4153,10 @@ class PreparedAttention:
                 wo_b_weight=w,
                 full=full,
                 precomputed_wo_a_h=h_a_holder[0],
+                span_token_slots=None if span_slots is None else span_slots[begin:end],
+                span_token_scales=None if span_scales is None else span_scales[begin:end],
+                span_active_flag=span_active,
+                precomputed_span_wo_a_h=h_a_holder[1],
             )
 
         return _pre_wo_a, _post_chunk

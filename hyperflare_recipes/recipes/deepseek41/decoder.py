@@ -50,6 +50,9 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.lora_overlay import (
     LoraOverlayBuffers,
     gather_token_lora_params,
+    gather_token_span_lora_params,
+    index_select_lora_params,
+    slice_lora_params,
 )
 from hyperflare_recipes.components.observatory import (
     OBS_LIVE_TAP_LAYERS,
@@ -60,6 +63,15 @@ from hyperflare_recipes.components.observatory import (
     capture_obs_probe_final,
     capture_obs_probe_layer,
     select_live_tap_indices,
+)
+from hyperflare_recipes.components.router_bias import (
+    RouterBiasBuffers,
+    apply_router_bias,
+)
+from hyperflare_recipes.components.untrusted_spans import (
+    UntrustedSpansBuffers,
+    compute_untrusted_token_mask,
+    gather_token_profile_ids,
 )
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
@@ -164,6 +176,24 @@ def _needs_post_layer_hook(
     return bool(obs_live_taps and layer_idx in OBS_LIVE_TAP_LAYERS)
 
 
+def _resolve_hook_slice(
+    tensor: torch.Tensor | None,
+    rows: int,
+    *,
+    token_offset: int = 0,
+    token_indices: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    if tensor is None:
+        return None
+    if token_indices is not None:
+        if int(tensor.shape[0]) == rows:
+            return tensor
+        return torch.index_select(tensor, 0, token_indices)
+    if token_offset == 0 and int(tensor.shape[0]) == rows:
+        return tensor
+    return tensor[token_offset : token_offset + rows]
+
+
 def _apply_post_layer_hooks(
     residual: torch.Tensor,
     *,
@@ -175,6 +205,10 @@ def _apply_post_layer_hooks(
     mode: str = "decode",
     metadata=None,
     token_offset: int = 0,
+    token_indices: torch.Tensor | None = None,
+    steer_token_profiles: torch.Tensor | None = None,
+    untrusted_mask: torch.Tensor | None = None,
+    untrusted_spans: UntrustedSpansBuffers | None = None,
 ) -> torch.Tensor:
     """Execute ordered post-layer hooks on the materialized 4-stream residual ``[T, 4, H]``.
 
@@ -200,11 +234,34 @@ def _apply_post_layer_hooks(
             if (observatory is not None and obs_scored_prefill)
             else None
         )
+        prof_slice = _resolve_hook_slice(
+            steer_token_profiles, rows, token_offset=token_offset, token_indices=token_indices
+        )
+        untr_slice = _resolve_hook_slice(
+            untrusted_mask, rows, token_offset=token_offset, token_indices=token_indices
+        )
+        if metadata is not None:
+            req_meta = getattr(metadata, "requests", None)
+            pos_meta = getattr(metadata, "positions", None)
+            if prof_slice is None and dynamic_steering.steer_profiles is not None and req_meta is not None:
+                req_s = _resolve_hook_slice(req_meta, rows, token_offset=token_offset, token_indices=token_indices)
+                pos_s = _resolve_hook_slice(pos_meta, rows, token_offset=token_offset, token_indices=token_indices)
+                prof_slice = gather_token_profile_ids(
+                    dynamic_steering.steer_profiles,
+                    req_s,
+                    None if pos_s is None else (pos_s >= 0),
+                )
+            if untr_slice is None and untrusted_spans is not None and req_meta is not None and pos_meta is not None:
+                req_s = _resolve_hook_slice(req_meta, rows, token_offset=token_offset, token_indices=token_indices)
+                pos_s = _resolve_hook_slice(pos_meta, rows, token_offset=token_offset, token_indices=token_indices)
+                untr_slice = compute_untrusted_token_mask(untrusted_spans, req_s, pos_s)
         apply_dynamic_steering(
             residual,
             dynamic_steering,
             layer_idx=layer_idx,
             suppress_flag=suppress_flag,
+            token_profiles=prof_slice,
+            untrusted_mask=untr_slice,
         )
     if observatory is not None and obs_scored_prefill:
         capture_obs_probe_layer(residual, pos_slice, layer_idx, observatory)
@@ -229,7 +286,16 @@ def _apply_post_layer_hooks(
     return residual
 
 
-def _apply_post_steering(layer, residual, metadata=None, *, token_offset: int = 0):
+def _apply_post_steering(
+    layer,
+    residual,
+    metadata=None,
+    *,
+    token_offset: int = 0,
+    token_indices: torch.Tensor | None = None,
+    steer_token_profiles: torch.Tensor | None = None,
+    untrusted_mask: torch.Tensor | None = None,
+):
     steering = getattr(layer, "dynamic_steering", None)
     observatory = getattr(layer, "observatory", None)
     obs_scored_prefill = bool(getattr(layer, "obs_scored_prefill", False))
@@ -246,13 +312,19 @@ def _apply_post_steering(layer, residual, metadata=None, *, token_offset: int = 
         mode=getattr(layer, "mode", "decode"),
         metadata=metadata,
         token_offset=token_offset,
+        token_indices=token_indices,
+        steer_token_profiles=steer_token_profiles,
+        untrusted_mask=untrusted_mask,
+        untrusted_spans=getattr(layer, "untrusted_spans", None),
     )
 
 
 def _slice_lora_params(lora_params, sl):
-    if lora_params is None:
-        return None
-    return (lora_params[0][sl], lora_params[1][sl])
+    return slice_lora_params(lora_params, sl)
+
+
+def _index_select_lora_params(lora_params, indices):
+    return index_select_lora_params(lora_params, indices)
 
 
 class _SteeredPost:
@@ -268,6 +340,7 @@ class _SteeredPost:
         obs_scored_prefill: bool = False,
         obs_live_taps: bool = False,
         mode: str = "decode",
+        untrusted_spans: UntrustedSpansBuffers | None = None,
     ):
         self.post = post
         self.dynamic_steering = dynamic_steering
@@ -276,6 +349,7 @@ class _SteeredPost:
         self.obs_live_taps = bool(obs_live_taps)
         self.mode = mode
         self.layer_idx = int(layer_idx)
+        self.untrusted_spans = untrusted_spans
 
     @property
     def plan(self):
@@ -285,7 +359,20 @@ class _SteeredPost:
         self.post.functional()
         return self
 
-    def __call__(self, source, residual, post, comb, out=None, *, metadata=None, token_offset: int = 0):
+    def __call__(
+        self,
+        source,
+        residual,
+        post,
+        comb,
+        out=None,
+        *,
+        metadata=None,
+        token_offset: int = 0,
+        token_indices: torch.Tensor | None = None,
+        steer_token_profiles: torch.Tensor | None = None,
+        untrusted_mask: torch.Tensor | None = None,
+    ):
         result = self.post(source, residual, post, comb, out=out)
         _apply_post_layer_hooks(
             result,
@@ -297,8 +384,35 @@ class _SteeredPost:
             mode=self.mode,
             metadata=metadata,
             token_offset=token_offset,
+            token_indices=token_indices,
+            steer_token_profiles=steer_token_profiles,
+            untrusted_mask=untrusted_mask,
+            untrusted_spans=self.untrusted_spans,
         )
         return result
+
+
+def _call_post(
+    post_fn,
+    *args,
+    metadata=None,
+    token_offset: int = 0,
+    token_indices: torch.Tensor | None = None,
+    steer_token_profiles: torch.Tensor | None = None,
+    untrusted_mask: torch.Tensor | None = None,
+    **kwargs,
+):
+    if isinstance(post_fn, _SteeredPost):
+        return post_fn(
+            *args,
+            metadata=metadata,
+            token_offset=token_offset,
+            token_indices=token_indices,
+            steer_token_profiles=steer_token_profiles,
+            untrusted_mask=untrusted_mask,
+            **kwargs,
+        )
+    return post_fn(*args, **kwargs)
 
 
 class _SteeredCarryMHC:
@@ -321,6 +435,7 @@ class _SteeredCarryMHC:
         obs_scored_prefill: bool = False,
         obs_live_taps: bool = False,
         mode: str = "decode",
+        untrusted_spans: UntrustedSpansBuffers | None = None,
     ):
         self.carry_post = carry_post
         self.inner_hc = inner_hc
@@ -330,6 +445,7 @@ class _SteeredCarryMHC:
         self.obs_live_taps = bool(obs_live_taps)
         self.mode = mode
         self.layer_idx = int(layer_idx)
+        self.untrusted_spans = untrusted_spans
 
     @property
     def plan(self):
@@ -351,7 +467,18 @@ class _SteeredCarryMHC:
         self.inner_hc.functional()
         return self
 
-    def __call__(self, *inputs, pre_mix=None, pre_out=None, metadata=None, token_offset: int = 0, **kwargs):
+    def __call__(
+        self,
+        *inputs,
+        pre_mix=None,
+        pre_out=None,
+        metadata=None,
+        token_offset: int = 0,
+        token_indices: torch.Tensor | None = None,
+        steer_token_profiles: torch.Tensor | None = None,
+        untrusted_mask: torch.Tensor | None = None,
+        **kwargs,
+    ):
         if len(inputs) == 4:
             mlp, prev_res, prev_post, prev_comb = inputs
             res = self.carry_post(mlp, prev_res, prev_post, prev_comb)
@@ -365,11 +492,25 @@ class _SteeredCarryMHC:
                 mode=self.mode,
                 metadata=metadata,
                 token_offset=token_offset,
+                token_indices=token_indices,
+                steer_token_profiles=steer_token_profiles,
+                untrusted_mask=untrusted_mask,
+                untrusted_spans=self.untrusted_spans,
             )
             return self.inner_hc(res, pre_mix=pre_mix, pre_out=pre_out, **kwargs)
         return self.inner_hc(*inputs, pre_mix=pre_mix, pre_out=pre_out, **kwargs)
 
-    def post_y_norm(self, *inputs, pre_mix: torch.Tensor, mma_pads=None, metadata=None, token_offset: int = 0):
+    def post_y_norm(
+        self,
+        *inputs,
+        pre_mix: torch.Tensor,
+        mma_pads=None,
+        metadata=None,
+        token_offset: int = 0,
+        token_indices: torch.Tensor | None = None,
+        steer_token_profiles: torch.Tensor | None = None,
+        untrusted_mask: torch.Tensor | None = None,
+    ):
         if len(inputs) == 4:
             mlp, prev_res, prev_post, prev_comb = inputs
             res = self.carry_post(mlp, prev_res, prev_post, prev_comb)
@@ -383,6 +524,10 @@ class _SteeredCarryMHC:
                 mode=self.mode,
                 metadata=metadata,
                 token_offset=token_offset,
+                token_indices=token_indices,
+                steer_token_profiles=steer_token_profiles,
+                untrusted_mask=untrusted_mask,
+                untrusted_spans=self.untrusted_spans,
             )
             return self.inner_hc.post_y_norm(res, pre_mix=pre_mix, mma_pads=mma_pads)
         return self.inner_hc.post_y_norm(*inputs, pre_mix=pre_mix, mma_pads=mma_pads)
@@ -391,15 +536,49 @@ class _SteeredCarryMHC:
 _ObservatoryCarryMHC = _SteeredCarryMHC
 
 
-def _call_hc(hc, *inputs, metadata=None, token_offset: int = 0, **kwargs):
+def _call_hc(
+    hc,
+    *inputs,
+    metadata=None,
+    token_offset: int = 0,
+    token_indices: torch.Tensor | None = None,
+    steer_token_profiles: torch.Tensor | None = None,
+    untrusted_mask: torch.Tensor | None = None,
+    **kwargs,
+):
     if isinstance(hc, _SteeredCarryMHC):
-        return hc(*inputs, metadata=metadata, token_offset=token_offset, **kwargs)
+        return hc(
+            *inputs,
+            metadata=metadata,
+            token_offset=token_offset,
+            token_indices=token_indices,
+            steer_token_profiles=steer_token_profiles,
+            untrusted_mask=untrusted_mask,
+            **kwargs,
+        )
     return hc(*inputs, **kwargs)
 
 
-def _call_hc_post_y_norm(hc, *inputs, metadata=None, token_offset: int = 0, **kwargs):
+def _call_hc_post_y_norm(
+    hc,
+    *inputs,
+    metadata=None,
+    token_offset: int = 0,
+    token_indices: torch.Tensor | None = None,
+    steer_token_profiles: torch.Tensor | None = None,
+    untrusted_mask: torch.Tensor | None = None,
+    **kwargs,
+):
     if isinstance(hc, _SteeredCarryMHC):
-        return hc.post_y_norm(*inputs, metadata=metadata, token_offset=token_offset, **kwargs)
+        return hc.post_y_norm(
+            *inputs,
+            metadata=metadata,
+            token_offset=token_offset,
+            token_indices=token_indices,
+            steer_token_profiles=steer_token_profiles,
+            untrusted_mask=untrusted_mask,
+            **kwargs,
+        )
     return hc.post_y_norm(*inputs, **kwargs)
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .trellismx import has_trellismx_p8_attachment
@@ -2987,6 +3166,7 @@ class PreparedDecoderBoundary:
         obs_scored_prefill: bool = False,
         obs_live_taps: bool = False,
         mode: str = "prefill",
+        untrusted_spans: UntrustedSpansBuffers | None = None,
     ):
         self.packing = packing
         self.suffix_tokens = 0 if packing is None else int(packing.metadata.positions.numel())
@@ -3034,6 +3214,8 @@ class PreparedDecoderBoundary:
             self.is_asym_row_shard = len(set(self.rank_row_splits)) > 1
             dev = source.residual.device
             s0 = self.rank_row_offsets[shard.rank]
+            self._shard_offset_a_int = int(s0)
+            self._shard_offset_b_int = int(h + s0)
             self.shard_offset_a_i64 = persistent_copy(torch.tensor([s0], dtype=torch.int64, device=dev))
             self.shard_offset_b_i64 = persistent_copy(torch.tensor([h + s0], dtype=torch.int64, device=dev))
             local_name = f"{name}.r{shard.rank}" if self.is_asym_row_shard else name
@@ -3072,7 +3254,9 @@ class PreparedDecoderBoundary:
                     session=session,
                     name=local_name + ".carry_post",
                 )
-                self.mhc = _SteeredCarryMHC(carry_post, inner_mhc, dynamic_steering, index - 1).functional()
+                self.mhc = _SteeredCarryMHC(
+                    carry_post, inner_mhc, dynamic_steering, index - 1, untrusted_spans=untrusted_spans
+                ).functional()
             else:
                 self.mhc = inner_mhc.functional()
             if not self.shard_csa1:
@@ -3157,6 +3341,7 @@ class PreparedDecoderBoundary:
             tokens = source.attention.output.shape[0]
             s = tokens // shard.world_size
             self.shard_tokens = s
+            self._shard_offset_roce_int = int(shard.rank * s)
             steered_carry = bool(dynamic_steering is not None and carry and index > 0)
             incoming = (
                 (source.mlp_output[:s], source.ffn_hc.residual[:s], source.ffn_hc.post[:s], source.ffn_hc.comb[:s])
@@ -3192,7 +3377,9 @@ class PreparedDecoderBoundary:
                     session=session,
                     name=name + ".carry_post",
                 )
-                self.mhc = _SteeredCarryMHC(carry_post, inner_mhc, dynamic_steering, index - 1).functional()
+                self.mhc = _SteeredCarryMHC(
+                    carry_post, inner_mhc, dynamic_steering, index - 1, untrusted_spans=untrusted_spans
+                ).functional()
             else:
                 self.mhc = inner_mhc.functional()
             if packing is None:
@@ -3284,6 +3471,7 @@ class PreparedDecoderBoundary:
                     obs_scored_prefill=obs_scored_prefill,
                     obs_live_taps=obs_live_taps,
                     mode=mode,
+                    untrusted_spans=untrusted_spans,
                 ).functional()
             else:
                 self.mhc = inner_mhc.functional()
@@ -3453,7 +3641,17 @@ class PreparedDecoderBoundary:
                     if getattr(self.val_gather_0, "plan", None) is not None:
                         workspace.register_parallel(prev_plan, self.val_gather_0.plan)
 
-    def __call__(self, incoming, pre_mix, metadata, indices, indexer=None):
+    def __call__(
+        self,
+        incoming,
+        pre_mix,
+        metadata,
+        indices,
+        indexer=None,
+        *,
+        steer_token_profiles=None,
+        untrusted_mask=None,
+    ):
         suffix = None if self.packing is None else self.packing.begin(metadata)
         active_indexer = getattr(self, "indexer", None) if indexer is None else indexer
         angles_map = getattr(indices, "angles", None)
@@ -3472,8 +3670,19 @@ class PreparedDecoderBoundary:
             else:
                 inc_a = (incoming[0],)
                 inc_b = (incoming[1],)
+            off_a = getattr(self, "_shard_offset_a_int", 0)
+            off_b = getattr(self, "_shard_offset_b_int", self.half_tokens)
             attn_mix_a = torch.empty_like(pre_mix_a)
-            r_a, p_a, c_a, norm_a_sh = self.mhc(*inc_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
+            r_a, p_a, c_a, norm_a_sh = _call_hc(
+                self.mhc,
+                *inc_a,
+                pre_mix=pre_mix_a,
+                pre_out=attn_mix_a,
+                metadata=metadata,
+                token_offset=off_a,
+                steer_token_profiles=steer_token_profiles,
+                untrusted_mask=untrusted_mask,
+            )
             geometry = indices.compressed(self.global_kv.ratio)
 
             def _finish_boundary_mlp(pending_mlp, dep):
@@ -3535,7 +3744,16 @@ class PreparedDecoderBoundary:
                     mlp_b = m1 if p_mlp_b.zero_copy else torch.cat((m0, m1), dim=0)
                     inc_b = (mlp_b, prev_res_b, prev_post_b, prev_comb_b)
                     attn_mix_b = torch.empty_like(pre_mix_b)
-                    r_b, p_b, c_b, norm_b_sh = self.mhc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+                    r_b, p_b, c_b, norm_b_sh = _call_hc(
+                        self.mhc,
+                        *inc_b,
+                        pre_mix=pre_mix_b,
+                        pre_out=attn_mix_b,
+                        metadata=metadata,
+                        token_offset=off_b,
+                        steer_token_profiles=steer_token_profiles,
+                        untrusted_mask=untrusted_mask,
+                    )
                     val_b_sh, _ = self.global_kv.compressor.project_shard(norm_b_sh)
                     val_b = self.val_gather_1(val_b_sh, dependencies=(latent_a,))
                     kv_dep = self.global_kv.run_half(
@@ -3558,7 +3776,16 @@ class PreparedDecoderBoundary:
                             anchors=(inc_b[0],),
                         )
                     attn_mix_b = torch.empty_like(pre_mix_b)
-                    r_b, p_b, c_b, norm_b_sh = self.mhc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+                    r_b, p_b, c_b, norm_b_sh = _call_hc(
+                        self.mhc,
+                        *inc_b,
+                        pre_mix=pre_mix_b,
+                        pre_out=attn_mix_b,
+                        metadata=metadata,
+                        token_offset=off_b,
+                        steer_token_profiles=steer_token_profiles,
+                        untrusted_mask=untrusted_mask,
+                    )
                     val_b_sh, _ = self.global_kv.compressor.project_shard(norm_b_sh)
                     if p_val_a is not None:
                         val_a = self.cr_val_gather_0.finish(p_val_a, val_b_sh)
@@ -3587,7 +3814,16 @@ class PreparedDecoderBoundary:
                     mlp_b = _finish_boundary_mlp(p_mlp_b, norm_a_sh)
                     inc_b = (mlp_b, prev_res_b, prev_post_b, prev_comb_b)
                 attn_mix_b = torch.empty_like(pre_mix_b)
-                r_b, p_b, c_b, norm_b_sh = self.mhc(*inc_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+                r_b, p_b, c_b, norm_b_sh = _call_hc(
+                    self.mhc,
+                    *inc_b,
+                    pre_mix=pre_mix_b,
+                    pre_out=attn_mix_b,
+                    metadata=metadata,
+                    token_offset=off_b,
+                    steer_token_profiles=steer_token_profiles,
+                    untrusted_mask=untrusted_mask,
+                )
                 norm_a = self.norm_gather_0(norm_a_sh)
                 norm_b = self.norm_gather_1(norm_b_sh, dependencies=(norm_a,))
                 normalized = torch.cat((norm_a, norm_b), dim=0)
@@ -3639,7 +3875,16 @@ class PreparedDecoderBoundary:
             return suffix, (residual_suffix, post_suffix, comb_suffix, norm_suffix), attn_mix_suffix
         if getattr(self, "row_shard_roce", False):
             attn_mix_sh = torch.empty_like(pre_mix)
-            r_sh, p_sh, c_sh, norm_sh = self.mhc(*incoming, pre_mix=pre_mix, pre_out=attn_mix_sh)
+            r_sh, p_sh, c_sh, norm_sh = _call_hc(
+                self.mhc,
+                *incoming,
+                pre_mix=pre_mix,
+                pre_out=attn_mix_sh,
+                metadata=metadata,
+                token_offset=getattr(self, "_shard_offset_roce_int", 0),
+                steer_token_profiles=steer_token_profiles,
+                untrusted_mask=untrusted_mask,
+            )
             kv_kwargs = {} if kv_angles is None else {"angles": kv_angles}
             if suffix is None:
                 self.global_kv(norm_sh, active_indexer, metadata, indices.compressed(self.global_kv.ratio), **kv_kwargs)
@@ -3660,7 +3905,14 @@ class PreparedDecoderBoundary:
             )
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, normalized = _call_hc(
-            self.mhc, *incoming, pre_mix=pre_mix, pre_out=attn_mix, metadata=metadata, token_offset=0
+            self.mhc,
+            *incoming,
+            pre_mix=pre_mix,
+            pre_out=attn_mix,
+            metadata=metadata,
+            token_offset=0,
+            steer_token_profiles=steer_token_profiles,
+            untrusted_mask=untrusted_mask,
         )
         kv_kwargs = {} if kv_angles is None else {"angles": kv_angles}
         self.global_kv(normalized, active_indexer, metadata, indices.compressed(self.global_kv.ratio), **kv_kwargs)
@@ -3769,10 +4021,12 @@ def _can_use_fused_router_topk(
     experts,
     top_k,
     weights_experts,
+    router_bias=None,
 ) -> bool:
     del experts, top_k
     return bool(
-        policy is not None
+        router_bias is None
+        and policy is not None
         and getattr(getattr(policy, "decode", None), "fused_router_topk", False)
         and use_ffn_fused_mhc
         and 1 <= tokens <= 16
@@ -3844,6 +4098,8 @@ class PreparedLayer:
     lora_overlay: LoraOverlayBuffers | None = None
     dynamic_steering: DynamicSteeringBuffers | None = None
     observatory: ObservatoryBuffers | None = None
+    router_bias: RouterBiasBuffers | None = None
+    untrusted_spans: UntrustedSpansBuffers | None = None
     obs_scored_prefill: bool = False
     obs_live_taps: bool = False
 
@@ -3904,6 +4160,8 @@ class PreparedLayer:
         observatory: ObservatoryBuffers | None = None,
         obs_scored_prefill: bool = False,
         obs_live_taps: bool = False,
+        router_bias: RouterBiasBuffers | None = None,
+        untrusted_spans: UntrustedSpansBuffers | None = None,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -3936,6 +4194,12 @@ class PreparedLayer:
         )
         self.observatory = (
             observatory if (observatory is not None and mode != "draft") else None
+        )
+        self.router_bias = (
+            router_bias if (router_bias is not None and mode != "draft") else None
+        )
+        self.untrusted_spans = (
+            untrusted_spans if (untrusted_spans is not None and mode != "draft") else None
         )
         self.obs_scored_prefill = bool(self.observatory is not None and obs_scored_prefill)
         self.obs_live_taps = bool(self.observatory is not None and obs_live_taps)
@@ -4215,16 +4479,19 @@ class PreparedLayer:
                 obs_live_taps=self.obs_live_taps,
             )
         )
-        carry_obs_kw = (
-            {
-                "observatory": self.observatory,
-                "obs_scored_prefill": self.obs_scored_prefill,
-                "obs_live_taps": self.obs_live_taps,
-                "mode": self.mode,
-            }
-            if self.observatory is not None
-            else {}
-        )
+        carry_obs_kw = {
+            **(
+                {
+                    "observatory": self.observatory,
+                    "obs_scored_prefill": self.obs_scored_prefill,
+                    "obs_live_taps": self.obs_live_taps,
+                    "mode": self.mode,
+                }
+                if self.observatory is not None
+                else {}
+            ),
+            **({"untrusted_spans": self.untrusted_spans} if self.untrusted_spans is not None else {}),
+        }
         if self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = (
@@ -6041,6 +6308,7 @@ class PreparedLayer:
                 experts=int(text.get("n_routed_experts", 0)),
                 top_k=int(s.router.ids.shape[1]),
                 weights_experts=weights.experts,
+                router_bias=self.router_bias,
             ):
                 self.fused_router_topk = PreparedFusedRouterTopK(
                     s.ffn_hc.normalized,
@@ -6487,8 +6755,25 @@ class PreparedLayer:
     def _shared_lora_kwargs(self, lora_params):
         return _shared_lora_kwargs(self, lora_params)
 
-    def _apply_post_steering(self, residual, metadata=None, *, token_offset: int = 0):
-        return _apply_post_steering(self, residual, metadata, token_offset=token_offset)
+    def _apply_post_steering(
+        self,
+        residual,
+        metadata=None,
+        *,
+        token_offset: int = 0,
+        token_indices: torch.Tensor | None = None,
+        steer_token_profiles: torch.Tensor | None = None,
+        untrusted_mask: torch.Tensor | None = None,
+    ):
+        return _apply_post_steering(
+            self,
+            residual,
+            metadata,
+            token_offset=token_offset,
+            token_indices=token_indices,
+            steer_token_profiles=steer_token_profiles,
+            untrusted_mask=untrusted_mask,
+        )
 
     @staticmethod
     def _slice_lora_params(lora_params, sl):
@@ -6540,6 +6825,9 @@ class PreparedLayer:
         wo_l2_prefetch=None,
         committed_selected_capture=None,
         lora_params=None,
+        steer_token_profiles=None,
+        untrusted_mask=None,
+        router_profiles=None,
     ):
         run_fn = getattr(self, "_run", None)
         exec_fn = (
@@ -6609,6 +6897,9 @@ class PreparedLayer:
                 else {"committed_selected_capture": committed_selected_capture}
             ),
             **({} if lora_params is None else {"lora_params": lora_params}),
+            **({} if steer_token_profiles is None else {"steer_token_profiles": steer_token_profiles}),
+            **({} if untrusted_mask is None else {"untrusted_mask": untrusted_mask}),
+            **({} if router_profiles is None else {"router_profiles": router_profiles}),
         )
         return incoming, next_mix, records, selection
 
@@ -6641,8 +6932,16 @@ class PreparedLayer:
         )
         return full_vals, (full_vals, full_srows, full_smma)
 
-    def _prepare_ffn_shard(self, normalized, mask, num_valid_tokens):
+    def _prepare_ffn_shard(self, normalized, mask, num_valid_tokens, *, router_profiles=None):
         logits = self.router_projection(normalized)
+        router_bias = getattr(self, "router_bias", None)
+        if router_bias is not None and router_profiles is not None:
+            apply_router_bias(
+                logits,
+                router_bias,
+                layer_idx=self.index,
+                token_profiles=router_profiles,
+            )
         route = self.router(logits, image_mask=mask, num_valid_tokens=num_valid_tokens)
         ids = route.ids
         if getattr(self, "hot_map", None) is not None:
@@ -6967,8 +7266,14 @@ class PreparedLayer:
         wo_l2_prefetch=None,
         committed_selected_capture=None,
         lora_params=None,
+        steer_token_profiles=None,
+        untrusted_mask=None,
+        router_profiles=None,
     ):
         s_tok = self.shard_tokens
+        shard_steer = _resolve_hook_slice(steer_token_profiles, s_tok, token_indices=self.shard_rows)
+        shard_untr = _resolve_hook_slice(untrusted_mask, s_tok, token_indices=self.shard_rows)
+        shard_router = _resolve_hook_slice(router_profiles, s_tok, token_indices=self.shard_rows)
         steering = getattr(self, "steering", None)
         token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
@@ -6981,7 +7286,16 @@ class PreparedLayer:
             else:
                 incoming = (self.engram(incoming[0], metadata),)
         attn_mix = torch.empty_like(pre_mix)
-        residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
+        residual, post, comb, norm_sh = _call_hc(
+            self.attention_hc,
+            *incoming,
+            pre_mix=pre_mix,
+            pre_out=attn_mix,
+            metadata=metadata,
+            token_indices=self.shard_rows,
+            steer_token_profiles=shard_steer,
+            untrusted_mask=shard_untr,
+        )
         attn_pf_kw = {} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}
         cap_kw = (
             {}
@@ -6992,12 +7306,7 @@ class PreparedLayer:
             roce_lora_kw = (
                 {}
                 if (lora_params is None or (shard_inputs is not None and shard_inputs.lora_slots is not None))
-                else {
-                    "lora_params": (
-                        torch.index_select(lora_params[0], 0, self.shard_rows),
-                        torch.index_select(lora_params[1], 0, self.shard_rows),
-                    )
-                }
+                else {"lora_params": _index_select_lora_params(lora_params, self.shard_rows)}
             )
             attn_kw = {**({} if shard_inputs is None else {"shard_inputs": shard_inputs}), **attn_pf_kw, **roce_lora_kw}
             attention_output, records, selection = self.attention(
@@ -7038,6 +7347,14 @@ class PreparedLayer:
             else:
                 p_vals = _start_concurrent(self.cr_ffn_vals, ffn_norm_sh, copy_input=False, anchors=(ffn_norm_sh,))
             logits = self.router_projection(ffn_norm_sh)
+            router_bias = getattr(self, "router_bias", None)
+            if router_bias is not None and shard_router is not None:
+                apply_router_bias(
+                    logits,
+                    router_bias,
+                    layer_idx=self.index,
+                    token_profiles=shard_router,
+                )
             route = self.router(logits, image_mask=mask_sh, num_valid_tokens=valid_sh)
             packed_routes = RouteRecord.empty(route.ids.shape[0], route.ids.shape[1], route.ids.device)
             packed_routes.write(route.ids, route.weights)
@@ -7050,7 +7367,12 @@ class PreparedLayer:
             vals_full = self.cr_ffn_vals.finish(p_vals, meta_sh)
             meta_full = self.ffn_meta_gather(meta_sh)
         else:
-            vals_sh, meta_sh = self._prepare_ffn_shard(ffn_norm_sh, mask_sh, valid_sh)
+            vals_sh, meta_sh = self._prepare_ffn_shard(
+                ffn_norm_sh,
+                mask_sh,
+                valid_sh,
+                **({} if shard_router is None else {"router_profiles": shard_router}),
+            )
             vals_full = self.ffn_vals_gather(vals_sh)
             meta_full = self.ffn_meta_gather(meta_sh)
         pending_engrams = []
@@ -7093,7 +7415,16 @@ class PreparedLayer:
         else:
             mlp_sh = self.mlp_reduce(partial)
         incoming = (
-            (_apply_post_steering(self, self.post(mlp_sh, residual, post, comb)),)
+            (
+                _apply_post_steering(
+                    self,
+                    self.post(mlp_sh, residual, post, comb),
+                    metadata,
+                    token_indices=self.shard_rows,
+                    steer_token_profiles=shard_steer,
+                    untrusted_mask=shard_untr,
+                ),
+            )
             if self.post is not None
             else (mlp_sh, residual, post, comb)
         )
@@ -7136,35 +7467,72 @@ class PreparedLayer:
         wo_l2_prefetch=None,
         committed_selected_capture=None,
         lora_params=None,
+        steer_token_profiles=None,
+        untrusted_mask=None,
+        router_profiles=None,
     ):
         s_tok = self.shard_tokens
         h = self.half_tokens
         lora_a = _slice_lora_params(lora_params, slice(0, h))
         lora_b = _slice_lora_params(lora_params, slice(h, 2 * h))
         if shard_inputs is not None and shard_inputs.lora_slots is not None and isinstance(shard_inputs.lora_slots, tuple):
-            shard_lora_a = (shard_inputs.lora_slots[0], shard_inputs.lora_scales[0])
-            shard_lora_b = (shard_inputs.lora_slots[1], shard_inputs.lora_scales[1])
+            if (
+                shard_inputs.span_lora_slots is not None
+                and isinstance(shard_inputs.span_lora_slots, tuple)
+                and shard_inputs.span_lora_scales is not None
+                and isinstance(shard_inputs.span_lora_scales, tuple)
+            ):
+                shard_lora_a = (
+                    shard_inputs.lora_slots[0],
+                    shard_inputs.lora_scales[0],
+                    shard_inputs.span_lora_slots[0],
+                    shard_inputs.span_lora_scales[0],
+                    shard_inputs.span_lora_active,
+                )
+                shard_lora_b = (
+                    shard_inputs.lora_slots[1],
+                    shard_inputs.lora_scales[1],
+                    shard_inputs.span_lora_slots[1],
+                    shard_inputs.span_lora_scales[1],
+                    shard_inputs.span_lora_active,
+                )
+            else:
+                shard_lora_a = (shard_inputs.lora_slots[0], shard_inputs.lora_scales[0])
+                shard_lora_b = (shard_inputs.lora_slots[1], shard_inputs.lora_scales[1])
             shard_lora_from_inputs = True
         elif lora_params is not None and getattr(self, "shard_rows_a", None) is not None and getattr(self, "shard_rows_b", None) is not None:
-            shard_lora_a = (
-                torch.index_select(lora_params[0], 0, self.shard_rows_a),
-                torch.index_select(lora_params[1], 0, self.shard_rows_a),
-            )
-            shard_lora_b = (
-                torch.index_select(lora_params[0], 0, self.shard_rows_b),
-                torch.index_select(lora_params[1], 0, self.shard_rows_b),
-            )
+            shard_lora_a = _index_select_lora_params(lora_params, self.shard_rows_a)
+            shard_lora_b = _index_select_lora_params(lora_params, self.shard_rows_b)
             shard_lora_from_inputs = False
         else:
             shard_lora_a = None
             shard_lora_b = None
             shard_lora_from_inputs = False
+        shard_steer_a = _resolve_hook_slice(steer_token_profiles, s_tok, token_indices=self.shard_rows_a)
+        shard_steer_b = _resolve_hook_slice(steer_token_profiles, s_tok, token_indices=self.shard_rows_b)
+        shard_untr_a = _resolve_hook_slice(untrusted_mask, s_tok, token_indices=self.shard_rows_a)
+        shard_untr_b = _resolve_hook_slice(untrusted_mask, s_tok, token_indices=self.shard_rows_b)
+        shard_router_a = _resolve_hook_slice(router_profiles, s_tok, token_indices=self.shard_rows_a)
+        shard_router_b = _resolve_hook_slice(router_profiles, s_tok, token_indices=self.shard_rows_b)
         steering = getattr(self, "steering", None)
         if token_scale is None:
             token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         incoming_post = getattr(self, "incoming_post", None)
+
+        def _call_incoming_post(mlp_in, res_in, post_in, comb_in, half_idx: int):
+            return _call_post(
+                incoming_post,
+                mlp_in,
+                res_in,
+                post_in,
+                comb_in,
+                metadata=metadata,
+                token_indices=self.shard_rows_a if half_idx == 0 else self.shard_rows_b,
+                steer_token_profiles=shard_steer_a if half_idx == 0 else shard_steer_b,
+                untrusted_mask=shard_untr_a if half_idx == 0 else shard_untr_b,
+            )
         deferred_engram = False
         engram_proj = None
         engram_gathered_a = engram_gathered_b = None
@@ -7218,7 +7586,7 @@ class PreparedLayer:
                 def _ensure_out_a():
                     nonlocal out_a, prev_mlp_a, prev_res_a, prev_post_a, prev_comb_a, deferred_post_a
                     if out_a is None:
-                        out_a = incoming_post(prev_mlp_a, prev_res_a, prev_post_a, prev_comb_a)
+                        out_a = _call_incoming_post(prev_mlp_a, prev_res_a, prev_post_a, prev_comb_a, 0)
                         prev_mlp_a = prev_res_a = prev_post_a = prev_comb_a = None
                         deferred_post_a = False
                     return out_a
@@ -7373,8 +7741,8 @@ class PreparedLayer:
                                             mlp_b_loc = mlp_b_ready_holder[0]
                                             mlp_b_ready_holder[0] = None
                                             _engram_order_after([mlp_b_loc], [pending_dep])
-                                            out_b_holder[0] = incoming_post(
-                                                mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b
+                                            out_b_holder[0] = _call_incoming_post(
+                                                mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b, 1
                                             )
                                 else:
                                     def _eng_prefetch_dep(k, cur_dep):
@@ -7406,13 +7774,13 @@ class PreparedLayer:
                                                     m1 if p_mlp_b.zero_copy else torch.cat((eng_mlp_half0[0], m1), dim=0)
                                                 )
                                                 eng_mlp_half0[0] = None
-                                                out_b_holder[0] = incoming_post(
-                                                    mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b
+                                                out_b_holder[0] = _call_incoming_post(
+                                                    mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b, 1
                                                 )
                                         elif k == 0:
                                             mlp_b_loc = _finish_engram_mlp_b(p_mlp_b, dep)
-                                            out_b_holder[0] = incoming_post(
-                                                mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b
+                                            out_b_holder[0] = _call_incoming_post(
+                                                mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b, 1
                                             )
 
                                     _eng_after_prefetch_started = None
@@ -7485,7 +7853,7 @@ class PreparedLayer:
                                             fallback_post=incoming_post,
                                         )
                                     else:
-                                        out_b = incoming_post(mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b)
+                                        out_b = _call_incoming_post(mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b, 1)
                                         src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
                                 else:
                                     src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
@@ -7501,13 +7869,13 @@ class PreparedLayer:
                                     mlp_b = _finish_engram_mlp_b(p_mlp_b, out_a_dep)
                                     p_blk0_late = self.engram.start_proj_block_prefetch(0, dependencies=(mlp_b,))
                                     full = self.engram.assemble_gathered(engram_gathered)
-                                    out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
+                                    out_b = _call_incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b, 1)
                                     engram_prefetched_blk0 = self.engram.finish_proj_block_prefetch(p_blk0_late, out_b)
                                 else:
                                     full = self.engram.assemble_gathered(engram_gathered)
                                     full_dep = full[-1] if isinstance(full, tuple) else full
                                     mlp_b = _finish_engram_mlp_b(p_mlp_b, full_dep)
-                                    out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
+                                    out_b = _call_incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b, 1)
                                 stream_plain_kw = {"prefetched_blk0": engram_prefetched_blk0}
                                 if engram_prefetched_blk1 is not None:
                                     stream_plain_kw["prefetched_blk1"] = engram_prefetched_blk1
@@ -7544,7 +7912,7 @@ class PreparedLayer:
                             out_a = _ensure_out_a()
                             ga, gb = self.engram.split_gathered_halves(engram_gathered)
                             mlp_b = _finish_engram_mlp_b(p_mlp_b, gb)
-                            out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
+                            out_b = _call_incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b, 1)
                             if getattr(self.engram, "has_stream_block_projection", False):
                                 proj_a = self.engram.stream_project_half(ga)
                                 ga = None
@@ -7585,7 +7953,7 @@ class PreparedLayer:
                 else:
                     out_a = _ensure_out_a()
                     mlp_b = _finish_engram_mlp_b(p_mlp_b, out_a)
-                    out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
+                    out_b = _call_incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b, 1)
                     mixed = self.engram(torch.cat((out_a, out_b), dim=0), metadata)
                     incoming = (mixed[:s_tok], mixed[s_tok:])
             else:
@@ -7733,7 +8101,16 @@ class PreparedLayer:
         _attn_hc_enc = []
 
         def _call_attn_hc(*hc_args, **hc_kw):
-            hc_out = self.attention_hc(*hc_args, **hc_kw)
+            is_half_b = hc_kw.get("pre_mix") is pre_mix_b
+            hc_out = _call_hc(
+                self.attention_hc,
+                *hc_args,
+                metadata=metadata,
+                token_indices=self.shard_rows_b if is_half_b else self.shard_rows_a,
+                steer_token_profiles=shard_steer_b if is_half_b else shard_steer_a,
+                untrusted_mask=shard_untr_b if is_half_b else shard_untr_a,
+                **hc_kw,
+            )
             if _attn_hc_emit:
                 res_o, post_o, comb_o, norm_bf16_o, fp8_vals_o, fp8_smma_o = hc_out
                 tok_o = norm_bf16_o if norm_bf16_o is not None else fp8_vals_o
@@ -7763,7 +8140,7 @@ class PreparedLayer:
 
         def _run_attn_hc_half_b(mlp_b, prev_res_b, prev_post_b, prev_comb_b, attn_mix_b):
             if deferred_engram:
-                out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
+                out_b = _call_incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b, 1)
                 src_b = _mix_engram_half(out_b, 1)
                 return _call_attn_hc(src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
             return _call_attn_hc(mlp_b, prev_res_b, prev_post_b, prev_comb_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
@@ -8041,7 +8418,7 @@ class PreparedLayer:
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a
                 )
-                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
+                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a, **({} if shard_router_a is None else {"router_profiles": shard_router_a}))
                 defer_ffn_a = self.defer_ffna_behind_kvb
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 if not has_p_mlp_b:
@@ -8117,7 +8494,7 @@ class PreparedLayer:
                     att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b
                 )
                 _maybe_start_csf_a(ffn_norm_b_sh)
-                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
+                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b, **({} if shard_router_b is None else {"router_profiles": shard_router_b}))
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
@@ -8625,7 +9002,7 @@ class PreparedLayer:
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a
                 )
-                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
+                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a, **({} if shard_router_a is None else {"router_profiles": shard_router_a}))
                 kv_b_full, kv_b_done = _finish_kv(1, p_kv_b, _ffn_shard_dep(ffn_a_sh))
                 kv_b_sh = p_kv_b = None
                 p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=kv_b_done)
@@ -8657,7 +9034,7 @@ class PreparedLayer:
                     att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b
                 )
                 _maybe_start_csf_a(ffn_norm_b_sh)
-                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
+                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b, **({} if shard_router_b is None else {"router_profiles": shard_router_b}))
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
@@ -9018,7 +9395,7 @@ class PreparedLayer:
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a
                 )
-                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
+                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a, **({} if shard_router_a is None else {"router_profiles": shard_router_a}))
                 defer_ffn_a = self.defer_ffna_behind_kvb
                 if half_b_prepped:
                     if pending_kv_b_early is not None:
@@ -9138,7 +9515,7 @@ class PreparedLayer:
                     att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b
                 )
                 _maybe_start_csf_a(ffn_norm_b_sh)
-                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
+                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b, **({} if shard_router_b is None else {"router_profiles": shard_router_b}))
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
@@ -9662,7 +10039,7 @@ class PreparedLayer:
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a
                 )
-                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
+                ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a, **({} if shard_router_a is None else {"router_profiles": shard_router_a}))
                 if defer_qb:
                     if l0_src_b_deferred:
                         attn_mix_b = torch.empty_like(pre_mix_b)
@@ -9737,7 +10114,7 @@ class PreparedLayer:
                     att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b
                 )
                 _maybe_start_csf_a(ffn_norm_b_sh)
-                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
+                ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b, **({} if shard_router_b is None else {"router_profiles": shard_router_b}))
                 if defer_l0_blk0_active and ffn_a_ev_handle is not None:
                     _, _sd_a, _fv_a, _fs_a, _fm_a, _ri_a, _rw_a, _dl_a, _sh_a = p_ffn_a
                     _join_ffn_packed_gather_views3_event(
@@ -9754,11 +10131,30 @@ class PreparedLayer:
                 attn_mix_a = torch.empty_like(pre_mix_a)
                 if deferred_engram:
                     src_a = _mix_engram_half(out_a, 0)
-                    res_a, post_a, comb_a, norm_a_sh = self.attention_hc(src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
+                    res_a, post_a, comb_a, norm_a_sh = _call_hc(
+                        self.attention_hc,
+                        src_a,
+                        pre_mix=pre_mix_a,
+                        pre_out=attn_mix_a,
+                        metadata=metadata,
+                        token_indices=self.shard_rows_a,
+                        steer_token_profiles=shard_steer_a,
+                        untrusted_mask=shard_untr_a,
+                    )
                 else:
                     mlp_a, prev_res_a, prev_post_a, prev_comb_a, p_mlp_b, prev_res_b, prev_post_b, prev_comb_b = incoming
-                    res_a, post_a, comb_a, norm_a_sh = self.attention_hc(
-                        mlp_a, prev_res_a, prev_post_a, prev_comb_a, pre_mix=pre_mix_a, pre_out=attn_mix_a
+                    res_a, post_a, comb_a, norm_a_sh = _call_hc(
+                        self.attention_hc,
+                        mlp_a,
+                        prev_res_a,
+                        prev_post_a,
+                        prev_comb_a,
+                        pre_mix=pre_mix_a,
+                        pre_out=attn_mix_a,
+                        metadata=metadata,
+                        token_indices=self.shard_rows_a,
+                        steer_token_profiles=shard_steer_a,
+                        untrusted_mask=shard_untr_a,
                     )
                 attn_a_sh = self._prepare_attn_shard(norm_a_sh)
                 mlp_b = _finish_mlp_b_any(p_mlp_b, attn_a_sh)
@@ -9771,12 +10167,30 @@ class PreparedLayer:
             else:
                 src_a, src_b = incoming
                 attn_mix_a = torch.empty_like(pre_mix_a)
-                res_a, post_a, comb_a, norm_a_sh = self.attention_hc(src_a, pre_mix=pre_mix_a, pre_out=attn_mix_a)
+                res_a, post_a, comb_a, norm_a_sh = _call_hc(
+                    self.attention_hc,
+                    src_a,
+                    pre_mix=pre_mix_a,
+                    pre_out=attn_mix_a,
+                    metadata=metadata,
+                    token_indices=self.shard_rows_a,
+                    steer_token_profiles=shard_steer_a,
+                    untrusted_mask=shard_untr_a,
+                )
                 attn_a_sh = self._prepare_attn_shard(norm_a_sh)
                 p_ag_a = _start_concurrent(self.cr_attn_gather_0, attn_a_sh, dependencies=(attn_a_sh,), copy_input=False)
                 attn_mix_b = torch.empty_like(pre_mix_b)
                 src_b = _resolve_src_b(src_b, p_ag_a.output)
-                res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b, pre_mix=pre_mix_b, pre_out=attn_mix_b)
+                res_b, post_b, comb_b, norm_b_sh = _call_hc(
+                    self.attention_hc,
+                    src_b,
+                    pre_mix=pre_mix_b,
+                    pre_out=attn_mix_b,
+                    metadata=metadata,
+                    token_indices=self.shard_rows_b,
+                    steer_token_profiles=shard_steer_b,
+                    untrusted_mask=shard_untr_b,
+                )
                 attn_b_sh = self._prepare_attn_shard(norm_b_sh)
             norm_a = self.cr_attn_gather_0.finish(p_ag_a, attn_b_sh)
             if self.pipelined_attn == "full":
@@ -9856,7 +10270,7 @@ class PreparedLayer:
             res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                 att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a
             )
-            ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a)
+            ffn_a_sh = self._prepare_ffn_shard(ffn_norm_a_sh, mask_a, valid_a, **({} if shard_router_a is None else {"router_profiles": shard_router_a}))
             att_b = self.cr_att_1.finish(p_att_b, _ffn_shard_dep(ffn_a_sh))
             p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=att_b)
             if steering is not None:
@@ -9866,7 +10280,7 @@ class PreparedLayer:
                 att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b
             )
             _maybe_start_csf_a(ffn_norm_b_sh)
-            ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b)
+            ffn_b_sh = self._prepare_ffn_shard(ffn_norm_b_sh, mask_b, valid_b, **({} if shard_router_b is None else {"router_profiles": shard_router_b}))
             vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
             ffn_a_sh = p_ffn_a = None
 
@@ -10499,7 +10913,14 @@ class PreparedLayer:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
             else:
-                out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a))
+                out_a = _apply_post_steering(
+                    self,
+                    self.post(mlp_a, res_a, post_a, comb_a),
+                    metadata,
+                    token_indices=self.shard_rows_a,
+                    steer_token_profiles=shard_steer_a,
+                    untrusted_mask=shard_untr_a,
+                )
                 if engram_project is not None:
                     consumer_engram, engram_state = engram_project
                     pw_chunks = engram_state.get("proj_weight_chunks")
@@ -10514,7 +10935,14 @@ class PreparedLayer:
             incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
             next_mix = (next_mix_a, next_mix_b)
         elif self.post is not None:
-            out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a))
+            out_a = _apply_post_steering(
+                self,
+                self.post(mlp_a, res_a, post_a, comb_a),
+                metadata,
+                token_indices=self.shard_rows_a,
+                steer_token_profiles=shard_steer_a,
+                untrusted_mask=shard_untr_a,
+            )
             finish_dep = out_a
             if engram_project is not None:
                 consumer_engram, engram_state = engram_project
@@ -10527,7 +10955,14 @@ class PreparedLayer:
                 engram_state["projected"] = projected
                 finish_dep = projected
             mlp_b = _finish_mlp_b_any(p_mlp_b, finish_dep)
-            out_b = _apply_post_steering(self, self.post(mlp_b, res_b, post_b, comb_b))
+            out_b = _apply_post_steering(
+                self,
+                self.post(mlp_b, res_b, post_b, comb_b),
+                metadata,
+                token_indices=self.shard_rows_b,
+                steer_token_profiles=shard_steer_b,
+                untrusted_mask=shard_untr_b,
+            )
             incoming = (out_a, out_b)
             next_mix = (next_mix_a, next_mix_b)
         else:
@@ -10582,7 +11017,25 @@ class PreparedLayer:
         wo_l2_prefetch=None,
         committed_selected_capture=None,
         lora_params=None,
+        steer_token_profiles=None,
+        untrusted_mask=None,
+        router_profiles=None,
     ):
+        router_bias = getattr(self, "router_bias", None)
+        if (
+            router_bias is not None
+            and router_profiles is None
+            and router_bias.router_profiles is not None
+            and metadata is not None
+        ):
+            req_meta = getattr(metadata, "requests", None)
+            pos_meta = getattr(metadata, "positions", None)
+            if req_meta is not None:
+                router_profiles = gather_token_profile_ids(
+                    router_bias.router_profiles,
+                    req_meta,
+                    None if pos_meta is None else (pos_meta >= 0),
+                )
         if getattr(self, "row_shard_dma", False):
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
                 incoming,
@@ -10619,6 +11072,9 @@ class PreparedLayer:
                 **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
                 committed_selected_capture=committed_selected_capture,
                 **({} if lora_params is None else {"lora_params": lora_params}),
+                **({} if steer_token_profiles is None else {"steer_token_profiles": steer_token_profiles}),
+                **({} if untrusted_mask is None else {"untrusted_mask": untrusted_mask}),
+                **({} if router_profiles is None else {"router_profiles": router_profiles}),
             )
             return incoming_d, next_mix_d, records_d, selection_d, {}
         if getattr(self, "row_shard_roce", False):
@@ -10637,6 +11093,9 @@ class PreparedLayer:
                 **({} if wo_l2_prefetch is None else {"wo_l2_prefetch": wo_l2_prefetch}),
                 committed_selected_capture=committed_selected_capture,
                 **({} if lora_params is None else {"lora_params": lora_params}),
+                **({} if steer_token_profiles is None else {"steer_token_profiles": steer_token_profiles}),
+                **({} if untrusted_mask is None else {"untrusted_mask": untrusted_mask}),
+                **({} if router_profiles is None else {"router_profiles": router_profiles}),
             )
             return incoming_r, next_mix_r, records_r, selection_r, {}
         has_engram_side = (
@@ -10710,6 +11169,7 @@ class PreparedLayer:
                     self.attention_hc,
                     mlp_a, prev_res_a, prev_post_a, prev_comb_a,
                     pre_mix=pre_mix_a, pre_out=attn_mix_a, metadata=metadata, token_offset=0,
+                    steer_token_profiles=steer_token_profiles, untrusted_mask=untrusted_mask,
                 )
                 wc = self.attention.init_window_cache(metadata, norm_a.device) if window_cache is None else window_cache
                 out_a = self.attention.run_half(
@@ -10730,6 +11190,7 @@ class PreparedLayer:
                     self.attention_hc,
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b,
                     pre_mix=pre_mix_b, pre_out=attn_mix_b, metadata=metadata, token_offset=h,
+                    steer_token_profiles=steer_token_profiles, untrusted_mask=untrusted_mask,
                 )
                 out_b = self.attention.run_half(
                     norm_b, metadata, selection, indices=indices, window_cache=wc, half_idx=1,
@@ -10774,6 +11235,7 @@ class PreparedLayer:
                     self.attention_hc,
                     mlp_a, prev_res_a, prev_post_a, prev_comb_a,
                     pre_mix=pre_mix_a, pre_out=attn_mix_a, metadata=metadata, token_offset=0,
+                    steer_token_profiles=steer_token_profiles, untrusted_mask=untrusted_mask,
                 )
                 mlp_b = _unpad_rows(self.cr_att_0.finish(p_mlp_b, norm_a), h)
                 attn_mix_b = torch.empty_like(pre_mix_b)
@@ -10781,12 +11243,20 @@ class PreparedLayer:
                     self.attention_hc,
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b,
                     pre_mix=pre_mix_b, pre_out=attn_mix_b, metadata=metadata, token_offset=h,
+                    steer_token_profiles=steer_token_profiles, untrusted_mask=untrusted_mask,
                 )
                 normalized = torch.cat((norm_a, norm_b), dim=0)
             else:
                 attn_mix = torch.empty_like(pre_mix)
                 residual, post, comb, normalized = _call_hc(
-                    self.attention_hc, *incoming, pre_mix=pre_mix, pre_out=attn_mix, metadata=metadata, token_offset=0
+                    self.attention_hc,
+                    *incoming,
+                    pre_mix=pre_mix,
+                    pre_out=attn_mix,
+                    metadata=metadata,
+                    token_offset=0,
+                    steer_token_profiles=steer_token_profiles,
+                    untrusted_mask=untrusted_mask,
                 )
                 res_a, res_b = residual[:h], residual[h:]
                 post_a, post_b = post[:h], post[h:]
@@ -10861,6 +11331,7 @@ class PreparedLayer:
                     self.attention_hc,
                     mlp_a, prev_res_a, prev_post_a, prev_comb_a,
                     pre_mix=pre_mix_a, pre_out=attn_mix_a, metadata=metadata, token_offset=0,
+                    steer_token_profiles=steer_token_profiles, untrusted_mask=untrusted_mask,
                 )
                 mlp_b = _unpad_rows(self.cr_att_1.finish(p_mlp_b, norm_a), h)
                 attn_mix_b = torch.empty_like(pre_mix_b)
@@ -10868,6 +11339,7 @@ class PreparedLayer:
                     self.attention_hc,
                     mlp_b, prev_res_b, prev_post_b, prev_comb_b,
                     pre_mix=pre_mix_b, pre_out=attn_mix_b, metadata=metadata, token_offset=h,
+                    steer_token_profiles=steer_token_profiles, untrusted_mask=untrusted_mask,
                 )
                 normalized = torch.cat((norm_a, norm_b), dim=0)
                 residual = post = comb = attn_mix = None
@@ -10917,6 +11389,8 @@ class PreparedLayer:
                             pre_mix=pre_mix,
                             metadata=metadata,
                             token_offset=0,
+                            steer_token_profiles=steer_token_profiles,
+                            untrusted_mask=untrusted_mask,
                             **({} if mma_pads is None else {"mma_pads": mma_pads}),
                         )
                     post = comb = attn_mix = None
@@ -10953,6 +11427,8 @@ class PreparedLayer:
                         pre_out=attn_mix,
                         metadata=metadata,
                         token_offset=0,
+                        steer_token_profiles=steer_token_profiles,
+                        untrusted_mask=untrusted_mask,
                     )
             else:
                 (residual, post, comb, normalized), attn_mix = boundary
@@ -11068,6 +11544,13 @@ class PreparedLayer:
             valid = metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None
             mask_a = None if image_mask is None else image_mask[:h]
             logits_a = self.router_projection(norm_a)
+            if router_bias is not None and router_profiles is not None:
+                apply_router_bias(
+                    logits_a,
+                    router_bias,
+                    layer_idx=self.index,
+                    token_profiles=router_profiles[:h],
+                )
             route_a_kwargs = {"image_mask": mask_a}
             if valid is not None:
                 route_a_kwargs["num_valid_tokens"] = valid.clamp(0, h).to(torch.int32)
@@ -11112,6 +11595,13 @@ class PreparedLayer:
             res_b, post_b, comb_b, norm_b = self.ffn_hc(att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
             mask_b = None if image_mask is None else image_mask[h:]
             logits_b = self.router_projection(norm_b)
+            if router_bias is not None and router_profiles is not None:
+                apply_router_bias(
+                    logits_b,
+                    router_bias,
+                    layer_idx=self.index,
+                    token_profiles=router_profiles[h:],
+                )
             route_b_kwargs = {"image_mask": mask_b}
             if valid is not None:
                 route_b_kwargs["num_valid_tokens"] = (valid - h).clamp(0, h).to(torch.int32)
@@ -11154,7 +11644,14 @@ class PreparedLayer:
                 incoming = (mlp_a, res_a, post_a, comb_a, p_mlp_b, res_b, post_b, comb_b)
                 next_mix = (next_mix_a, next_mix_b)
             elif self.post is not None:
-                out_a = _apply_post_steering(self, self.post(mlp_a, res_a, post_a, comb_a), metadata, token_offset=0)
+                out_a = _apply_post_steering(
+                    self,
+                    self.post(mlp_a, res_a, post_a, comb_a),
+                    metadata,
+                    token_offset=0,
+                    steer_token_profiles=steer_token_profiles,
+                    untrusted_mask=untrusted_mask,
+                )
                 finish_dep = out_a
                 if engram_project is not None:
                     consumer_engram, engram_state = engram_project
@@ -11163,7 +11660,14 @@ class PreparedLayer:
                     finish_dep = projected
                 next_mix = torch.cat((next_mix_a, next_mix_b), dim=0)
                 mlp_b = _unpad_rows(self.cr_mlp_1.finish(p_mlp_b, finish_dep), h)
-                out_b = _apply_post_steering(self, self.post(mlp_b, res_b, post_b, comb_b), metadata, token_offset=h)
+                out_b = _apply_post_steering(
+                    self,
+                    self.post(mlp_b, res_b, post_b, comb_b),
+                    metadata,
+                    token_offset=h,
+                    steer_token_profiles=steer_token_profiles,
+                    untrusted_mask=untrusted_mask,
+                )
                 incoming = (torch.cat((out_a, out_b), dim=0),)
             else:
                 res_full = torch.cat((res_a, res_b), dim=0)
@@ -11300,6 +11804,13 @@ class PreparedLayer:
             )
         else:
             router_logits = self.router_projection(normalized)
+            if router_bias is not None and router_profiles is not None:
+                apply_router_bias(
+                    router_logits,
+                    router_bias,
+                    layer_idx=self.index,
+                    token_profiles=router_profiles,
+                )
             split_shared_after_route = (
                 self.concurrent_shared is not None
                 and bool(getattr(self, "_split_shared_after_route", False))
@@ -11442,7 +11953,16 @@ class PreparedLayer:
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
         incoming = (
-            (_apply_post_steering(self, self.post(output, residual, post, comb), metadata, token_offset=0),)
+            (
+                _apply_post_steering(
+                    self,
+                    self.post(output, residual, post, comb),
+                    metadata,
+                    token_offset=0,
+                    steer_token_profiles=steer_token_profiles,
+                    untrusted_mask=untrusted_mask,
+                ),
+            )
             if self.post is not None
             else (output, residual, post, comb)
         )
@@ -11596,6 +12116,8 @@ class PreparedDecoder:
     dynamic_steering: DynamicSteeringBuffers | None = None
     lexotomy: LexotomyBuffers | None = None
     observatory: ObservatoryBuffers | None = None
+    router_bias: RouterBiasBuffers | None = None
+    untrusted_spans: UntrustedSpansBuffers | None = None
     submission_sequence: torch.Tensor | None = None
     _obs_scored_prefill = False
     _obs_live_taps = False
@@ -11638,6 +12160,8 @@ class PreparedDecoder:
         dynamic_steering: DynamicSteeringBuffers | None = None,
         lexotomy: LexotomyBuffers | None = None,
         observatory: ObservatoryBuffers | None = None,
+        router_bias: RouterBiasBuffers | None = None,
+        untrusted_spans: UntrustedSpansBuffers | None = None,
         submission_sequence: torch.Tensor | None = None,
     ):
         if engram_gather_runtime is None and engram_runtime is not None:
@@ -11670,6 +12194,8 @@ class PreparedDecoder:
         self.dynamic_steering = dynamic_steering
         self.lexotomy = lexotomy
         self.observatory = observatory
+        self.router_bias = router_bias
+        self.untrusted_spans = untrusted_spans
         self.submission_sequence = submission_sequence
         self._obs_scored_prefill = bool(observatory is not None and scoring is not None)
         self._obs_live_taps = False
@@ -12412,6 +12938,7 @@ class PreparedDecoder:
                         obs_scored_prefill=self._obs_scored_prefill,
                         obs_live_taps=self._obs_live_taps,
                         mode=mode,
+                        untrusted_spans=self.untrusted_spans,
                     )
                     layer = replace(
                         layer,
@@ -12541,7 +13068,12 @@ class PreparedDecoder:
                 else None
             )
             incoming_post = (
-                _SteeredPost(raw_incoming_post, self.dynamic_steering, index - 1)
+                _SteeredPost(
+                    raw_incoming_post,
+                    self.dynamic_steering,
+                    index - 1,
+                    untrusted_spans=self.untrusted_spans,
+                )
                 if (raw_incoming_post is not None and self.dynamic_steering is not None and index > 0)
                 else raw_incoming_post
             )
@@ -12655,6 +13187,8 @@ class PreparedDecoder:
                 observatory=self.observatory,
                 obs_scored_prefill=self._obs_scored_prefill,
                 obs_live_taps=self._obs_live_taps,
+                router_bias=self.router_bias,
+                untrusted_spans=self.untrusted_spans,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
@@ -13089,6 +13623,7 @@ class PreparedDecoder:
                 ),
                 policy=self.policy,
                 dynamic_steering=self.dynamic_steering,
+                untrusted_spans=self.untrusted_spans,
             )
             self.scoring = self.head = self.head_hidden = self.local_logits = None
             self.compact_head = False
@@ -13452,15 +13987,74 @@ class PreparedDecoder:
         if getattr(self.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         dev = metadata.token_ids.device
-        lora_params = (
-            gather_token_lora_params(
-                self.lora_overlay.lora_slots,
-                self.lora_overlay.lora_scales,
-                metadata.requests,
-                metadata.positions >= 0,
+
+        def _gather_overlay_token_inputs(cur_meta):
+            live_mask = cur_meta.positions >= 0
+            cur_untrusted_mask = (
+                compute_untrusted_token_mask(
+                    self.untrusted_spans,
+                    cur_meta.requests,
+                    cur_meta.positions,
+                )
+                if self.untrusted_spans is not None
+                else None
             )
-            if self.lora_overlay is not None
-            else None
+            cur_lora_params = None
+            if self.lora_overlay is not None:
+                req_slots, req_scales = gather_token_lora_params(
+                    self.lora_overlay.lora_slots,
+                    self.lora_overlay.lora_scales,
+                    cur_meta.requests,
+                    live_mask,
+                )
+                if (
+                    cur_untrusted_mask is not None
+                    and self.lora_overlay.span_lora_slots is not None
+                    and self.lora_overlay.span_lora_scales is not None
+                ):
+                    span_slots, span_scales = gather_token_span_lora_params(
+                        self.lora_overlay.span_lora_slots,
+                        self.lora_overlay.span_lora_scales,
+                        cur_meta.requests,
+                        cur_meta.positions,
+                        self.untrusted_spans,
+                        untrusted_mask=cur_untrusted_mask,
+                    )
+                    span_gate = (
+                        (self.lora_overlay.lora_global_active[:1] != 0)
+                        & (self.untrusted_spans.obs_untrusted_active[:1] != 0)
+                    ).to(torch.int32)
+                    cur_lora_params = (req_slots, req_scales, span_slots, span_scales, span_gate)
+                else:
+                    cur_lora_params = (req_slots, req_scales)
+            cur_steer_profiles = (
+                gather_token_profile_ids(
+                    self.dynamic_steering.steer_profiles,
+                    cur_meta.requests,
+                    live_mask,
+                )
+                if (
+                    self.dynamic_steering is not None
+                    and self.dynamic_steering.steer_profiles is not None
+                )
+                else None
+            )
+            cur_router_profiles = (
+                gather_token_profile_ids(
+                    self.router_bias.router_profiles,
+                    cur_meta.requests,
+                    live_mask,
+                )
+                if (
+                    self.router_bias is not None
+                    and self.router_bias.router_profiles is not None
+                )
+                else None
+            )
+            return cur_untrusted_mask, cur_lora_params, cur_steer_profiles, cur_router_profiles
+
+        untrusted_mask, lora_params, steer_token_profiles, router_token_profiles = (
+            _gather_overlay_token_inputs(metadata)
         )
         offload_runtime = getattr(self, "_offload_runtime", None)
         has_draft_ctx = draft_ctx is not None
@@ -13635,6 +14229,10 @@ class PreparedDecoder:
                 active_a = r2.lengths[: self.half_tokens].amax().view(1)
             sh_lora_slots = _shard_pair(lora_params[0], realized=True) if lora_params is not None else None
             sh_lora_scales = _shard_pair(lora_params[1], realized=True) if lora_params is not None else None
+            has_span_lora = lora_params is not None and len(lora_params) == 5
+            sh_span_lora_slots = _shard_pair(lora_params[2], realized=True) if has_span_lora else None
+            sh_span_lora_scales = _shard_pair(lora_params[3], realized=True) if has_span_lora else None
+            sh_span_lora_active = lora_params[4] if has_span_lora else None
             shard_inputs = ShardAttentionInputs(
                 window_indices=_shard_pair(indices.window_indices, realized=False),
                 window_lengths=_shard_pair(indices.window_lengths, realized=True),
@@ -13646,6 +14244,9 @@ class PreparedDecoder:
                 active_width_a=active_a,
                 lora_slots=sh_lora_slots,
                 lora_scales=sh_lora_scales,
+                span_lora_slots=sh_span_lora_slots,
+                span_lora_scales=sh_span_lora_scales,
+                span_lora_active=sh_span_lora_active,
             )
         elif getattr(self, "row_shard_roce_attn", False) and isinstance(indices, AttentionGeometry):
             rs = self.shard_rows
@@ -13665,6 +14266,10 @@ class PreparedDecoder:
             sh_req = torch.index_select(metadata.requests, 0, rs) if needs_req else None
             sh_lora_slots = torch.index_select(lora_params[0], 0, rs) if lora_params is not None else None
             sh_lora_scales = torch.index_select(lora_params[1], 0, rs) if lora_params is not None else None
+            has_span_lora = lora_params is not None and len(lora_params) == 5
+            sh_span_lora_slots = torch.index_select(lora_params[2], 0, rs) if has_span_lora else None
+            sh_span_lora_scales = torch.index_select(lora_params[3], 0, rs) if has_span_lora else None
+            sh_span_lora_active = lora_params[4] if has_span_lora else None
             shard_inputs = ShardAttentionInputs(
                 window_indices=torch.index_select(indices.window_indices, 0, rs),
                 window_lengths=torch.index_select(indices.window_lengths, 0, rs),
@@ -13675,6 +14280,9 @@ class PreparedDecoder:
                 requests=sh_req,
                 lora_slots=sh_lora_slots,
                 lora_scales=sh_lora_scales,
+                span_lora_slots=sh_span_lora_slots,
+                span_lora_scales=sh_span_lora_scales,
+                span_lora_active=sh_span_lora_active,
             )
         deferred_src_b = None
 
@@ -13739,18 +14347,20 @@ class PreparedDecoder:
             boundary = None
             if layer.boundary is not None:
                 suffix, state, attn_mix = layer.boundary(
-                    incoming, pre_mix, metadata, indices, layer.attention.selectors[0]
+                    incoming,
+                    pre_mix,
+                    metadata,
+                    indices,
+                    layer.attention.selectors[0],
+                    **({} if steer_token_profiles is None else {"steer_token_profiles": steer_token_profiles}),
+                    **({} if untrusted_mask is None else {"untrusted_mask": untrusted_mask}),
                 )
                 if token_scale is not None:
                     token_scale = suffix.gather(token_scale)
                 metadata = suffix.metadata
-                if self.lora_overlay is not None:
-                    lora_params = gather_token_lora_params(
-                        self.lora_overlay.lora_slots,
-                        self.lora_overlay.lora_scales,
-                        metadata.requests,
-                        metadata.positions >= 0,
-                    )
+                untrusted_mask, lora_params, steer_token_profiles, router_token_profiles = (
+                    _gather_overlay_token_inputs(metadata)
+                )
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
                 boundary = state, attn_mix
                 selection = (
@@ -13910,6 +14520,9 @@ class PreparedDecoder:
                 engram_stage1_handoff=stage1_handoff,
                 token_scale=token_scale,
                 **({} if lora_params is None else {"lora_params": lora_params}),
+                **({} if steer_token_profiles is None else {"steer_token_profiles": steer_token_profiles}),
+                **({} if untrusted_mask is None else {"untrusted_mask": untrusted_mask}),
+                **({} if router_token_profiles is None else {"router_profiles": router_token_profiles}),
                 **layer_kw,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
             )
@@ -13969,7 +14582,14 @@ class PreparedDecoder:
                 packed_engram_blk0_by_consumer[packed_blk0_consumer] = packed_blk0_handoff[0]
             records.append(record)
         if self.encoder_only:
-            self.encoder_boundary(incoming, pre_mix, metadata, indices)
+            self.encoder_boundary(
+                incoming,
+                pre_mix,
+                metadata,
+                indices,
+                **({} if steer_token_profiles is None else {"steer_token_profiles": steer_token_profiles}),
+                **({} if untrusted_mask is None else {"untrusted_mask": untrusted_mask}),
+            )
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
             return None, None, None, (staging, tuple(records), raw_history)
         (residual,) = incoming

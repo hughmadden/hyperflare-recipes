@@ -24,7 +24,16 @@ LORA_SLOT_PARAMETER = "lora_slot"
 LORA_SCALE_PARAMETER = "lora_scale"
 LORA_SLOTS_BUFFER = "lora_slots"
 LORA_SCALES_BUFFER = "lora_scales"
-LORA_INPUT_NAMES: tuple[str, ...] = (LORA_SLOTS_BUFFER, LORA_SCALES_BUFFER)
+SPAN_LORA_SLOT_PARAMETER = "span_lora_slot"
+SPAN_LORA_SCALE_PARAMETER = "span_lora_scale"
+SPAN_LORA_SLOTS_BUFFER = "span_lora_slots"
+SPAN_LORA_SCALES_BUFFER = "span_lora_scales"
+LORA_INPUT_NAMES: tuple[str, ...] = (
+    LORA_SLOTS_BUFFER,
+    LORA_SCALES_BUFFER,
+    SPAN_LORA_SLOTS_BUFFER,
+    SPAN_LORA_SCALES_BUFFER,
+)
 
 LORA_SLOT_DEFAULT = -1.0
 LORA_SCALE_DEFAULT = 0.0
@@ -95,8 +104,23 @@ _DEFAULT_O_GROUPS = 8
 _DEFAULT_O_LORA_RANK = 1024
 _DEFAULT_SHARED_INTERMEDIATE = 2304
 _DEFAULT_NUM_LAYERS = 40
+_DEFAULT_NUM_ROUTED_EXPERTS = 384
 
 _LAYER_RANGE_RE = re.compile(r"^\s*([0-9]+)(?:\s*-\s*([0-9]+))?\s*$")
+
+# ---------------------------------------------------------------------------
+# Per-token untrusted-span interval constants
+# ---------------------------------------------------------------------------
+
+MAX_UNTRUSTED_SPANS = 64
+UNTRUSTED_ACTIVE_BUFFER = "obs_untrusted_active"
+UNTRUSTED_SPAN_COUNTS_BUFFER = "obs_untrusted_span_counts"
+UNTRUSTED_SPANS_BUFFER = "obs_untrusted_spans"
+UNTRUSTED_SPANS_BUFFER_NAMES: tuple[str, ...] = (
+    UNTRUSTED_ACTIVE_BUFFER,
+    UNTRUSTED_SPAN_COUNTS_BUFFER,
+    UNTRUSTED_SPANS_BUFFER,
+)
 
 # ---------------------------------------------------------------------------
 # Dynamic 4-stream steering constants
@@ -108,8 +132,21 @@ BOS_SINK_RMS_THRESHOLD = 10.0
 BOS_SINK_MEAN_SQ_THRESHOLD = BOS_SINK_RMS_THRESHOLD * BOS_SINK_RMS_THRESHOLD
 DYNAMIC_STEERING_RMS_EPS = 1e-6
 
+STEER_PROFILE_PARAMETER = "steer_profile"
+STEER_PROFILES_BUFFER = "steer_profiles"
+STEER_PROFILE_DEFAULT = 0.0
+STEER_PROFILE_MIN = -1.0
+STEER_GLOBAL_ACTIVE_BUFFER = "obs_steer_global_active"
+STEER_INPUT_NAMES: tuple[str, ...] = (STEER_PROFILES_BUFFER,)
+
+ABLATE_FLAG_POSITIVE_ONLY = 1
+ABLATE_FLAG_UNTRUSTED_ONLY = 2
+ABLATE_FLAG_TRUSTED_ONLY = 4
+
 ADD_MASK_PLAIN_BIT = 1
 ADD_MASK_RMS_BIT = 2
+ADD_MASK_PLAIN_UNTRUSTED_ONLY = 4
+ADD_MASK_RMS_UNTRUSTED_ONLY = 8
 
 DYNAMIC_STEERING_BUFFER_NAMES: tuple[str, ...] = (
     "obs_steer_flags",
@@ -119,6 +156,29 @@ DYNAMIC_STEERING_BUFFER_NAMES: tuple[str, ...] = (
     "obs_steer_add_mask",
     "obs_steer_add_plain",
     "obs_steer_add_rms",
+)
+
+DYNAMIC_STEERING_MULTI_PROFILE_BUFFER_NAMES: tuple[str, ...] = (
+    STEER_GLOBAL_ACTIVE_BUFFER,
+    *DYNAMIC_STEERING_BUFFER_NAMES,
+)
+
+# ---------------------------------------------------------------------------
+# Hot MoE router logit bias constants
+# ---------------------------------------------------------------------------
+
+ROUTER_PROFILE_PARAMETER = "router_profile"
+ROUTER_PROFILES_BUFFER = "router_profiles"
+ROUTER_PROFILE_DEFAULT = -1.0
+ROUTER_PROFILE_MIN = -1.0
+ROUTER_BIAS_ENABLE_BUFFER = "obs_router_bias_enable"
+ROUTER_BIAS_ACTIVE_BUFFER = "obs_router_bias_active"
+ROUTER_BIAS_TABLE_BUFFER = "obs_router_bias_table"
+ROUTER_BIAS_INPUT_NAMES: tuple[str, ...] = (ROUTER_PROFILES_BUFFER,)
+ROUTER_BIAS_BUFFER_NAMES: tuple[str, ...] = (
+    ROUTER_BIAS_ENABLE_BUFFER,
+    ROUTER_BIAS_ACTIVE_BUFFER,
+    ROUTER_BIAS_TABLE_BUFFER,
 )
 
 # ---------------------------------------------------------------------------
@@ -310,28 +370,77 @@ class LoraOverlayConfig:
             )
             rsa_bytes = k * rsa_count * rsa_elems_per_layer * 2
 
-        input_bytes = req_cap * 4 * 2  # lora_slots + lora_scales (FP32)
+        input_bytes = req_cap * 4 * 4  # lora_slots + lora_scales + span_lora_slots + span_lora_scales (FP32)
         return meta_bytes + weight_bytes + rsa_bytes + input_bytes
+
+
+def estimate_untrusted_spans_bytes(request_capacity: int) -> int:
+    """Return exact per-rank persistent device bytes for per-token untrusted-span buffers."""
+    req_cap = _check_nonbool_int(request_capacity, "request_capacity")
+    if req_cap < 1:
+        raise ValueError(f"request_capacity must be positive, got {req_cap}")
+    return (
+        4  # obs_untrusted_active: int32[1]
+        + req_cap * 4  # obs_untrusted_span_counts: int32[request_capacity]
+        + req_cap * MAX_UNTRUSTED_SPANS * 2 * 4  # obs_untrusted_spans: int32[request_capacity, 64, 2]
+    )
 
 
 def estimate_dynamic_steering_bytes(
     *,
     num_layers: int = _DEFAULT_NUM_LAYERS,
     hidden_size: int = _DEFAULT_HIDDEN_SIZE,
+    num_profiles: int = 1,
+    request_capacity: int = 0,
 ) -> int:
     """Return exact per-rank persistent device bytes for dynamic 4-stream steering buffers."""
     layers = _check_nonbool_int(num_layers, "num_layers")
     hidden = _check_nonbool_int(hidden_size, "hidden_size")
-    if layers < 1 or hidden < 1:
-        raise ValueError("num_layers and hidden_size must be positive integers")
+    profiles = _check_nonbool_int(num_profiles, "num_profiles")
+    req_cap = _check_nonbool_int(request_capacity, "request_capacity")
+    if layers < 1 or hidden < 1 or profiles < 1:
+        raise ValueError("num_layers, hidden_size, and num_profiles must be positive integers")
+    if req_cap < 0:
+        raise ValueError(f"request_capacity must be non-negative, got {req_cap}")
+    per_profile = (
+        2 * 4  # obs_steer_flags: int32[(P,) 2]
+        + MAX_DYNAMIC_ABLATE * hidden * 4  # obs_steer_ablate_dirs: float32[(P,) 16, H]
+        + MAX_DYNAMIC_ABLATE * 4 * 4  # obs_steer_ablate_meta: int32[(P,) 16, 4]
+        + MAX_DYNAMIC_ABLATE * DYNAMIC_STEERING_STREAMS * 4  # obs_steer_ablate_betas: float32[(P,) 16, 4]
+        + layers * 4  # obs_steer_add_mask: int32[(P,) L]
+        + layers * DYNAMIC_STEERING_STREAMS * hidden * 4  # obs_steer_add_plain: float32[(P,) L, 4, H]
+        + layers * DYNAMIC_STEERING_STREAMS * hidden * 4  # obs_steer_add_rms: float32[(P,) L, 4, H]
+    )
+    global_active_bytes = 4 if profiles > 1 else 0  # obs_steer_global_active: int32[1]
+    input_bytes = req_cap * 4  # steer_profiles: float32[request_capacity]
+    return global_active_bytes + profiles * per_profile + input_bytes
+
+
+def estimate_router_bias_bytes(
+    num_profiles: int,
+    *,
+    num_layers: int = _DEFAULT_NUM_LAYERS,
+    num_experts: int = _DEFAULT_NUM_ROUTED_EXPERTS,
+    request_capacity: int = 0,
+) -> int:
+    """Return exact per-rank persistent device bytes for hot MoE router logit bias buffers."""
+    profiles = _check_nonbool_int(num_profiles, "num_profiles")
+    layers = _check_nonbool_int(num_layers, "num_layers")
+    experts = _check_nonbool_int(num_experts, "num_experts")
+    req_cap = _check_nonbool_int(request_capacity, "request_capacity")
+    if profiles < 0:
+        raise ValueError(f"num_profiles must be non-negative, got {profiles}")
+    if profiles == 0:
+        return 0
+    if layers < 1 or experts < 1:
+        raise ValueError("num_layers and num_experts must be positive integers")
+    if req_cap < 0:
+        raise ValueError(f"request_capacity must be non-negative, got {req_cap}")
     return (
-        2 * 4  # obs_steer_flags: int32[2]
-        + MAX_DYNAMIC_ABLATE * hidden * 4  # obs_steer_ablate_dirs: float32[16, H]
-        + MAX_DYNAMIC_ABLATE * 4 * 4  # obs_steer_ablate_meta: int32[16, 4]
-        + MAX_DYNAMIC_ABLATE * DYNAMIC_STEERING_STREAMS * 4  # obs_steer_ablate_betas: float32[16, 4]
-        + layers * 4  # obs_steer_add_mask: int32[L]
-        + layers * DYNAMIC_STEERING_STREAMS * hidden * 4  # obs_steer_add_plain: float32[L, 4, H]
-        + layers * DYNAMIC_STEERING_STREAMS * hidden * 4  # obs_steer_add_rms: float32[L, 4, H]
+        4  # obs_router_bias_enable: int32[1]
+        + profiles * layers * 4  # obs_router_bias_active: int32[P, L]
+        + profiles * layers * experts * 2  # obs_router_bias_table: bfloat16[P, L, E]
+        + req_cap * 4  # router_profiles: float32[request_capacity]
     )
 
 

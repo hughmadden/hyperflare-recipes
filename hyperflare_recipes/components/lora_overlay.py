@@ -52,6 +52,10 @@ from hyperflare_recipes.components.overlay_spec import (
     PROJ_WO_B,
     PROJ_WQ_A,
     PROJ_WQ_B,
+    SPAN_LORA_SCALE_PARAMETER,
+    SPAN_LORA_SCALES_BUFFER,
+    SPAN_LORA_SLOT_PARAMETER,
+    SPAN_LORA_SLOTS_BUFFER,
     _DEFAULT_HEAD_DIM,
     _DEFAULT_HIDDEN_SIZE,
     _DEFAULT_KV_DIM,
@@ -66,6 +70,10 @@ from hyperflare_recipes.components.overlay_spec import (
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.steering import TEXT_FORWARD_GRAPH_KINDS
+from hyperflare_recipes.components.untrusted_spans import (
+    UntrustedSpansBuffers,
+    compute_untrusted_token_mask,
+)
 
 _PEFT_KEY_RE = re.compile(
     r"^(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?(?:model\.)?layers\.([0-9]+)\.(.+?)\.(lora_[AB])(?:\.[^.]+)?\.weight$"
@@ -77,7 +85,7 @@ def bind_lora_contract(
     *,
     slots: int,
 ) -> tuple[dict, ...]:
-    """Attach submission-row ``lora_slots`` and ``lora_scales`` bindings to text-forward graphs."""
+    """Attach submission-row primary and span LoRA bindings to text-forward graphs."""
     slot_count = _check_nonbool_int(slots, "slots")
     if slot_count < 0:
         raise ValueError(f"slots must be non-negative, got {slot_count}")
@@ -95,19 +103,46 @@ def bind_lora_contract(
         p.SUBMISSION_ROW,
         parameter=LORA_SCALE_PARAMETER,
     )
+    span_slot_binding = c.binding(
+        SPAN_LORA_SLOTS_BUFFER,
+        p.CORE_PARAMETER,
+        p.SUBMISSION_ROW,
+        parameter=SPAN_LORA_SLOT_PARAMETER,
+    )
+    span_scale_binding = c.binding(
+        SPAN_LORA_SCALES_BUFFER,
+        p.CORE_PARAMETER,
+        p.SUBMISSION_ROW,
+        parameter=SPAN_LORA_SCALE_PARAMETER,
+    )
     for kind, kind_inputs in inputs.items():
         if kind in TEXT_FORWARD_GRAPH_KINDS:
             kind_inputs[LORA_SLOTS_BUFFER] = slot_binding
             kind_inputs[LORA_SCALES_BUFFER] = scale_binding
+            kind_inputs[SPAN_LORA_SLOTS_BUFFER] = span_slot_binding
+            kind_inputs[SPAN_LORA_SCALES_BUFFER] = span_scale_binding
+    max_slot = float(slot_count - 1)
     return (
         c.core_parameter(
             LORA_SLOT_PARAMETER,
             LORA_SLOT_DEFAULT,
             minimum=LORA_SLOT_DEFAULT,
-            maximum=float(slot_count - 1),
+            maximum=max_slot,
         ),
         c.core_parameter(
             LORA_SCALE_PARAMETER,
+            LORA_SCALE_DEFAULT,
+            minimum=LORA_SCALE_MIN,
+            maximum=LORA_SCALE_MAX,
+        ),
+        c.core_parameter(
+            SPAN_LORA_SLOT_PARAMETER,
+            LORA_SLOT_DEFAULT,
+            minimum=LORA_SLOT_DEFAULT,
+            maximum=max_slot,
+        ),
+        c.core_parameter(
+            SPAN_LORA_SCALE_PARAMETER,
             LORA_SCALE_DEFAULT,
             minimum=LORA_SCALE_MIN,
             maximum=LORA_SCALE_MAX,
@@ -162,6 +197,116 @@ def gather_token_lora_params(
     return token_slots, token_scales
 
 
+def gather_token_span_lora_params(
+    span_lora_slots: torch.Tensor,
+    span_lora_scales: torch.Tensor,
+    request_rows: torch.Tensor,
+    positions: torch.Tensor,
+    untrusted_spans: UntrustedSpansBuffers | None = None,
+    *,
+    untrusted_mask: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather per-token span LoRA ``(int32 slot, fp32 scale)`` gated by ``untrusted_spans``.
+
+    Tokens outside untrusted spans (or when ``obs_untrusted_active[0] == 0`` or
+    ``untrusted_spans`` is absent) receive ``slot = -1`` and ``scale = 0.0``.
+    """
+    if positions.ndim != 1 or positions.shape != request_rows.shape or positions.device != span_lora_slots.device:
+        raise ValueError("positions must match request_rows shape and span_lora_slots device")
+    if untrusted_mask is None:
+        if untrusted_spans is None:
+            return (
+                torch.full((request_rows.numel(),), -1, dtype=torch.int32, device=span_lora_slots.device),
+                torch.zeros((request_rows.numel(),), dtype=torch.float32, device=span_lora_slots.device),
+            )
+        untrusted_mask = compute_untrusted_token_mask(untrusted_spans, request_rows, positions)
+    if (
+        untrusted_mask.ndim != 1
+        or untrusted_mask.shape != request_rows.shape
+        or untrusted_mask.device != span_lora_slots.device
+    ):
+        raise ValueError("untrusted_mask must match request_rows shape and span_lora_slots device")
+    span_valid = (positions >= 0) & (untrusted_mask != 0)
+    if untrusted_spans is not None:
+        span_valid = span_valid & (untrusted_spans.obs_untrusted_active[0] != 0)
+    if valid_mask is not None:
+        span_valid = span_valid & valid_mask
+    return gather_token_lora_params(span_lora_slots, span_lora_scales, request_rows, span_valid)
+
+
+def unpack_lora_params(
+    lora_params: tuple[torch.Tensor, ...] | None,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Unpack 2-tuple (primary only) or 5-tuple (primary + span + gate) token LoRA params."""
+    if lora_params is None:
+        return None, None, None, None, None
+    n = len(lora_params)
+    if n == 2:
+        return lora_params[0], lora_params[1], None, None, None
+    if n == 5:
+        return lora_params[0], lora_params[1], lora_params[2], lora_params[3], lora_params[4]
+    raise ValueError(f"lora_params must be a 2-tuple or 5-tuple, got length {n}")
+
+
+def slice_lora_params(
+    lora_params: tuple[torch.Tensor, ...] | None,
+    sl: slice,
+) -> tuple[torch.Tensor, ...] | None:
+    """Slice per-token primary (and optional span) LoRA tensors while preserving scalar gate."""
+    if lora_params is None:
+        return None
+    req_slots, req_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+    assert req_slots is not None and req_scales is not None
+    if span_slots is None or span_scales is None:
+        return (req_slots[sl], req_scales[sl])
+    return (req_slots[sl], req_scales[sl], span_slots[sl], span_scales[sl], span_active)
+
+
+def index_select_lora_params(
+    lora_params: tuple[torch.Tensor, ...] | None,
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, ...] | None:
+    """Index-select per-token primary (and optional span) LoRA tensors along dim 0."""
+    if lora_params is None:
+        return None
+    req_slots, req_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+    assert req_slots is not None and req_scales is not None
+    sel_slots = torch.index_select(req_slots, 0, indices)
+    sel_scales = torch.index_select(req_scales, 0, indices)
+    if span_slots is None or span_scales is None:
+        return (sel_slots, sel_scales)
+    return (
+        sel_slots,
+        sel_scales,
+        torch.index_select(span_slots, 0, indices),
+        torch.index_select(span_scales, 0, indices),
+        span_active,
+    )
+
+
+def _resolve_span_gate(
+    buffers: LoraOverlayBuffers,
+    span_active_flag: torch.Tensor | None,
+) -> torch.Tensor:
+    """Return a 1-element int32 gate tensor active iff both LoRA and span gate are non-zero."""
+    if span_active_flag is None:
+        return buffers.lora_global_active
+    if span_active_flag.ndim != 1 or span_active_flag.numel() < 1 or span_active_flag.dtype != torch.int32:
+        raise ValueError(
+            f"span_active_flag must be int32[>=1], got {span_active_flag.dtype}{tuple(span_active_flag.shape)}"
+        )
+    if span_active_flag.device != buffers.lora_global_active.device:
+        raise ValueError("span_active_flag must reside on the same device as LoRA buffers")
+    return ((buffers.lora_global_active[:1] != 0) & (span_active_flag[:1] != 0)).to(torch.int32)
+
+
 @dataclass(frozen=True)
 class LoraOverlayBuffers:
     """Fixed-address mutable GPU buffers for hot-swappable LoRA overlays."""
@@ -213,6 +358,8 @@ class LoraOverlayBuffers:
 
     lora_slots: torch.Tensor | None = None
     lora_scales: torch.Tensor | None = None
+    span_lora_slots: torch.Tensor | None = None
+    span_lora_scales: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -289,10 +436,15 @@ class LoraOverlayBuffers:
 
         lora_slots = None
         lora_scales = None
+        span_lora_slots = None
+        span_lora_scales = None
         if request_capacity is not None:
             lora_slots = zeros((request_capacity,), torch.float32)
             lora_slots.fill_(LORA_SLOT_DEFAULT)
             lora_scales = zeros((request_capacity,), torch.float32)
+            span_lora_slots = zeros((request_capacity,), torch.float32)
+            span_lora_slots.fill_(LORA_SLOT_DEFAULT)
+            span_lora_scales = zeros((request_capacity,), torch.float32)
 
         lora_layer_range = zeros((2,), torch.int32)
         lora_layer_range.copy_(
@@ -343,6 +495,8 @@ class LoraOverlayBuffers:
             lora_wo_b_full_b=lora_wo_b_full_b,
             lora_slots=lora_slots,
             lora_scales=lora_scales,
+            span_lora_slots=span_lora_slots,
+            span_lora_scales=span_lora_scales,
         )
 
     def rsa_layer_offset(self, layer_idx: int) -> int:
@@ -417,6 +571,8 @@ class LoraOverlayBuffers:
             "lora_wo_b_full_b",
             LORA_SLOTS_BUFFER,
             LORA_SCALES_BUFFER,
+            SPAN_LORA_SLOTS_BUFFER,
+            SPAN_LORA_SCALES_BUFFER,
         ):
             tensor = getattr(self, name)
             if tensor is not None:
@@ -1349,6 +1505,142 @@ def _lora_wo_b_stage1_kernel(
     tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
 
 
+@triton.jit
+def _lora_wo_b_dual_stage1_kernel(
+    GatePtr,
+    ActiveMaskPtr,
+    PeftScalePtr,
+    TokenSlotsPtr,
+    TokenScalesPtr,
+    PrimaryGatePtr,
+    PrimarySlotsPtr,
+    PrimaryScalesPtr,
+    DeltaMid1Ptr,
+    SpanGatePtr,
+    SpanSlotsPtr,
+    SpanScalesPtr,
+    DeltaMid2Ptr,
+    MidPtr,
+    MidScalePtr,
+    APtr,
+    HPtr,
+    mid_row_stride,
+    mid_col_stride,
+    mid_group_stride,
+    mid_scale_row_stride,
+    dm1_row_stride,
+    dm2_row_stride,
+    a_slot_stride,
+    a_layer_stride,
+    a_k_stride,
+    mask_slot_stride,
+    h_row_stride,
+    layer_offset,
+    a_layer_offset,
+    NUM_SLOTS: tl.constexpr,
+    MID_DIM: tl.constexpr,
+    GROUP_RANK: tl.constexpr,
+    MID_K_TILES: tl.constexpr,
+    MID_MODE: tl.constexpr,
+    HAS_DELTA_MID_1: tl.constexpr,
+    HAS_DELTA_MID_2: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Dual-slot ``wo_b`` stage 1 reading ``mid_base + delta_mid_1 + delta_mid_2`` with exact gating."""
+    if tl.load(GatePtr) == 0:
+        return
+    m = tl.program_id(0).to(tl.int64)
+    slot = tl.load(TokenSlotsPtr + m).to(tl.int32)
+    scale = tl.load(TokenScalesPtr + m).to(tl.float32)
+    if slot < 0 or slot >= NUM_SLOTS or scale == 0.0:
+        return
+    meta_b = slot.to(tl.int64) * mask_slot_stride + tl.cast(layer_offset, tl.int64) * 8 + PROJ_WO_B
+    eff_rank = tl.load(ActiveMaskPtr + meta_b).to(tl.int32)
+    if eff_rank <= 0:
+        return
+    peft_scale = tl.load(PeftScalePtr + meta_b).to(tl.float32)
+    eff_scale = scale * peft_scale
+    if eff_scale == 0.0:
+        return
+
+    wo_a_1_active = False
+    if HAS_DELTA_MID_1:
+        if tl.load(PrimaryGatePtr) != 0:
+            p_slot = tl.load(PrimarySlotsPtr + m).to(tl.int32)
+            p_scale = tl.load(PrimaryScalesPtr + m).to(tl.float32)
+            if p_slot >= 0 and p_slot < NUM_SLOTS and p_scale != 0.0:
+                meta_a1 = (
+                    p_slot.to(tl.int64) * mask_slot_stride
+                    + tl.cast(layer_offset, tl.int64) * 8
+                    + PROJ_WO_A
+                )
+                wo_a_1_active = (
+                    tl.load(ActiveMaskPtr + meta_a1).to(tl.int32) > 0
+                    and tl.load(PeftScalePtr + meta_a1).to(tl.float32) != 0.0
+                )
+
+    wo_a_2_active = False
+    if HAS_DELTA_MID_2:
+        if tl.load(SpanGatePtr) != 0:
+            s_slot = tl.load(SpanSlotsPtr + m).to(tl.int32)
+            s_scale = tl.load(SpanScalesPtr + m).to(tl.float32)
+            if s_slot >= 0 and s_slot < NUM_SLOTS and s_scale != 0.0:
+                meta_a2 = (
+                    s_slot.to(tl.int64) * mask_slot_stride
+                    + tl.cast(layer_offset, tl.int64) * 8
+                    + PROJ_WO_A
+                )
+                wo_a_2_active = (
+                    tl.load(ActiveMaskPtr + meta_a2).to(tl.int32) > 0
+                    and tl.load(PeftScalePtr + meta_a2).to(tl.float32) != 0.0
+                )
+
+    r_offs = tl.arange(0, BLOCK_R)
+    r_mask = r_offs < eff_rank
+    acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    a_base = APtr + slot.to(tl.int64) * a_slot_stride + tl.cast(a_layer_offset, tl.int64) * a_layer_stride
+    for k0 in range(0, MID_DIM, BLOCK_K):
+        k_offs = k0 + tl.arange(0, BLOCK_K)
+        k_mask = k_offs < MID_DIM
+        if MID_MODE == 0:
+            mv = tl.load(MidPtr + m * mid_row_stride + k_offs * mid_col_stride, mask=k_mask, other=0.0).to(tl.float32)
+        elif MID_MODE == 1:
+            g = k_offs // GROUP_RANK
+            c = k_offs % GROUP_RANK
+            mv = tl.load(
+                MidPtr + m * mid_row_stride + c * mid_col_stride + g * mid_group_stride,
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            mq = tl.load(MidPtr + m * mid_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            kb = k_offs // 32
+            if MID_MODE == 2:
+                m_tile = m // 128
+                m_inner = m % 128
+                r32 = m_inner % 32
+                r4 = m_inner // 32
+                k_tile = kb // 4
+                k4 = kb % 4
+                sc_idx = ((((m_tile * MID_K_TILES + k_tile) * 32 + r32) * 4 + r4) * 4 + k4)
+                sc_u8 = tl.load(MidScalePtr + sc_idx, mask=k_mask, other=127)
+            else:
+                sc_u8 = tl.load(MidScalePtr + m * mid_scale_row_stride + kb, mask=k_mask, other=127)
+            mv = mq * _ue8m0_to_f32(sc_u8)
+        if HAS_DELTA_MID_1 and wo_a_1_active:
+            mv = mv + tl.load(DeltaMid1Ptr + m * dm1_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        if HAS_DELTA_MID_2 and wo_a_2_active:
+            mv = mv + tl.load(DeltaMid2Ptr + m * dm2_row_stride + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        av = tl.load(
+            a_base + k_offs[:, None] * a_k_stride + r_offs[None, :],
+            mask=k_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(mv[:, None] * av, axis=0)
+    tl.store(HPtr + m * h_row_stride + r_offs, acc * eff_scale, mask=r_mask)
+
+
 # ---------------------------------------------------------------------------
 # Pure-PyTorch CPU/reference helpers + public CUDA/CPU dispatch
 # ---------------------------------------------------------------------------
@@ -1559,8 +1851,11 @@ def _apply_lora_linear_cpu(
     full: bool = False,
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
+    gate_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if int(buffers.lora_global_active[0].item()) == 0:
+        return out
+    if gate_flag is not None and int(gate_flag[0].item()) == 0:
         return out
     meta_off, a_off, b_off = _ab_layer_offsets(buffers, layer_idx, proj_id, full=full)
     a_buf, b_buf = buffers.proj_ab(proj_id, full=full)
@@ -1588,7 +1883,7 @@ def _apply_lora_linear_cpu(
     return out
 
 
-def apply_lora_linear(
+def _apply_lora_linear_single(
     out: torch.Tensor,
     x: torch.Tensor,
     buffers: LoraOverlayBuffers,
@@ -1600,12 +1895,8 @@ def apply_lora_linear(
     full: bool = False,
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
+    gate_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """In-place gated LoRA update ``out += scale * peft_scale * ((x @ A) @ B)``."""
-    if out.ndim != 2 or x.ndim != 2 or out.shape[0] != x.shape[0]:
-        raise ValueError("apply_lora_linear expects 2D out [M, N] and x [M, K] with matching rows")
-    if out.stride(1) != 1 or x.stride(1) != 1:
-        raise ValueError("apply_lora_linear requires unit inner stride on out and x")
     rows, n_out = out.shape
     k_in = x.shape[1]
     _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
@@ -1630,8 +1921,10 @@ def apply_lora_linear(
             full=full,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            gate_flag=gate_ptr,
         )
 
+    active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
     h_buf = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
@@ -1639,7 +1932,7 @@ def apply_lora_linear(
         x_scale_rows, x_scale_mma, rows, buffers.lora_global_active
     )
     torch.library.wrap_triton(_lora_stage1_kernel)[(rows,)](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -1669,7 +1962,7 @@ def apply_lora_linear(
     )
     block_n = 64
     torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(n_out, block_n))](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -1695,7 +1988,58 @@ def apply_lora_linear(
     return out
 
 
-def _apply_lora_dual_linear(
+def apply_lora_linear(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    buffers: LoraOverlayBuffers,
+    layer_idx: int,
+    proj_id: int,
+    token_slots: torch.Tensor,
+    token_scales: torch.Tensor,
+    *,
+    full: bool = False,
+    x_scale_rows: torch.Tensor | None = None,
+    x_scale_mma: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place gated LoRA update ``out += scale * peft_scale * ((x @ A) @ B)`` (plus optional span slot)."""
+    if out.ndim != 2 or x.ndim != 2 or out.shape[0] != x.shape[0]:
+        raise ValueError("apply_lora_linear expects 2D out [M, N] and x [M, K] with matching rows")
+    if out.stride(1) != 1 or x.stride(1) != 1:
+        raise ValueError("apply_lora_linear requires unit inner stride on out and x")
+    _apply_lora_linear_single(
+        out,
+        x,
+        buffers,
+        layer_idx,
+        proj_id,
+        token_slots,
+        token_scales,
+        full=full,
+        x_scale_rows=x_scale_rows,
+        x_scale_mma=x_scale_mma,
+    )
+    if span_token_slots is not None and span_token_scales is not None:
+        span_gate = _resolve_span_gate(buffers, span_active_flag)
+        _apply_lora_linear_single(
+            out,
+            x,
+            buffers,
+            layer_idx,
+            proj_id,
+            span_token_slots,
+            span_token_scales,
+            full=full,
+            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
+            gate_ptr=span_gate,
+        )
+    return out
+
+
+def _apply_lora_dual_linear_single(
     out: torch.Tensor,
     x: torch.Tensor,
     buffers: LoraOverlayBuffers,
@@ -1707,12 +2051,8 @@ def _apply_lora_dual_linear(
     *,
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
+    gate_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """In-place single-gate dual-projection LoRA update into concatenated ``out[:, :N0] | out[:, N0:]``."""
-    if out.ndim != 2 or x.ndim != 2 or out.shape[0] != x.shape[0]:
-        raise ValueError("dual LoRA expects 2D out [M, N0+N1] and x [M, K] with matching rows")
-    if out.stride(1) != 1 or x.stride(1) != 1:
-        raise ValueError("dual LoRA requires unit inner stride on out and x")
     rows, total_out = out.shape
     k_in = x.shape[1]
     meta_off = _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
@@ -1738,6 +2078,7 @@ def _apply_lora_dual_linear(
             token_scales,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            gate_flag=gate_ptr,
         )
         _apply_lora_linear_cpu(
             out[:, n0:],
@@ -1749,21 +2090,23 @@ def _apply_lora_dual_linear(
             token_scales,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            gate_flag=gate_ptr,
         )
         return out
 
     block_n = 64 if (n0 % 64 == 0 and n1 % 64 == 0) else (32 if (n0 % 32 == 0 and n1 % 32 == 0) else 16)
     if n0 % block_n != 0:
-        apply_lora_linear(
+        _apply_lora_linear_single(
             out[:, :n0], x, buffers, layer_idx, proj_id_0, token_slots, token_scales,
-            x_scale_rows=x_scale_rows, x_scale_mma=x_scale_mma,
+            x_scale_rows=x_scale_rows, x_scale_mma=x_scale_mma, gate_ptr=gate_ptr,
         )
-        apply_lora_linear(
+        _apply_lora_linear_single(
             out[:, n0:], x, buffers, layer_idx, proj_id_1, token_slots, token_scales,
-            x_scale_rows=x_scale_rows, x_scale_mma=x_scale_mma,
+            x_scale_rows=x_scale_rows, x_scale_mma=x_scale_mma, gate_ptr=gate_ptr,
         )
         return out
 
+    active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
     h0 = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
@@ -1772,7 +2115,7 @@ def _apply_lora_dual_linear(
         x_scale_rows, x_scale_mma, rows, buffers.lora_global_active
     )
     torch.library.wrap_triton(_lora_dual_stage1_kernel)[(rows,)](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -1807,7 +2150,7 @@ def _apply_lora_dual_linear(
         num_warps=4,
     )
     torch.library.wrap_triton(_lora_dual_stage2_add_kernel)[(rows, triton.cdiv(total_out, block_n))](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -1840,6 +2183,57 @@ def _apply_lora_dual_linear(
     return out
 
 
+def _apply_lora_dual_linear(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    buffers: LoraOverlayBuffers,
+    layer_idx: int,
+    proj_id_0: int,
+    proj_id_1: int,
+    token_slots: torch.Tensor,
+    token_scales: torch.Tensor,
+    *,
+    x_scale_rows: torch.Tensor | None = None,
+    x_scale_mma: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place single-gate dual-projection LoRA update into concatenated ``out[:, :N0] | out[:, N0:]``."""
+    if out.ndim != 2 or x.ndim != 2 or out.shape[0] != x.shape[0]:
+        raise ValueError("dual LoRA expects 2D out [M, N0+N1] and x [M, K] with matching rows")
+    if out.stride(1) != 1 or x.stride(1) != 1:
+        raise ValueError("dual LoRA requires unit inner stride on out and x")
+    _apply_lora_dual_linear_single(
+        out,
+        x,
+        buffers,
+        layer_idx,
+        proj_id_0,
+        proj_id_1,
+        token_slots,
+        token_scales,
+        x_scale_rows=x_scale_rows,
+        x_scale_mma=x_scale_mma,
+    )
+    if span_token_slots is not None and span_token_scales is not None:
+        span_gate = _resolve_span_gate(buffers, span_active_flag)
+        _apply_lora_dual_linear_single(
+            out,
+            x,
+            buffers,
+            layer_idx,
+            proj_id_0,
+            proj_id_1,
+            span_token_slots,
+            span_token_scales,
+            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
+            gate_ptr=span_gate,
+        )
+    return out
+
+
 def apply_lora_qkv_a(
     projected: torch.Tensor,
     x: torch.Tensor,
@@ -1850,6 +2244,9 @@ def apply_lora_qkv_a(
     *,
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In-place fused ``wq_a`` + ``wkv`` LoRA update into concatenated ``projected[:, :q_lora_rank + kv_dim]``."""
     return _apply_lora_dual_linear(
@@ -1863,6 +2260,9 @@ def apply_lora_qkv_a(
         token_scales,
         x_scale_rows=x_scale_rows,
         x_scale_mma=x_scale_mma,
+        span_token_slots=span_token_slots,
+        span_token_scales=span_token_scales,
+        span_active_flag=span_active_flag,
     )
 
 
@@ -1876,6 +2276,9 @@ def apply_lora_shared_w13(
     *,
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In-place fused ``shared_w1`` + ``shared_w3`` LoRA update into concatenated ``gate_up``."""
     return _apply_lora_dual_linear(
@@ -1889,10 +2292,13 @@ def apply_lora_shared_w13(
         token_scales,
         x_scale_rows=x_scale_rows,
         x_scale_mma=x_scale_mma,
+        span_token_slots=span_token_slots,
+        span_token_scales=span_token_scales,
+        span_active_flag=span_active_flag,
     )
 
 
-def apply_lora_q_b(
+def _apply_lora_q_b_single(
     query: torch.Tensor,
     query_low: torch.Tensor,
     buffers: LoraOverlayBuffers,
@@ -1906,20 +2312,11 @@ def apply_lora_q_b(
     full: bool = False,
     x_scale_rows: torch.Tensor | None = None,
     x_scale_mma: torch.Tensor | None = None,
+    gate_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """In-place gated ``wq_b`` LoRA update with exact RoPE linearity when ``fused_rope=True``.
-
-    When ``fused_rope=True``, the base ``query`` tensor has already had RoPE applied
-    to the last 64 elements of each head, so the 64-dim RoPE slice of each head of
-    the LoRA delta is rotated with ``layer_angles`` before accumulation into ``query``.
-    """
-    if query.ndim != 3 or query.stride(-1) != 1:
-        raise ValueError("apply_lora_q_b expects 3D query [M, heads, head_dim] with unit inner stride")
     rows, num_heads, head_dim = query.shape
-    if head_dim < 64:
-        raise ValueError(f"apply_lora_q_b requires head_dim >= 64, got {head_dim}")
     if not fused_rope:
-        apply_lora_linear(
+        _apply_lora_linear_single(
             query.view(rows, num_heads * head_dim),
             query_low,
             buffers,
@@ -1930,6 +2327,7 @@ def apply_lora_q_b(
             full=full,
             x_scale_rows=x_scale_rows,
             x_scale_mma=x_scale_mma,
+            gate_ptr=gate_ptr,
         )
         return query
     if layer_angles is None:
@@ -1947,6 +2345,8 @@ def apply_lora_q_b(
     nope_dim = head_dim - 64
     if query.device.type != "cuda":
         if int(buffers.lora_global_active[0].item()) == 0:
+            return query
+        if gate_ptr is not None and int(gate_ptr[0].item()) == 0:
             return query
         x_scale = x_scale_rows if x_scale_rows is not None else x_scale_mma
         ql_f32 = _dequantize_mxfp8_cpu(query_low, x_scale) if x_scale is not None else None
@@ -1977,6 +2377,7 @@ def apply_lora_q_b(
             query[m].copy_((query[m].float() + delta_rot).to(query.dtype))
         return query
 
+    active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
     h_buf = torch.empty((rows, max_rank), dtype=torch.float32, device=query.device)
@@ -1984,7 +2385,7 @@ def apply_lora_q_b(
         x_scale_rows, x_scale_mma, rows, buffers.lora_global_active
     )
     torch.library.wrap_triton(_lora_stage1_kernel)[(rows,)](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -2014,7 +2415,7 @@ def apply_lora_q_b(
     )
     angles_2d = layer_angles.reshape(rows, 64).contiguous()
     torch.library.wrap_triton(_lora_stage2_rope_add_kernel)[(rows, num_heads)](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -2046,7 +2447,64 @@ def apply_lora_q_b(
     return query
 
 
-def apply_lora_swiglu_down(
+def apply_lora_q_b(
+    query: torch.Tensor,
+    query_low: torch.Tensor,
+    buffers: LoraOverlayBuffers,
+    layer_idx: int,
+    token_slots: torch.Tensor,
+    token_scales: torch.Tensor,
+    *,
+    fused_rope: bool = False,
+    layer_angles: torch.Tensor | None = None,
+    split_angles: bool = True,
+    full: bool = False,
+    x_scale_rows: torch.Tensor | None = None,
+    x_scale_mma: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place gated ``wq_b`` LoRA update with exact RoPE linearity when ``fused_rope=True``."""
+    if query.ndim != 3 or query.stride(-1) != 1:
+        raise ValueError("apply_lora_q_b expects 3D query [M, heads, head_dim] with unit inner stride")
+    if query.shape[2] < 64:
+        raise ValueError(f"apply_lora_q_b requires head_dim >= 64, got {query.shape[2]}")
+    _apply_lora_q_b_single(
+        query,
+        query_low,
+        buffers,
+        layer_idx,
+        token_slots,
+        token_scales,
+        fused_rope=fused_rope,
+        layer_angles=layer_angles,
+        split_angles=split_angles,
+        full=full,
+        x_scale_rows=x_scale_rows,
+        x_scale_mma=x_scale_mma,
+    )
+    if span_token_slots is not None and span_token_scales is not None:
+        span_gate = _resolve_span_gate(buffers, span_active_flag)
+        _apply_lora_q_b_single(
+            query,
+            query_low,
+            buffers,
+            layer_idx,
+            span_token_slots,
+            span_token_scales,
+            fused_rope=fused_rope,
+            layer_angles=layer_angles,
+            split_angles=split_angles,
+            full=full,
+            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
+            gate_ptr=span_gate,
+        )
+    return query
+
+
+def _apply_lora_swiglu_down_single(
     out: torch.Tensor,
     gate_up: torch.Tensor,
     buffers: LoraOverlayBuffers,
@@ -2059,17 +2517,8 @@ def apply_lora_swiglu_down(
     clamp_after_silu: bool = False,
     swiglu_alpha: float = 1.0,
     swiglu_beta: float = 0.0,
+    gate_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """In-place gated ``shared_w2`` LoRA update directly from fused ``gate_up``.
-
-    Recomputes ``silu(gate) * up`` in registers inside a 1-word-gated kernel so
-    ``PreparedFusedSwiGLUDown`` needs no extra intermediate buffer and incurs
-    zero memory writes when LoRA is inactive.
-    """
-    if out.ndim != 2 or gate_up.ndim != 2 or out.shape[0] != gate_up.shape[0]:
-        raise ValueError("apply_lora_swiglu_down expects 2D out [M, H] and gate_up [M, 2*I]")
-    if gate_up.shape[1] % 2 != 0:
-        raise ValueError("gate_up width must be even")
     rows, hidden = out.shape
     width = gate_up.shape[1] // 2
     meta_off = _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
@@ -2083,6 +2532,8 @@ def apply_lora_swiglu_down(
         return out
     if out.device.type != "cuda":
         if int(buffers.lora_global_active[0].item()) == 0:
+            return out
+        if gate_ptr is not None and int(gate_ptr[0].item()) == 0:
             return out
         num_slots = buffers.config.slots
         for m in range(rows):
@@ -2111,12 +2562,13 @@ def apply_lora_swiglu_down(
             out[m].copy_((out[m].float() + delta).to(out.dtype))
         return out
 
+    active_gate = buffers.lora_global_active if gate_ptr is None else gate_ptr
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
     has_limit = math.isfinite(swiglu_limit)
     h_buf = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
     torch.library.wrap_triton(_lora_swiglu_stage1_kernel)[(rows,)](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -2148,7 +2600,7 @@ def apply_lora_swiglu_down(
     )
     block_n = 64
     torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -2171,6 +2623,60 @@ def apply_lora_swiglu_down(
         BLOCK_N=block_n,
         num_warps=4,
     )
+    return out
+
+
+def apply_lora_swiglu_down(
+    out: torch.Tensor,
+    gate_up: torch.Tensor,
+    buffers: LoraOverlayBuffers,
+    layer_idx: int,
+    token_slots: torch.Tensor,
+    token_scales: torch.Tensor,
+    *,
+    swiglu_limit: float = float("inf"),
+    round_silu: bool = False,
+    clamp_after_silu: bool = False,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place gated ``shared_w2`` LoRA update directly from fused ``gate_up``."""
+    if out.ndim != 2 or gate_up.ndim != 2 or out.shape[0] != gate_up.shape[0]:
+        raise ValueError("apply_lora_swiglu_down expects 2D out [M, H] and gate_up [M, 2*I]")
+    if gate_up.shape[1] % 2 != 0:
+        raise ValueError("gate_up width must be even")
+    _apply_lora_swiglu_down_single(
+        out,
+        gate_up,
+        buffers,
+        layer_idx,
+        token_slots,
+        token_scales,
+        swiglu_limit=swiglu_limit,
+        round_silu=round_silu,
+        clamp_after_silu=clamp_after_silu,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+    )
+    if span_token_slots is not None and span_token_scales is not None:
+        span_gate = _resolve_span_gate(buffers, span_active_flag)
+        _apply_lora_swiglu_down_single(
+            out,
+            gate_up,
+            buffers,
+            layer_idx,
+            span_token_slots,
+            span_token_scales,
+            swiglu_limit=swiglu_limit,
+            round_silu=round_silu,
+            clamp_after_silu=clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            gate_ptr=span_gate,
+        )
     return out
 
 
@@ -2243,6 +2749,7 @@ def compute_lora_wo_a_mxfp8_hidden(
     token_scales: torch.Tensor,
     *,
     full: bool = False,
+    gate_flag: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute gated stage-1 hidden ``h_a = (x_q @ A_oa) * eff_scale`` from MXFP8 pre-rotated ``wo_a`` input.
 
@@ -2261,6 +2768,8 @@ def compute_lora_wo_a_mxfp8_hidden(
     if x_q_values.device.type != "cuda":
         if int(buffers.lora_global_active[0].item()) == 0:
             return h_a
+        if gate_flag is not None and int(gate_flag[0].item()) == 0:
+            return h_a
         x_f32 = _dequantize_grouped_mxfp8_cpu(x_q_values, x_q_scale_rows, x_q_scale_mma)
         num_slots = buffers.config.slots
         for m in range(rows):
@@ -2277,6 +2786,8 @@ def compute_lora_wo_a_mxfp8_hidden(
                 continue
             h_a[m, :eff_rank] = (x_f32[m] @ wo_a_a[slot, a_a_off, :, :eff_rank].float()) * eff_scale
         return h_a
+
+    active_gate = _resolve_span_gate(buffers, gate_flag) if gate_flag is not None else buffers.lora_global_active
 
     if x_q_values.ndim == 2:
         groups = 1
@@ -2325,7 +2836,7 @@ def compute_lora_wo_a_mxfp8_hidden(
 
     block_r = max(16, triton.next_power_of_2(max_rank))
     torch.library.wrap_triton(_lora_wo_a_mxfp8_stage1_kernel)[(rows,)](
-        buffers.lora_global_active,
+        active_gate,
         buffers.lora_active_mask,
         buffers.lora_slot_peft_scale,
         token_slots,
@@ -2375,27 +2886,32 @@ def apply_lora_wo_ab(
     full: bool = False,
     attended_mxfp8: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None,
     precomputed_wo_a_h: torch.Tensor | None = None,
+    span_token_slots: torch.Tensor | None = None,
+    span_token_scales: torch.Tensor | None = None,
+    span_active_flag: torch.Tensor | None = None,
+    precomputed_span_wo_a_h: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In-place gated composite ``wo_a`` + ``wo_b`` LoRA update after fused ``wo_projection``.
 
     Base ``wo_projection`` computes ``out_base = W_b(W_a(x_inv))`` without modification.
-    With adapters ``Delta_a`` on ``wo_a`` and ``Delta_b`` on ``wo_b``:
+    With primary adapters ``(Delta_1a, Delta_1b)`` and optional untrusted-span adapters
+    ``(Delta_2a, Delta_2b)``:
 
-        out = (W_b + Delta_b)(W_a(x_inv) + Delta_a(x_inv))
-            = out_base + W_b(Delta_mid) + Delta_b(mid_base + Delta_mid)
+        delta_mid = Delta_1a(x_inv) + Delta_2a(x_inv)
+        out = (W_b + Delta_1b + Delta_2b)(W_a(x_inv) + delta_mid)
+            = out_base + W_b(delta_mid) + (Delta_1b + Delta_2b)(mid_base + delta_mid)
 
-    where ``mid_base = W_a(x_inv)`` is read directly from ``wo_projection`` scratch
-    (``mid_bf16`` or ``mid_mxfp8``) and ``Delta_mid = Delta_a(x_inv)`` is computed
-    from inverse-RoPE'd BF16 ``attended``, external pre-rotated MXFP8 ``attended_mxfp8``
-    (``fused_mxfp8_wo``), or ``precomputed_wo_a_h`` (``mla_fuses_mxfp8_wo`` captured
-    before ``alias_tmp_q=True`` overwrites ``x_q``). Every kernel checks
-    ``lora_global_active[0]`` and the per-token/per-projection mask before touching
-    memory, guaranteeing 0-ULP parity and zero base-path slowdown when inactive.
+    preserving all composite cross-terms (including ``Delta_1b(Delta_2a(x_inv))`` and
+    ``Delta_2b(Delta_1a(x_inv))``) and 0-ULP parity when inactive.
     """
     if out.ndim != 2 or out.stride(1) != 1:
         raise ValueError("apply_lora_wo_ab expects 2D contiguous-inner out [M, hidden]")
     rows, hidden = out.shape
     _validate_lora_call(buffers, layer_idx, token_slots, token_scales, rows, out.device)
+    has_span = span_token_slots is not None and span_token_scales is not None
+    if has_span:
+        assert span_token_slots is not None and span_token_scales is not None
+        _validate_lora_call(buffers, layer_idx, span_token_slots, span_token_scales, rows, out.device)
     meta_off, a_a_off, b_a_off = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_A, full=full)
     _, a_b_off, b_b_off = _ab_layer_offsets(buffers, layer_idx, PROJ_WO_B, full=full)
     wo_a_a, wo_a_b = buffers.proj_ab(PROJ_WO_A, full=full)
@@ -2409,6 +2925,7 @@ def apply_lora_wo_ab(
     if out.device.type != "cuda":
         if int(buffers.lora_global_active[0].item()) == 0:
             return out
+        span_gate_on = has_span and (span_active_flag is None or int(span_active_flag[0].item()) != 0)
         num_slots = buffers.config.slots
         wb_dense = None
         if wo_b_weight is not None:
@@ -2420,71 +2937,109 @@ def apply_lora_wo_ab(
             if attended_mxfp8 is not None
             else None
         )
+
+        def _row_delta_mid(m: int, slot: int, scale: float, r_a: int, ps_a: float, pre_h: torch.Tensor | None) -> torch.Tensor:
+            if pre_h is not None:
+                return pre_h[m, :r_a].float() @ wo_a_b[slot, b_a_off, :r_a, :].float()
+            if x_mxfp8_all is not None:
+                return (
+                    (x_mxfp8_all[m] @ wo_a_a[slot, a_a_off, :, :r_a].float())
+                    @ wo_a_b[slot, b_a_off, :r_a, :].float()
+                    * (scale * ps_a)
+                )
+            if attended is None:
+                raise ValueError(
+                    "apply_lora_wo_ab requires attended, attended_mxfp8, or precomputed_wo_a_h when wo_a LoRA is active"
+                )
+            x_row = attended[m : m + 1]
+            if layer_angles is not None:
+                x_row = _rotate_pairs_f32(
+                    x_row,
+                    layer_angles[m : m + 1],
+                    split_angles=split_angles,
+                    inverse=True,
+                    nope_dim=x_row.shape[-1] - 64,
+                ).to(attended.dtype)
+            x_flat = x_row.reshape(-1).float()
+            return (
+                (x_flat @ wo_a_a[slot, a_a_off, :, :r_a].float())
+                @ wo_a_b[slot, b_a_off, :r_a, :].float()
+                * (scale * ps_a)
+            )
+
         for m in range(rows):
-            slot = int(token_slots[m].item())
-            scale = float(token_scales[m].item())
-            if slot < 0 or slot >= num_slots or scale == 0.0:
+            p_slot = int(token_slots[m].item())
+            p_scale = float(token_scales[m].item())
+            p_valid = 0 <= p_slot < num_slots and p_scale != 0.0
+            r_a1 = int(buffers.lora_active_mask[p_slot, meta_off, PROJ_WO_A].item()) if p_valid else 0
+            ps_a1 = float(buffers.lora_slot_peft_scale[p_slot, meta_off, PROJ_WO_A].item()) if p_valid else 0.0
+            r_b1 = int(buffers.lora_active_mask[p_slot, meta_off, PROJ_WO_B].item()) if p_valid else 0
+            ps_b1 = float(buffers.lora_slot_peft_scale[p_slot, meta_off, PROJ_WO_B].item()) if p_valid else 0.0
+            act_a1 = p_valid and r_a1 > 0 and ps_a1 != 0.0
+            act_b1 = p_valid and r_b1 > 0 and ps_b1 != 0.0
+
+            if span_gate_on:
+                assert span_token_slots is not None and span_token_scales is not None
+                s_slot = int(span_token_slots[m].item())
+                s_scale = float(span_token_scales[m].item())
+                s_valid = 0 <= s_slot < num_slots and s_scale != 0.0
+                r_a2 = int(buffers.lora_active_mask[s_slot, meta_off, PROJ_WO_A].item()) if s_valid else 0
+                ps_a2 = float(buffers.lora_slot_peft_scale[s_slot, meta_off, PROJ_WO_A].item()) if s_valid else 0.0
+                r_b2 = int(buffers.lora_active_mask[s_slot, meta_off, PROJ_WO_B].item()) if s_valid else 0
+                ps_b2 = float(buffers.lora_slot_peft_scale[s_slot, meta_off, PROJ_WO_B].item()) if s_valid else 0.0
+                act_a2 = s_valid and r_a2 > 0 and ps_a2 != 0.0
+                act_b2 = s_valid and r_b2 > 0 and ps_b2 != 0.0
+            else:
+                s_slot, s_scale, r_a2, ps_a2, r_b2, ps_b2 = -1, 0.0, 0, 0.0, 0, 0.0
+                act_a2 = act_b2 = False
+
+            if not (act_a1 or act_b1 or act_a2 or act_b2):
                 continue
-            r_a = int(buffers.lora_active_mask[slot, meta_off, PROJ_WO_A].item())
-            ps_a = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_WO_A].item())
-            r_b = int(buffers.lora_active_mask[slot, meta_off, PROJ_WO_B].item())
-            ps_b = float(buffers.lora_slot_peft_scale[slot, meta_off, PROJ_WO_B].item())
-            active_a = r_a > 0 and ps_a != 0.0
-            active_b = r_b > 0 and ps_b != 0.0
-            if not active_a and not active_b:
-                continue
+
             delta_out = torch.zeros((hidden,), dtype=torch.float32, device=out.device)
-            delta_mid = None
-            if active_a:
-                if precomputed_wo_a_h is not None:
-                    delta_mid = precomputed_wo_a_h[m, :r_a].float() @ wo_a_b[slot, b_a_off, :r_a, :].float()
-                elif x_mxfp8_all is not None:
-                    delta_mid = (
-                        (x_mxfp8_all[m] @ wo_a_a[slot, a_a_off, :, :r_a].float())
-                        @ wo_a_b[slot, b_a_off, :r_a, :].float()
-                        * (scale * ps_a)
-                    )
-                else:
-                    if attended is None:
-                        raise ValueError("apply_lora_wo_ab requires attended, attended_mxfp8, or precomputed_wo_a_h when wo_a LoRA is active")
-                    x_row = attended[m : m + 1]
-                    if layer_angles is not None:
-                        x_row = _rotate_pairs_f32(
-                            x_row,
-                            layer_angles[m : m + 1],
-                            split_angles=split_angles,
-                            inverse=True,
-                            nope_dim=x_row.shape[-1] - 64,
-                        ).to(attended.dtype)
-                    x_flat = x_row.reshape(-1).float()
-                    delta_mid = (
-                        (x_flat @ wo_a_a[slot, a_a_off, :, :r_a].float())
-                        @ wo_a_b[slot, b_a_off, :r_a, :].float()
-                        * (scale * ps_a)
-                    )
+            delta_mid_total: torch.Tensor | None = None
+            if act_a1:
+                dm1 = _row_delta_mid(m, p_slot, p_scale, r_a1, ps_a1, precomputed_wo_a_h)
+                delta_mid_total = dm1
+            if act_a2:
+                dm2 = _row_delta_mid(m, s_slot, s_scale, r_a2, ps_a2, precomputed_span_wo_a_h)
+                delta_mid_total = dm2 if delta_mid_total is None else (delta_mid_total + dm2)
+            if delta_mid_total is not None:
                 if wb_dense is None:
                     raise ValueError("apply_lora_wo_ab requires wo_b_weight when wo_a LoRA is active")
-                delta_out = delta_out + delta_mid @ wb_dense.t()
-            if active_b:
+                delta_out = delta_out + delta_mid_total @ wb_dense.t()
+
+            if act_b1 or act_b2:
                 if mid_base_all is None:
                     mid_base_all = _dequantize_mid_bf16_cpu(mid_bf16, mid_mxfp8)
-                mid_row = mid_base_all[m] if delta_mid is None else (mid_base_all[m] + delta_mid)
-                delta_b = (
-                    (mid_row @ wo_b_a[slot, a_b_off, :, :r_b].float())
-                    @ wo_b_b[slot, b_b_off, :r_b, :].float()
-                    * (scale * ps_b)
-                )
-                delta_out = delta_out + delta_b
+                mid_row = mid_base_all[m] if delta_mid_total is None else (mid_base_all[m] + delta_mid_total)
+                if act_b1:
+                    delta_out = delta_out + (
+                        (mid_row @ wo_b_a[p_slot, a_b_off, :, :r_b1].float())
+                        @ wo_b_b[p_slot, b_b_off, :r_b1, :].float()
+                        * (p_scale * ps_b1)
+                    )
+                if act_b2:
+                    delta_out = delta_out + (
+                        (mid_row @ wo_b_a[s_slot, a_b_off, :, :r_b2].float())
+                        @ wo_b_b[s_slot, b_b_off, :r_b2, :].float()
+                        * (s_scale * ps_b2)
+                    )
             out[m].copy_((out[m].float() + delta_out).to(out.dtype))
         return out
 
     max_rank = buffers.config.max_rank
     block_r = max(16, triton.next_power_of_2(max_rank))
-    delta_mid_buf: torch.Tensor | None = None
-    has_wo_a_src = precomputed_wo_a_h is not None or attended_mxfp8 is not None or attended is not None
-    if has_wo_a_src and wo_b_weight is not None:
-        if precomputed_wo_a_h is not None:
-            h_a = precomputed_wo_a_h
+    span_gate = _resolve_span_gate(buffers, span_active_flag) if has_span else None
+
+    def _run_wo_a_cuda(
+        gate: torch.Tensor,
+        slots_t: torch.Tensor,
+        scales_t: torch.Tensor,
+        pre_h: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if pre_h is not None:
+            h_a = pre_h
         elif attended_mxfp8 is not None:
             h_a = compute_lora_wo_a_mxfp8_hidden(
                 attended_mxfp8[0],
@@ -2492,9 +3047,10 @@ def apply_lora_wo_ab(
                 attended_mxfp8[2],
                 buffers,
                 layer_idx,
-                token_slots,
-                token_scales,
+                slots_t,
+                scales_t,
                 full=full,
+                gate_flag=gate,
             )
         else:
             assert attended is not None
@@ -2509,11 +3065,11 @@ def apply_lora_wo_ab(
                 else buffers.lora_global_active
             )
             torch.library.wrap_triton(_lora_inv_rope_stage1_kernel)[(rows,)](
-                buffers.lora_global_active,
+                gate,
                 buffers.lora_active_mask,
                 buffers.lora_slot_peft_scale,
-                token_slots,
-                token_scales,
+                slots_t,
+                scales_t,
                 attended,
                 angles_2d,
                 wo_a_a,
@@ -2539,22 +3095,22 @@ def apply_lora_wo_ab(
                 BLOCK_NOPE=64,
                 num_warps=4,
             )
-        delta_mid_buf = torch.empty((rows, local_mid), dtype=torch.bfloat16, device=out.device)
+        dm_buf = torch.empty((rows, local_mid), dtype=torch.bfloat16, device=out.device)
         block_mid = 64
         torch.library.wrap_triton(_lora_stage2_write_kernel)[(rows, triton.cdiv(local_mid, block_mid))](
-            buffers.lora_global_active,
+            gate,
             buffers.lora_active_mask,
             buffers.lora_slot_peft_scale,
-            token_slots,
-            token_scales,
+            slots_t,
+            scales_t,
             h_a,
             wo_a_b,
-            delta_mid_buf,
+            dm_buf,
             h_a.stride(0),
             wo_a_b.stride(0),
             wo_a_b.stride(1),
             wo_a_b.stride(2),
-            delta_mid_buf.stride(0),
+            dm_buf.stride(0),
             buffers.lora_active_mask.stride(0),
             meta_off,
             b_a_off,
@@ -2565,15 +3121,24 @@ def apply_lora_wo_ab(
             BLOCK_N=block_mid,
             num_warps=4,
         )
+        return dm_buf
+
+    delta_mid_1: torch.Tensor | None = None
+    delta_mid_2: torch.Tensor | None = None
+    has_wo_a_src = (
+        precomputed_wo_a_h is not None
+        or precomputed_span_wo_a_h is not None
+        or attended_mxfp8 is not None
+        or attended is not None
+    )
+    if has_wo_a_src and wo_b_weight is not None:
         wb_val, wb_sc = _unpack_wob_weight_parts(wo_b_weight)
         wb_2d = wb_val[:, :, 0] if wb_val.ndim == 3 and wb_val.shape[2] == 1 else wb_val
         if wb_sc is None:
-            # Dense BF16/FP32 wo_b weight fallback (guarded on device in Triton if needed).
             raise ValueError("CUDA fused apply_lora_wo_ab expects MXFP8 wo_b_weight; use unfused path for BF16 wo_b")
         wb_sc_u8 = wb_sc.view(torch.uint8)
         swizzled_wb = wb_sc_u8.ndim == 6 and wb_sc_u8.shape[:2] == (32, 4)
         if swizzled_wb:
-            # Recover physical contiguous [1, m_tiles, k_tiles, 32, 4, 4] base.
             wb_sc_flat = wb_sc_u8.permute(5, 2, 4, 0, 1, 3).contiguous().reshape(-1)
             k_tiles = int(wb_sc_u8.shape[4])
             wb_sc_row_stride = 0
@@ -2582,35 +3147,67 @@ def apply_lora_wo_ab(
             k_tiles = 0
             wb_sc_row_stride = wb_sc_flat.stride(0)
         block_n = 32
-        torch.library.wrap_triton(_lora_wob_mxfp8_delta_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-            buffers.lora_global_active,
-            buffers.lora_active_mask,
-            buffers.lora_slot_peft_scale,
-            token_slots,
-            token_scales,
-            delta_mid_buf,
-            wb_2d,
-            wb_sc_flat,
-            out,
-            delta_mid_buf.stride(0),
-            wb_2d.stride(0),
-            wb_sc_row_stride,
-            out.stride(0),
-            buffers.lora_active_mask.stride(0),
-            meta_off,
-            PROJ_WO_A,
-            NUM_SLOTS=buffers.config.slots,
-            HIDDEN=hidden,
-            MID_DIM=local_mid,
-            K_TILES=k_tiles,
-            SWIZZLED_SCALE=swizzled_wb,
-            BLOCK_N=block_n,
-            BLOCK_K=64,
-            num_warps=4,
-        )
+
+        if precomputed_wo_a_h is not None or attended_mxfp8 is not None or attended is not None:
+            delta_mid_1 = _run_wo_a_cuda(buffers.lora_global_active, token_slots, token_scales, precomputed_wo_a_h)
+            torch.library.wrap_triton(_lora_wob_mxfp8_delta_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
+                buffers.lora_global_active,
+                buffers.lora_active_mask,
+                buffers.lora_slot_peft_scale,
+                token_slots,
+                token_scales,
+                delta_mid_1,
+                wb_2d,
+                wb_sc_flat,
+                out,
+                delta_mid_1.stride(0),
+                wb_2d.stride(0),
+                wb_sc_row_stride,
+                out.stride(0),
+                buffers.lora_active_mask.stride(0),
+                meta_off,
+                PROJ_WO_A,
+                NUM_SLOTS=buffers.config.slots,
+                HIDDEN=hidden,
+                MID_DIM=local_mid,
+                K_TILES=k_tiles,
+                SWIZZLED_SCALE=swizzled_wb,
+                BLOCK_N=block_n,
+                BLOCK_K=64,
+                num_warps=4,
+            )
+
+        if has_span and (precomputed_span_wo_a_h is not None or attended_mxfp8 is not None or attended is not None):
+            assert span_gate is not None and span_token_slots is not None and span_token_scales is not None
+            delta_mid_2 = _run_wo_a_cuda(span_gate, span_token_slots, span_token_scales, precomputed_span_wo_a_h)
+            torch.library.wrap_triton(_lora_wob_mxfp8_delta_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
+                span_gate,
+                buffers.lora_active_mask,
+                buffers.lora_slot_peft_scale,
+                span_token_slots,
+                span_token_scales,
+                delta_mid_2,
+                wb_2d,
+                wb_sc_flat,
+                out,
+                delta_mid_2.stride(0),
+                wb_2d.stride(0),
+                wb_sc_row_stride,
+                out.stride(0),
+                buffers.lora_active_mask.stride(0),
+                meta_off,
+                PROJ_WO_A,
+                NUM_SLOTS=buffers.config.slots,
+                HIDDEN=hidden,
+                MID_DIM=local_mid,
+                K_TILES=k_tiles,
+                SWIZZLED_SCALE=swizzled_wb,
+                BLOCK_N=block_n,
+                BLOCK_K=64,
+                num_warps=4,
+            )
 
     if mid_bf16 is not None or mid_mxfp8 is not None:
-        h_b = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
         if mid_bf16 is not None:
             if mid_bf16.ndim == 2:
                 mid_mode = 0
@@ -2651,66 +3248,147 @@ def apply_lora_wo_ab(
                 mid_k_tiles = 0
                 mid_sc_row_stride = mid_sc_flat.stride(0)
 
-        has_dm = delta_mid_buf is not None
-        dm_ptr = delta_mid_buf if has_dm else buffers.lora_global_active
-        torch.library.wrap_triton(_lora_wo_b_stage1_kernel)[(rows,)](
-            buffers.lora_global_active,
-            buffers.lora_active_mask,
-            buffers.lora_slot_peft_scale,
-            token_slots,
-            token_scales,
-            mid_ptr,
-            mid_sc_flat,
-            dm_ptr,
-            wo_b_a,
-            h_b,
-            mid_row_stride,
-            mid_col_stride,
-            mid_group_stride,
-            mid_sc_row_stride,
-            delta_mid_buf.stride(0) if has_dm else 0,
-            wo_b_a.stride(0),
-            wo_b_a.stride(1),
-            wo_b_a.stride(2),
-            buffers.lora_active_mask.stride(0),
-            h_b.stride(0),
-            meta_off,
-            a_b_off,
-            NUM_SLOTS=buffers.config.slots,
-            MID_DIM=local_mid,
-            GROUP_RANK=group_rank,
-            MID_K_TILES=mid_k_tiles,
-            MID_MODE=mid_mode,
-            HAS_DELTA_MID=has_dm,
-            BLOCK_K=128,
-            BLOCK_R=block_r,
-            num_warps=4,
-        )
         block_n = 64
-        torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
-            buffers.lora_global_active,
-            buffers.lora_active_mask,
-            buffers.lora_slot_peft_scale,
-            token_slots,
-            token_scales,
-            h_b,
-            wo_b_b,
-            out,
-            h_b.stride(0),
-            wo_b_b.stride(0),
-            wo_b_b.stride(1),
-            wo_b_b.stride(2),
-            out.stride(0),
-            buffers.lora_active_mask.stride(0),
-            meta_off,
-            b_b_off,
-            PROJ_WO_B,
-            NUM_SLOTS=buffers.config.slots,
-            N_OUT=hidden,
-            BLOCK_R=block_r,
-            BLOCK_N=block_n,
-            num_warps=4,
-        )
+        if not has_span:
+            h_b = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+            has_dm = delta_mid_1 is not None
+            dm_ptr = delta_mid_1 if has_dm else buffers.lora_global_active
+            torch.library.wrap_triton(_lora_wo_b_stage1_kernel)[(rows,)](
+                buffers.lora_global_active,
+                buffers.lora_active_mask,
+                buffers.lora_slot_peft_scale,
+                token_slots,
+                token_scales,
+                mid_ptr,
+                mid_sc_flat,
+                dm_ptr,
+                wo_b_a,
+                h_b,
+                mid_row_stride,
+                mid_col_stride,
+                mid_group_stride,
+                mid_sc_row_stride,
+                delta_mid_1.stride(0) if has_dm else 0,
+                wo_b_a.stride(0),
+                wo_b_a.stride(1),
+                wo_b_a.stride(2),
+                buffers.lora_active_mask.stride(0),
+                h_b.stride(0),
+                meta_off,
+                a_b_off,
+                NUM_SLOTS=buffers.config.slots,
+                MID_DIM=local_mid,
+                GROUP_RANK=group_rank,
+                MID_K_TILES=mid_k_tiles,
+                MID_MODE=mid_mode,
+                HAS_DELTA_MID=has_dm,
+                BLOCK_K=128,
+                BLOCK_R=block_r,
+                num_warps=4,
+            )
+            torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
+                buffers.lora_global_active,
+                buffers.lora_active_mask,
+                buffers.lora_slot_peft_scale,
+                token_slots,
+                token_scales,
+                h_b,
+                wo_b_b,
+                out,
+                h_b.stride(0),
+                wo_b_b.stride(0),
+                wo_b_b.stride(1),
+                wo_b_b.stride(2),
+                out.stride(0),
+                buffers.lora_active_mask.stride(0),
+                meta_off,
+                b_b_off,
+                PROJ_WO_B,
+                NUM_SLOTS=buffers.config.slots,
+                N_OUT=hidden,
+                BLOCK_R=block_r,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+        else:
+            assert span_gate is not None and span_token_slots is not None and span_token_scales is not None
+            has_dm1 = delta_mid_1 is not None
+            has_dm2 = delta_mid_2 is not None
+            dm1_ptr = delta_mid_1 if has_dm1 else buffers.lora_global_active
+            dm2_ptr = delta_mid_2 if has_dm2 else buffers.lora_global_active
+            dm1_stride = delta_mid_1.stride(0) if has_dm1 else 0
+            dm2_stride = delta_mid_2.stride(0) if has_dm2 else 0
+            for cur_gate, cur_slots, cur_scales in (
+                (buffers.lora_global_active, token_slots, token_scales),
+                (span_gate, span_token_slots, span_token_scales),
+            ):
+                h_b = torch.empty((rows, max_rank), dtype=torch.float32, device=out.device)
+                torch.library.wrap_triton(_lora_wo_b_dual_stage1_kernel)[(rows,)](
+                    cur_gate,
+                    buffers.lora_active_mask,
+                    buffers.lora_slot_peft_scale,
+                    cur_slots,
+                    cur_scales,
+                    buffers.lora_global_active,
+                    token_slots,
+                    token_scales,
+                    dm1_ptr,
+                    span_gate,
+                    span_token_slots,
+                    span_token_scales,
+                    dm2_ptr,
+                    mid_ptr,
+                    mid_sc_flat,
+                    wo_b_a,
+                    h_b,
+                    mid_row_stride,
+                    mid_col_stride,
+                    mid_group_stride,
+                    mid_sc_row_stride,
+                    dm1_stride,
+                    dm2_stride,
+                    wo_b_a.stride(0),
+                    wo_b_a.stride(1),
+                    wo_b_a.stride(2),
+                    buffers.lora_active_mask.stride(0),
+                    h_b.stride(0),
+                    meta_off,
+                    a_b_off,
+                    NUM_SLOTS=buffers.config.slots,
+                    MID_DIM=local_mid,
+                    GROUP_RANK=group_rank,
+                    MID_K_TILES=mid_k_tiles,
+                    MID_MODE=mid_mode,
+                    HAS_DELTA_MID_1=has_dm1,
+                    HAS_DELTA_MID_2=has_dm2,
+                    BLOCK_K=128,
+                    BLOCK_R=block_r,
+                    num_warps=4,
+                )
+                torch.library.wrap_triton(_lora_stage2_add_kernel)[(rows, triton.cdiv(hidden, block_n))](
+                    cur_gate,
+                    buffers.lora_active_mask,
+                    buffers.lora_slot_peft_scale,
+                    cur_slots,
+                    cur_scales,
+                    h_b,
+                    wo_b_b,
+                    out,
+                    h_b.stride(0),
+                    wo_b_b.stride(0),
+                    wo_b_b.stride(1),
+                    wo_b_b.stride(2),
+                    out.stride(0),
+                    buffers.lora_active_mask.stride(0),
+                    meta_off,
+                    b_b_off,
+                    PROJ_WO_B,
+                    NUM_SLOTS=buffers.config.slots,
+                    N_OUT=hidden,
+                    BLOCK_R=block_r,
+                    BLOCK_N=block_n,
+                    num_warps=4,
+                )
     return out
 
 
@@ -3004,7 +3682,14 @@ def clear_lora_slot(buffers: LoraOverlayBuffers, slot: int) -> None:
     if not (0 <= slot_idx < buffers.config.slots):
         raise ValueError(f"slot {slot_idx} out of range 0..{buffers.config.slots - 1}")
     for name, tensor in buffers.buffers().items():
-        if name in ("lora_global_active", LORA_SLOTS_BUFFER, LORA_SCALES_BUFFER):
+        if name in (
+            "lora_global_active",
+            "lora_layer_range",
+            LORA_SLOTS_BUFFER,
+            LORA_SCALES_BUFFER,
+            SPAN_LORA_SLOTS_BUFFER,
+            SPAN_LORA_SCALES_BUFFER,
+        ):
             continue
         tensor[slot_idx].zero_()
     _refresh_global_active(buffers)

@@ -117,7 +117,10 @@ from hyperflare_recipes.components.copy_draft import (
     DEFAULT_COPY_DRAFT_WIDTHS,
     CopyDraftInputs,
 )
-from hyperflare_recipes.components.dynamic_steering import DynamicSteeringBuffers
+from hyperflare_recipes.components.dynamic_steering import (
+    STEER_INPUT_NAMES,
+    DynamicSteeringBuffers,
+)
 from hyperflare_recipes.components.lexotomy import LexotomyBuffers, apply_lexotomy
 from hyperflare_recipes.components.lora_overlay import (
     LORA_INPUT_NAMES,
@@ -129,6 +132,11 @@ from hyperflare_recipes.components.observatory import (
     obs_proj_capture_logits,
     obs_proj_override_hidden,
 )
+from hyperflare_recipes.components.router_bias import (
+    ROUTER_BIAS_INPUT_NAMES,
+    RouterBiasBuffers,
+)
+from hyperflare_recipes.components.untrusted_spans import UntrustedSpansBuffers
 from hyperflare_recipes.components.moe import (
     FusedRouterCloser,
     close_session_fused_routers,
@@ -196,6 +204,12 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None, *, conf
     if config is not None:
         if getattr(config, "effective_dynamic_overlays", False):
             ns["dynamic_overlays"] = True
+        steering_profiles = getattr(config, "steering_profiles", 1)
+        if steering_profiles > 1:
+            ns["steering_profiles"] = steering_profiles
+        router_bias_profiles = getattr(config, "router_bias_profiles", 0)
+        if router_bias_profiles > 0:
+            ns["router_bias_profiles"] = router_bias_profiles
         if getattr(config, "observatory", False):
             ns["observatory"] = True
         lora_cfg = getattr(config, "lora_config", None)
@@ -218,23 +232,36 @@ def forward_namespace_exclude_for(
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
     has_dyn = config is not None and getattr(config, "effective_dynamic_overlays", False)
+    has_sp = config is not None and getattr(config, "steering_profiles", 1) > 1
+    has_rb = config is not None and getattr(config, "router_bias_profiles", 0) > 0
     has_obs = config is not None and getattr(config, "observatory", False)
     has_lora = config is not None and getattr(config, "lora_config", None) is not None
     if kind in ("vision", "init", "restore", "snapshot"):
-        if not has_dyn and not has_obs and not has_lora:
+        if not has_dyn and not has_sp and not has_rb and not has_obs and not has_lora:
             return FORWARD_NAMESPACE_KEYS
         keys = list(FORWARD_NAMESPACE_KEYS)
         if has_dyn:
             keys.append("dynamic_overlays")
+        if has_sp:
+            keys.append("steering_profiles")
+        if has_rb:
+            keys.append("router_bias_profiles")
         if has_obs:
             keys.append("observatory")
         if has_lora:
             keys.append("lora_overlay")
         return tuple(keys)
     if kind == "resume":
-        if not has_lora:
+        if not has_lora and not has_sp and not has_rb:
             return FORWARD_NAMESPACE_KEYS
-        return (*FORWARD_NAMESPACE_KEYS, "lora_overlay")
+        keys = list(FORWARD_NAMESPACE_KEYS)
+        if has_sp:
+            keys.append("steering_profiles")
+        if has_rb:
+            keys.append("router_bias_profiles")
+        if has_lora:
+            keys.append("lora_overlay")
+        return tuple(keys)
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         exclude: list[str] = []
         decoder_start = (
@@ -477,6 +504,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                        dynamic_steering=None,
                        lexotomy=None,
                        observatory=None,
+                       router_bias=None,
+                       untrusted_spans=None,
                        submission_sequence=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     resolved_engram_gather = engram_gather_runtime if engram_gather_runtime is not None else engram_runtime
@@ -499,6 +528,8 @@ def _forward_factories(mla_compute_mode, *, vision,
                     dynamic_steering=dynamic_steering,
                     lexotomy=lexotomy,
                     observatory=observatory,
+                    router_bias=router_bias,
+                    untrusted_spans=untrusted_spans,
                     submission_sequence=submission_sequence),
             draft_factory)
 
@@ -681,6 +712,22 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def effective_dynamic_overlays(self) -> bool:
         return self.parameters.effective_dynamic_overlays
+
+    @property
+    def steering_profiles(self) -> int:
+        return self.parameters.steering_profiles
+
+    @property
+    def effective_steering_profiles(self) -> int:
+        return self.parameters.effective_steering_profiles
+
+    @property
+    def router_bias_profiles(self) -> int:
+        return self.parameters.router_bias_profiles
+
+    @property
+    def needs_untrusted_spans(self) -> bool:
+        return self.parameters.needs_untrusted_spans
 
     @property
     def observatory(self) -> bool:
@@ -891,9 +938,15 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
-            if self.effective_dynamic_overlays or self.lora_slots > 0 or self.observatory:
+            if (
+                self.effective_dynamic_overlays
+                or self.lora_slots > 0
+                or self.observatory
+                or self.router_bias_profiles > 0
+            ):
                 raise ValueError(
-                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, or --observatory"
+                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, "
+                    "--steering-profiles, --router-bias-profiles, or --observatory"
                 )
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
@@ -2221,11 +2274,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (
-            *inputs.buffers(),
-            *(LORA_INPUT_NAMES if lora_overlay is not None else ()),
-            "sampling_grammar_mask",
-        )
+        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for kind, mode, capacities in prefill_modes(
@@ -2696,6 +2745,8 @@ def _preparation_identity_payload(
     global_kv_tap_sha256: str | None = None,
     dynamic_overlays: bool | None = None,
     lora_config: LoraOverlayConfig | None = None,
+    steering_profiles: int | None = None,
+    router_bias_profiles: int | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2719,6 +2770,10 @@ def _preparation_identity_payload(
         payload["global_kv_tap_sha256"] = global_kv_tap_sha256
     if dynamic_overlays:
         payload["dynamic_overlays"] = True
+    if steering_profiles is not None and steering_profiles > 1:
+        payload["steering_profiles"] = int(steering_profiles)
+    if router_bias_profiles is not None and router_bias_profiles > 0:
+        payload["router_bias_profiles"] = int(router_bias_profiles)
     if lora_config is not None:
         payload["lora_overlay"] = {
             "slots": lora_config.slots,
@@ -3045,6 +3100,12 @@ def _validate_live_device_sm103_flags(config: "PreparationConfig", device: torch
         active.append("--lora-slots")
     if getattr(config, "effective_dynamic_overlays", False):
         active.append("--dynamic-overlays")
+    if getattr(config, "steering_profiles", 1) > 1:
+        active.append("--steering-profiles")
+    if getattr(config, "router_bias_profiles", 0) > 0:
+        active.append("--router-bias-profiles")
+    if getattr(config, "observatory", False):
+        active.append("--observatory")
     if not active:
         return
     from hyperflare_recipes.components.sm103 import is_sm103
@@ -3433,9 +3494,27 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         lexotomy = None
         lora_overlay = None
         observatory = None
+        router_bias = None
+        untrusted_spans = None
+        if config.needs_untrusted_spans:
+            untrusted_spans = UntrustedSpansBuffers.allocate(slots, device, persistent=True)
         if config.effective_dynamic_overlays:
-            dynamic_steering = DynamicSteeringBuffers.allocate(device, persistent=True)
+            dynamic_steering = DynamicSteeringBuffers.allocate(
+                device,
+                num_profiles=config.steering_profiles,
+                request_capacity=slots,
+                persistent=True,
+            )
             lexotomy = LexotomyBuffers.allocate(device, persistent=True)
+        if config.router_bias_profiles > 0:
+            router_bias = RouterBiasBuffers.allocate(
+                config.router_bias_profiles,
+                device,
+                num_layers=weights.config.text["num_hidden_layers"],
+                num_experts=weights.config.text["n_routed_experts"],
+                request_capacity=slots,
+                persistent=True,
+            )
         if config.observatory:
             observatory = ObservatoryBuffers.allocate(slots, device, persistent=True)
         if config.lora_config is not None:
@@ -3597,6 +3676,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             global_kv_tap_sha256=global_kv_tap_sha256,
             dynamic_overlays=config.effective_dynamic_overlays,
             lora_config=config.lora_config,
+            steering_profiles=config.steering_profiles if config.steering_profiles > 1 else None,
+            router_bias_profiles=config.router_bias_profiles if config.router_bias_profiles > 0 else None,
         )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
@@ -3770,6 +3851,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             dynamic_steering=dynamic_steering,
             lexotomy=lexotomy,
             observatory=observatory,
+            router_bias=router_bias,
+            untrusted_spans=untrusted_spans,
             submission_sequence=sequence)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
@@ -3778,10 +3861,14 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             submission_sequence=sequence, **completion.buffers())
         if copy_inputs is not None:
             buffers.update(copy_inputs.buffers())
+        if untrusted_spans is not None:
+            buffers.update(untrusted_spans.buffers())
         if dynamic_steering is not None:
             buffers.update(dynamic_steering.buffers())
         if lexotomy is not None:
             buffers.update(lexotomy.buffers())
+        if router_bias is not None:
+            buffers.update(router_bias.buffers())
         if lora_overlay is not None:
             buffers.update(lora_overlay.buffers())
         if observatory is not None:
@@ -3883,6 +3970,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         and dynamic_steering is None
         and lexotomy is None
         and observatory is None
+        and router_bias is None
+        and untrusted_spans is None
     ):
         from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
@@ -3920,6 +4009,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         forward_inputs = (
             *inputs.buffers(),
             *(LORA_INPUT_NAMES if lora_overlay is not None else ()),
+            *(STEER_INPUT_NAMES if (dynamic_steering is not None and dynamic_steering.steer_profiles is not None) else ()),
+            *(ROUTER_BIAS_INPUT_NAMES if router_bias is not None else ()),
             "sampling_grammar_mask",
         )
         glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
@@ -4116,6 +4207,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             *row_inputs,
             *(("steering_scales",) if has_steering else ()),
             *(LORA_INPUT_NAMES if lora_overlay is not None else ()),
+            *(STEER_INPUT_NAMES if (dynamic_steering is not None and dynamic_steering.steer_profiles is not None) else ()),
+            *(ROUTER_BIAS_INPUT_NAMES if router_bias is not None else ()),
             "sampling_grammar_mask",
         )
         for enabled in modes:
@@ -4446,6 +4539,8 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         dynamic_steering=dynamic_steering,
         lexotomy=lexotomy,
         observatory=observatory,
+        router_bias=router_bias,
+        untrusted_spans=untrusted_spans,
         cuda_backing=backing,
     )
 
@@ -4526,6 +4621,8 @@ def _finalize_prepared_rank_model(
     dynamic_steering=None,
     lexotomy=None,
     observatory=None,
+    router_bias=None,
+    untrusted_spans=None,
     cuda_backing=None,
 ):
     if cuda_backing is not None:
@@ -4559,7 +4656,9 @@ def _finalize_prepared_rank_model(
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
             steering=has_steering, copy_drafting=getattr(config, "copy_drafting", False),
-            lora_slots=getattr(config, "lora_slots", 0))}
+            lora_slots=getattr(config, "lora_slots", 0),
+            steering_profiles=getattr(config, "effective_steering_profiles", 0),
+            router_bias_profiles=getattr(config, "router_bias_profiles", 0))}
     tap_enabled = (
         getattr(config, "global_kv_tap_checkpoint", None) is not None
         and config.dspark
@@ -4634,9 +4733,23 @@ def _finalize_prepared_rank_model(
         "tp3_policy": None if policy is None else policy.to_metadata()}
     if scoring is not None:
         memory.update(scoring.memory_report())
-    if dynamic_steering is not None or lexotomy is not None or lora_overlay is not None or observatory is not None:
+    if (
+        dynamic_steering is not None
+        or lexotomy is not None
+        or lora_overlay is not None
+        or observatory is not None
+        or router_bias is not None
+        or untrusted_spans is not None
+    ):
         if dynamic_steering is not None or lexotomy is not None:
             memory["dynamic_overlays"] = True
+            if dynamic_steering is not None and dynamic_steering.num_profiles > 1:
+                memory["steering_profiles"] = dynamic_steering.num_profiles
+        if router_bias is not None:
+            memory["router_bias_profiles"] = router_bias.num_profiles
+            memory["router_bias_bytes"] = router_bias.nbytes
+        if untrusted_spans is not None:
+            memory["untrusted_spans_bytes"] = untrusted_spans.nbytes
         if observatory is not None:
             memory["observatory"] = True
             memory["observatory_bytes"] = observatory.nbytes
@@ -4645,6 +4758,8 @@ def _finalize_prepared_rank_model(
             + (0 if lexotomy is None else lexotomy.nbytes)
             + (0 if lora_overlay is None else lora_overlay.nbytes)
             + (0 if observatory is None else observatory.nbytes)
+            + (0 if router_bias is None else router_bias.nbytes)
+            + (0 if untrusted_spans is None else untrusted_spans.nbytes)
         )
         if lora_overlay is not None:
             memory["lora_overlay"] = {
@@ -4728,7 +4843,7 @@ def _finalize_prepared_rank_model(
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, global_kv_sync_collective, embedding_collective, small_peer_slab, coordinator, speculation, confidence,
             *verification_sampling_collectives,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), global_kv_index_state,
-            lora_overlay, dynamic_steering, lexotomy, *repack_resources, *tiered.resources()),
+            lora_overlay, dynamic_steering, lexotomy, observatory, router_bias, untrusted_spans, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
             (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, *verification_sampling_collectives, result_collective, prefill_collective, kv_collective, context_collective, global_kv_sync_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:

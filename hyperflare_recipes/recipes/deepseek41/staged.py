@@ -6779,12 +6779,14 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
 
 
 def _decoder_has_runtime_overlays(decoder) -> bool:
-    """True when any fixed-address runtime overlay (LoRA, dynamic steering, Lexotomy, observatory) is bound."""
+    """True when any fixed-address runtime overlay (LoRA, steering, Lexotomy, router bias, observatory) is bound."""
     return (
         getattr(decoder, "lora_overlay", None) is not None
         or getattr(decoder, "dynamic_steering", None) is not None
         or getattr(decoder, "lexotomy", None) is not None
         or getattr(decoder, "observatory", None) is not None
+        or getattr(decoder, "router_bias", None) is not None
+        or getattr(decoder, "untrusted_spans", None) is not None
     )
 
 

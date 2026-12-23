@@ -22,6 +22,13 @@ from ignition.preparation.execution import GraphSignature
 
 from hyperflare_recipes.components.dynamic_steering import estimate_dynamic_steering_bytes
 from hyperflare_recipes.components.lexotomy import estimate_lexotomy_bytes
+from hyperflare_recipes.components.overlay_spec import (
+    SPAN_LORA_SCALE_PARAMETER,
+    SPAN_LORA_SCALES_BUFFER,
+    SPAN_LORA_SLOT_PARAMETER,
+    SPAN_LORA_SLOTS_BUFFER,
+    estimate_untrusted_spans_bytes,
+)
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.lora_overlay import (
     LORA_INPUT_NAMES,
@@ -197,11 +204,11 @@ def test_buffer_allocation_exact_names_shapes_and_byte_estimate():
     assert bool((named[LORA_SLOTS_BUFFER] == LORA_SLOT_DEFAULT).all())
     assert bool((named[LORA_SCALES_BUFFER] == LORA_SCALE_DEFAULT).all())
 
-    # Full-size DS41 TP4 VRAM sanity check (4 slots, r=64, layers 0-39 -> 1,146,890,508 B ~ 1.07 GiB).
+    # Full-size DS41 TP4 VRAM sanity check (4 slots, r=64, layers 0-39 -> 1,146,890,764 B ~ 1.07 GiB).
     full_cfg = LoraOverlayConfig(slots=4, max_rank=64, layer_start=0, layer_end=39)
     tp4_bytes = full_cfg.estimate_device_bytes(world_size=4, request_capacity=32)
     tp8_bytes = full_cfg.estimate_device_bytes(world_size=8, request_capacity=32)
-    assert tp4_bytes == 1_146_890_508
+    assert tp4_bytes == 1_146_890_764
     assert tp8_bytes < tp4_bytes
 
 
@@ -802,7 +809,7 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
         "vision": {},
     }
     params = bind_lora_contract(inputs_on, slots=4)
-    assert len(params) == 2
+    assert len(params) == 4
     by_name = {entry["name"]: entry for entry in params}
     assert by_name[LORA_SLOT_PARAMETER] == c.core_parameter(
         LORA_SLOT_PARAMETER,
@@ -816,13 +823,31 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
         minimum=LORA_SCALE_MIN,
         maximum=LORA_SCALE_MAX,
     )
+    assert by_name[SPAN_LORA_SLOT_PARAMETER] == c.core_parameter(
+        SPAN_LORA_SLOT_PARAMETER,
+        LORA_SLOT_DEFAULT,
+        minimum=LORA_SLOT_DEFAULT,
+        maximum=3.0,
+    )
+    assert by_name[SPAN_LORA_SCALE_PARAMETER] == c.core_parameter(
+        SPAN_LORA_SCALE_PARAMETER,
+        LORA_SCALE_DEFAULT,
+        minimum=LORA_SCALE_MIN,
+        maximum=LORA_SCALE_MAX,
+    )
     for kind in ("prefill", "decode", "speculative", "resume"):
         assert inputs_on[kind][LORA_SLOTS_BUFFER]["source"] == p.CORE_PARAMETER
         assert inputs_on[kind][LORA_SLOTS_BUFFER]["indexing"] == p.SUBMISSION_ROW
         assert inputs_on[kind][LORA_SLOTS_BUFFER]["parameter"] == LORA_SLOT_PARAMETER
         assert inputs_on[kind][LORA_SCALES_BUFFER]["source"] == p.CORE_PARAMETER
         assert inputs_on[kind][LORA_SCALES_BUFFER]["parameter"] == LORA_SCALE_PARAMETER
+        assert inputs_on[kind][SPAN_LORA_SLOTS_BUFFER]["source"] == p.CORE_PARAMETER
+        assert inputs_on[kind][SPAN_LORA_SLOTS_BUFFER]["indexing"] == p.SUBMISSION_ROW
+        assert inputs_on[kind][SPAN_LORA_SLOTS_BUFFER]["parameter"] == SPAN_LORA_SLOT_PARAMETER
+        assert inputs_on[kind][SPAN_LORA_SCALES_BUFFER]["source"] == p.CORE_PARAMETER
+        assert inputs_on[kind][SPAN_LORA_SCALES_BUFFER]["parameter"] == SPAN_LORA_SCALE_PARAMETER
     assert LORA_SLOTS_BUFFER not in inputs_on["vision"]
+    assert SPAN_LORA_SLOTS_BUFFER not in inputs_on["vision"]
 
     # 3. DeepSeek41Parameters default-off preserves to_dict & manifest_parameters cleanly.
     p_default = DeepSeek41Parameters()
@@ -859,15 +884,17 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
     costs_dyn = DeepSeek41Parameters(dynamic_overlays=True).adjust_rank_costs(base_costs, ctx_tp4)
     costs_lora = p_lora.adjust_rank_costs(base_costs, ctx_tp4)
     costs_both = p_both.adjust_rank_costs(base_costs, ctx_tp4)
-    dyn_bytes = estimate_dynamic_steering_bytes() + estimate_lexotomy_bytes()
+    req_cap = request_capacity(p_lora.max_concurrency)
+    untrusted_bytes = estimate_untrusted_spans_bytes(req_cap)
+    dyn_bytes = estimate_dynamic_steering_bytes(request_capacity=req_cap) + estimate_lexotomy_bytes()
     expected_lora_bytes = p_lora.lora_config.estimate_device_bytes(
         world_size=4,
         row_shard_attention_layers=0,
-        request_capacity=request_capacity(p_lora.max_concurrency),
+        request_capacity=req_cap,
     )
-    assert costs_dyn.graph_bytes - costs_off.graph_bytes == dyn_bytes
-    assert costs_lora.graph_bytes - costs_off.graph_bytes == expected_lora_bytes
-    assert costs_both.graph_bytes - costs_off.graph_bytes == dyn_bytes + expected_lora_bytes
+    assert costs_dyn.graph_bytes - costs_off.graph_bytes == dyn_bytes + untrusted_bytes
+    assert costs_lora.graph_bytes - costs_off.graph_bytes == expected_lora_bytes + untrusted_bytes
+    assert costs_both.graph_bytes - costs_off.graph_bytes == dyn_bytes + expected_lora_bytes + untrusted_bytes
 
     # 5. SM103 validation rejects overlays (both LoRA-only and dynamic-overlays).
     sm103_gpu = SimpleNamespace(index=0, name="SM103", capability=(10, 3), total_bytes=180 << 30, free_bytes=170 << 30)
@@ -916,7 +943,9 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
         config=SimpleNamespace(text={"compress_ratios": [0] * 40}),
     )
     sigs = {
-        "decode1": GraphSignature("decode", 1, 1, ("token_ids", "lora_slots", "lora_scales")),
+        "decode1": GraphSignature(
+            "decode", 1, 1, ("token_ids", "lora_slots", "lora_scales", "span_lora_slots", "span_lora_scales")
+        ),
         "vision576": GraphSignature("vision", 1, 576, ("vision_patches",)),
     }
     bufs_map = {
@@ -926,6 +955,8 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
         "token_ids": torch.zeros((1,), dtype=torch.int32),
         "lora_slots": torch.full((4,), -1.0, dtype=torch.float32),
         "lora_scales": torch.zeros((4,), dtype=torch.float32),
+        "span_lora_slots": torch.full((4,), -1.0, dtype=torch.float32),
+        "span_lora_scales": torch.zeros((4,), dtype=torch.float32),
         "vision_patches": torch.zeros((576, 16), dtype=torch.bfloat16),
     }
     sigs_off = {
@@ -939,7 +970,12 @@ def test_lora_contract_and_ds41_cli_parameters_and_vram_accounting():
     contract_on = prepare_ds41_contract(
         sigs, bufs_map, pool_stub, page_tokens=128, draft_lag=None, lora_slots=4
     )
-    assert [cp["name"] for cp in contract_on["core_parameters"]] == [LORA_SLOT_PARAMETER, LORA_SCALE_PARAMETER]
+    assert [cp["name"] for cp in contract_on["core_parameters"]] == [
+        LORA_SLOT_PARAMETER,
+        LORA_SCALE_PARAMETER,
+        SPAN_LORA_SLOT_PARAMETER,
+        SPAN_LORA_SCALE_PARAMETER,
+    ]
     assert contract_on["vision"]["feature_slots"] == 4  # Vision remains enabled.
 
 
