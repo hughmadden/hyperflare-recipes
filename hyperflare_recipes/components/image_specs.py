@@ -7,7 +7,7 @@
 import json
 from pathlib import Path
 
-from ignition.preparation.frontend import ImageProcessorSpec
+from ignition.preparation.frontend import IMAGE_PROFILES, ImageProcessorSpec
 
 _QWEN_OPTIONAL_PROCESSOR_FIELDS = {
     "resample": 3,
@@ -315,3 +315,67 @@ def gemma4_image_spec(snapshot) -> ImageProcessorSpec:
         default_preprocessor="processor_config.json",
         extract=_extract,
     )
+
+
+def _extract_bailing(image, model):
+    return {
+        "min_pixels": image.get("min_pixels", 4096),
+        "max_pixels": image.get("max_pixels", 4194304),
+        "position_side": 48,
+        "image_token_id": model["image_token_id"],
+        "video_token_id": model["video_token_id"],
+        "image_mean": image["image_mean"],
+        "image_std": image["image_std"],
+    }
+
+
+def bailing_image_spec() -> ImageProcessorSpec:
+    """Build the recipe-owned Bailing MM2 / Ling-3.3-Flash ImageProcessorSpec."""
+    return ImageProcessorSpec(
+        profile="bailing",
+        label="Bailing",
+        image_processor_fields={
+            "processor_class": "BailingMM2Processor",
+            "image_processor_type": "BailingMM2ImageProcessor",
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "min_pixels": 4096,
+            "max_pixels": 4194304,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+        },
+        image_processor_optional_fields={
+            **_QWEN_OPTIONAL_PROCESSOR_FIELDS,
+            "image_token": "<|image_pad|>",
+            "video_token": "<|video_pad|>",
+            "use_interleaved_frame_timestamp": True,
+        },
+        model_fields={
+            "model_type": "bailing_moe_v3_vl",
+            "image_token_id": 157157,
+            "video_token_id": 156909,
+        },
+        vision_fields={
+            "model_type": "qwen3_moe_vit",
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "in_channels": 3,
+            "num_position_embeddings": 2304,
+            "disable_merger_proj": True,
+        },
+        extract=_extract_bailing,
+    )
+
+
+if "bailing" in IMAGE_PROFILES:
+    BAILING_IMAGE_SPEC = bailing_image_spec()
+
+
+def __getattr__(name: str):
+    if name == "BAILING_IMAGE_SPEC":
+        spec = bailing_image_spec()
+        globals()[name] = spec
+        return spec
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

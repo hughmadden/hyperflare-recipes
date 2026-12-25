@@ -1,0 +1,212 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Qualified checkpoints, parameters, serving range, and memory costs for Ling-3.3-Flash."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+
+from ignition.declaration import (
+    Checkpoint,
+    RankCosts,
+    RankUsage,
+    Recipe,
+    SamplingDefaults,
+    SamplingRange,
+    SpeculativeMethod,
+)
+from ignition.parameters import (
+    ParameterContext,
+    RecipeParameters,
+    VisionParameters,
+)
+from ignition.preparation.bootstrap import common_preparation_kwargs
+
+from hyperflare_recipes.parameters import (
+    ExpertScaleCompressionParameters,
+    NativeDenseActivationsParameters,
+    StreamOverlapParameters,
+)
+
+# 9 CSA sparse MLA layers: each 256-token page stores 4x64x656B latent + 64x132B C4 index = 176,384 B/layer.
+_CSA_PAGE_LAYER_BYTES = 4 * 64 * 656 + 64 * 132
+_TARGET_CSA_LAYERS = 9
+_GRAPH_BYTES = 6656 << 20
+_VOCAB_SIZE = 157_184
+_HIDDEN_SIZE = 4_096
+_DSPARK_DRAFT_BYTES = 12_860_000_000
+
+# Non-sharded replicated weights per rank (beyond uniform total / world_size):
+# - word_embeddings: 157,184 x 4,096 BF16 = 1,287,651,328 B
+# - vision tower (27L qwen3_moe_vit + linear_proj): 840,000,000 B (omitted if language_model_only)
+# - routers (68 MoE layers x 512 x 4,096 BF16): 285,212,672 B
+# - CSA indexers (9 layers replicated): 134,500,000 B
+# - CSA q_a_proj + kv_a_proj_with_mqa (9 layers replicated): 99,100,000 B
+_REPLICATED_TEXT_BYTES = (
+    _VOCAB_SIZE * _HIDDEN_SIZE * 2
+    + 285_212_672
+    + 134_500_000
+    + 99_100_000
+)
+_VISION_TOWER_BYTES = 840_000_000
+# At TP4/TP8, shared experts (1280 // world_size = 320 / 160, not 128-aligned) dequantize
+# from Block-FP8 to BF16 (+1 byte/elem across 68 layers x 3 x 1280 x 4096, sharded across world_size).
+_SHARED_EXPERT_BF16_EXPANSION_BYTES = 68 * 3 * 1280 * 4096
+
+
+def _costs(state_row_bytes: int, graph_bytes: int = _GRAPH_BYTES) -> RankCosts:
+    return RankCosts(
+        state_row_bytes=state_row_bytes,
+        page_bytes=_TARGET_CSA_LAYERS * _CSA_PAGE_LAYER_BYTES,
+        graph_bytes=graph_bytes,
+        page_tokens=256,
+    )
+
+
+@dataclass(frozen=True)
+class Bailing33Parameters(RecipeParameters):
+    """Preparation parameters for Ling-3.3-Flash (Vision ALWAYS ON; SM121 CSF default)."""
+
+    native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(
+        encoding="csf",
+        implicit_default=True,
+    )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size is not None and context.world_size > 1:
+            vision_disabled = bool(self.vision is not None and self.vision.language_model_only)
+            replicated = _REPLICATED_TEXT_BYTES + (0 if vision_disabled else _VISION_TOWER_BYTES)
+            weights_bytes += replicated - replicated // context.world_size
+            if context.world_size >= 4:
+                weights_bytes += _SHARED_EXPERT_BF16_EXPANSION_BYTES // context.world_size
+        return weights_bytes
+
+
+def prepare(
+    snapshot,
+    plan,
+    *,
+    compile_forwards,
+    kernel_cache,
+    progress,
+    retain_graphs=False,
+    core_storage=None,
+    ranks=None,
+):
+    """Prepare Ling-3.3-Flash on TP1/TP2/TP4/TP8 GPUs (Vision ALWAYS ON unless explicitly disabled)."""
+    from ignition.preparation.rank_group import prepare_group
+
+    from .bootstrap import PreparationConfig, prepare_rank
+    from .frontend import chat_template_asset
+
+    prep_kwargs = common_preparation_kwargs(
+        plan,
+        compile_forwards=compile_forwards,
+        kernel_cache=kernel_cache,
+        retain_graphs=retain_graphs,
+    )
+    encoding = plan.parameters.expert_scale_compression.encoding
+    scale_compression = "csf" if encoding == "csf" else None
+    config = PreparationConfig(
+        **prep_kwargs,
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+        hosts=None if ranks is None else ranks.hosts,
+        minimum_pages=plan.minimum_pages,
+        expert_activation="auto",
+        scale_compression=scale_compression,
+    )
+    config = replace(config, chat_template=chat_template_asset(snapshot))
+    if plan.world_size == 1:
+        return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    return prepare_group(
+        snapshot,
+        config,
+        prepare_rank,
+        progress=progress,
+        core_storage=core_storage,
+        ranks=ranks,
+        checkpoint=plan.checkpoint,
+    )
+
+
+def usage(prepared):
+    report = prepared.memory_report
+    return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
+
+
+# Exact continuation_layout(EXPECTED_LAYER_TYPES, world_size, speculative=False).row_bytes.
+_BASE_RANKS = MappingProxyType({
+    1: _costs(275_147_776, _GRAPH_BYTES),
+    2: _costs(138_382_336, _GRAPH_BYTES),
+    4: _costs(69_999_616, _GRAPH_BYTES),
+    8: _costs(35_808_256, _GRAPH_BYTES),
+})
+
+RECIPE = Recipe(
+    name="bailing33",
+    served_model_name="Ling-3.3-Flash",
+    prepare=prepare,
+    usage=usage,
+    sampling_defaults=SamplingDefaults(
+        temperature=1.0,
+        top_p=0.95,
+        top_k=20,
+        ranges={"temperature": SamplingRange(0.0, 2.0), "top_p": SamplingRange(0.5, 1.0)},
+    ),
+    checkpoints=(
+        Checkpoint(
+            alias="ling-3.3-flash-mxfp4",
+            repository="/data/models/Ling-3.3-flash-MXFP4",
+            revision="local",
+            architecture="BailingMoeV3VLForConditionalGeneration",
+            stored_bytes=309_829_402_720,
+            device_bytes=309_829_402_720,
+            scale_compressed_device_bytes=MappingProxyType({"csf": 295_000_000_000}),
+        ),
+        Checkpoint(
+            alias="ling-3.3-flash-nvfp4",
+            repository="/data/models/Ling-3.3-flash-NVFP4",
+            revision="local",
+            architecture="BailingMoeV3VLForConditionalGeneration",
+            stored_bytes=326_942_580_832,
+            device_bytes=326_942_580_832,
+            scale_compressed_device_bytes=MappingProxyType({"csf": 298_000_000_000}),
+        ),
+        Checkpoint(
+            alias="ling-3.3-flash-mxfp8",
+            repository="/data/models/Ling-3.3-flash-MXFP8",
+            revision="local",
+            architecture="BailingMoeV3VLForConditionalGeneration",
+            stored_bytes=583_633_567_840,
+            device_bytes=583_633_567_840,
+        ),
+    ),
+    context=1048576,
+    page_tokens=256,
+    parameters=Bailing33Parameters(
+        max_concurrency=32,
+        max_concurrency_limit=64,
+        prefill_chunk=4096,
+        speculation=None,
+        vision=VisionParameters(separable_encoder=True),
+    ),
+    verification_rows=0,
+    max_images=4,
+    image_bytes=32 << 20,
+    ranks=_BASE_RANKS,
+    plain_ranks=_BASE_RANKS,
+    speculative_methods=MappingProxyType({
+        "dspark": SpeculativeMethod(
+            ranks=_BASE_RANKS,
+            draft_bytes=_DSPARK_DRAFT_BYTES,
+            label="DSpark 3L SWA-2048 MLA + 128E MoE (Wave 2)",
+            mixed_prefill=True,
+        ),
+    }),
+)

@@ -1,0 +1,24 @@
+{
+  "source": {
+    "repository": "inclusionAI/Ling-3.3-flash",
+    "revision": "main",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "5c9fb177a887e8010f294cfd04dfa31978ce7681fde5482e35a9eda6881bb09c",
+  "result_sha256": "0259840599656dfd5f06854f6090fba174ffee5febf7183672e7fde9f802b2b8",
+  "replacements": [
+    {
+      "offset": 1638,
+      "old": "{{- '<|vision_start|><|image_pad|><|vision_end|>' }}",
+      "new": "{{- '<|vision_start|><|image_pad|><|vision_end|>\\n' }}"
+    }
+  ],
+  "insertions": [
+    4324,
+    5316,
+    5535,
+    7784,
+    10620,
+    10802
+  ]
+}

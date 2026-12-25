@@ -2023,6 +2023,7 @@ class DirectWeightLoader:
 
     def load_mxfp8_experts(self, prefixes, *, hidden_size, intermediate_size,
                            intermediate_range=None, swiglu_limit=None,
+                           swiglu_clamp_after_silu=False,
                            activation="silu",
                            projection_names=("up_proj", "gate_proj", "down_proj"),
                            scale_name="weight_scale", weight_name="weight"):
@@ -2053,7 +2054,8 @@ class DirectWeightLoader:
         # claim a byte mapping that the retained owners do not have.
         plan = moe.plan_weights(source=moe.PackedSource(format="mxfp8_e8m0_k32", w13_layout="w13"),
             activation=moe.ActivationSpec(mode="a8", nonlinearity=activation, io_dtype=torch.bfloat16,
-                                          swiglu_limit=swiglu_limit),
+                                          swiglu_limit=swiglu_limit,
+                                          swiglu_clamp_after_silu=swiglu_clamp_after_silu),
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
         w13 = persistent_empty((count, w1_rows, hidden_size), dtype=torch.float8_e4m3fn, device=self.device)
         w2 = persistent_empty((count, hidden_size, local), dtype=torch.float8_e4m3fn, device=self.device)
@@ -2094,7 +2096,8 @@ class DirectWeightLoader:
         return read_exl3_manifest(self.manifest.snapshot)
 
     def load_exl3_experts(self, layer_index, *, num_experts, hidden_size, intermediate_size,
-                          intermediate_range=None, activation="silu"):
+                          intermediate_range=None, activation="silu", swiglu_limit=None,
+                          swiglu_clamp_after_silu=False):
         """Prepare an EXL3 extent in persistent storage and return its experts and Trellis side tables."""
         import torch
         from b12x.quantization import lut_e4m3_direct_table
@@ -2117,7 +2120,8 @@ class DirectWeightLoader:
             self._session.flush()
             plan = moe.plan_weights(source=source,
                 activation=moe.ActivationSpec(mode="a16", nonlinearity=activation,
-                    io_dtype=torch.bfloat16, rotation_dtype=torch.float16),
+                    io_dtype=torch.bfloat16, rotation_dtype=torch.float16,
+                    swiglu_limit=swiglu_limit, swiglu_clamp_after_silu=swiglu_clamp_after_silu),
                 geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
                     intermediate_size=last - first))
             prepared = prepare_experts_weights(plan=plan, weights=weights, device=self.device,
@@ -2420,9 +2424,10 @@ class DirectWeightLoader:
 
     def load_mxfp4_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
-        intermediate_range=None, swiglu_limit=None, scale_compression=None,
+        intermediate_range=None, swiglu_limit=None, swiglu_clamp_after_silu=False,
+        scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
-        shared_columns=None, weight_pack: str | None = None,
+        shared_columns=None, activation_mode="a8", weight_pack: str | None = None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -2454,9 +2459,10 @@ class DirectWeightLoader:
                    for prefix in prefixes for projection in projection_names]
         geometry = dict(hidden_size=hidden_size, intermediate_size=intermediate_size,
                         intermediate_range=intermediate_range, swiglu_limit=swiglu_limit,
+                        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                         scale_name=scale_name)
         if not any(encoded) and scale_compression is None:
-            return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
+            return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode=activation_mode,
                                          projection_names=projection_names, shared_columns=shared_columns,
                                          **pack_kwargs)
         if any(encoded) and not all(encoded):
@@ -2471,16 +2477,17 @@ class DirectWeightLoader:
                     for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size))
                 )
         if not any(encoded):
-            return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
+            return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode=activation_mode,
                 projection_names=projection_names, scale_compression=scale_compression,
                 scale_scratch=scale_scratch[key], shared_columns=shared_columns, **pack_kwargs)
         up, gate, down = projection_names
         return self.load_mxfp4_csf_experts(prefixes, **geometry,
-            scale_scratch=scale_scratch[key], projection_names=(gate, up, down), **pack_kwargs)
+            scale_scratch=scale_scratch[key], projection_names=(gate, up, down),
+            activation_mode=activation_mode, **pack_kwargs)
 
     def load_mxfp4_csf_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch=None,
-        intermediate_range=None, swiglu_limit=None,
+        intermediate_range=None, swiglu_limit=None, swiglu_clamp_after_silu=False,
         projection_names=("gate_proj", "up_proj", "down_proj"), scale_name="weight_scale",
         weight_name="weight", activation="silu", activation_mode="a8",
         weight_pack: str | None = None,
@@ -2527,7 +2534,8 @@ class DirectWeightLoader:
         plan = moe.plan_weights(
             source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
             activation=moe.ActivationSpec(mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
-                                          swiglu_limit=swiglu_limit),
+                                          swiglu_limit=swiglu_limit,
+                                          swiglu_clamp_after_silu=swiglu_clamp_after_silu),
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
         packing = plan.prepared_format.packing.value if activation_mode == "a16" else None
         reuse13 = _mxfp4_source_reuse(2 * local, hidden_size, activation_mode=activation_mode,
@@ -2602,7 +2610,8 @@ class DirectWeightLoader:
 
     def load_nvfp4_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_vectors,
-        intermediate_range=None, scale_scratch=None, swiglu_limit=None, activation_mode="a4", a4_prefill=None,
+        intermediate_range=None, scale_scratch=None, swiglu_limit=None,
+        swiglu_clamp_after_silu=False, activation_mode="a4", a4_prefill=None,
     ):
         """Prepare routed NVFP4 experts from packed rank-local checkpoint views.
 
@@ -2683,6 +2692,7 @@ class DirectWeightLoader:
                 source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
                 activation=moe.ActivationSpec(mode=activation_mode, nonlinearity="silu", io_dtype=torch.bfloat16,
                                               swiglu_limit=swiglu_limit,
+                                              swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                                               **({} if a4_prefill is None else {"a4_prefill": a4_prefill})),
                 geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local),
             )
@@ -2700,6 +2710,8 @@ class DirectWeightLoader:
                                                device=self.device))
                 expand_source_scales(source, expanded[-1], swizzled=not sm103)
             if sm103:
+                if swiglu_clamp_after_silu:
+                    raise ValueError("SM103 FP4 experts do not support post-SiLU clamping")
                 return _sm103_fp4_experts(w13, expanded[0], w2, expanded[1], scale_vectors, format="nvfp4",
                                           activation_mode=activation_mode, swiglu_limit=swiglu_limit)
             block_scales = expanded

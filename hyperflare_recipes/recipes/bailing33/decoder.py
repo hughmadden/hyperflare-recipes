@@ -1,0 +1,342 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Complete 72-layer Ling-3.3-Flash text decoder stack (63 KDA + 9 CSA, 4 dense + 68 MoE)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from flashinfer.triton.norm import rms_norm
+
+from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.mlp import MLPScratch
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+
+from .config import Bailing33Config
+from .contract import VOCABULARY
+from .kda import KDAScratch, PreparedBailingKDA
+from .mla import MLAScratch, PreparedBailingMLA
+from .moe import MoeScratch, PreparedBailingDenseMLP, PreparedBailingMoe
+from .state import DecoderMetadata, DecoderState
+from .weights import Bailing33Weights, LayerWeights
+
+
+@dataclass(frozen=True)
+class DecoderScratch:
+    embedding: torch.Tensor
+    hidden: torch.Tensor
+    normed: torch.Tensor
+    selected_hidden: torch.Tensor
+    local_logits: torch.Tensor
+    logits: torch.Tensor
+    kda: KDAScratch
+    mla: MLAScratch
+    dense: MLPScratch
+    moe: MoeScratch
+    attention_output: torch.Tensor
+    mlp_output: torch.Tensor
+
+    @classmethod
+    def allocate(
+        cls,
+        tokens: int,
+        blocks: int,
+        mode: str,
+        device,
+        *,
+        shard: TensorParallelShard,
+        sample_rows: int,
+        context_ranks: int = 1,
+    ) -> DecoderScratch:
+        if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
+            raise ValueError("Ling-3.3-Flash sampling capacity must be positive and fit within token capacity")
+
+        def buf(*shape) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
+        heads = 64 // shard.world_size
+        return cls(
+            embedding=buf(tokens, 4096),
+            hidden=buf(tokens, 4096),
+            normed=buf(tokens, 4096),
+            selected_hidden=buf(sample_rows, 4096),
+            local_logits=buf(sample_rows, VOCABULARY // shard.world_size),
+            logits=buf(sample_rows, VOCABULARY),
+            kda=KDAScratch.allocate(tokens, heads, device),
+            mla=MLAScratch.allocate(tokens, heads, blocks, mode, device, context_ranks=context_ranks),
+            dense=MLPScratch.allocate(tokens, 4096, 10240 // shard.world_size, device),
+            moe=MoeScratch.allocate(tokens, shard.world_size, device),
+            attention_output=buf(tokens, 4096),
+            mlp_output=buf(tokens, 4096),
+        )
+
+    def rows(self, tokens: int, mode: str, *, sample_rows: int | None = None) -> DecoderScratch:
+        samples = tokens if sample_rows is None else sample_rows
+        if type(tokens) is not int or not 0 < tokens <= self.hidden.shape[0]:
+            raise ValueError("Ling-3.3-Flash decoder rows exceed scratch capacity")
+        if type(samples) is not int or not 0 < samples <= self.selected_hidden.shape[0]:
+            raise ValueError("Ling-3.3-Flash sampling rows exceed scratch capacity")
+        return DecoderScratch(
+            embedding=self.embedding[:tokens],
+            hidden=self.hidden[:tokens],
+            normed=self.normed[:tokens],
+            selected_hidden=self.selected_hidden[:samples],
+            local_logits=self.local_logits[:samples],
+            logits=self.logits[:samples],
+            kda=self.kda.rows(tokens),
+            mla=self.mla.rows(tokens, mode),
+            dense=self.dense.rows(tokens),
+            moe=self.moe.rows(tokens),
+            attention_output=self.attention_output[:tokens],
+            mlp_output=self.mlp_output[:tokens],
+        )
+
+
+class PreparedBailingLayer:
+    """One Ling-3.3-Flash decoder layer (pre-RMSNorm + KDA/CSA + AllReduce + pre-RMSNorm + Dense/MoE + AllReduce)."""
+
+    def __init__(
+        self,
+        config: Bailing33Config,
+        layer: int,
+        weights: LayerWeights,
+        scratch: DecoderScratch,
+        state,
+        metadata: DecoderMetadata,
+        *,
+        mode: str,
+        runtime,
+        coordinator,
+        session,
+        name: str,
+        workspace,
+        max_cache_pages: int | None = None,
+        context=None,
+    ):
+        self.layer = layer
+        self.kind = weights.kind
+        self.eps = config.rms_norm_eps
+        self.in_norm_weight = weights.input_layernorm
+        self.post_norm_weight = weights.post_attention_layernorm
+
+        if weights.kind == "linear_attention":
+            self.attention = PreparedBailingKDA(
+                config,
+                weights.attention,
+                scratch.normed,
+                scratch.kda,
+                state,
+                metadata.recurrent,
+                mode=mode,
+                session=session,
+                name=f"{name}.kda",
+                workspace=workspace,
+            )
+            attn_out_buf = scratch.kda.output
+        else:
+            self.attention = PreparedBailingMLA(
+                config,
+                weights.attention,
+                scratch.normed,
+                scratch.mla,
+                state,
+                metadata.indexed,
+                mode=mode,
+                session=session,
+                name=f"{name}.mla",
+                workspace=workspace,
+                max_cache_pages=max_cache_pages,
+                context=context,
+            )
+            attn_out_buf = scratch.mla.output
+
+        self.attention_reduce = PreparedAllReduce(
+            attn_out_buf,
+            scratch.attention_output,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=f"{name}.attn_reduce",
+        )
+
+        if config.is_dense_mlp(layer):
+            self.mlp = PreparedBailingDenseMLP(
+                config,
+                layer,
+                scratch.normed,
+                weights.mlp,
+                scratch.dense,
+                session=session,
+                name=f"{name}.dense_mlp",
+                workspace=workspace,
+            )
+            mlp_out_buf = scratch.dense.output
+        else:
+            self.mlp = PreparedBailingMoe(
+                config,
+                layer,
+                scratch.normed,
+                weights.mlp,
+                scratch.moe,
+                session=session,
+                name=f"{name}.moe",
+                workspace=workspace,
+                prefill=(mode == "prefill"),
+                num_valid_tokens=metadata.recurrent.num_tokens,
+            )
+            mlp_out_buf = scratch.moe.output
+
+        self.mlp_reduce = PreparedAllReduce(
+            mlp_out_buf,
+            scratch.mlp_output,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=f"{name}.mlp_reduce",
+        )
+
+    def rebind_pages(self) -> None:
+        if isinstance(self.attention, PreparedBailingMLA):
+            self.attention.rebind_pages()
+
+    def functional(self, *, session):
+        self.attention.functional(session=session)
+        self.attention_reduce.functional(session=session)
+        self.mlp.functional(session=session)
+        self.mlp_reduce.functional(session=session)
+        return self
+
+    def __call__(self, hidden: torch.Tensor, metadata: DecoderMetadata) -> torch.Tensor:
+        # Keep flashinfer.triton.norm.rms_norm(..., round_before_weight=True) for exact BF16 parity
+        # with BailingMoeV3RMSNorm (hyperconnection PreparedRMSNorm multiplies weights in FP32).
+        normed = torch.empty_like(hidden)
+        rms_norm(hidden, self.in_norm_weight, normed, self.eps, round_before_weight=True)
+        attn_partial = (
+            self.attention(normed, metadata.recurrent)
+            if self.kind == "linear_attention"
+            else self.attention(normed, metadata.indexed)
+        )
+        hidden = hidden + self.attention_reduce(attn_partial)
+
+        normed_mlp = torch.empty_like(hidden)
+        rms_norm(hidden, self.post_norm_weight, normed_mlp, self.eps, round_before_weight=True)
+        mlp_partial = (
+            self.mlp(normed_mlp, num_valid_tokens=metadata.recurrent.num_tokens)
+            if isinstance(self.mlp, PreparedBailingMoe)
+            else self.mlp(normed_mlp)
+        )
+        return hidden + self.mlp_reduce(mlp_partial)
+
+
+class PreparedBailingDecoder:
+    """Complete 72-layer Ling-3.3-Flash text decoder with optional multimodal VisionState injection."""
+
+    def __init__(
+        self,
+        weights: Bailing33Weights,
+        scratch: DecoderScratch,
+        state: DecoderState,
+        metadata: DecoderMetadata,
+        *,
+        mode: str,
+        runtime,
+        vocabulary_runtime,
+        coordinator,
+        session,
+        name: str,
+        workspace,
+        max_cache_pages: int | None = None,
+        context=None,
+        vision=None,
+        sample: bool = True,
+        tap_layers: tuple[int, ...] = (),
+    ):
+        self.config = weights.config
+        self.weights = weights
+        self.scratch = scratch
+        self.state = state
+        self.metadata = metadata
+        self.mode = mode
+        self.sample = bool(sample)
+        self.eps = weights.config.rms_norm_eps
+        self.norm_weight = weights.norm
+        self.vision = vision if mode == "prefill" else None
+        self.tap_layers = tuple(sorted(set(tap_layers)))
+
+        self.embedding = PreparedEmbedding(
+            weights.embedding,
+            metadata.token_ids,
+            scratch.embedding,
+            session=session,
+            name=f"{name}.embed",
+            num_rows=metadata.recurrent.num_tokens,
+        )
+        self.layers = tuple(
+            PreparedBailingLayer(
+                weights.config,
+                idx,
+                weights.layers[idx],
+                scratch,
+                state.layers[idx],
+                metadata,
+                mode=mode,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.layer{idx}",
+                workspace=workspace,
+                max_cache_pages=max_cache_pages,
+                context=context,
+            )
+            for idx in range(weights.config.num_hidden_layers)
+        )
+        self.lm_head = (
+            PreparedVocabularyProjection(
+                scratch.selected_hidden,
+                weights.head,
+                scratch.local_logits,
+                scratch.logits,
+                runtime=vocabulary_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.lm_head",
+                workspace=workspace,
+            )
+            if self.sample
+            else None
+        )
+
+    def rebind_pages(self) -> None:
+        for layer in self.layers:
+            layer.rebind_pages()
+
+    def functional(self, *, session):
+        self.embedding.functional(session=session, dynamic_inputs=True)
+        for layer in self.layers:
+            layer.functional(session=session)
+        if self.lm_head is not None:
+            self.lm_head.functional(session=session)
+        self.scratch = self.metadata = None
+        return self
+
+    def __call__(self, metadata: DecoderMetadata):
+        hidden = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
+        if self.vision is not None:
+            self.vision.inject(metadata, hidden)
+        tapped: list[torch.Tensor] = []
+        for idx, layer in enumerate(self.layers):
+            hidden = layer(hidden, metadata)
+            if idx in self.tap_layers:
+                tapped.append(hidden)
+        selected = hidden.index_select(0, metadata.sample_indices)
+        normed_last = torch.empty_like(selected)
+        rms_norm(selected, self.norm_weight, normed_last, self.eps, round_before_weight=True)
+        if not self.sample:
+            return normed_last, None, tuple(tapped)
+        logits = self.lm_head(normed_last)
+        return normed_last, logits, tuple(tapped)

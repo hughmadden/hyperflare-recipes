@@ -543,13 +543,26 @@ class PreparedRouter:
     def __init__(self, logits: torch.Tensor, scratch: RouterScratch, *,
                  session: PreparationSession, name: str, score_func="softmax",
                  renormalize=True, routed_scaling_factor=1.0, correction_bias=None,
-                 image_correction_bias=None, image_mask=None, num_valid_tokens=None):
+                 image_correction_bias=None, image_mask=None, num_valid_tokens=None,
+                 num_groups: int = 1, topk_group: int = 1):
         if logits.ndim != 2 or logits.dtype not in (torch.bfloat16, torch.float32) or logits.stride(1) != 1:
             raise ValueError("router logits must be BF16 or FP32 [tokens, experts] with contiguous expert columns")
         tokens, experts = logits.shape
         shape = scratch.ids.shape
         if len(shape) != 2 or shape[0] != tokens or not 0 < shape[1] <= experts <= 1024:
             raise ValueError("router output geometry must match tokens and top_k <= experts <= 1024")
+        if (type(num_groups) is not int or type(topk_group) is not int
+                or num_groups < 1 or topk_group < 1 or topk_group > num_groups
+                or experts % num_groups != 0):
+            raise ValueError(
+                f"router group configuration requires 1 <= topk_group <= num_groups dividing experts={experts}, "
+                f"got num_groups={num_groups!r}, topk_group={topk_group!r}"
+            )
+        if shape[1] > topk_group * (experts // num_groups):
+            raise ValueError(
+                f"router top_k={shape[1]} exceeds selectable experts {topk_group * (experts // num_groups)} "
+                f"for num_groups={num_groups}, topk_group={topk_group}"
+            )
         for tensor, dtype in ((scratch.selected_logits, torch.float32),
                               (scratch.ids, torch.int32), (scratch.weights, torch.float32)):
             if tensor.shape != shape or tensor.dtype != dtype or tensor.device != logits.device or tensor.stride(1) != 1:
@@ -557,11 +570,13 @@ class PreparedRouter:
         self.logits = logits
         self.scratch, self.device = scratch, logits.device
         self.dtype = logits.dtype
+        self.num_groups = num_groups
+        self.topk_group = topk_group
         self.options = {key: value for key, value in (
             ("correction_bias", correction_bias), ("image_correction_bias", image_correction_bias),
             ("image_mask", image_mask), ("num_valid_tokens", num_valid_tokens)) if value is not None}
         self.shape, self.stride = logits.shape, logits.stride()
-        self.plan = fused_moe.plan_route_topk(fused_moe.RouteTopKInvocation(
+        invocation_kwargs = dict(
             num_tokens=tokens, num_experts=experts, top_k=shape[1], logits_dtype=str(logits.dtype).removeprefix("torch."),
             score_func=score_func, renormalize=renormalize, routed_scaling_factor=routed_scaling_factor,
             has_correction_bias=correction_bias is not None,
@@ -569,7 +584,18 @@ class PreparedRouter:
             has_image_mask=image_mask is not None,
             has_valid_tokens=num_valid_tokens is not None,
             logits_row_stride=logits.stride(0), topk_row_stride=scratch.selected_logits.stride(0),
-            ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0)))
+            ids_row_stride=scratch.ids.stride(0), weights_row_stride=scratch.weights.stride(0),
+        )
+        route_fields = getattr(fused_moe.RouteTopKInvocation, "__dataclass_fields__", {})
+        if "num_groups" in route_fields and "topk_group" in route_fields:
+            invocation_kwargs["num_groups"] = num_groups
+            invocation_kwargs["topk_group"] = topk_group
+        elif num_groups != 1 or topk_group != 1:
+            raise ValueError(
+                "grouped expert routing (num_groups > 1 or topk_group > 1) requires b12x "
+                "RouteTopKInvocation support for num_groups and topk_group"
+            )
+        self.plan = fused_moe.plan_route_topk(fused_moe.RouteTopKInvocation(**invocation_kwargs))
         options = dict(self.options)
         owners = (logits, scratch) if getattr(session, "prime", True) else ()
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
@@ -1357,13 +1383,33 @@ class PreparedRoutedExperts:
                  exact_reserve_sms: bool = False,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
                  moe_asym_csf: bool = False, prequant_mxfp8: bool = False,
-                 weight_pack: str | None = None):
+                 weight_pack: str | None = None,
+                 swiglu_limit: float | None = None,
+                 swiglu_clamp_after_silu: bool | None = None):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
 
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
+        plan_activation = getattr(getattr(experts, "plan", None), "activation", None)
+        if plan_activation is not None:
+            if swiglu_limit is not None and plan_activation.swiglu_limit != swiglu_limit:
+                raise ValueError(
+                    f"PreparedRoutedExperts swiglu_limit={swiglu_limit!r} disagrees with "
+                    f"prepared experts swiglu_limit={plan_activation.swiglu_limit!r}"
+                )
+            if (swiglu_clamp_after_silu is not None
+                    and bool(getattr(plan_activation, "swiglu_clamp_after_silu", False)) != bool(swiglu_clamp_after_silu)):
+                raise ValueError(
+                    f"PreparedRoutedExperts swiglu_clamp_after_silu={bool(swiglu_clamp_after_silu)!r} disagrees with "
+                    f"prepared experts swiglu_clamp_after_silu={bool(getattr(plan_activation, 'swiglu_clamp_after_silu', False))!r}"
+                )
+            self.swiglu_limit = plan_activation.swiglu_limit
+            self.swiglu_clamp_after_silu = bool(getattr(plan_activation, "swiglu_clamp_after_silu", False))
+        else:
+            self.swiglu_limit = swiglu_limit
+            self.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu) if swiglu_clamp_after_silu is not None else False
 
         from hyperflare_recipes.components.sm89 import is_sm89_safe
         from hyperflare_recipes.components.weights import (
@@ -1468,12 +1514,22 @@ class PreparedRoutedExperts:
         self.route_inputs = {}
         if router is not None and not self.prequantized_input:
             query = router.plan.query
+            routing_fields = getattr(fused_moe.RoutingSpec, "__dataclass_fields__", {})
+            group_kwargs = {}
+            if "num_groups" in routing_fields and "topk_group" in routing_fields:
+                group_kwargs["num_groups"] = getattr(query, "num_groups", getattr(router, "num_groups", 1))
+                group_kwargs["topk_group"] = getattr(query, "topk_group", getattr(router, "topk_group", 1))
+            elif getattr(router, "num_groups", 1) != 1 or getattr(router, "topk_group", 1) != 1:
+                raise ValueError(
+                    "integrated routing with num_groups > 1 requires b12x RoutingSpec support for num_groups/topk_group"
+                )
             routing = replace(routing or fused_moe.RoutingSpec(),
                 logits_dtype=router.dtype, score_func=query.score_func,
                 renormalize=query.renormalize, routed_scaling_factor=query.routed_scaling_factor,
                 has_correction_bias=query.has_correction_bias,
                 has_image_correction_bias=query.has_image_correction_bias,
-                has_image_mask=query.has_image_mask, has_valid_tokens=query.has_valid_tokens)
+                has_image_mask=query.has_image_mask, has_valid_tokens=query.has_valid_tokens,
+                **group_kwargs)
             self.route_inputs = dict(router_logits=router.logits,
                 selected_logits=router.scratch.selected_logits, **router.options)
         integrated_query = router.plan.query if self.route_inputs else None
