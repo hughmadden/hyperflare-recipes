@@ -865,8 +865,8 @@ class PreparedBailingDSparkContext:
                     is_fp4 = False
                 else:
                     w_vals, w_scales, gain, is_fp4 = _weight_parts(proj.weight)
-                    if w_scales.dtype == torch.float8_e8m0fnu:
-                        w_scales = w_scales.view(torch.uint8)
+                if w_scales.dtype == torch.float8_e8m0fnu:
+                    w_scales = w_scales.view(torch.uint8)
                 act_scale = getattr(proj, "activation_scale", None)
                 kind_name = (
                     proj.weight.global_scale_kind
@@ -920,7 +920,11 @@ class PreparedBailingDSparkContext:
     def _allocate_projection(proj, device) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         if isinstance(proj, QuantizedProjection):
             out, ws, bases = proj.allocate(device)
-            return out, ws, list(bases or ())
+            safe_bases = [
+                b.view(torch.uint8) if b.dtype == torch.float8_e8m0fnu else b
+                for b in (bases or ())
+            ]
+            return out, ws, safe_bases
         out = proj.allocate(device)
         return out, torch.empty((1,), dtype=torch.uint8, device=device), []
 
