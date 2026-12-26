@@ -104,6 +104,7 @@ from hyperflare_recipes.components._l2_prefetch_cute import (
     st_release_cta_shared_u32,
 )
 
+from ignition.components.roce import _oneshot_cute as _roce_oneshot_cute
 from ignition.components.roce._cute_intrinsics import (
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
@@ -112,6 +113,7 @@ from ignition.components.roce._cute_intrinsics import (
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
     spin_until_eq_acquire_gpu_u64,
+    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
@@ -121,10 +123,57 @@ from ignition.components.roce._cute_intrinsics import (
 from ignition.components.roce._oneshot_cute import (
     GPU_WAKE_SLEEP_NS,
     HOST_POLL_SLEEP_NS,
-    MAX_RAILS,
     PACK_BYTES,
-    wait_slot_flags,
 )
+
+
+def _detect_roce_abi(oneshot_module=_roce_oneshot_cute) -> tuple[str, int | None]:
+    """Classify RoCE one-shot wait ABI as ``('abi16', MAX_RAILS)``, ``('abi15', None)``, or ``('invalid', None)``."""
+    has_max_rails = hasattr(oneshot_module, "MAX_RAILS")
+    has_wait = hasattr(oneshot_module, "wait_slot_flags")
+    if not has_max_rails and not has_wait:
+        return "abi15", None
+    max_rails = getattr(oneshot_module, "MAX_RAILS", None)
+    wait_fn = getattr(oneshot_module, "wait_slot_flags", None)
+    if (
+        has_max_rails
+        and has_wait
+        and type(max_rails) is int
+        and max_rails > 0
+        and callable(wait_fn)
+    ):
+        return "abi16", max_rails
+    return "invalid", None
+
+
+def _resolve_abi_and_rails(
+    hca_count: int | None,
+) -> tuple[bool, int | None, int | None]:
+    """Resolve active ABI mode and validated rail count for launch/key construction.
+
+    Returns ``(use_abi16, max_rails, resolved_hca_count)``. Under ABI-16 the
+    compiled kernel is rail-agnostic (``max_rails`` fixed by
+    ``ignition.components.roce._oneshot_cute.MAX_RAILS``); under ABI-15
+    ``hca_count`` is required and baked into the version-6 compile cache key.
+    """
+    abi_mode, max_rails = _detect_roce_abi()
+    if abi_mode == "invalid":
+        raise RuntimeError(
+            "partial or malformed RoCE ABI-16 primitives on ignition.components.roce._oneshot_cute"
+        )
+    if hca_count is not None:
+        if isinstance(hca_count, bool) or int(hca_count) <= 0:
+            raise ValueError(
+                f"fused RoCE mHC PostYNorm requires positive hca_count, got {hca_count}"
+            )
+    if abi_mode == "abi16":
+        assert max_rails is not None
+        return True, int(max_rails), None
+    if hca_count is None:
+        raise ValueError(
+            "fused RoCE mHC PostYNorm requires positive hca_count under ABI-15"
+        )
+    return False, None, int(hca_count)
 
 _SmemAllocator = (
     cutlass.memory.SmemAllocator
@@ -385,7 +434,7 @@ def _prefetch_range_until_ready_seq(
 
 
 def _mhc_launch_geometry(
-    hidden: int, world_size: int
+    hidden: int, world_size: int, hca_count: int | None = None
 ) -> tuple[int, int, int]:
     """Return ``(packs_per_thread, pass_packs, threads)`` for one CTA-per-row launch.
 
@@ -398,11 +447,24 @@ def _mhc_launch_geometry(
         raise ValueError(
             f"fused RoCE mHC PostYNorm requires positive hidden divisible by 32, got {hidden}"
         )
+    if hca_count is not None:
+        if isinstance(hca_count, bool) or int(hca_count) <= 0:
+            raise ValueError(
+                f"fused RoCE mHC PostYNorm requires positive hca_count, got {hca_count}"
+            )
+        rail_slots = int(hca_count)
+    else:
+        abi_mode, max_rails = _detect_roce_abi()
+        if abi_mode != "abi16" or max_rails is None:
+            raise ValueError(
+                "fused RoCE mHC PostYNorm requires positive hca_count under ABI-15"
+            )
+        rail_slots = int(max_rails)
     packs = hidden_i // 8
     packs_per_thread = (packs + MAX_FUSED_THREADS - 1) // MAX_FUSED_THREADS
     raw_pass_packs = (packs + packs_per_thread - 1) // packs_per_thread
     pass_packs = ((raw_pass_packs + 31) // 32) * 32
-    min_wait_threads = ((int(world_size) * MAX_RAILS + 31) // 32) * 32
+    min_wait_threads = ((int(world_size) * rail_slots + 31) // 32) * 32
     threads = max(pass_packs, min_wait_threads)
     if threads > 1024:
         raise ValueError(
@@ -435,7 +497,7 @@ def _mhc_grid_blocks(
 
 
 class RoceOneshotMhcPostYNormLaunch:
-    """Fused ABI-16 rail-agnostic RoCE one-shot all-reduce + lagged mHC post-Y RMSNorm [+ MXFP8]."""
+    """Fused ABI-15/ABI-16 RoCE one-shot all-reduce + lagged mHC post-Y RMSNorm [+ MXFP8]."""
 
     def __init__(
         self,
@@ -446,6 +508,7 @@ class RoceOneshotMhcPostYNormLaunch:
         norm_is_bf16: bool,
         slots: int,
         flag_stride: int,
+        hca_count: int | None = None,
         *,
         has_addend: bool = False,
         emit_mxfp8: bool = False,
@@ -473,10 +536,16 @@ class RoceOneshotMhcPostYNormLaunch:
                 f"fused RoCE mHC PostYNorm requires finite non-negative norm_eps, got {norm_eps}"
             )
         self._norm_is_bf16 = bool(norm_is_bf16)
+        use_abi16, max_rails, resolved_hca = _resolve_abi_and_rails(hca_count)
+        self._use_abi16 = use_abi16
+        self._max_rails = max_rails
+        self._hca_count = resolved_hca
+        rail_slots = int(max_rails) if use_abi16 else int(resolved_hca)
         self._slots = int(slots)
         if self._slots != 2:
+            abi_label = "ABI-16" if self._use_abi16 else "ABI-15"
             raise ValueError(
-                f"fused RoCE mHC PostYNorm requires ABI-16 slots == 2, got {slots}"
+                f"fused RoCE mHC PostYNorm requires {abi_label} slots == 2, got {slots}"
             )
         self._flag_stride = int(flag_stride)
         if self._flag_stride <= 0:
@@ -490,10 +559,10 @@ class RoceOneshotMhcPostYNormLaunch:
         self._wait_sinkhorn_flag = bool(wait_sinkhorn_flag)
         self._has_l2_prefetch = bool(has_l2_prefetch)
         self._packs_per_thread, self._pass_packs, self._threads = _mhc_launch_geometry(
-            self._hidden, self._world_size
+            self._hidden, self._world_size, rail_slots
         )
         self._num_warps = self._threads // 32
-        self._poll_warps = (self._world_size * MAX_RAILS + 31) // 32
+        self._poll_warps = (self._world_size * rail_slots + 31) // 32
         self._m1_prefetch_workers = (
             min(8, max(0, self._num_warps - 1)) if self._poll_warps == 1 else 0
         )
@@ -861,20 +930,41 @@ class RoceOneshotMhcPostYNormLaunch:
         spin_limit: Uint32,
     ) -> None:
         """Poll active per-peer/per-rail host RDMA arrival flags and latch timeout poison."""
-        wait_slot_flags(
-            tidx,
-            self._world_size,
-            self._rank,
-            self._slots,
-            self._flag_stride,
-            flag_base,
-            slot,
-            seq,
-            ctrl_base,
-            poison_ptr,
-            spin_limit,
-            sleep_ns=HOST_POLL_SLEEP_NS,
-        )
+        if cutlass.const_expr(self._use_abi16):
+            _roce_oneshot_cute.wait_slot_flags(
+                tidx,
+                self._world_size,
+                self._rank,
+                self._slots,
+                self._flag_stride,
+                flag_base,
+                slot,
+                seq,
+                ctrl_base,
+                poison_ptr,
+                spin_limit,
+                sleep_ns=HOST_POLL_SLEEP_NS,
+            )
+        else:
+            if tidx < Int32(self._world_size * self._hca_count):
+                peer = tidx // Int32(self._hca_count)
+                hca = tidx - peer * Int32(self._hca_count)
+                if peer != Int32(self._rank):
+                    flag_addr = flag_base + (
+                        (Int64(peer) * Int64(self._slots) + slot)
+                        * Int64(self._hca_count)
+                        + Int64(hca)
+                    ) * Int64(self._flag_stride)
+                    timed_out = spin_until_eq_acquire_sys_u64(
+                        flag_addr, seq, spin_limit, sleep_ns=HOST_POLL_SLEEP_NS
+                    )
+                    if timed_out != Uint32(0):
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                        st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                        fence_sc_sys()
+                        st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                        st_release_gpu_u64(poison_ptr, seq)
 
     @cute.jit
     def _wait_sinkhorn_done(
@@ -1332,8 +1422,13 @@ def _process_key(
     wait_sinkhorn_flag: bool,
     has_l2_prefetch: bool,
     device_index: int,
+    *,
+    hca_count: int | None = None,
 ) -> tuple[object, ...]:
+    use_abi16, max_rails, resolved_hca = _resolve_abi_and_rails(hca_count)
+    abi_tag = ("abi16", int(max_rails)) if use_abi16 else ("abi15", int(resolved_hca))
     return (
+        abi_tag,
         int(world_size),
         int(rank),
         int(hidden),
@@ -1361,6 +1456,7 @@ def launcher_process_key(
     flag_stride: int,
     device_index: int,
     *,
+    hca_count: int | None = None,
     has_addend: bool = False,
     emit_mxfp8: bool = False,
     release_dependents: bool = False,
@@ -1384,6 +1480,7 @@ def launcher_process_key(
         wait_sinkhorn_flag,
         has_l2_prefetch,
         device_index,
+        hca_count=hca_count,
     )
 
 
@@ -1397,6 +1494,7 @@ def is_launcher_prepared(
     flag_stride: int,
     device_index: int,
     *,
+    hca_count: int | None = None,
     has_addend: bool = False,
     emit_mxfp8: bool = False,
     release_dependents: bool = False,
@@ -1415,6 +1513,7 @@ def is_launcher_prepared(
             slots,
             flag_stride,
             device_index,
+            hca_count=hca_count,
             has_addend=has_addend,
             emit_mxfp8=emit_mxfp8,
             release_dependents=release_dependents,
@@ -1437,6 +1536,7 @@ def get_launcher(
     flag_stride: int,
     device_index: int,
     *,
+    hca_count: int | None = None,
     has_addend: bool = False,
     emit_mxfp8: bool = False,
     release_dependents: bool = False,
@@ -1461,6 +1561,7 @@ def get_launcher(
     release_b = bool(release_dependents) and use_pdl_b
     wait_sinkhorn_b = bool(wait_sinkhorn_flag)
     has_l2_prefetch_b = bool(has_l2_prefetch)
+    use_abi16, max_rails, resolved_hca = _resolve_abi_and_rails(hca_count)
     process_key = launcher_process_key(
         world_size,
         rank,
@@ -1470,6 +1571,7 @@ def get_launcher(
         slots,
         flag_stride,
         device_index,
+        hca_count=resolved_hca,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
         release_dependents=release_b,
@@ -1486,6 +1588,7 @@ def get_launcher(
         norm_is_bf16,
         slots,
         flag_stride,
+        resolved_hca,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
         release_dependents=release_b,
@@ -1493,24 +1596,48 @@ def get_launcher(
         wait_sinkhorn_flag=wait_sinkhorn_b,
         has_l2_prefetch=has_l2_prefetch_b,
     )
-    cache_key = (
-        int(world_size),
-        int(rank),
-        int(hidden),
-        float(norm_eps),
-        norm_dtype_name,
-        int(slots),
-        int(flag_stride),
-        bool(has_addend),
-        bool(emit_mxfp8),
-        release_b,
-        use_pdl_b,
-        wait_sinkhorn_b,
-        int(HOST_POLL_SLEEP_NS),
-        int(GPU_WAKE_SLEEP_NS),
-        int(MAX_RAILS),
-        has_l2_prefetch_b,
-    )
+    if use_abi16:
+        assert max_rails is not None
+        spec_version = 7
+        cache_key = (
+            int(world_size),
+            int(rank),
+            int(hidden),
+            float(norm_eps),
+            norm_dtype_name,
+            int(slots),
+            int(flag_stride),
+            bool(has_addend),
+            bool(emit_mxfp8),
+            release_b,
+            use_pdl_b,
+            wait_sinkhorn_b,
+            int(HOST_POLL_SLEEP_NS),
+            int(GPU_WAKE_SLEEP_NS),
+            int(max_rails),
+            has_l2_prefetch_b,
+        )
+    else:
+        assert resolved_hca is not None
+        spec_version = 6
+        cache_key = (
+            int(world_size),
+            int(rank),
+            int(hidden),
+            float(norm_eps),
+            norm_dtype_name,
+            int(slots),
+            int(flag_stride),
+            int(resolved_hca),
+            bool(has_addend),
+            bool(emit_mxfp8),
+            release_b,
+            use_pdl_b,
+            wait_sinkhorn_b,
+            int(HOST_POLL_SLEEP_NS),
+            int(GPU_WAKE_SLEEP_NS),
+            has_l2_prefetch_b,
+        )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
@@ -1551,7 +1678,7 @@ def get_launcher(
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.oneshot_mhc_post_y_norm", 7, cache_key
+            "comm.roce.oneshot_mhc_post_y_norm", spec_version, cache_key
         ),
     )
 

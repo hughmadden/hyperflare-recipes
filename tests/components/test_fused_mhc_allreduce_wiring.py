@@ -1818,21 +1818,43 @@ def _make_live_roce_runtime(
     return rt
 
 
-def test_roce_fused_mhc_geometry_and_grid_blocks():
+def test_roce_fused_mhc_geometry_and_grid_blocks(monkeypatch):
     from hyperflare_recipes.components._roce_mhc_post_y_norm_cute import (
         RoceOneshotMhcPostYNormLaunch,
         _mhc_grid_blocks,
         _mhc_launch_geometry,
     )
+    from ignition.components.roce import _oneshot_cute
 
-    assert _mhc_launch_geometry(4096, 4) == (1, 512, 512)
-    assert _mhc_launch_geometry(4128, 4) == (2, 288, 288)
-    assert _mhc_launch_geometry(5120, 4) == (2, 320, 320)
-    assert _mhc_launch_geometry(7168, 4) == (2, 448, 448)
-    assert _mhc_launch_geometry(8192, 4) == (2, 512, 512)
-    assert _mhc_launch_geometry(32, 16) == (1, 32, 32)
+    # Explicit hca_count works across both ABI-15 and ABI-16.
+    assert _mhc_launch_geometry(4096, 4, 2) == (1, 512, 512)
+    assert _mhc_launch_geometry(4128, 4, 2) == (2, 288, 288)
+    assert _mhc_launch_geometry(5120, 4, 2) == (2, 320, 320)
+    assert _mhc_launch_geometry(7168, 4, 2) == (2, 448, 448)
+    assert _mhc_launch_geometry(8192, 4, 2) == (2, 512, 512)
+    assert _mhc_launch_geometry(32, 16, 4) == (1, 32, 64)
     with pytest.raises(ValueError, match="divisible by 32"):
-        _mhc_launch_geometry(48, 4)
+        _mhc_launch_geometry(48, 4, 2)
+
+    # Under ABI-16 (MAX_RAILS + wait_slot_flags), hca_count may be omitted.
+    with monkeypatch.context() as patch:
+        patch.setattr(_oneshot_cute, "MAX_RAILS", 2, raising=False)
+        patch.setattr(_oneshot_cute, "wait_slot_flags", lambda *a, **kw: None, raising=False)
+        assert _mhc_launch_geometry(4096, 4) == (1, 512, 512)
+        assert _mhc_launch_geometry(32, 16) == (1, 32, 32)
+        with pytest.raises(ValueError, match="divisible by 32"):
+            _mhc_launch_geometry(48, 4)
+
+    # Under ABI-15 (no MAX_RAILS / wait_slot_flags), omitting hca_count fails closed.
+    with monkeypatch.context() as patch:
+        patch.delattr(_oneshot_cute, "MAX_RAILS", raising=False)
+        patch.delattr(_oneshot_cute, "wait_slot_flags", raising=False)
+        with pytest.raises(ValueError, match="hca_count"):
+            _mhc_launch_geometry(4096, 4)
+        with pytest.raises(ValueError, match="hca_count"):
+            RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 128)
+        with pytest.raises(ValueError, match="hca_count"):
+            RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 128, 0)
 
     assert _mhc_grid_blocks(1, 8) == 1
     assert _mhc_grid_blocks(2, 8) == 2
@@ -1846,13 +1868,92 @@ def test_roce_fused_mhc_geometry_and_grid_blocks():
     assert _mhc_grid_blocks(6, 6) == 4
 
     with pytest.raises(ValueError, match="norm_eps"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, -1e-6, True, 2, 128)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, -1e-6, True, 2, 128, 2)
     with pytest.raises(ValueError, match="norm_eps"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, float("nan"), True, 2, 128)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, float("nan"), True, 2, 128, 2)
     with pytest.raises(ValueError, match="slots"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 4, 128)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 4, 128, 2)
     with pytest.raises(ValueError, match="flag_stride"):
-        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 0)
+        RoceOneshotMhcPostYNormLaunch(4, 0, 5120, 1e-6, True, 2, 0, 2)
+
+
+def test_roce_fused_mhc_dual_abi15_and_abi16_compile_spec_isolation(monkeypatch):
+    """Dual-gate ABI-15 (spec v6, hca_count) and ABI-16 (spec v7, MAX_RAILS) without cache poisoning."""
+    from hyperflare_recipes.components import _roce_mhc_post_y_norm_cute as cute_mod
+    from hyperflare_recipes.components.mhc_overlap import (
+        _roce_mhc_launcher_args,
+        roce_supports_mhc_post_y_norm,
+    )
+    from ignition.components.roce import _oneshot_cute
+
+    recorded: list[tuple[int, tuple[object, ...], bool]] = []
+
+    def fake_compile(launch, *args, compile_spec, **kwargs):
+        recorded.append((compile_spec.version, compile_spec.cache_key, launch._use_abi16))
+        return lambda *a, **kw: None
+
+    monkeypatch.setattr(cute_mod, "b12x_compile", fake_compile)
+    monkeypatch.setattr(cute_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(cute_mod, "attach_programs", lambda fn, raw: fn)
+    monkeypatch.setattr(cute_mod, "planning", lambda: True)
+
+    rt_2rail = _make_live_roce_runtime(world_size=4, rank=1, rail_count=2, device="cpu")
+    rt_1rail = _make_live_roce_runtime(world_size=4, rank=1, rail_count=1, device="cpu")
+
+    # 1. ABI-15 branch (MAX_RAILS and wait_slot_flags absent): v6 with hca_count in cache_key.
+    with monkeypatch.context() as patch:
+        patch.delattr(_oneshot_cute, "MAX_RAILS", raising=False)
+        patch.delattr(_oneshot_cute, "wait_slot_flags", raising=False)
+        assert _is_roce_fused_mhc_runtime(rt_2rail) is True
+        assert roce_supports_mhc_post_y_norm(rt_2rail, 1, 5120, torch.bfloat16) is True
+        pos2, kw2 = _roce_mhc_launcher_args(
+            rt_2rail, 5120, 1e-6, torch.bfloat16,
+            has_addend=False, emit_mxfp8=False, release_dependents=False, use_pdl=True,
+        )
+        pos1, kw1 = _roce_mhc_launcher_args(
+            rt_1rail, 5120, 1e-6, torch.bfloat16,
+            has_addend=False, emit_mxfp8=False, release_dependents=False, use_pdl=True,
+        )
+        assert kw2["hca_count"] == 2
+        assert kw1["hca_count"] == 1
+        key15_2 = cute_mod.launcher_process_key(*pos2, **kw2)
+        key15_1 = cute_mod.launcher_process_key(*pos1, **kw1)
+        assert key15_2 != key15_1
+        cute_mod.get_launcher(*pos2, **kw2)
+        cute_mod.get_launcher(*pos1, **kw1)
+
+    # 2. ABI-16 branch (MAX_RAILS + wait_slot_flags present): v7 with int(MAX_RAILS) in cache_key.
+    with monkeypatch.context() as patch:
+        patch.setattr(_oneshot_cute, "MAX_RAILS", 2, raising=False)
+        patch.setattr(_oneshot_cute, "wait_slot_flags", lambda *a, **kw: None, raising=False)
+        assert _is_roce_fused_mhc_runtime(rt_2rail) is True
+        assert roce_supports_mhc_post_y_norm(rt_2rail, 1, 5120, torch.bfloat16) is True
+        pos2, kw2 = _roce_mhc_launcher_args(
+            rt_2rail, 5120, 1e-6, torch.bfloat16,
+            has_addend=False, emit_mxfp8=False, release_dependents=False, use_pdl=True,
+        )
+        pos1, kw1 = _roce_mhc_launcher_args(
+            rt_1rail, 5120, 1e-6, torch.bfloat16,
+            has_addend=False, emit_mxfp8=False, release_dependents=False, use_pdl=True,
+        )
+        assert "hca_count" not in kw2
+        assert "hca_count" not in kw1
+        key16_2 = cute_mod.launcher_process_key(*pos2, **kw2)
+        key16_1 = cute_mod.launcher_process_key(*pos1, **kw1)
+        # ABI-16 is rail-agnostic across 2-rail and 1-rail, and isolated from ABI-15 keys.
+        assert key16_2 == key16_1
+        assert key16_2 != key15_2
+        cute_mod.get_launcher(*pos2, **kw2)
+
+    assert len(recorded) == 3
+    (v15_2, ck15_2, abi16_f0), (v15_1, ck15_1, abi16_f1), (v16, ck16, abi16_t) = recorded
+    assert (v15_2, abi16_f0) == (6, False)
+    assert (v15_1, abi16_f1) == (6, False)
+    assert (v16, abi16_t) == (7, True)
+    assert ck15_2[7] == 2 and ck15_1[7] == 1
+    assert ck15_2 != ck15_1
+    assert ck16[-2] == 2
+    assert ck16 != ck15_2
 
 
 def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
@@ -1879,10 +1980,33 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
         with pytest.raises(ValueError, match="live RoCE one-shot runtime"):
             roce_prepare_mhc_post_y_norm(non_roce, 5120, 1e-6, torch.bfloat16)
 
-    for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES", "MAX_RAILS", "wait_slot_flags"):
+    for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES"):
         with monkeypatch.context() as patch:
             patch.delattr(_oneshot_cute, attr)
             assert _is_roce_fused_mhc_runtime(live) is False
+
+    # Pure ABI-15 (both MAX_RAILS and wait_slot_flags absent) is accepted;
+    # pure ABI-16 (both present and valid) is accepted; partial/malformed ABI-16 fails closed.
+    with monkeypatch.context() as patch:
+        patch.delattr(_oneshot_cute, "MAX_RAILS", raising=False)
+        patch.delattr(_oneshot_cute, "wait_slot_flags", raising=False)
+        assert _is_roce_fused_mhc_runtime(live) is True
+    with monkeypatch.context() as patch:
+        patch.setattr(_oneshot_cute, "MAX_RAILS", 2, raising=False)
+        patch.delattr(_oneshot_cute, "wait_slot_flags", raising=False)
+        assert _is_roce_fused_mhc_runtime(live) is False
+    with monkeypatch.context() as patch:
+        patch.delattr(_oneshot_cute, "MAX_RAILS", raising=False)
+        patch.setattr(_oneshot_cute, "wait_slot_flags", lambda *a, **kw: None, raising=False)
+        assert _is_roce_fused_mhc_runtime(live) is False
+    with monkeypatch.context() as patch:
+        patch.setattr(_oneshot_cute, "MAX_RAILS", 0, raising=False)
+        patch.setattr(_oneshot_cute, "wait_slot_flags", lambda *a, **kw: None, raising=False)
+        assert _is_roce_fused_mhc_runtime(live) is False
+    with monkeypatch.context() as patch:
+        patch.setattr(_oneshot_cute, "MAX_RAILS", 2, raising=False)
+        patch.setattr(_oneshot_cute, "wait_slot_flags", lambda *a, **kw: None, raising=False)
+        assert _is_roce_fused_mhc_runtime(live) is True
 
     with monkeypatch.context() as patch:
         patch.setattr(_oneshot_cute, "PACK_BYTES", 8)

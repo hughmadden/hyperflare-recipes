@@ -255,8 +255,10 @@ def _roce_mhc_launcher_args(
     use_pdl: bool | None,
     wait_sinkhorn_flag: bool = False,
     has_l2_prefetch: bool = False,
-) -> tuple[tuple[object, ...], dict[str, bool]]:
+) -> tuple[tuple[object, ...], dict[str, object]]:
     """Build normalized positional and keyword arguments for fused RoCE mHC launchers."""
+    from ignition.components.roce import _oneshot_cute as _roce_oneshot_cute
+
     norm_eps_f = float(norm_eps)
     if not math.isfinite(norm_eps_f) or norm_eps_f < 0.0:
         raise ValueError(
@@ -275,13 +277,18 @@ def _roce_mhc_launcher_args(
         int(runtime._layout.flag_stride),
         device_index,
     )
-    kwargs = {
+    kwargs: dict[str, object] = {
         "has_addend": bool(has_addend),
         "emit_mxfp8": bool(emit_mxfp8),
         "release_dependents": release_b,
         "use_pdl": use_pdl_b,
         "wait_sinkhorn_flag": bool(wait_sinkhorn_flag),
     }
+    if not (
+        hasattr(_roce_oneshot_cute, "MAX_RAILS")
+        and hasattr(_roce_oneshot_cute, "wait_slot_flags")
+    ):
+        kwargs["hca_count"] = int(runtime.rail_count)
     if has_l2_prefetch:
         kwargs["has_l2_prefetch"] = True
     return positional, kwargs
@@ -317,7 +324,8 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     host_sleep = getattr(_roce_oneshot_cute, "HOST_POLL_SLEEP_NS", None)
     gpu_sleep = getattr(_roce_oneshot_cute, "GPU_WAKE_SLEEP_NS", None)
     pack_bytes = getattr(_roce_oneshot_cute, "PACK_BYTES", None)
-    max_rails = getattr(_roce_oneshot_cute, "MAX_RAILS", None)
+    has_max_rails = hasattr(_roce_oneshot_cute, "MAX_RAILS")
+    has_wait_slot_flags = hasattr(_roce_oneshot_cute, "wait_slot_flags")
     if (
         type(host_sleep) is not int
         or host_sleep < 0
@@ -325,11 +333,19 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
         or gpu_sleep < 0
         or type(pack_bytes) is not int
         or pack_bytes != 16
-        or type(max_rails) is not int
-        or max_rails <= 0
-        or not callable(getattr(_roce_oneshot_cute, "wait_slot_flags", None))
     ):
         return False
+    # Dual-gate RoCE ABI-15 (neither MAX_RAILS nor wait_slot_flags) and ABI-16
+    # (both valid positive MAX_RAILS and callable wait_slot_flags); reject partial ABI-16.
+    if has_max_rails or has_wait_slot_flags:
+        max_rails = getattr(_roce_oneshot_cute, "MAX_RAILS", None)
+        if (
+            not (has_max_rails and has_wait_slot_flags)
+            or type(max_rails) is not int
+            or max_rails <= 0
+            or not callable(getattr(_roce_oneshot_cute, "wait_slot_flags", None))
+        ):
+            return False
     for name in _ROCE_REQUIRED_INTRINSICS:
         if not callable(getattr(_roce_cute_intrinsics, name, None)):
             return False
@@ -406,10 +422,18 @@ def _roce_geometry_supported(
         return False
     from hyperflare_recipes.components import _roce_mhc_post_y_norm_cute
 
+    abi_mode, _ = _roce_mhc_post_y_norm_cute._detect_roce_abi()
+    if abi_mode == "invalid":
+        return False
     try:
-        _roce_mhc_post_y_norm_cute._mhc_launch_geometry(
-            hidden_i, int(runtime.world_size)
-        )
+        if abi_mode == "abi16":
+            _roce_mhc_post_y_norm_cute._mhc_launch_geometry(
+                hidden_i, int(runtime.world_size)
+            )
+        else:
+            _roce_mhc_post_y_norm_cute._mhc_launch_geometry(
+                hidden_i, int(runtime.world_size), int(runtime.rail_count)
+            )
     except ValueError:
         return False
     return True
@@ -1859,7 +1883,7 @@ class PreparedFusedMhcAllReducePostYNorm:
     slot_bias in {0, 1})`` (CUDA graph capture) so graph capture performs zero
     compilation and tracks the live channel epoch identically to
     ``PCIeOneshotAllReduce``; RoCE runtimes pre-compile and load one
-    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-16
+    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-15/ABI-16
     double-buffered pinned slots.
     """
 

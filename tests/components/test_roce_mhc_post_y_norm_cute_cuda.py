@@ -14,9 +14,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from ignition.components.roce._cute_intrinsics import CTRL16_ACTIVE_RAILS, ROCE_MAX_RAILS
+from ignition.components.roce import _cute_intrinsics as _roce_cute_intrinsics
 from ignition.components.roce._proxy import Layout
 from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
+
+CTRL16_ACTIVE_RAILS = getattr(_roce_cute_intrinsics, "CTRL16_ACTIVE_RAILS", None)
+ROCE_MAX_RAILS = getattr(_roce_cute_intrinsics, "ROCE_MAX_RAILS", None)
 
 from hyperflare_recipes.components._roce_mhc_post_y_norm_cute import (
     _mhc_grid_blocks,
@@ -89,7 +92,8 @@ class _SimulatedRoceRegion:
         ctrl_off = self.layout.ctrl_off
         self.ctrl_u64 = self.region[ctrl_off : ctrl_off + 16].view(torch.uint64).numpy()
         self.ctrl_u32 = self.region[ctrl_off : ctrl_off + 64].view(torch.uint32).numpy()
-        self.ctrl_u32[CTRL16_ACTIVE_RAILS // 4] = self.hca_count
+        if CTRL16_ACTIVE_RAILS is not None:
+            self.ctrl_u32[CTRL16_ACTIVE_RAILS // 4] = self.hca_count
 
     def counter_addresses(self, grid_blocks: int) -> tuple[int, int]:
         cls = int(grid_blocks).bit_length() - 1
@@ -110,9 +114,10 @@ class _SimulatedRoceRegion:
         self.region[start : start + raw.numel()].copy_(raw)
 
     def write_peer_flag(self, peer: int, slot: int, hca: int, seq: int) -> None:
+        rail_stride = ROCE_MAX_RAILS if ROCE_MAX_RAILS is not None else self.hca_count
         off = (
             self.layout.flag_off
-            + ((peer * self.layout.slots + slot) * ROCE_MAX_RAILS + hca)
+            + ((peer * self.layout.slots + slot) * rail_stride + hca)
             * self.layout.flag_stride
         )
         self.region[off : off + 8].view(torch.uint64).numpy()[0] = seq
@@ -284,6 +289,7 @@ def test_fused_mhc_post_y_norm_parity_against_unfused_b12x(
         region.layout.slots,
         region.layout.flag_stride,
         0,
+        hca_count=hca_count,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
         release_dependents=True,
@@ -532,6 +538,7 @@ def test_fused_mhc_unaligned_norm_weight_and_aliasing_safety(norm_dtype: torch.d
         region.layout.slots,
         region.layout.flag_stride,
         0,
+        hca_count=hca_count,
         has_addend=True,
         emit_mxfp8=True,
         release_dependents=False,
@@ -729,6 +736,7 @@ def test_fused_mhc_cross_rank_bit_identical():
             region.layout.slots,
             region.layout.flag_stride,
             0,
+            hca_count=hca_count,
             has_addend=True,
             emit_mxfp8=True,
             release_dependents=True,
@@ -823,6 +831,7 @@ def test_fused_mhc_timeout_and_poison_propagation(
         region.layout.slots,
         region.layout.flag_stride,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=True,
         release_dependents=True,
@@ -1179,6 +1188,7 @@ def test_fused_mhc_partial_pass_tail_and_zero_row_mxfp8():
         region.layout.slots,
         region.layout.flag_stride,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=True,
         release_dependents=False,
@@ -1330,6 +1340,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         2,
         128,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=False,
         release_dependents=False,
@@ -1346,6 +1357,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         2,
         128,
         CompileJob.DEVICE_ORDINAL,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=False,
         release_dependents=False,
@@ -1364,6 +1376,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         2,
         128,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=False,
         release_dependents=False,
@@ -1396,6 +1409,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         2,
         128,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=False,
         release_dependents=False,
@@ -1454,6 +1468,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         2,
         128,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=False,
         release_dependents=False,
@@ -1474,6 +1489,7 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         2,
         128,
         0,
+        hca_count=hca_count,
         has_addend=False,
         emit_mxfp8=False,
         release_dependents=False,
@@ -2263,10 +2279,10 @@ def test_roce_fused_mhc_wait_sinkhorn_flag_launcher_validation_and_sm_guard(monk
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     launcher_wait = get_launcher(
-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=True
+        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, hca_count=2, wait_sinkhorn_flag=True
     )
     launcher_nowait = get_launcher(
-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=False
+        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, hca_count=2, wait_sinkhorn_flag=False
     )
 
     dummy_args = (
@@ -2477,7 +2493,7 @@ def test_roce_fused_mhc_l2_prefetch_timeout_no_deadlock_cuda(tokens: int):
     )
     launcher = get_launcher(
         4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 0,
-        has_addend=False, emit_mxfp8=False, release_dependents=False, has_l2_prefetch=True,
+        hca_count=2, has_addend=False, emit_mxfp8=False, release_dependents=False, has_l2_prefetch=True,
     )
     x = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
     res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16, device=device)
@@ -2566,6 +2582,8 @@ def test_standalone_l2_prefetch_side_stream_cuda_graph_and_compile():
 
 def test_fused_mhc_abi16_single_compiled_kernel_reuses_cubin_across_2_and_1_rails(monkeypatch):
     """One compiled ABI-16 fused mHC launcher runs bit-identically on 2-rail and 1-rail regions."""
+    if CTRL16_ACTIVE_RAILS is None or ROCE_MAX_RAILS is None:
+        pytest.skip("ABI-16 rail-agnostic reuse requires ignition.components.roce ABI-16")
     if torch.cuda.get_device_capability(0)[0] < 12:
         pytest.skip("fused mHC all-reduce requires SM120 or newer")
 
