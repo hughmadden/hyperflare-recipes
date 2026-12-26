@@ -18,8 +18,15 @@ from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+    packed_broadcast_layout,
 )
 from hyperflare_recipes.components.copy_draft import COPY_INPUT_NAMES, CopyDraftInputs
+from hyperflare_recipes.components.vocabulary_sampling import (
+    SUMMARY_WORDS,
+    sampling_policy_uses_filters,
+    verification_summary_words,
+)
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.image_specs import BAILING_IMAGE_SPEC
@@ -150,15 +157,19 @@ def compute_roce_gather_bytes(
     *,
     context_parallel: bool = False,
     decode_tokens: int | None = None,
+    result_bytes: int = 0,
+    vp_summary_bytes: int = 0,
+    logprob_gather_bytes: int = 0,
 ) -> int:
     """Compute per-rank RoCEv2 gather staging bytes for multi-host SM121 (DGX Spark GB10) Orbit."""
     vocab_gather = sample_rows * (VOCABULARY // world_size) * 2
+    base = max(vocab_gather, (result_bytes + 15) // 16 * 16, vp_summary_bytes, logprob_gather_bytes)
     if not context_parallel:
-        return vocab_gather
+        return base
     rows = sample_rows if decode_tokens is None else max(sample_rows, decode_tokens)
     head_gather = rows * (64 // world_size) * 576 * 2
     cand_gather = rows * 2048 * 2
-    return max(vocab_gather, head_gather, cand_gather)
+    return max(base, head_gather, cand_gather)
 
 
 def build_graph_input_fields(
@@ -300,6 +311,20 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.copy_drafting
 
     @property
+    def vocabulary_parallel_sampling(self) -> bool:
+        return self.parameters.vocabulary_parallel_sampling
+
+    @property
+    def use_vocabulary_parallel_sampling(self) -> bool:
+        return bool(self.drafting and self.vocabulary_parallel_sampling and len(self.devices) > 1)
+
+    @property
+    def copy_draft_widths(self) -> tuple[int, ...]:
+        if not (self.use_vocabulary_parallel_sampling and self.copy_drafting):
+            return ()
+        return (8,)
+
+    @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill.enabled
 
@@ -382,6 +407,7 @@ class PreparationConfig(BasePreparationConfig):
                 self.request_capacity,
                 *(p for _, p in self.packed_speculative_shapes),
                 *(p for _, _, p in self.speculative_round_shapes),
+                *self.copy_draft_widths,
             )
         )
 
@@ -395,6 +421,7 @@ class PreparationConfig(BasePreparationConfig):
                     for b, p in self.packed_speculative_shapes
                 ),
                 *(b * w for b, w, _ in self.speculative_round_shapes),
+                *self.copy_draft_widths,
             )
         )
 
@@ -408,7 +435,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self) -> int:
-        return max(self.speculative_widths) if self.drafting else 1
+        return max((*self.speculative_widths, *self.copy_draft_widths)) if self.drafting else 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Bailing33Parameters):
@@ -546,6 +573,7 @@ def prepare_rank(
     model_config = Bailing33Config.load(snapshot)
     model_config.validate_shard(shard)
 
+    use_vp_sampling = config.use_vocabulary_parallel_sampling
     with transient_storage_context(core_storage):
         weights = Bailing33Weights.load(
             manifest,
@@ -556,6 +584,7 @@ def prepare_rank(
             expert_activation=config.expert_activation,
             scale_compression=config.scale_compression,
             dspark_manifest=draft_manifest,
+            vocabulary_parallel_sampling=use_vp_sampling,
         )
     model_config = weights.config
     torch.cuda.empty_cache()
@@ -622,16 +651,60 @@ def prepare_rank(
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = None
+        sampling_collective = logprob_collective = result_collective = None
+        verification_sampling_collectives: dict[int, object] = {}
+        verification_samples = max(slots, config.decode_samples)
+        result_layouts = ()
+        if config.drafting:
+            from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast
+            from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+            max_batch = max(config.batch_capacities)
+            max_width = max((*config.speculative_widths, *config.copy_draft_widths))
+            result_layouts = (SpeculativeAcceptance.broadcast_layout(max_batch, max_width),)
+            if config.draft_tokens > 0:
+                result_layouts += (PreparedDraftBlockBroadcast.broadcast_layout(max_batch, config.draft_tokens),)
         if coordinator is not None and coordinator.spans_hosts:
-            # Multi-host DGX Spark (SM121) 4x TP4 RoCEv2 Orbit.
+            # Multi-host DGX Spark (SM121) 4x TP4 RoCEv2 Orbit: share one ordered RoCE channel.
             draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
             decode_cap = max(slots, config.decode_tokens, draft_rows)
-            gather_rows = max(slots, config.decode_samples, draft_rows, config.packed_prefill_max_batch)
+            gather_rows = (
+                max(slots, config.packed_prefill_max_batch)
+                if use_vp_sampling
+                else max(slots, config.decode_samples, draft_rows, config.packed_prefill_max_batch)
+            )
+            result_bytes = max(
+                (packed_broadcast_layout(layout.values())[1] for layout in result_layouts),
+                default=0,
+            )
+            if config.drafting and config.packed_verification and config.draft_tokens > 0:
+                conf_bytes = packed_broadcast_layout(
+                    (
+                        ((slots, config.draft_tokens), torch.float32),
+                        ((slots,), torch.int64),
+                        ((slots,), torch.int32),
+                        ((slots,), torch.bool),
+                        ((slots,), torch.bool),
+                    )
+                )[1]
+                result_bytes = max(result_bytes, conf_bytes)
+            vp_summary_bytes = 0
+            logprob_gather_bytes = 0
+            if use_vp_sampling:
+                vp_widths = (*config.speculative_widths, *config.copy_draft_widths)
+                vp_summary_bytes = max(
+                    verification_samples * SUMMARY_WORDS * 4,
+                    *(w * verification_summary_words(w) * 4 for w in vp_widths),
+                )
+                logprob_gather_bytes = verification_samples * 512 * 2
             gather_bytes = compute_roce_gather_bytes(
                 world_size,
                 gather_rows,
                 context_parallel=False,
                 decode_tokens=decode_cap,
+                result_bytes=result_bytes,
+                vp_summary_bytes=vp_summary_bytes,
+                logprob_gather_bytes=logprob_gather_bytes,
             )
             collective = prefill_collective = vocabulary_collective = create_roce_runtime(
                 group,
@@ -645,6 +718,19 @@ def prepare_rank(
                 core_storage=core_storage,
                 varlen_bytes=0,
             )
+            if config.drafting:
+                result_collective = collective
+            if use_vp_sampling:
+                sampling_collective = collective
+                logprob_collective = collective
+                for words in sorted(
+                    {
+                        verification_summary_words(w)
+                        for w in config.copy_draft_widths
+                        if verification_summary_words(w) > SUMMARY_WORDS
+                    }
+                ):
+                    verification_sampling_collectives[words] = collective
         elif group is not None:
             draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
             ar_tokens = max(
@@ -668,13 +754,55 @@ def prepare_rank(
                 hidden_size=model_config.hidden_size,
                 ipc=ipc,
             )
+            vocab_rows = (
+                max(slots, config.packed_prefill_max_batch)
+                if use_vp_sampling
+                else max(slots, config.decode_samples, draft_rows, config.packed_prefill_max_batch)
+            )
             vocabulary_collective = create_all_gather_runtime(
                 group,
                 device,
-                max_rows=max(slots, config.decode_samples, draft_rows, config.packed_prefill_max_batch),
+                max_rows=vocab_rows,
                 columns=VOCABULARY,
                 ipc=ipc,
             )
+            if result_layouts:
+                result_collective = create_result_broadcast_runtime(
+                    group,
+                    device,
+                    layouts=result_layouts,
+                    ipc=ipc,
+                )
+            if use_vp_sampling:
+                sampling_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=verification_samples,
+                    columns=64 * world_size,
+                    ipc=ipc,
+                )
+                logprob_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=verification_samples,
+                    columns=512 * world_size,
+                    ipc=ipc,
+                )
+                for words in sorted(
+                    {
+                        verification_summary_words(w)
+                        for w in config.copy_draft_widths
+                        if verification_summary_words(w) > SUMMARY_WORDS
+                    }
+                ):
+                    max_w = max(w for w in config.copy_draft_widths if verification_summary_words(w) == words)
+                    verification_sampling_collectives[words] = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=max(verification_samples, max_w),
+                        columns=words * 2 * world_size,
+                        ipc=ipc,
+                    )
 
         tuning_payload = {
             "config": json.loads((snapshot / "config.json").read_text()),
@@ -685,7 +813,9 @@ def prepare_rank(
             "vision": vision_enabled,
             "dspark": config.drafting,
             "packed_verification": config.packed_verification,
+            "vocabulary_parallel_sampling": use_vp_sampling,
             "copy_drafting": bool(config.drafting and config.copy_drafting),
+            "copy_draft_widths": list(config.copy_draft_widths),
             "packed_prefill": config.packed_prefill,
         }
         forward_namespace: dict[str, object] = {}
@@ -755,6 +885,14 @@ def prepare_rank(
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        csa_proj = next(
+            layer.attention["csa_input_proj"]
+            for layer in weights.layers
+            if layer.kind == "indexed_attention"
+        )
+        csa_input_width = (
+            int(csa_proj.shape[0]) if isinstance(csa_proj, torch.Tensor) else int(csa_proj.out_features)
+        )
         prefill_storage = DecoderScratch.allocate(
             config.prefill_chunk_size,
             blocks,
@@ -762,6 +900,7 @@ def prepare_rank(
             device,
             shard=shard,
             sample_rows=max(1, config.packed_prefill_max_batch),
+            csa_input_width=csa_input_width,
         )
         decoder_storage = DecoderScratch.allocate(
             max(slots, config.decode_tokens),
@@ -770,6 +909,7 @@ def prepare_rank(
             device,
             shard=shard,
             sample_rows=max(slots, config.decode_samples),
+            csa_input_width=csa_input_width,
         )
         speculation = None
         copy_inputs = None
@@ -777,10 +917,14 @@ def prepare_rank(
         if config.drafting:
             from .dspark import SpeculativePreparation
 
-            if config.copy_drafting and config.draft_tokens > 0:
+            max_copy_drafts = max(
+                (config.draft_tokens, *(w - 1 for w in config.copy_draft_widths)),
+                default=0,
+            )
+            if config.copy_drafting and max_copy_drafts > 0:
                 copy_inputs = CopyDraftInputs.allocate(
                     slots,
-                    max_drafts=config.draft_tokens,
+                    max_drafts=max_copy_drafts,
                     device=device,
                     persistent=True,
                 )
@@ -805,6 +949,15 @@ def prepare_rank(
                 max_cache_pages=max_cache_pages,
                 page_tokens=config.page_tokens,
                 copy_inputs=copy_inputs,
+                vocabulary_parallel_sampling=use_vp_sampling,
+                vocabulary_filter_targets=sampling_policy_uses_filters(RECIPE.sampling_defaults),
+                sampling_runtime=sampling_collective,
+                logprob_runtime=logprob_collective,
+                result_runtime=result_collective,
+                verification_sampling_runtimes=verification_sampling_collectives,
+                share_vocabulary_columns=True,
+                stage_markov_rows=use_vp_sampling,
+                logprob_single_exchange=True,
             )
 
     modes = serving_modes(config.drafting, config.mtp_only)
@@ -818,7 +971,7 @@ def prepare_rank(
         len(config.speculative_shapes) + len(config.packed_speculative_shapes)
         if config.packed_verification
         else len(config.speculative_round_shapes)
-    )
+    ) + len(config.copy_draft_widths)
     graph_count = (
         len(modes)
         * (
@@ -846,6 +999,7 @@ def prepare_rank(
             copy_proposals_supported: bool = False,
             copy_only: bool = False,
             stochastic_copy_exact: bool = False,
+            maintains_draft_cursor: bool | None = None,
         ):
             forwards[name] = function
             signatures[name] = GraphSignature(
@@ -860,6 +1014,7 @@ def prepare_rank(
                 copy_proposals_supported=copy_proposals_supported,
                 copy_only=copy_only,
                 stochastic_copy_exact=stochastic_copy_exact,
+                maintains_draft_cursor=maintains_draft_cursor,
             )
             stage.update(advance=1)
 
@@ -1130,7 +1285,12 @@ def prepare_rank(
                     eff_width = eff_drafts + 1
                     copy_active = bool(config.copy_drafting and eff_drafts >= 1)
                     target_name = f"verification{batch_cap}x{eff_width}-tokens{packed_tokens}"
-                    target_cls = BailingCopyTargetRound if copy_active else PreparedParallelDraftRound
+                    # Under VP sampling, PreparedVocabularyBlockVerification handles copy_offered_mask natively.
+                    target_cls = (
+                        PreparedParallelDraftRound
+                        if (use_vp_sampling or not copy_active)
+                        else BailingCopyTargetRound
+                    )
                     target = target_cls(
                         speculation,
                         batch_cap,
@@ -1221,7 +1381,11 @@ def prepare_rank(
                         copy_drafting=copy_active,
                     )
                     name = f"speculative{batch_cap}x{width}-tokens{packed}"
-                    round_cls = BailingCopyTargetRound if copy_active else PreparedParallelDraftRound
+                    round_cls = (
+                        PreparedParallelDraftRound
+                        if (use_vp_sampling or not copy_active)
+                        else BailingCopyTargetRound
+                    )
                     forward = round_cls(
                         speculation,
                         batch_cap,
@@ -1246,6 +1410,49 @@ def prepare_rank(
                         copy_only=False,
                         stochastic_copy_exact=False,
                     )
+
+            for copy_width in sorted(config.copy_draft_widths, reverse=True):
+                name = f"copy-speculative1x{copy_width}"
+                forward = PreparedParallelDraftRound(
+                    speculation,
+                    1,
+                    copy_width,
+                    name,
+                    generate_proposals=False,
+                    point_mass_proposal=True,
+                    copy_drafting=True,
+                    copy_only=True,
+                    target_token_capacity=copy_width,
+                    reported_verification_width=copy_width,
+                    fuse_decode_prologue=True,
+                )
+                forward.prepare()
+                copy_fields = build_graph_input_fields(
+                    forward_inputs,
+                    kind="speculative",
+                    vision_enabled=vision_enabled,
+                    packed_speculative=False,
+                    copy_drafting=True,
+                )
+                copy_only_exact = bool(
+                    getattr(forward, "point_mass_proposal", use_vp_sampling)
+                    and getattr(forward, "vocabulary_parallel", use_vp_sampling)
+                )
+                add(
+                    name,
+                    forward,
+                    "speculative",
+                    1,
+                    copy_width,
+                    copy_fields,
+                    enabled=True,
+                    packed_tokens=copy_width,
+                    draft_tokens=copy_width - 1,
+                    copy_proposals_supported=True,
+                    copy_only=True,
+                    stochastic_copy_exact=copy_only_exact,
+                    maintains_draft_cursor=True,
+                )
 
         admission_fields = tuple(admission.__dataclass_fields__)
         command_fields = tuple(commands.buffers())
@@ -1510,13 +1717,23 @@ def prepare_rank(
         ),
     }
     if config.drafting:
-        server_config.update(
-            speculative_widths=config.speculative_widths,
-            speculative_token_capacity=speculative_token_capacity(
+        copy_widths = config.copy_draft_widths
+        exported_spec_widths = (
+            tuple(sorted({*config.speculative_widths, *copy_widths}))
+            if copy_widths
+            else config.speculative_widths
+        )
+        exported_spec_cap = max(
+            speculative_token_capacity(
                 config.max_active,
                 max(config.speculative_widths),
                 config.speculative_token_capacity,
             ),
+            max(copy_widths, default=0),
+        )
+        server_config.update(
+            speculative_widths=exported_spec_widths,
+            speculative_token_capacity=exported_spec_cap,
             speculative_fixed_width=config.speculative_fixed_width,
         )
         memory_report.update(
@@ -1526,7 +1743,9 @@ def prepare_rank(
             packed_speculative_graphs=len(config.packed_speculative_shapes),
             speculative_round_shapes=config.speculative_round_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
+            vocabulary_parallel_sampling=use_vp_sampling,
             copy_drafting=config.copy_drafting,
+            copy_draft_widths=copy_widths,
         )
     resources = (
         weights,
@@ -1549,6 +1768,10 @@ def prepare_rank(
         collective,
         prefill_collective,
         vocabulary_collective,
+        sampling_collective,
+        logprob_collective,
+        result_collective,
+        *verification_sampling_collectives.values(),
         coordinator,
         speculation,
         copy_inputs,
@@ -1566,13 +1789,21 @@ def prepare_rank(
         "vision": "vision",
         "dspark": "dspark",
     }
-    close_resources = (
-        *(() if virtual_pages is None else (virtual_pages,)),
-        *(
-            runtime
-            for runtime in (prefill_collective, vocabulary_collective, collective)
-            if runtime is not None
-        ),
+    close_resources = tuple(
+        dict.fromkeys(
+            item
+            for item in (
+                virtual_pages,
+                sampling_collective,
+                logprob_collective,
+                *verification_sampling_collectives.values(),
+                result_collective,
+                prefill_collective,
+                vocabulary_collective,
+                collective,
+            )
+            if item is not None
+        )
     )
     model = PreparedModel(
         rebuild_weights=declare_weights(weights, components=rebuild_components),

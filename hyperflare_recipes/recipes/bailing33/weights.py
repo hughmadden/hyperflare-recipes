@@ -185,6 +185,7 @@ class Bailing33Weights:
         scale_compression: str | None = None,
         dspark_manifest=None,
         dspark_config=None,
+        vocabulary_parallel_sampling: bool = False,
     ) -> Bailing33Weights:
         device = torch.device(device)
         if device.type != "cuda":
@@ -245,6 +246,7 @@ class Bailing33Weights:
                 shard=shard,
                 target_embedding=embedding,
                 target_head=head,
+                vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 progress=progress if shard.rank == 0 else None,
             )
             from dataclasses import replace as _replace
@@ -509,8 +511,10 @@ class BailingWeightLoader(DirectWeightLoader):
         q_b_proj = self.load_dense_block_fp8_group((f"{prefix}.q_b_proj",), row_ranges=(q_rows,))
         dense = self.load_dense_block_fp8_group((f"{prefix}.dense",), column_range=v_cols)
 
-        # Fuse all 5 BF16 hidden->CSA/indexer projections (kv_a[576], g_proj[H], wk[128], wk_gate[128],
-        # weights_proj[32]) into one [864 + H, 4096] BF16 GEMM (cuts 45 -> 9 launches across 9 CSA layers).
+        # Fuse all 5 hidden->CSA/indexer projections (kv_a[576], g_proj[H], wk[128], wk_gate[128],
+        # weights_proj[32]) into one [864 + H, 4096] GEMM (45 -> 9 launches across 9 CSA layers).
+        # On SM120/SM121, zero-pad rows to the next multiple of 32 (e.g. 880 -> 896 at TP4) and
+        # quantize to MXFP8 (retain_scale_rows=False) for native W8A16/W8A8 throughput.
         idx_prefix = f"{prefix}.indexer"
         kv_a_proj = self.load_block_fp8_as_bf16(f"{prefix}.kv_a_proj_with_mqa", temporary=True)
         g_proj = self.load_tensor(f"{prefix}.g_proj.weight", extent=slice(h0, h1), temporary=True)
@@ -522,16 +526,24 @@ class BailingWeightLoader(DirectWeightLoader):
             ),
             temporary=True,
         )
-        csa_input_proj = persistent_cat(
-            (
-                kv_a_proj,
-                g_proj.to(torch.bfloat16),
-                idx_wk.to(torch.bfloat16),
-                idx_wk_gate.to(torch.bfloat16),
-                idx_weights_proj.to(torch.bfloat16),
-            ),
-            dim=0,
+        csa_parts = (
+            kv_a_proj,
+            g_proj.to(torch.bfloat16),
+            idx_wk.to(torch.bfloat16),
+            idx_wk_gate.to(torch.bfloat16),
+            idx_weights_proj.to(torch.bfloat16),
         )
+        if self.dense_mxfp8:
+            csa_bf16 = torch.cat(csa_parts, dim=0)
+            del kv_a_proj, g_proj, idx_wk, idx_wk_gate, idx_weights_proj, csa_parts
+            unpadded_rows = int(csa_bf16.shape[0])
+            padded_rows = ((unpadded_rows + 31) // 32) * 32
+            if padded_rows > unpadded_rows:
+                csa_bf16 = torch.nn.functional.pad(csa_bf16, (0, 0, 0, padded_rows - unpadded_rows))
+            csa_input_proj: object = quantize_bf16_linear_as_mxfp8(csa_bf16, retain_scale_rows=False)
+            del csa_bf16
+        else:
+            csa_input_proj = persistent_cat(csa_parts, dim=0)
 
         w_kc = self.load_tensor(f"{prefix}.w_kc", extent=slice(h0, h1))
         w_vc = self.load_tensor(f"{prefix}.w_vc", extent=slice(h0, h1))

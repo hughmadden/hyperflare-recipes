@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+import itertools
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -31,12 +33,13 @@ from b12x.attention import dense_mla
 from b12x.preparation import PreparedCall
 from flashinfer.triton.norm import fused_add_rms_norm, rms_norm
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce, order_barrier
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.kda_speculation import KDARecords, PreparedKDAReplay
 from hyperflare_recipes.components.linear import (
     BatchedUnquantizedProjection,
+    QuantizedProjection,
     UnquantizedProjection,
     prepare_projection,
 )
@@ -53,6 +56,8 @@ from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
+from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
 from .contract import VOCABULARY
@@ -61,33 +66,49 @@ from .dspark_config import BailingDSparkConfig
 from .dspark_weights import BailingDSparkWeights, DSparkLayerWeights
 from .indexer import IndexMetadata
 from .mla import PreparedHeadGate, _apply_bailing_mrope_interleave, bailing_inv_freq
+from .pool import DSPARK_FP8_PAGE_BYTES
 from .state import DecoderMetadata
 
 DSPARK_PAGE_SIZE = 64
 DSPARK_SWA_WINDOW = 2048
-# 33 * 64 = 2112 >= 2048 + 5 (covers full SWA-2048 history + 5-token proposal block).
-DSPARK_PAGES_PER_ROW = (DSPARK_SWA_WINDOW + 5 + DSPARK_PAGE_SIZE - 1) // DSPARK_PAGE_SIZE
+DSPARK_RING_PAGES = DSPARK_SWA_WINDOW // DSPARK_PAGE_SIZE
+DSPARK_TAIL_PAGES = 2
+# 32 ring pages (2048 tok) + 2 tail pages (up to 63 partial-page + 5 block tokens <= 68 <= 128).
+DSPARK_PAGES_PER_ROW = DSPARK_RING_PAGES + DSPARK_TAIL_PAGES
+
+
+def _projection_out_features(weight) -> int:
+    return int(weight.shape[0]) if isinstance(weight, torch.Tensor) else int(weight.out_features)
 
 
 @triton.jit
-def _write_dspark_latent_ring_kernel(
-    KNope,
-    KRope,
+def _bailing_dspark_kv_commit_3l_kernel(
+    Latents,
+    KvNormWeights,
+    InvFreq,
     Positions,
+    Positions3D,
     Requests,
     Starts,
     Counts,
     StateRows,
-    Ring,
-    knope_stride,
-    krope_stride,
+    MemoryCapacity,
+    Ring0,
+    Ring1,
+    Ring2,
+    latents_stride,
+    pos3d_stride0,
+    pos3d_stride1,
     ring_row_stride,
     ring_pos_stride,
+    EPS: tl.constexpr,
     WINDOW: tl.constexpr,
-    MAX_SLOTS: tl.constexpr,
+    HW_SECTION: tl.constexpr,
+    STORE_FP8: tl.constexpr,
 ):
-    """Write accepted target context latent records ``[512 + 64]`` BF16 into SWA-2048 ring."""
+    """Fused 3-layer DSpark KV commit: early-exit rejected tokens + RMSNorm(512) + 3D MRoPE(64) + FP8/BF16 ring write."""
     tok = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1).to(tl.int64)
     pos = tl.load(Positions + tok).to(tl.int64)
     if pos < 0:
         return
@@ -99,21 +120,134 @@ def _write_dspark_latent_ring_kernel(
     if (offset < min_offset) | (offset >= cnt):
         return
     slot = tl.load(StateRows + req).to(tl.int64)
-    if (slot < 0) | (slot >= MAX_SLOTS):
+    max_slots = tl.load(MemoryCapacity).to(tl.int64)
+    if (slot < 0) | (slot >= max_slots):
         return
-    ring_pos = pos % WINDOW
-    dst = Ring + slot * ring_row_stride + ring_pos * ring_pos_stride
+
+    src = Latents + tok * latents_stride + layer * 576
     c512 = tl.arange(0, 512)
-    kn = tl.load(KNope + tok * knope_stride + c512)
-    tl.store(dst + c512, kn)
-    c64 = tl.arange(0, 64)
-    kr = tl.load(KRope + tok * krope_stride + c64)
-    tl.store(dst + 512 + c64, kr)
+    x = tl.load(src + c512).to(tl.float32)
+    w = tl.load(KvNormWeights + layer * 512 + c512).to(tl.float32)
+    rms = tl.rsqrt(tl.sum(x * x, axis=0) / 512.0 + EPS)
+    # Match flashinfer.triton.norm.rms_norm(..., round_before_weight=True) bit-for-bit.
+    normed_bf16 = (x * rms).to(tl.bfloat16).to(tl.float32)
+    nope_bf16 = (w * normed_bf16).to(tl.bfloat16)
+
+    # Match b12x.attention.mla_mrope._bailing_mrope_interleave_kernel bit-for-bit.
+    p = tl.arange(0, 32)
+    pos_t = tl.load(Positions3D + tok * pos3d_stride1).to(tl.float32)
+    pos_h = tl.load(Positions3D + pos3d_stride0 + tok * pos3d_stride1).to(tl.float32)
+    pos_w = tl.load(Positions3D + 2 * pos3d_stride0 + tok * pos3d_stride1).to(tl.float32)
+    is_hw = p < HW_SECTION
+    is_h = is_hw & ((p & 1) == 0)
+    pos_p = tl.where(is_hw, tl.where(is_h, pos_h, pos_w), pos_t)
+    freq = tl.load(InvFreq + p).to(tl.float32)
+    angle = pos_p * freq
+    c = tl.cos(angle).to(tl.bfloat16).to(tl.float32)
+    s = tl.sin(angle).to(tl.bfloat16).to(tl.float32)
+    d64 = tl.arange(0, 64)
+    vec = tl.load(src + 512 + d64)
+    x_even, x_odd = tl.split(tl.reshape(vec, (32, 2)))
+    xe = x_even.to(tl.float32)
+    xo = x_odd.to(tl.float32)
+    t_ec = (xe * c).to(tl.bfloat16).to(tl.float32)
+    t_os = (xo * s).to(tl.bfloat16).to(tl.float32)
+    t_oc = (xo * c).to(tl.bfloat16).to(tl.float32)
+    t_es = (xe * s).to(tl.bfloat16).to(tl.float32)
+    o_even = (t_ec - t_os).to(tl.bfloat16)
+    o_odd = (t_oc + t_es).to(tl.bfloat16)
+    rope_bf16 = tl.reshape(tl.join(o_even, o_odd), (64,))
+
+    ring_pos = pos % WINDOW
+    ring_ptr = tl.where(layer == 0, Ring0, tl.where(layer == 1, Ring1, Ring2))
+    dst = ring_ptr + slot * ring_row_stride + ring_pos * ring_pos_stride
+    if STORE_FP8:
+        nope_q = tl.minimum(tl.maximum(nope_bf16.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv).to(
+            tl.uint8, bitcast=True
+        )
+        rope_q = tl.minimum(tl.maximum(rope_bf16.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv).to(
+            tl.uint8, bitcast=True
+        )
+        tl.store(dst + c512, nope_q)
+        tl.store(dst + 512 + d64, rope_q)
+    else:
+        tl.store(dst + c512, nope_bf16)
+        tl.store(dst + 512 + d64, rope_bf16)
+
+
+def bailing_dspark_kv_commit_3l_reference(
+    latents: torch.Tensor,
+    kv_norm_weights: torch.Tensor,
+    inv_freq: torch.Tensor,
+    positions: torch.Tensor,
+    positions_3d: torch.Tensor,
+    requests: torch.Tensor,
+    starts: torch.Tensor,
+    counts: torch.Tensor,
+    state_rows: torch.Tensor,
+    memory_capacity: torch.Tensor,
+    rings: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    eps: float = 1e-6,
+    window: int = DSPARK_SWA_WINDOW,
+    mrope_section: tuple[int, int, int] = (8, 12, 12),
+) -> None:
+    """CPU/reference implementation of ``_bailing_dspark_kv_commit_3l_kernel``."""
+    tokens = int(latents.shape[0])
+    max_slots = int(memory_capacity[0].item())
+    hw_section = int(mrope_section[1]) + int(mrope_section[2])
+    p = torch.arange(32, dtype=torch.int64, device=latents.device)
+    axis = torch.where(p < hw_section, torch.where((p & 1) == 0, 1, 2), 0)
+    lat_3l = latents.view(tokens, 3, 576)
+
+    for tok in range(tokens):
+        pos = int(positions[tok].item())
+        if pos < 0:
+            continue
+        req = int(requests[tok].item())
+        start = int(starts[req].item())
+        cnt = int(counts[req].item())
+        offset = pos - start
+        min_offset = max(cnt - window, 0)
+        if offset < min_offset or offset >= cnt:
+            continue
+        slot = int(state_rows[req].item())
+        if slot < 0 or slot >= max_slots:
+            continue
+        pos_sel = positions_3d[axis, tok].to(torch.float32)
+        angles = pos_sel * inv_freq.to(torch.float32)
+        c = torch.cos(angles).to(torch.bfloat16).to(torch.float32)
+        s = torch.sin(angles).to(torch.bfloat16).to(torch.float32)
+        ring_pos = pos % window
+        for layer in range(3):
+            row = lat_3l[tok, layer]
+            x = row[:512].to(torch.float32)
+            w = kv_norm_weights[layer].to(torch.float32)
+            rms = torch.rsqrt((x * x).mean() + eps)
+            nope_bf16 = (w * (x * rms).to(torch.bfloat16).to(torch.float32)).to(torch.bfloat16)
+
+            rope_pairs = row[512:].view(32, 2).to(torch.float32)
+            xe, xo = rope_pairs[:, 0], rope_pairs[:, 1]
+            t_ec = (xe * c).to(torch.bfloat16).to(torch.float32)
+            t_os = (xo * s).to(torch.bfloat16).to(torch.float32)
+            t_oc = (xo * c).to(torch.bfloat16).to(torch.float32)
+            t_es = (xe * s).to(torch.bfloat16).to(torch.float32)
+            o_even = (t_ec - t_os).to(torch.bfloat16)
+            o_odd = (t_oc + t_es).to(torch.bfloat16)
+            rope_bf16 = torch.stack((o_even, o_odd), dim=-1).reshape(64)
+
+            ring = rings[layer]
+            if ring.dtype == torch.float8_e4m3fn:
+                ring[slot, ring_pos, :512].copy_(nope_bf16.to(torch.float32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+                ring[slot, ring_pos, 512:].copy_(rope_bf16.to(torch.float32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+            else:
+                ring[slot, ring_pos, :512].copy_(nope_bf16)
+                ring[slot, ring_pos, 512:].copy_(rope_bf16)
 
 
 @triton.jit
-def _stage_dspark_swa_pages_kernel(
-    Ring,
+def _stage_dspark_swa_tail_kernel(
+    CacheU8,
     CurKNope,
     CurKRope,
     Starts,
@@ -121,59 +255,149 @@ def _stage_dspark_swa_pages_kernel(
     StateRows,
     QStartLoc,
     LiveSeqs,
-    StagedPages,
+    MemoryCapacity,
+    PageTableOut,
     LengthsOut,
-    ring_row_stride,
-    ring_pos_stride,
     cur_nope_stride,
     cur_rope_stride,
-    page_stride,
-    slot_stride,
+    pt_row_stride,
+    SLOT_STRIDE_PAGES: tl.constexpr,
+    PAGE_BYTES: tl.constexpr,
     WINDOW: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     PAGES_PER_ROW: tl.constexpr,
     MAX_TOKENS: tl.constexpr,
-    MAX_SLOTS: tl.constexpr,
 ):
-    """Stage ``[committed SWA-2048 history, current 5-token block]`` into contiguous BF16 pages (1 CTA per 64-tok page)."""
+    """Zero-copy permutation-invariant SWA-2048 ring paging into FP8 ``draft{idx}.tail`` (1 CTA per seq)."""
     r = tl.program_id(0).to(tl.int64)
-    page_in_row = tl.program_id(1).to(tl.int64)
+    pt_row = PageTableOut + r * pt_row_stride
+    p_all = tl.arange(0, 64)
+    tl.store(pt_row + p_all, tl.zeros((64,), dtype=tl.int32), mask=p_all < PAGES_PER_ROW)
     live_seqs = tl.load(LiveSeqs).to(tl.int64)
     if r >= live_seqs:
-        if page_in_row == 0:
-            tl.store(LengthsOut + r, tl.zeros((), dtype=tl.int32))
+        tl.store(LengthsOut + r, tl.zeros((), dtype=tl.int32))
         return
-    start = tl.load(Starts + r).to(tl.int64)
     length = tl.load(Lengths + r).to(tl.int64)
-    prefix = tl.minimum(tl.maximum(start, 0), WINDOW)
-    total = tl.where(length > 0, prefix + length, 0)
-    if page_in_row == 0:
-        tl.store(LengthsOut + r, total.to(tl.int32))
-    page_base = page_in_row * PAGE_SIZE
-    if page_base >= total:
+    if length <= 0:
+        tl.store(LengthsOut + r, tl.zeros((), dtype=tl.int32))
         return
+    start = tl.maximum(tl.load(Starts + r).to(tl.int64), 0)
     state_row = tl.load(StateRows + r).to(tl.int64)
-    safe_slot = tl.minimum(tl.maximum(state_row, 0), MAX_SLOTS - 1)
+    max_slots = tl.maximum(tl.load(MemoryCapacity).to(tl.int64), 1)
+    safe_slot = tl.minimum(tl.maximum(state_row, 0), max_slots - 1)
+    ring_base = safe_slot * SLOT_STRIDE_PAGES
     q_start = tl.load(QStartLoc + r).to(tl.int64)
-    dst_page = r * PAGES_PER_ROW + page_in_row
-    dst_page_ptr = StagedPages + dst_page * page_stride
-    ring_slot_ptr = Ring + safe_slot * ring_row_stride
     c512 = tl.arange(0, 512)
     c64 = tl.arange(0, 64)
-    page_end = tl.minimum(page_base + PAGE_SIZE, total)
-    count = (page_end - page_base).to(tl.int32)
-    for pos_in_page in range(0, count):
-        off = page_base + pos_in_page
-        dst = dst_page_ptr + pos_in_page * slot_stride
-        if off < prefix:
-            ring_pos = (start - prefix + off) % WINDOW
-            src = ring_slot_ptr + ring_pos * ring_pos_stride
-            tl.store(dst + c512, tl.load(src + c512))
-            tl.store(dst + 512 + c64, tl.load(src + 512 + c64))
+    tail_ptr = CacheU8 + (ring_base + 32) * PAGE_BYTES
+    p32 = tl.arange(0, 32)
+    count = length.to(tl.int32)
+    if start >= WINDOW:
+        # Full SWA-2048 steady state: ZERO history copy! Point pages 0..31 directly at the ring.
+        tl.store(pt_row + p32, (ring_base + p32).to(tl.int32))
+        tl.store(pt_row + 32, (ring_base + 32).to(tl.int32))
+        for i in range(0, count):
+            tok = tl.minimum(tl.maximum(q_start + i, 0), MAX_TOKENS - 1)
+            kn = tl.load(CurKNope + tok * cur_nope_stride + c512).to(tl.float32)
+            kr = tl.load(CurKRope + tok * cur_rope_stride + c64).to(tl.float32)
+            kn_q = tl.minimum(tl.maximum(kn, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            kr_q = tl.minimum(tl.maximum(kr, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            dst = tail_ptr + i * 576
+            tl.store(dst + c512, kn_q)
+            tl.store(dst + 512 + c64, kr_q)
+        tl.store(LengthsOut + r, (WINDOW + length).to(tl.int32))
+    else:
+        # Short prefix (< 2048): reuse full_pages ring pages zero-copy, stage only rem (< 64) + length into tail.
+        full_pages = start // PAGE_SIZE
+        rem = start - full_pages * PAGE_SIZE
+        tl.store(pt_row + p32, (ring_base + p32).to(tl.int32), mask=p32 < full_pages)
+        tl.store(pt_row + full_pages, (ring_base + 32).to(tl.int32))
+        if rem + length > PAGE_SIZE:
+            tl.store(pt_row + full_pages + 1, (ring_base + 33).to(tl.int32))
+        src_partial_ptr = CacheU8 + (ring_base + full_pages) * PAGE_BYTES
+        rem_i32 = rem.to(tl.int32)
+        for j in range(0, rem_i32):
+            off = j * 576
+            tl.store(tail_ptr + off + c512, tl.load(src_partial_ptr + off + c512))
+            tl.store(tail_ptr + off + 512 + c64, tl.load(src_partial_ptr + off + 512 + c64))
+        for i in range(0, count):
+            tok = tl.minimum(tl.maximum(q_start + i, 0), MAX_TOKENS - 1)
+            kn = tl.load(CurKNope + tok * cur_nope_stride + c512).to(tl.float32)
+            kr = tl.load(CurKRope + tok * cur_rope_stride + c64).to(tl.float32)
+            kn_q = tl.minimum(tl.maximum(kn, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            kr_q = tl.minimum(tl.maximum(kr, -448.0), 448.0).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+            dst = tail_ptr + (rem + i) * 576
+            tl.store(dst + c512, kn_q)
+            tl.store(dst + 512 + c64, kr_q)
+        tl.store(LengthsOut + r, (start + length).to(tl.int32))
+
+
+def stage_dspark_swa_tail_reference(
+    cache_fp8: torch.Tensor,
+    cur_k_nope: torch.Tensor,
+    cur_k_rope: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+    state_rows: torch.Tensor,
+    q_start_loc: torch.Tensor,
+    live_seqs: torch.Tensor,
+    memory_capacity: torch.Tensor,
+    page_table_out: torch.Tensor,
+    lengths_out: torch.Tensor,
+    *,
+    slot_stride_pages: int,
+    window: int = DSPARK_SWA_WINDOW,
+    page_size: int = DSPARK_PAGE_SIZE,
+) -> None:
+    """CPU/reference implementation of ``_stage_dspark_swa_tail_kernel``."""
+    rows = int(starts.numel())
+    max_tokens = int(cur_k_nope.shape[0])
+    max_slots = max(int(memory_capacity[0].item()), 1)
+    live = int(live_seqs[0].item())
+    page_table_out.zero_()
+    for r in range(rows):
+        if r >= live:
+            lengths_out[r] = 0
+            continue
+        length = int(lengths[r].item())
+        if length <= 0:
+            lengths_out[r] = 0
+            continue
+        start = max(int(starts[r].item()), 0)
+        safe_slot = min(max(int(state_rows[r].item()), 0), max_slots - 1)
+        ring_base = safe_slot * slot_stride_pages
+        q_start = int(q_start_loc[r].item())
+        if start >= window:
+            for p in range(32):
+                page_table_out[r, p] = ring_base + p
+            page_table_out[r, 32] = ring_base + 32
+            for i in range(length):
+                tok = min(max(q_start + i, 0), max_tokens - 1)
+                kn = cur_k_nope[tok].to(torch.float32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                kr = cur_k_rope[tok].to(torch.float32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                cache_fp8[ring_base + 32, i, :512].copy_(kn)
+                cache_fp8[ring_base + 32, i, 512:].copy_(kr)
+            lengths_out[r] = window + length
         else:
-            tok = tl.minimum(tl.maximum(q_start + (off - prefix), 0), MAX_TOKENS - 1)
-            tl.store(dst + c512, tl.load(CurKNope + tok * cur_nope_stride + c512))
-            tl.store(dst + 512 + c64, tl.load(CurKRope + tok * cur_rope_stride + c64))
+            full_pages = start // page_size
+            rem = start - full_pages * page_size
+            for p in range(full_pages):
+                page_table_out[r, p] = ring_base + p
+            page_table_out[r, full_pages] = ring_base + 32
+            if rem + length > page_size:
+                page_table_out[r, full_pages + 1] = ring_base + 33
+            for j in range(rem):
+                cache_fp8[ring_base + 32, j].copy_(cache_fp8[ring_base + full_pages, j])
+            for i in range(length):
+                tok = min(max(q_start + i, 0), max_tokens - 1)
+                kn = cur_k_nope[tok].to(torch.float32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                kr = cur_k_rope[tok].to(torch.float32).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                dst_idx = rem + i
+                dst_page = ring_base + 32 + (dst_idx // page_size)
+                dst_slot = dst_idx % page_size
+                cache_fp8[dst_page, dst_slot, :512].copy_(kn)
+                cache_fp8[dst_page, dst_slot, 512:].copy_(kr)
+            lengths_out[r] = start + length
 
 
 @triton.jit
@@ -330,8 +554,82 @@ class PreparedBailingDSpark:
         return F.rms_norm(projected, (projected.shape[-1],), self.weights.target_norm, self.eps)
 
 
+_BAILING_CONTEXT_HANDLES = itertools.count(1)
+_BAILING_CONTEXT_OWNERS: weakref.WeakValueDictionary[int, "PreparedBailingDSparkContext"] = weakref.WeakValueDictionary()
+
+
+@torch.library.custom_op(
+    "flare::start_bailing_dspark_context",
+    mutates_args=("projected", "context", "latents", "target_ws", "kv_ws", "bases"),
+)
+def _start_bailing_dspark_context(
+    auxiliary: torch.Tensor,
+    projected: torch.Tensor,
+    context: torch.Tensor,
+    latents: torch.Tensor,
+    target_ws: torch.Tensor,
+    kv_ws: torch.Tensor,
+    bases: list[torch.Tensor],
+    handle: int,
+    stream: int,
+) -> None:
+    """Overlap target_proj -> target_norm -> context_kv_proj on auxiliary_stream with sampling + KDA replay."""
+    owner = _BAILING_CONTEXT_OWNERS[handle]
+    if auxiliary.is_cuda and stream != 0:
+        aux = torch.cuda.ExternalStream(stream, device=auxiliary.device)
+        aux.wait_stream(torch.cuda.current_stream(auxiliary.device))
+        with torch.cuda.stream(aux):
+            owner._run_prepare_eager(auxiliary, projected, context, latents, target_ws, kv_ws, bases)
+    else:
+        owner._run_prepare_eager(auxiliary, projected, context, latents, target_ws, kv_ws, bases)
+
+
+@_start_bailing_dspark_context.register_fake
+def _fake_start_bailing_dspark_context(
+    auxiliary, projected, context, latents, target_ws, kv_ws, bases, handle, stream
+):
+    pass
+
+
+@torch.library.custom_op(
+    "flare::join_bailing_dspark_context",
+    mutates_args=("projected", "context", "latents", "target_ws", "kv_ws", "bases"),
+)
+def _join_bailing_dspark_context(
+    counts: torch.Tensor,
+    order_dep: torch.Tensor,
+    auxiliary: torch.Tensor,
+    projected: torch.Tensor,
+    context: torch.Tensor,
+    latents: torch.Tensor,
+    target_ws: torch.Tensor,
+    kv_ws: torch.Tensor,
+    bases: list[torch.Tensor],
+    stream: int,
+) -> None:
+    """Join auxiliary_stream after sampling + 63L KDA replay before fused 3-layer FP8 ring commit."""
+    if latents.is_cuda and stream != 0:
+        torch.cuda.current_stream(latents.device).wait_stream(
+            torch.cuda.ExternalStream(stream, device=latents.device)
+        )
+
+
+@_join_bailing_dspark_context.register_fake
+def _fake_join_bailing_dspark_context(
+    counts, order_dep, auxiliary, projected, context, latents, target_ws, kv_ws, bases, stream
+):
+    pass
+
+
 class PreparedBailingDSparkContext:
-    """Project accepted target taps ``[55, 63, 71]`` into all 3 draft SWA-2048 MLA latent rings."""
+    """Project accepted target taps ``[55, 63, 71]`` into all 3 draft SWA-2048 MLA latent rings.
+
+    Uses zero collectives (all weights replicated) so ``target_proj -> target_norm -> context_kv_proj``
+    overlaps cleanly on ``workspace.auxiliary_stream`` with target sampling and 63-layer KDA replay,
+    followed by a single fused 3-layer Norm + centered 3D MRoPE + FP8 ring write kernel on the main stream.
+    """
+
+    side_task = None
 
     def __init__(
         self,
@@ -360,8 +658,9 @@ class PreparedBailingDSparkContext:
             else None
         )
         self.pool = pool
-        self.eps = cfg.eps
-        self.mrope_section = cfg.mrope_section
+        self.eps = float(cfg.eps)
+        self.mrope_section = tuple(cfg.mrope_section)
+        self.hw_section = int(self.mrope_section[1]) + int(self.mrope_section[2])
         self.target_norm = draft.target_norm
         self.inv_freq = persistent_copy(bailing_inv_freq(rotary_dim=64, theta=cfg.rope_theta, device=device))
 
@@ -395,40 +694,186 @@ class PreparedBailingDSparkContext:
             activation_mode="auto",
         ).functional(session=session)
 
-        self.kv_norms = tuple(layer.attention["kv_a_layernorm.weight"] for layer in draft.layers)
+        kv_norms = [layer.attention["kv_a_layernorm.weight"] for layer in draft.layers]
+        for w in kv_norms:
+            record_numeric_tensor(w)
+        self.kv_norm_weights = persistent_copy(torch.stack(kv_norms, dim=0).contiguous())
+        record_numeric_tensor(self.kv_norm_weights)
         self.rings = tuple(pool.draft_latent(idx) for idx in range(len(draft.layers)))
+        self.store_fp8 = all(r.dtype == torch.float8_e4m3fn for r in self.rings)
 
-        self.mrope_plan = None
-        if device.type == "cuda":
-            from b12x.attention.mla_mrope import plan_bailing_mrope_interleave
-
-            # Bind strided [tokens, 1, 64] view matching latents_all[:, idx, 512:576] (zero .contiguous() clone).
-            k_in = latents.view(tokens, len(draft.layers), 576)[:, 0, 512:576].unsqueeze(1)
-            k_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
-            q_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
-            pos3d = torch.zeros((3, tokens), dtype=torch.int64, device=device)
-            self.mrope_plan = plan_bailing_mrope_interleave(
-                k_in,
-                k_in,
-                pos3d,
-                self.inv_freq,
-                mrope_section=self.mrope_section,
-                q_out=q_out,
-                k_out=k_out,
-            )
-            args = (k_in, q_out, k_in, k_out, pos3d, self.inv_freq)
-            declare(
-                session,
-                (
-                    self.mrope_plan.request(
-                        name=f"{name}.mrope",
-                        prepare_call=lambda st: PreparedCall(run=lambda: st.run(*args)),
-                    ),
-                ),
-            )
+        self.stream = (
+            workspace.auxiliary_stream
+            if isinstance(workspace, ScratchArena) and getattr(workspace, "overlap", False)
+            else None
+        )
+        self.stream_handle = None if self.stream is None else self.stream.cuda_stream
+        self._overlap_supported = bool(
+            not self.tail_slice
+            and device.type == "cuda"
+            and self.stream_handle is not None
+            and len(self.rings) == 3
+            and hasattr(self.target_proj, "allocate")
+            and hasattr(self.target_proj, "run_into")
+            and hasattr(self.context_kv_proj, "allocate")
+            and hasattr(self.context_kv_proj, "run_into")
+        )
+        self._target_base_count = 0
+        self._overlap_handle = None
+        if self._overlap_supported:
+            self._overlap_handle = next(_BAILING_CONTEXT_HANDLES)
+            _BAILING_CONTEXT_OWNERS[self._overlap_handle] = self
 
     def functional(self):
         return self
+
+    def can_overlap_with(self, *other_runtimes) -> bool:
+        """True when side-stream context preparation can overlap (zero collectives -> never conflicts)."""
+        del other_runtimes
+        return self._overlap_supported
+
+    @staticmethod
+    def _allocate_projection(proj, device) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        if isinstance(proj, QuantizedProjection):
+            out, ws, bases = proj.allocate(device)
+            return out, ws, list(bases or ())
+        out = proj.allocate(device)
+        return out, torch.empty((1,), dtype=torch.uint8, device=device), []
+
+    @staticmethod
+    def _run_projection_eager(proj, source, output, workspace, bases) -> None:
+        if isinstance(proj, QuantizedProjection):
+            proj.run_into(source, output, workspace, encoded_bases=tuple(bases) if bases else None)
+        else:
+            proj.run_into(source, output)
+
+    def _run_prepare_eager(
+        self,
+        auxiliary: torch.Tensor,
+        projected: torch.Tensor,
+        context: torch.Tensor,
+        latents: torch.Tensor,
+        target_ws: torch.Tensor,
+        kv_ws: torch.Tensor,
+        bases: list[torch.Tensor],
+    ) -> None:
+        target_bases = bases[: self._target_base_count]
+        kv_bases = bases[self._target_base_count :]
+        self._run_projection_eager(self.target_proj, auxiliary, projected, target_ws, target_bases)
+        rms_norm(projected, self.target_norm, context, self.eps, round_before_weight=True)
+        self._run_projection_eager(self.context_kv_proj, context, latents, kv_ws, kv_bases)
+
+    def start_prepare(self, auxiliary: torch.Tensor, metadata, *, anchors=()):
+        """Launch ``target_proj -> target_norm -> context_kv_proj`` asynchronously on ``auxiliary_stream``."""
+        if not self._overlap_supported:
+            raise RuntimeError("overlapped Ling-3.3-Flash DSpark context preparation is not enabled")
+        del metadata
+        device = auxiliary.device
+        projected, target_ws, target_bases = self._allocate_projection(self.target_proj, device)
+        context = torch.empty_like(projected)
+        latents, kv_ws, kv_bases = self._allocate_projection(self.context_kv_proj, device)
+        self._target_base_count = len(target_bases)
+        bases = [*target_bases, *kv_bases]
+        _start_bailing_dspark_context(
+            auxiliary,
+            projected,
+            context,
+            latents,
+            target_ws,
+            kv_ws,
+            bases,
+            self._overlap_handle,
+            self.stream_handle,
+        )
+        for anchor in anchors:
+            order_barrier(anchor, [latents])
+        return auxiliary, projected, context, latents, target_ws, kv_ws, bases
+
+    def _commit_latents_3l(
+        self,
+        latents: torch.Tensor,
+        counts: torch.Tensor,
+        metadata,
+        *,
+        positions: torch.Tensor | None = None,
+        requests: torch.Tensor | None = None,
+        positions_3d: torch.Tensor | None = None,
+    ) -> None:
+        pos = metadata.positions if positions is None else positions
+        reqs = metadata.requests if requests is None else requests
+        if positions_3d is None:
+            positions_3d = _positions_3d_for_decode(
+                pos,
+                reqs,
+                metadata.state_rows,
+                self.pool.mrope_position_delta,
+            )
+        tokens = int(latents.shape[0])
+        if latents.is_cuda:
+            r0, r1, r2 = (
+                (r.view(torch.uint8) for r in self.rings) if self.store_fp8 else self.rings
+            )
+            torch.library.wrap_triton(_bailing_dspark_kv_commit_3l_kernel)[(tokens, 3)](
+                latents,
+                self.kv_norm_weights,
+                self.inv_freq,
+                pos,
+                positions_3d,
+                reqs,
+                metadata.starts,
+                counts,
+                metadata.state_rows,
+                self.pool.memory_capacity,
+                r0,
+                r1,
+                r2,
+                int(latents.stride(0)),
+                int(positions_3d.stride(0)),
+                int(positions_3d.stride(1)),
+                int(r0.stride(0)),
+                int(r0.stride(1)),
+                EPS=self.eps,
+                WINDOW=DSPARK_SWA_WINDOW,
+                HW_SECTION=self.hw_section,
+                STORE_FP8=self.store_fp8,
+                num_warps=4,
+            )
+        else:
+            bailing_dspark_kv_commit_3l_reference(
+                latents,
+                self.kv_norm_weights,
+                self.inv_freq,
+                pos,
+                positions_3d,
+                reqs,
+                metadata.starts,
+                counts,
+                metadata.state_rows,
+                self.pool.memory_capacity,
+                self.rings,
+                eps=self.eps,
+                window=DSPARK_SWA_WINDOW,
+                mrope_section=self.mrope_section,
+            )
+
+    def commit_prepared(self, state, counts: torch.Tensor, metadata) -> None:
+        """Join ``auxiliary_stream`` and commit accepted tokens into all 3 FP8 draft SWA rings in 1 kernel."""
+        if not self._overlap_supported:
+            raise RuntimeError("overlapped Ling-3.3-Flash DSpark context preparation is not enabled")
+        auxiliary, projected, context, latents, target_ws, kv_ws, bases = state
+        _join_bailing_dspark_context(
+            counts,
+            self.pool.last_hidden,
+            auxiliary,
+            projected,
+            context,
+            latents,
+            target_ws,
+            kv_ws,
+            bases,
+            self.stream_handle,
+        )
+        self._commit_latents_3l(latents, counts, metadata)
 
     def __call__(
         self,
@@ -438,8 +883,6 @@ class PreparedBailingDSparkContext:
         *,
         positions_3d: torch.Tensor | None = None,
     ) -> None:
-        device = auxiliary.device
-        mrope = _apply_bailing_mrope_interleave()
         if positions_3d is None:
             positions_3d = _positions_3d_for_decode(
                 metadata.positions,
@@ -447,8 +890,6 @@ class PreparedBailingDSparkContext:
                 metadata.state_rows,
                 self.pool.mrope_position_delta,
             )
-        starts = metadata.starts
-        state_rows = metadata.state_rows
         requests = metadata.requests
         positions = metadata.positions
 
@@ -460,47 +901,18 @@ class PreparedBailingDSparkContext:
             requests = requests.index_select(0, idx)
             positions_3d = positions_3d.index_select(1, idx)
 
-        tokens = int(auxiliary.shape[0])
         projected = self.target_proj(auxiliary)
         context = torch.empty_like(projected)
         rms_norm(projected, self.target_norm, context, self.eps, round_before_weight=True)
-
-        latents_all = self.context_kv_proj(context).view(tokens, len(self.rings), 576)
-        for idx, (kv_norm, ring) in enumerate(zip(self.kv_norms, self.rings, strict=True)):
-            latent = latents_all[:, idx]
-            k_nope = torch.empty((tokens, 512), dtype=torch.bfloat16, device=device)
-            rms_norm(latent[:, :512], kv_norm, k_nope, self.eps, round_before_weight=True)
-            k_in = latent[:, 512:].unsqueeze(1)
-            q_tmp = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
-            k_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
-            _, k_pe_3d = mrope(
-                k_in,
-                k_in,
-                positions_3d,
-                self.inv_freq,
-                mrope_section=self.mrope_section,
-                q_out=q_tmp,
-                k_out=k_out,
-                plan=self.mrope_plan,
-            )
-            k_pe = k_pe_3d.squeeze(1)
-            torch.library.wrap_triton(_write_dspark_latent_ring_kernel)[(tokens,)](
-                k_nope,
-                k_pe,
-                positions,
-                requests,
-                starts,
-                counts,
-                state_rows,
-                ring,
-                int(k_nope.stride(0)),
-                int(k_pe.stride(0)),
-                int(ring.stride(0)),
-                int(ring.stride(1)),
-                WINDOW=DSPARK_SWA_WINDOW,
-                MAX_SLOTS=int(ring.shape[0]),
-                num_warps=4,
-            )
+        latents = self.context_kv_proj(context)
+        self._commit_latents_3l(
+            latents,
+            counts,
+            metadata,
+            positions=positions,
+            requests=requests,
+            positions_3d=positions_3d,
+        )
 
     def scratch_tensors(self):
         return ()
@@ -530,13 +942,21 @@ class DraftScratch:
     mlp_output: torch.Tensor
     local_logits: torch.Tensor
     logits: torch.Tensor
-    staged_pages: torch.Tensor
     staged_lengths: torch.Tensor
     pages_table: torch.Tensor
     block: int = 5
 
     @classmethod
-    def allocate(cls, config, shard, tokens: int, block: int, device) -> DraftScratch:
+    def allocate(
+        cls,
+        config,
+        shard,
+        tokens: int,
+        block: int,
+        device,
+        *,
+        qkvg_width: int | None = None,
+    ) -> DraftScratch:
         d = config.draft
         heads = d.num_attention_heads // shard.world_size
         rows = max(1, tokens // block)
@@ -545,24 +965,28 @@ class DraftScratch:
         def buf(*shape, dtype=torch.bfloat16) -> torch.Tensor:
             return torch.zeros(shape, dtype=dtype, device=device)
 
-        pages_table = persistent_copy(
-            torch.arange(rows * DSPARK_PAGES_PER_ROW, dtype=torch.int32, device=device).view(rows, DSPARK_PAGES_PER_ROW)
-        )
-        qkvg = buf(tokens, d.q_lora_rank + 576 + heads)
+        unpadded_qkvg = d.q_lora_rank + 576 + heads
+        width = unpadded_qkvg if qkvg_width is None else int(qkvg_width)
+        if width < unpadded_qkvg:
+            raise ValueError(f"DSpark qkvg_width {width} must be at least {unpadded_qkvg}")
+        pages_table = torch.zeros((rows, DSPARK_PAGES_PER_ROW), dtype=torch.int32, device=device)
+        qkvg = buf(tokens, width)
+        # Zero-copy strided head_gates view matching PreparedHeadGate explicit row-stride contract.
+        head_gates = qkvg[:, d.q_lora_rank + 576 : d.q_lora_rank + 576 + heads]
         return cls(
             embedding=buf(tokens, 4096),
             hidden=buf(tokens, 4096),
             normed=buf(tokens, 4096),
             qkvg=qkvg,
-            q_a=buf(tokens, d.q_lora_rank),
+            q_a=qkvg[:, : d.q_lora_rank],
             q_norm=buf(tokens, d.q_lora_rank),
-            kv_a=buf(tokens, 576),
+            kv_a=qkvg[:, d.q_lora_rank : d.q_lora_rank + 576],
             k_nope=buf(tokens, 512),
             query=buf(tokens, heads, 192),
             absorbed_query=buf(tokens, heads, 576),
             attended=buf(tokens, heads, 512),
             expanded=buf(tokens, heads, 128),
-            head_gates=buf(tokens, heads),
+            head_gates=head_gates,
             attn_partial=buf(tokens, 4096),
             attn_output=buf(tokens, 4096),
             router_logits=buf(tokens, d.num_experts, dtype=torch.float32),
@@ -572,7 +996,6 @@ class DraftScratch:
             mlp_output=buf(tokens, 4096),
             local_logits=buf(tokens, VOCABULARY // shard.world_size),
             logits=buf(tokens, VOCABULARY),
-            staged_pages=buf(rows * DSPARK_PAGES_PER_ROW, DSPARK_PAGE_SIZE, 576),
             staged_lengths=buf(rows, dtype=torch.int32),
             pages_table=pages_table,
             block=block,
@@ -605,7 +1028,6 @@ class DraftScratch:
             mlp_output=self.mlp_output[:tokens],
             local_logits=self.local_logits[:tokens],
             logits=self.logits[:tokens],
-            staged_pages=self.staged_pages[: rows * DSPARK_PAGES_PER_ROW],
             staged_lengths=self.staged_lengths[:rows],
             pages_table=self.pages_table[:rows],
             block=self.block,
@@ -613,7 +1035,7 @@ class DraftScratch:
 
 
 class PreparedDraftSwaMLA:
-    """Non-causal SWA-2048 dense MLA draft attention over ``[history_2048, block_5]``."""
+    """Zero-copy non-causal SWA-2048 FP8 dense MLA draft attention over ``[ring_2048, tail_128]``."""
 
     def __init__(
         self,
@@ -638,19 +1060,21 @@ class PreparedDraftSwaMLA:
         self.tokens = tokens
         self.eps = cfg.eps
         self.mrope_section = cfg.mrope_section
-        self.ring = pool.draft_latent(index)
-        self.pages_table = scratch.pages_table
-        self.staged_shape = tuple(scratch.staged_pages.shape)
+        self.unpadded_qkvg_width = cfg.q_lora_rank + 576 + heads
+        self.pool = pool
+        self.cache_view, self.slot_stride_pages = pool.draft_latent_page_view(index)
         self.inv_freq = persistent_copy(bailing_inv_freq(rotary_dim=64, theta=cfg.rope_theta, device=device))
         self.q_norm_weight = attn_weights["q_a_layernorm.weight"]
         self.kv_norm_weight = attn_weights["kv_a_layernorm.weight"]
 
-        self.qkvg_proj = UnquantizedProjection(
+        self.qkvg_proj = prepare_projection(
             scratch.normed,
             attn_weights["qkvg_proj"],
             scratch.qkvg,
             session=session,
             name=f"{name}.qkvg_proj",
+            workspace=workspace,
+            activation_mode="auto",
         ).functional(session=session)
         self.q_b_proj = prepare_projection(
             scratch.q_norm,
@@ -694,11 +1118,18 @@ class PreparedDraftSwaMLA:
             name=f"{name}.head_gate",
         ).functional(session=session)
 
+        row_bytes = pool.layout.row_bytes
+        max_slots = (
+            int(torch.cuda.mem_get_info(device)[1] // row_bytes)
+            if device.type == "cuda"
+            else max(int(pool.backing.shape[0]), 64)
+        )
+        num_cache_pages = max(int(self.cache_view.shape[0]), max_slots * self.slot_stride_pages)
         caps = dense_mla.Caps(
             device=device,
             mode="verify",
             q_dtype=torch.bfloat16,
-            kv_dtype=torch.bfloat16,
+            kv_dtype=torch.float8_e4m3fn,
             page_size=DSPARK_PAGE_SIZE,
             use_cuda_graph=True,
             causal=False,
@@ -706,13 +1137,13 @@ class PreparedDraftSwaMLA:
             num_q_heads=heads,
             max_total_q=tokens,
             max_batch=rows,
-            max_cache_tokens=DSPARK_PAGES_PER_ROW * DSPARK_PAGE_SIZE,
+            max_cache_tokens=DSPARK_SWA_WINDOW + DSPARK_PAGE_SIZE,
             max_page_table_width=DSPARK_PAGES_PER_ROW,
-            num_cache_pages=rows * DSPARK_PAGES_PER_ROW,
+            num_cache_pages=num_cache_pages,
         )
         self.attention = PreparedDenseMLA(
             scratch.absorbed_query,
-            scratch.staged_pages,
+            self.cache_view,
             scratch.attended,
             scratch.pages_table,
             scratch.staged_lengths,
@@ -724,7 +1155,7 @@ class PreparedDraftSwaMLA:
             workspace=workspace,
             # Zero padded tail rows on multi-row batches so varlen dense_mla never exposes recycled NaNs (W2-P0-2).
             zero_output=(rows > 1),
-        ).functional(session=session, cache=None)
+        ).functional(session=session)
 
         self.mrope_plan = None
         if device.type == "cuda":
@@ -762,9 +1193,11 @@ class PreparedDraftSwaMLA:
         mrope = _apply_bailing_mrope_interleave()
 
         qkvg = self.qkvg_proj(normed)
-        q_a = qkvg[:, : self.cfg.q_lora_rank]
-        kv_a = qkvg[:, self.cfg.q_lora_rank : self.cfg.q_lora_rank + 576]
-        gates = qkvg[:, self.cfg.q_lora_rank + 576 :].contiguous()
+        qkvg_valid = qkvg[:, : self.unpadded_qkvg_width]
+        q_a = qkvg_valid[:, : self.cfg.q_lora_rank]
+        kv_a = qkvg_valid[:, self.cfg.q_lora_rank : self.cfg.q_lora_rank + 576]
+        # Zero-copy strided view matching PreparedHeadGate's explicit gate_stride plan.
+        gates = qkvg_valid[:, self.cfg.q_lora_rank + 576 :]
         q_norm = torch.empty((tokens, self.cfg.q_lora_rank), dtype=qkvg.dtype, device=device)
         rms_norm(q_a, self.q_norm_weight, q_norm, self.eps, round_before_weight=True)
         query = self.q_b_proj(q_norm).view(tokens, h, 192)
@@ -787,41 +1220,53 @@ class PreparedDraftSwaMLA:
         k_pe = k_pe_3d.squeeze(1)
         self.query_absorption(query[:, :, :128].transpose(0, 1), output=absorbed[:, :, :512].transpose(0, 1))
 
-        staged_pages = torch.empty(self.staged_shape, dtype=torch.bfloat16, device=device)
+        staged_pages_table = torch.empty((self.rows, DSPARK_PAGES_PER_ROW), dtype=torch.int32, device=device)
         staged_lengths = torch.empty((self.rows,), dtype=torch.int32, device=device)
-        torch.library.wrap_triton(_stage_dspark_swa_pages_kernel)[
-            (self.rows, DSPARK_PAGES_PER_ROW)
-        ](
-            self.ring,
-            k_nope,
-            k_pe,
-            metadata.starts,
-            metadata.lengths,
-            metadata.state_rows,
-            metadata.query_start_loc,
-            metadata.live_counts[1:],
-            staged_pages,
-            staged_lengths,
-            int(self.ring.stride(0)),
-            int(self.ring.stride(1)),
-            int(k_nope.stride(0)),
-            int(k_pe.stride(0)),
-            int(staged_pages.stride(0)),
-            int(staged_pages.stride(1)),
-            WINDOW=DSPARK_SWA_WINDOW,
-            PAGE_SIZE=DSPARK_PAGE_SIZE,
-            PAGES_PER_ROW=DSPARK_PAGES_PER_ROW,
-            MAX_TOKENS=tokens,
-            MAX_SLOTS=int(self.ring.shape[0]),
-            num_warps=4,
-        )
+        if device.type == "cuda":
+            torch.library.wrap_triton(_stage_dspark_swa_tail_kernel)[(self.rows,)](
+                self.cache_view.view(torch.uint8),
+                k_nope,
+                k_pe,
+                metadata.starts,
+                metadata.lengths,
+                metadata.state_rows,
+                metadata.query_start_loc,
+                metadata.live_counts[1:],
+                self.pool.memory_capacity,
+                staged_pages_table,
+                staged_lengths,
+                int(k_nope.stride(0)),
+                int(k_pe.stride(0)),
+                int(staged_pages_table.stride(0)),
+                SLOT_STRIDE_PAGES=self.slot_stride_pages,
+                PAGE_BYTES=DSPARK_FP8_PAGE_BYTES,
+                WINDOW=DSPARK_SWA_WINDOW,
+                PAGE_SIZE=DSPARK_PAGE_SIZE,
+                PAGES_PER_ROW=DSPARK_PAGES_PER_ROW,
+                MAX_TOKENS=tokens,
+                num_warps=4,
+            )
+        else:
+            stage_dspark_swa_tail_reference(
+                self.cache_view,
+                k_nope,
+                k_pe,
+                metadata.starts,
+                metadata.lengths,
+                metadata.state_rows,
+                metadata.query_start_loc,
+                metadata.live_counts[1:],
+                self.pool.memory_capacity,
+                staged_pages_table,
+                staged_lengths,
+                slot_stride_pages=self.slot_stride_pages,
+            )
 
         attended = self.attention(
             absorbed,
-            page_table=self.pages_table,
+            page_table=staged_pages_table,
             lengths=staged_lengths,
             starts=metadata.query_start_loc,
-            cache=staged_pages,
         )
         expanded = torch.empty((tokens, h, 128), dtype=torch.bfloat16, device=device)
         self.value_expansion(attended.transpose(0, 1), output=expanded.transpose(0, 1))
@@ -1054,7 +1499,7 @@ class PreparedBailingDSparkDraft:
         backbone: PreparedBailingDSparkDraft | None = None,
         **kwargs,
     ):
-        del kwargs, vocabulary_parallel
+        del kwargs
         draft: BailingDSparkWeights = weights.dspark
         cfg = draft.config
         rows = int(metadata.starts.numel())
@@ -1063,6 +1508,7 @@ class PreparedBailingDSparkDraft:
         self.block = int(block)
         self.eps = cfg.eps
         self.norm_weight = draft.norm
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.head_hidden_shape = (rows, self.block, cfg.hidden_size)
 
         if logit_slice is not None:
@@ -1143,6 +1589,7 @@ class PreparedBailingDSparkDraft:
             session=session,
             name=f"{name}.lm_head",
             workspace=workspace,
+            gather=not self.vocabulary_parallel,
         ).functional(session=session)
 
     def release_outputs(self) -> None:
@@ -1208,8 +1655,9 @@ class PreparedBailingDSparkMarkov:
         cfg = draft.config
         rows, device = tokens.numel(), tokens.device
         examples = {} if examples is None else examples
+        head_cols = _projection_out_features(draft.markov_head)
         emb = declaration_tensor(examples, "bailing33.dspark.markov.emb", (rows, cfg.markov_rank), torch.bfloat16, device)
-        logits = declaration_tensor(examples, "bailing33.dspark.markov.logits", (rows, cfg.vocab_size), torch.float32, device)
+        logits = declaration_tensor(examples, "bailing33.dspark.markov.logits", (rows, head_cols), torch.float32, device)
         self.embed = PreparedEmbedding(
             draft.markov_embedding,
             tokens,
@@ -1259,6 +1707,7 @@ class PreparedBailingSpecTarget:
         max_cache_pages: int | None = None,
         kda_records: KDARecords | None = None,
         compact_logits: bool = False,
+        vocabulary_parallel: bool = False,
         **kwargs,
     ):
         del _tables, kwargs
@@ -1275,7 +1724,9 @@ class PreparedBailingSpecTarget:
         self.verification_columns = 8 if mode == "verify" else 1
         self.tap_layers = weights.dspark.config.target_layer_ids
         self.compact_logits = bool(compact_logits)
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.scratch = scratch.rows(tokens, "decode", sample_rows=tokens) if self.compact_logits else scratch
+        self.local_logits = self.scratch.local_logits
 
         dec_meta = DecoderMetadata.allocate(
             tokens,
@@ -1302,6 +1753,7 @@ class PreparedBailingSpecTarget:
             tap_layers=self.tap_layers,
             kda_records=kda_records if mode == "verify" else None,
             compact_logits=self.compact_logits,
+            vocabulary_parallel=self.vocabulary_parallel,
         ).functional(session=session)
         self.auxiliary = self.decoder.auxiliary
         self.compact_head = False
@@ -1331,7 +1783,7 @@ class PreparedBailingSpecTarget:
         self.decoder.rebind_pages()
 
     def release_outputs(self) -> None:
-        self.scratch = self.auxiliary = None
+        self.scratch = self.auxiliary = self.local_logits = None
 
     def commit(self, counts: torch.Tensor, verification, metadata) -> None:
         records, delta = verification
@@ -1419,6 +1871,10 @@ class _SpecScratchAdapter:
     def __init__(self, scratch: DecoderScratch):
         self._scratch = scratch
 
+    @property
+    def local_logits(self) -> torch.Tensor:
+        return self._scratch.local_logits
+
     def rows(self, tokens: int, samples: int) -> DecoderScratch:
         return self._scratch.rows(tokens, "decode", sample_rows=samples)
 
@@ -1445,6 +1901,15 @@ class SpeculativePreparation:
         page_tokens: int = 256,
         examples=None,
         copy_inputs=None,
+        vocabulary_parallel_sampling: bool = False,
+        vocabulary_filter_targets: bool = False,
+        sampling_runtime=None,
+        logprob_runtime=None,
+        result_runtime=None,
+        verification_sampling_runtimes=None,
+        share_vocabulary_columns: bool = True,
+        stage_markov_rows: bool = False,
+        logprob_single_exchange: bool = True,
     ):
         d = weights.dspark.config
         if not 0 <= draft_tokens <= d.block_size:
@@ -1463,7 +1928,16 @@ class SpeculativePreparation:
         self.session = session
         self.workspace = workspace
         self.collectives = dict(collectives)
-        self.vocabulary_parallel_sampling = False
+        self.vocabulary_parallel_sampling = bool(vocabulary_parallel_sampling)
+        self.vocabulary_filter_targets = bool(vocabulary_filter_targets)
+        self.sampling_runtime = sampling_runtime
+        self.logprob_runtime = logprob_runtime
+        self.result_runtime = result_runtime
+        self.verification_sampling_runtimes = dict(verification_sampling_runtimes or {})
+        self.share_vocabulary_columns = bool(share_vocabulary_columns)
+        self.vocabulary_columns = {}
+        self.stage_markov_rows = bool(stage_markov_rows)
+        self.logprob_single_exchange = bool(logprob_single_exchange)
         self.markov_runtime = None
         self.block_proposal_broadcast = True
         self.block_size = max(1, draft_tokens)
@@ -1493,13 +1967,19 @@ class SpeculativePreparation:
             persistent_zeros(requests.generation.shape, requests.generation.dtype, device)
             for _ in range(2)
         )
+        qkvg_width = _projection_out_features(weights.dspark.layers[0].attention["qkvg_proj"])
         self.draft_scratch = DraftScratch.allocate(
             weights.config,
             weights.shard,
             requests.capacity * self.block_size,
             self.block_size,
             device,
+            qkvg_width=qkvg_width,
         )
+
+    def verification_sampling_runtime(self, summary_words: int):
+        """Return the sampling all-gather channel matching ``summary_words`` FP32 words per rank."""
+        return self.verification_sampling_runtimes.get(summary_words, self.sampling_runtime)
 
     def release_examples(self) -> None:
         self.scratch = self.draft_scratch = self.kda_records = None

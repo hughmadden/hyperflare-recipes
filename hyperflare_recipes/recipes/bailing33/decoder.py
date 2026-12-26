@@ -52,6 +52,7 @@ class DecoderScratch:
         shard: TensorParallelShard,
         sample_rows: int,
         context_ranks: int = 1,
+        csa_input_width: int | None = None,
     ) -> DecoderScratch:
         if type(sample_rows) is not int or sample_rows <= 0:
             raise ValueError("Ling-3.3-Flash sampling capacity must be positive")
@@ -77,6 +78,7 @@ class DecoderScratch:
                 device,
                 context_ranks=context_ranks,
                 shared_page_table=shared_page_table,
+                csa_input_width=csa_input_width,
             ),
             dense=MLPScratch.allocate(tokens, 4096, 10240 // shard.world_size, device),
             moe=MoeScratch.allocate(tokens, shard.world_size, device),
@@ -310,6 +312,7 @@ class PreparedBailingDecoder:
         tap_layers: tuple[int, ...] = (),
         kda_records=None,
         compact_logits: bool = False,
+        vocabulary_parallel: bool = False,
     ):
         self.config = weights.config
         self.weights = weights
@@ -319,6 +322,7 @@ class PreparedBailingDecoder:
         self.mode = mode
         self.sample = bool(sample)
         self.compact_logits = bool(compact_logits)
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.eps = weights.config.rms_norm_eps
         self.norm_weight = weights.norm
         if vision is not None and mode == "prefill" and int(metadata.sample_indices.numel()) != 1:
@@ -379,6 +383,7 @@ class PreparedBailingDecoder:
                 session=session,
                 name=f"{name}.lm_head",
                 workspace=workspace,
+                gather=not self.vocabulary_parallel,
             )
             if self.sample
             else None

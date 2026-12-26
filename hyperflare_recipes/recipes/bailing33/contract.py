@@ -90,7 +90,11 @@ def checkpoint_encoding(name: str, dtype, shape) -> c.CodecEncoding:
             return c.CodecEncoding.INDEX_132
         if name.endswith((".latent", ".latent_page")) and len(shape) >= 2 and shape[-2:] == (64, CSA_LATENT_RECORD_BYTES):
             return c.CodecEncoding.BYTES
-    if name.endswith((".latent", ".latent_page")) and len(shape) >= 2 and shape[-1] == 576:
+    if (
+        (name.endswith((".latent", ".latent_page")) or (name.startswith("draft") and name.endswith(".tail")))
+        and len(shape) >= 2
+        and shape[-1] == 576
+    ):
         if dtype_name in ("torch.bfloat16", "torch.float8_e4m3fn"):
             elem_bytes = 2 if dtype_name == "torch.bfloat16" else 1
             total_bytes = elem_bytes

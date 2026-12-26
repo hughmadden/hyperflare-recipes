@@ -238,6 +238,7 @@ class MLAScratch:
         *,
         context_ranks: int = 1,
         shared_page_table: bool | None = None,
+        csa_input_width: int | None = None,
     ) -> MLAScratch:
         if heads not in VALID_MLA_HEADS:
             raise ValueError(f"Ling-3.3-Flash MLA scratch requires TP1/2/4/8 heads {VALID_MLA_HEADS}, got {heads!r}")
@@ -245,7 +246,13 @@ class MLAScratch:
         def buf(*shape, dtype=torch.bfloat16) -> torch.Tensor:
             return torch.zeros((tokens, *shape), dtype=dtype, device=device)
 
-        csa_input = buf(864 + heads)
+        unpadded_width = 864 + heads
+        width = unpadded_width if csa_input_width is None else int(csa_input_width)
+        if width < unpadded_width:
+            raise ValueError(
+                f"Ling-3.3-Flash MLA csa_input_width {width} must be at least {unpadded_width}"
+            )
+        csa_input = buf(width)
         kv_a = csa_input[:, :576]
         head_gates = csa_input[:, 576 : 576 + heads]
         raw_key = csa_input[:, 576 + heads : 704 + heads]
@@ -374,12 +381,14 @@ class PreparedBailingMLA:
                 workspace=workspace,
                 activation_mode="auto",
             ),
-            "csa_input_proj": UnquantizedProjection(
+            "csa_input_proj": prepare_projection(
                 source,
                 weights["csa_input_proj"],
                 scratch.csa_input,
                 session=session,
                 name=f"{name}.csa_input_proj",
+                workspace=workspace,
+                activation_mode="auto",
             ),
             "dense": prepare_projection(
                 scratch.expanded.view(rows, heads * 128),
@@ -540,14 +549,16 @@ class PreparedBailingMLA:
         q_norm = torch.empty_like(q_a)
         rms_norm(q_a, self.q_norm_weight, q_norm, self.eps, round_before_weight=True)
 
-        # Single fused BF16 GEMM for kv_a[576], head_gates[H], idx.wk[128], idx.wk_gate[128], idx.weights[32].
+        # Single fused GEMM (padded MXFP8 on SM12x, BF16 elsewhere) for kv_a[576], head_gates[H],
+        # idx.wk[128], idx.wk_gate[128], idx.weights[32]; zero-copy slice drops any SM12x row padding.
         csa_in = self.projections["csa_input_proj"](source)
         h = self.heads
-        kv_a = csa_in[:, :576]
-        head_gates = csa_in[:, 576 : 576 + h]
-        idx_raw_key = csa_in[:, 576 + h : 704 + h]
-        idx_gate = csa_in[:, 704 + h : 832 + h]
-        idx_weights = csa_in[:, 832 + h : 864 + h].to(torch.float32).contiguous()
+        csa_valid = csa_in[:, : 864 + h]
+        kv_a = csa_valid[:, :576]
+        head_gates = csa_valid[:, 576 : 576 + h]
+        idx_raw_key = csa_valid[:, 576 + h : 704 + h]
+        idx_gate = csa_valid[:, 704 + h : 832 + h]
+        idx_weights = csa_valid[:, 832 + h : 864 + h].to(torch.float32).contiguous()
 
         # flashinfer.triton.norm.rms_norm natively supports row-strided kv_a[:, :512] (zero clone).
         kv_nope = torch.empty((rows, 512), dtype=torch.bfloat16, device=device)

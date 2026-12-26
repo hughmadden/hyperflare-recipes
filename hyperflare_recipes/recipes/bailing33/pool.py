@@ -19,6 +19,9 @@ from .indexer import IndexState
 from .mla import MLAState
 from .state import DecoderState
 
+# One 64-token x 576-dim FP8 E4M3 DSpark dense-MLA page (exact multiple of 256 B alignment).
+DSPARK_FP8_PAGE_BYTES = 64 * 576
+
 
 def continuation_layout(layer_types, world_size: int, *, speculative: bool = False) -> StateLayout:
     """Compute one rank's row layout covering 63 KDA recurrent/conv states and 9 CSA tails/partial pages."""
@@ -50,13 +53,22 @@ def continuation_layout(layer_types, world_size: int, *, speculative: bool = Fal
             raise ValueError(f"unsupported Ling-3.3-Flash attention layer type: {kind!r}")
     if speculative:
         for draft_idx in range(3):
-            regions.append((f"draft{draft_idx}.latent", (2048, 576), torch.bfloat16))
+            regions.extend((
+                (f"draft{draft_idx}.latent", (2048, 576), torch.float8_e4m3fn),
+                (f"draft{draft_idx}.tail", (128, 576), torch.float8_e4m3fn),
+            ))
     regions.extend((
         ("last_hidden", (4096,), torch.bfloat16),
         ("consumed_tokens", (1,), torch.int64),
         ("mrope_position_delta", (1,), torch.int64),
     ))
-    return StateLayout.from_specs(regions)
+    layout = StateLayout.from_specs(regions)
+    if speculative:
+        rem = layout.row_bytes % DSPARK_FP8_PAGE_BYTES
+        if rem:
+            regions.append(("_draft_page_pad", (DSPARK_FP8_PAGE_BYTES - rem,), torch.uint8))
+            layout = StateLayout.from_specs(regions)
+    return layout
 
 
 @dataclass(frozen=True)
@@ -68,9 +80,32 @@ class ContinuationPool(StateStorage):
     last_hidden: torch.Tensor
     mrope_position_delta: torch.Tensor
     draft_latents: tuple[torch.Tensor, ...] = ()
+    draft_tails: tuple[torch.Tensor, ...] = ()
 
     def draft_latent(self, index: int) -> torch.Tensor:
         return self.draft_latents[index]
+
+    def draft_tail(self, index: int) -> torch.Tensor:
+        return self.draft_tails[index]
+
+    def draft_latent_page_view(self, index: int) -> tuple[torch.Tensor, int]:
+        """Return zero-copy 3D FP8 page view ``[num_phys_pages, 64, 576]`` and ``slot_stride_pages``."""
+        latent_region = self.layout.region(f"draft{index}.latent")
+        tail_region = self.layout.region(f"draft{index}.tail")
+        if self.layout.row_bytes % DSPARK_FP8_PAGE_BYTES != 0:
+            raise ValueError(
+                f"speculative continuation row_bytes {self.layout.row_bytes} must be divisible by "
+                f"{DSPARK_FP8_PAGE_BYTES}"
+            )
+        if tail_region.offset != latent_region.offset + 32 * DSPARK_FP8_PAGE_BYTES:
+            raise ValueError(f"draft{index}.tail must immediately follow draft{index}.latent with zero gap")
+        if tail_region.offset + tail_region.nbytes > self.layout.row_bytes:
+            raise ValueError(f"draft{index}.tail exceeds continuation row_bytes")
+        slot_stride_pages = self.layout.row_bytes // DSPARK_FP8_PAGE_BYTES
+        raw = self.backing.view(-1)[latent_region.offset :]
+        num_pages = raw.numel() // DSPARK_FP8_PAGE_BYTES
+        page_view = raw[: num_pages * DSPARK_FP8_PAGE_BYTES].view(torch.float8_e4m3fn).view(num_pages, 64, 576)
+        return page_view, slot_stride_pages
 
     @classmethod
     def allocate(
@@ -152,6 +187,11 @@ class ContinuationPool(StateStorage):
             if speculative
             else ()
         )
+        draft_tails = (
+            tuple(state_storage.region(f"draft{draft_idx}.tail") for draft_idx in range(3))
+            if speculative
+            else ()
+        )
         state_storage.memory_capacity[1] = pages
         return cls(
             backing=state_storage.backing,
@@ -162,6 +202,7 @@ class ContinuationPool(StateStorage):
             last_hidden=state_storage.region("last_hidden"),
             mrope_position_delta=state_storage.region("mrope_position_delta"),
             draft_latents=draft_latents,
+            draft_tails=draft_tails,
         )
 
     def replace_pages(self, pages: int, *, metadata_mode=None, ranks: int = 1, share=None):

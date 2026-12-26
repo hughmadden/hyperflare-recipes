@@ -1469,3 +1469,485 @@ def test_dspark_draft_unpacks_sample_indices_on_sparse_partial_batch(monkeypatch
             assert torch.allclose(logits[1 * exp_depth + step], torch.full((vocab,), float(step + 1), dtype=torch.bfloat16))
         # Inactive lane 0 receives its mapped padding sentinel (-7.0), never stealing lane 1's tokens.
         assert torch.allclose(head_hidden[0, 0], torch.full((hidden_dim,), -7.0, dtype=torch.bfloat16))
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 4 SM121 TP4 Optimizations: FP8 Zero-Copy SWA-2048 Ring Paging,
+#    VP Sampling + copy-speculative1x8, Fused 3L KV Commit, Padded MXFP8
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4, 8])
+def test_wave4_fp8_draft_ring_tail_layout_codec_and_zero_copy_page_view(world_size):
+    """Verify W2-P1-5 + W2-P2-1: FP8 draft{0..2}.latent + .tail + 36,864 B alignment & LATENT_576 codec."""
+    from hyperflare_recipes.recipes.bailing33.config import EXPECTED_LAYER_GROUP_SIZE
+    from hyperflare_recipes.recipes.bailing33.pool import DSPARK_FP8_PAGE_BYTES
+    from hyperflare_recipes.recipes.bailing33.recipe import RECIPE
+
+    expected_layer_types = tuple(
+        "linear_attention" if flag == 1 else "indexed_attention" for flag in EXPECTED_LAYER_GROUP_SIZE
+    )
+    layout = continuation_layout(expected_layer_types, world_size, speculative=True)
+    assert layout.row_bytes % DSPARK_FP8_PAGE_BYTES == 0
+    assert layout.row_bytes == RECIPE.ranks[world_size].state_row_bytes
+
+    for idx in range(3):
+        lat = layout.region(f"draft{idx}.latent")
+        tail = layout.region(f"draft{idx}.tail")
+        assert lat.dtype == torch.float8_e4m3fn and lat.shape == (2048, 576)
+        assert tail.dtype == torch.float8_e4m3fn and tail.shape == (128, 576)
+        assert lat.nbytes == 32 * DSPARK_FP8_PAGE_BYTES == 16 * c.CodecEncoding.LATENT_576.block_bytes
+        assert tail.nbytes == 2 * DSPARK_FP8_PAGE_BYTES == c.CodecEncoding.LATENT_576.block_bytes
+        assert tail.offset == lat.offset + 32 * DSPARK_FP8_PAGE_BYTES
+        assert checkpoint_encoding(lat.name, lat.dtype, lat.shape) == c.CodecEncoding.LATENT_576
+        assert checkpoint_encoding(tail.name, tail.dtype, tail.shape) == c.CodecEncoding.LATENT_576
+
+    # Allocate a mini speculative ContinuationPool and verify zero-copy 3D FP8 page view pointer identity.
+    slots = 6
+    pool = ContinuationPool.allocate(("linear_attention", "indexed_attention"), world_size, slots, 2, "cpu", speculative=True)
+    assert len(pool.draft_latents) == 3 and len(pool.draft_tails) == 3
+    for idx in range(3):
+        page_view, stride_pages = pool.draft_latent_page_view(idx)
+        assert page_view.dtype == torch.float8_e4m3fn
+        assert tuple(page_view.shape[1:]) == (64, 576)
+        assert page_view.stride() == (DSPARK_FP8_PAGE_BYTES, 576, 1)
+        assert stride_pages == pool.layout.row_bytes // DSPARK_FP8_PAGE_BYTES
+        for s in range(slots):
+            assert page_view[s * stride_pages : s * stride_pages + 32].data_ptr() == pool.draft_latent(idx)[s].data_ptr()
+            assert page_view[s * stride_pages + 32 : s * stride_pages + 34].data_ptr() == pool.draft_tail(idx)[s].data_ptr()
+
+    # Verify full ModelContract protobuf codec layout classifies all draft latent + tail fields as LATENT_576.
+    mla = pool.decoder.layers[1]
+    buffers = {}
+    regions = [
+        c.history_region(buffers, "cache.1.latent", mla.cache.view(2, 4, 64, CSA_LATENT_RECORD_BYTES), wire.PAGED_LATENT),
+        c.history_region(buffers, "cache.1.index", mla.index.cache, wire.PAGED_LATENT),
+    ]
+    contract_dict = prepare_contract({}, buffers, pool, page_tokens=256, draft_lag=0, regions=regions)
+    proto = ParseDict(contract_dict, wire.ModelContract())
+    by_offset = {(f.buffer, f.offset): (f.length, f.encoding) for f in proto.cache.codec_layout.fields}
+    for idx in range(3):
+        lat = pool.layout.region(f"draft{idx}.latent")
+        tail = pool.layout.region(f"draft{idx}.tail")
+        assert by_offset[("state_pool", lat.offset)] == (lat.nbytes, int(c.CodecEncoding.LATENT_576))
+        assert by_offset[("state_pool", tail.offset)] == (tail.nbytes, int(c.CodecEncoding.LATENT_576))
+
+
+def test_wave4_vp_sampling_copy_speculative1x8_signatures_contract_and_selection():
+    """Verify W2-P1-2: VP sampling defaults, copy-speculative1x8 contract/selection, & RoCE sizing."""
+    from hyperflare_recipes.components.copy_draft import COPY_INPUT_NAMES, CopyDraftInputs
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        SUMMARY_WORDS,
+        sampling_policy_uses_filters,
+        verification_summary_words,
+    )
+    from hyperflare_recipes.recipes.bailing33.batch import BatchInputs
+    from hyperflare_recipes.recipes.bailing33.bootstrap import build_graph_input_fields
+    from hyperflare_recipes.recipes.bailing33.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.bailing33.dspark import _SpecScratchAdapter
+    from hyperflare_recipes.recipes.bailing33.recipe import RECIPE
+    from ignition.cli import parse_args
+    from ignition.components.capacity import speculative_token_capacity
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
+    from ignition.components.state_transfer import StateCommands
+    from ignition.preparation.execution import GraphSignature
+
+    assert RECIPE.parameters.vocabulary_parallel_sampling is True
+    assert sampling_policy_uses_filters(RECIPE.sampling_defaults) is True
+    assert verification_summary_words(8) == SUMMARY_WORDS == 32
+
+    # CLI flag parsing for --vocabulary-parallel-sampling / --no-vocabulary-parallel-sampling + --copy-drafting.
+    parsed_on = parse_args(
+        ["export", "ling-3.3-flash-mxfp4", "--copy-drafting", "--vocabulary-parallel-sampling"],
+        recipes=recipe_registry.recipes(),
+    )
+    assert parsed_on.copy_drafting is True and parsed_on.vocabulary_parallel_sampling is True
+    parsed_off = parse_args(
+        ["export", "ling-3.3-flash-mxfp4", "--no-vocabulary-parallel-sampling"],
+        recipes=recipe_registry.recipes(),
+    )
+    assert parsed_off.vocabulary_parallel_sampling is False
+
+    # TP4 + copy_drafting enables VP sampling & copy-speculative1x8; TP1 or VP=False disables copy-speculative1x8.
+    params_copy = replace(RECIPE.parameters, max_concurrency=4, copy_drafting=True, vocabulary_parallel_sampling=True)
+    cfg_tp4 = PreparationConfig(parameters=params_copy, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspark")
+    assert cfg_tp4.use_vocabulary_parallel_sampling is True
+    assert cfg_tp4.copy_draft_widths == (8,)
+    assert cfg_tp4.completion_token_capacity == 8
+    assert cfg_tp4.decode_tokens >= 8 and cfg_tp4.decode_samples >= 8
+
+    cfg_tp1 = PreparationConfig(parameters=params_copy, devices=(0,), draft_checkpoint="/tmp/dspark")
+    assert cfg_tp1.use_vocabulary_parallel_sampling is False
+    assert cfg_tp1.copy_draft_widths == ()
+    assert cfg_tp1.completion_token_capacity == 6
+
+    params_novp = replace(params_copy, vocabulary_parallel_sampling=False)
+    cfg_novp = PreparationConfig(parameters=params_novp, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspark")
+    assert cfg_novp.use_vocabulary_parallel_sampling is False
+    assert cfg_novp.copy_draft_widths == ()
+
+    # RoCE gather byte sizing covers vocab_gather, result_bytes, vp_summary_bytes, and logprob_gather_bytes.
+    gb = compute_roce_gather_bytes(
+        4, 4, result_bytes=2048, vp_summary_bytes=32 * 32 * 4, logprob_gather_bytes=32 * 512 * 2
+    )
+    assert gb >= max(4 * (VOCABULARY // 4) * 2, 2048, 32 * 32 * 4, 32 * 512 * 2)
+
+    # _SpecScratchAdapter exposes local_logits needed by PreparedParallelDraftRound._prepare_vocabulary_parallel.
+    ds = DecoderScratch.allocate(16, 4, "decode", "cpu", shard=TensorParallelShard(0, 4), sample_rows=16)
+    adapter = _SpecScratchAdapter(ds)
+    assert adapter.local_logits.shape == (16, VOCABULARY // 4)
+    assert adapter.rows(8, 8).local_logits.shape == (8, VOCABULARY // 4)
+
+    # Build full speculative GraphSignature catalog incl. speculative{B}x1, packed-speculative, & copy-speculative1x8.
+    slots = cfg_tp4.request_capacity
+    blocks = 8
+    pool = ContinuationPool.allocate(("linear_attention", "indexed_attention"), 4, slots + 2, 2, "cpu", speculative=True)
+    requests = DeviceRequestState.allocate("cpu", vocab_size=VOCABULARY, capacity=slots)
+    inputs = BatchInputs.allocate(256, blocks, "cpu", capacity=slots, vision=True)
+    admission = AdmissionBuffers.allocate("cpu", vocab_size=VOCABULARY, capacity=slots)
+    commands = StateCommands.allocate("cpu", capacity=slots)
+    completion = CompletionOutputs.allocate(
+        (2, slots, VECTOR_TOKENS_FIELD + cfg_tp4.completion_token_capacity), device="cpu"
+    )
+    copy_inputs = CopyDraftInputs.allocate(slots, max_drafts=7, device="cpu", persistent=False)
+    prefix_limits = torch.zeros((slots,), dtype=torch.int32)
+    confidence_dev = torch.zeros((2, slots, cfg_tp4.draft_tokens), dtype=torch.float32)
+
+    buffers = dict(
+        inputs.buffers(),
+        **commands.buffers(),
+        **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+        **copy_inputs.buffers(),
+        state_pool=pool.backing,
+        memory_capacity=pool.memory_capacity,
+        sampling_grammar_mask=requests.grammar_mask,
+        request_pending_token=requests.pending_token,
+        frame_index=torch.zeros(1, dtype=torch.int32),
+        submission_sequence=torch.zeros(1, dtype=torch.int64),
+        speculative_prefix_limits=prefix_limits,
+        proposal_confidence=confidence_dev,
+        **completion.buffers(),
+    )
+    forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+    packed_fields = build_graph_input_fields(
+        forward_inputs, kind="speculative", vision_enabled=True, packed_speculative=True, copy_drafting=True
+    )
+    copy_fields = build_graph_input_fields(
+        forward_inputs, kind="speculative", vision_enabled=True, packed_speculative=False, copy_drafting=True
+    )
+    w1_fields = build_graph_input_fields(
+        forward_inputs, kind="speculative", vision_enabled=True, packed_speculative=False, copy_drafting=False
+    )
+    assert "speculative_prefix_limits" in packed_fields and "query_lengths" not in packed_fields
+    assert "query_lengths" in copy_fields and "speculative_prefix_limits" not in copy_fields
+    assert set(COPY_INPUT_NAMES) <= set(packed_fields) and set(COPY_INPUT_NAMES) <= set(copy_fields)
+
+    signatures = {
+        "speculative1x1": GraphSignature("speculative", 1, 1, w1_fields, speculation_enabled=True, draft_tokens=0),
+        "packed-speculative1x6-drafts5-tokens6": GraphSignature(
+            "speculative",
+            1,
+            6,
+            packed_fields,
+            speculation_enabled=True,
+            packed_token_capacity=6,
+            draft_tokens=5,
+            confidence_width=5,
+            copy_proposals_supported=True,
+            copy_only=False,
+            stochastic_copy_exact=False,
+        ),
+        "copy-speculative1x8": GraphSignature(
+            "speculative",
+            1,
+            8,
+            copy_fields,
+            speculation_enabled=True,
+            packed_token_capacity=8,
+            draft_tokens=7,
+            confidence_width=0,
+            copy_proposals_supported=True,
+            copy_only=True,
+            stochastic_copy_exact=True,
+            maintains_draft_cursor=True,
+        ),
+    }
+
+    mla = pool.decoder.layers[1]
+    regions = [
+        c.history_region(buffers, "cache.1.latent", mla.cache.view(2, 4, 64, CSA_LATENT_RECORD_BYTES), wire.PAGED_LATENT),
+        c.history_region(buffers, "cache.1.index", mla.index.cache, wire.PAGED_LATENT),
+    ]
+    contract_dict = prepare_contract(
+        signatures, buffers, pool, page_tokens=256, draft_lag=0, regions=regions, copy_drafting=True
+    )
+    proto = ParseDict(contract_dict, wire.ModelContract())
+    graphs_by_name = {g.graph: g for g in proto.graphs}
+    assert set(graphs_by_name) == set(signatures)
+
+    g_copy = graphs_by_name["copy-speculative1x8"]
+    assert g_copy.HasField("copy_proposals")
+    assert g_copy.copy_proposals.copy_only is True
+    assert g_copy.copy_proposals.stochastic_exact is True
+    assert g_copy.HasField("draft_cursor") and g_copy.draft_cursor.state.buffer == "state_pool"
+    assert set(COPY_INPUT_NAMES) <= {inp.buffer for inp in g_copy.inputs}
+
+    g_packed = graphs_by_name["packed-speculative1x6-drafts5-tokens6"]
+    assert g_packed.HasField("copy_proposals")
+    assert g_packed.copy_proposals.copy_only is False
+    assert g_packed.copy_proposals.stochastic_exact is False
+    assert g_packed.HasField("draft_cursor")
+
+    # Verify Helios selection.rs speculative width & token capacity invariants.
+    exported_widths = tuple(sorted({*cfg_tp4.speculative_widths, *cfg_tp4.copy_draft_widths}))
+    assert exported_widths == (1, 2, 3, 4, 5, 6, 8)
+    assert exported_widths[0] == 1 and all(a < b for a, b in zip(exported_widths, exported_widths[1:]))
+    exported_cap = max(
+        speculative_token_capacity(cfg_tp4.max_active, max(cfg_tp4.speculative_widths), cfg_tp4.speculative_token_capacity),
+        max(cfg_tp4.copy_draft_widths),
+    )
+    assert exported_cap >= 8 and cfg_tp4.completion_token_capacity >= max(exported_widths)
+
+
+def test_wave4_stage_dspark_swa_tail_reference_short_spill_and_steady_state():
+    """Verify CPU math parity of _stage_dspark_swa_tail_kernel across empty, partial, spill, and SWA-2048 steady state."""
+    from hyperflare_recipes.recipes.bailing33.dspark import (
+        DSPARK_PAGES_PER_ROW,
+        stage_dspark_swa_tail_reference,
+    )
+
+    torch.manual_seed(11)
+    slots = 7
+    pool = ContinuationPool.allocate(("linear_attention", "indexed_attention"), 4, slots, 2, "cpu", speculative=True)
+    cache_fp8, stride_pages = pool.draft_latent_page_view(0)
+    # Seed distinct finite FP8 values into every ring page of slots 1..5 to prove zero-copy history reuse.
+    for s in range(1, 6):
+        ring_base = s * stride_pages
+        for p in range(32):
+            val = ((s * 32 + p) % 120 + 1) * 0.125
+            cache_fp8[ring_base + p].fill_(val)
+        # Sentinel in unused slot 6 ring/tail to confirm inactive rows never touch it.
+    cache_fp8[6 * stride_pages : 6 * stride_pages + 34].fill_(7.0)
+    ring_snapshots = {
+        s: cache_fp8[s * stride_pages : s * stride_pages + 32].clone() for s in range(1, 6)
+    }
+
+    rows = 6
+    block = 5
+    tokens = rows * block
+    cur_k_nope = torch.randn((tokens, 512), dtype=torch.bfloat16) * 10.0
+    cur_k_rope = torch.randn((tokens, 64), dtype=torch.bfloat16) * 10.0
+    # Inject out-of-E4M3-range outliers to prove [-448, 448] clamping prevents NaN/Inf.
+    cur_k_nope[0, 0] = 600.0
+    cur_k_rope[0, 0] = -700.0
+
+    # Rows 0..4 are live (starts = 0, 63, 2047, 2048, 50000); row 5 is inactive (r >= live_seqs=5).
+    starts = torch.tensor([0, 63, 2047, 2048, 50000, 128], dtype=torch.int32)
+    lengths = torch.tensor([5, 5, 5, 5, 5, 5], dtype=torch.int32)
+    state_rows = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32)
+    q_start_loc = torch.tensor([0, 5, 10, 15, 20, 25, 30], dtype=torch.int32)
+    live_seqs = torch.tensor([5], dtype=torch.int32)
+    page_table_out = torch.full((rows, DSPARK_PAGES_PER_ROW), -1, dtype=torch.int32)
+    lengths_out = torch.full((rows,), -1, dtype=torch.int32)
+
+    stage_dspark_swa_tail_reference(
+        cache_fp8,
+        cur_k_nope,
+        cur_k_rope,
+        starts,
+        lengths,
+        state_rows,
+        q_start_loc,
+        live_seqs,
+        pool.memory_capacity,
+        page_table_out,
+        lengths_out,
+        slot_stride_pages=stride_pages,
+    )
+
+    # Ring pages 0..31 of ALL slots MUST remain bit-for-bit untouched (zero history mutation).
+    for s in range(1, 6):
+        assert torch.equal(
+            cache_fp8[s * stride_pages : s * stride_pages + 32].view(torch.uint8),
+            ring_snapshots[s].view(torch.uint8),
+        )
+    # Inactive row 5: length 0, page_table zeroed, slot 6 sentinel untouched.
+    assert int(lengths_out[5].item()) == 0
+    assert torch.all(page_table_out[5] == 0)
+    assert torch.all(cache_fp8[6 * stride_pages + 32 : 6 * stride_pages + 34].float() == 7.0)
+
+    # Row 0 (start=0, len=5): 0 ring pages, page_table[0, 0] = tail page 32, outlier clamped to +/-448.
+    b0 = 1 * stride_pages
+    assert int(lengths_out[0].item()) == 5
+    assert int(page_table_out[0, 0].item()) == b0 + 32
+    assert float(cache_fp8[b0 + 32, 0, 0].float()) == 448.0
+    assert float(cache_fp8[b0 + 32, 0, 512].float()) == -448.0
+
+    # Row 1 (start=63, len=5 -> rem=63, rem+len=68 > 64 -> spills into tail page 33!).
+    b1 = 2 * stride_pages
+    assert int(lengths_out[1].item()) == 68
+    assert int(page_table_out[1, 0].item()) == b1 + 32
+    assert int(page_table_out[1, 1].item()) == b1 + 33
+    # Slots 0..62 of tail page 32 copied from ring page 0; slot 63 = tok 5; tail page 33 slots 0..3 = toks 6..9.
+    assert torch.equal(cache_fp8[b1 + 32, :63].view(torch.uint8), cache_fp8[b1 + 0, :63].view(torch.uint8))
+    expected_tok5 = cur_k_nope[5].float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    expected_tok9 = cur_k_nope[9].float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert torch.equal(cache_fp8[b1 + 32, 63, :512].view(torch.uint8), expected_tok5.view(torch.uint8))
+    assert torch.equal(cache_fp8[b1 + 33, 3, :512].view(torch.uint8), expected_tok9.view(torch.uint8))
+
+    # Row 2 (start=2047, len=5 -> full_pages=31, rem=63, spill into tail page 33).
+    b2 = 3 * stride_pages
+    assert int(lengths_out[2].item()) == 2052
+    assert torch.equal(page_table_out[2, :31], torch.arange(b2, b2 + 31, dtype=torch.int32))
+    assert int(page_table_out[2, 31].item()) == b2 + 32
+    assert int(page_table_out[2, 32].item()) == b2 + 33
+
+    # Row 3 & Row 4 (start=2048 and 50000, steady-state SWA-2048): pages 0..31 zero-copy ring + page 32 tail!
+    for r, s in ((3, 4), (4, 5)):
+        br = s * stride_pages
+        assert int(lengths_out[r].item()) == 2053
+        assert torch.equal(page_table_out[r, :32], torch.arange(br, br + 32, dtype=torch.int32))
+        assert int(page_table_out[r, 32].item()) == br + 32
+        tok_first = r * 5
+        exp_n = cur_k_nope[tok_first].float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        exp_r = cur_k_rope[tok_first].float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        assert torch.equal(cache_fp8[br + 32, 0, :512].view(torch.uint8), exp_n.view(torch.uint8))
+        assert torch.equal(cache_fp8[br + 32, 0, 512:].view(torch.uint8), exp_r.view(torch.uint8))
+
+
+def test_wave4_kv_commit_3l_reference_mrope_rmsnorm_fp8_and_early_exit():
+    """Verify W2-P1-3 fused 3-layer Norm + centered 3D MRoPE + FP8 ring write bit-for-bit vs reference."""
+    from b12x.attention.mla_mrope import apply_bailing_mrope_interleave_reference
+    from hyperflare_recipes.recipes.bailing33.dspark import bailing_dspark_kv_commit_3l_reference
+    from hyperflare_recipes.recipes.bailing33.indexer import bailing_inv_freq
+
+    torch.manual_seed(23)
+    slots = 4
+    pool = ContinuationPool.allocate(("linear_attention", "indexed_attention"), 4, slots, 2, "cpu", speculative=True)
+    rings = tuple(pool.draft_latent(i) for i in range(3))
+    sentinel_fp8 = torch.tensor(3.5, dtype=torch.float8_e4m3fn)
+    for r in rings:
+        r.fill_(sentinel_fp8)
+
+    tokens = 6
+    latents = torch.randn((tokens, 3 * 576), dtype=torch.bfloat16) * 0.75
+    kv_norm_w = torch.randn((3, 512), dtype=torch.bfloat16) * 0.5 + 1.0
+    # Inject large weight to exercise [-448, 448] FP8 clamp on layer 0 tok 0.
+    kv_norm_w[0, 0] = 600.0
+    latents[0, 0] = 5.0
+    inv_freq = bailing_inv_freq(rotary_dim=64, theta=20_000_000.0, device="cpu")
+
+    # Req 0 (slot 1): start=2046, count=3 -> accepts tok 0 (pos 2046), tok 1 (pos 2047), tok 2 (pos 2048 wraps to 0);
+    #                 rejects tok 3 (pos 2049, offset 3 >= count 3)!
+    # Req 1 (slot 2): start=10, count=1 -> tok 4 (pos -1 padding -> skipped), tok 5 (pos 10 accepted, neg spatial H/W).
+    positions = torch.tensor([2046, 2047, 2048, 2049, -1, 10], dtype=torch.int64)
+    positions_3d = torch.tensor(
+        [
+            [2046, 2047, 2048, 2049, -1, 10],
+            [2046, -2, -1, 2049, -1, -3],
+            [2046, -1, 2, 2049, -1, -2],
+        ],
+        dtype=torch.int64,
+    )
+    requests = torch.tensor([0, 0, 0, 0, 1, 1], dtype=torch.int32)
+    starts = torch.tensor([2046, 10], dtype=torch.int64)
+    counts = torch.tensor([3, 1], dtype=torch.int32)
+    state_rows = torch.tensor([1, 2], dtype=torch.int32)
+
+    bailing_dspark_kv_commit_3l_reference(
+        latents,
+        kv_norm_w,
+        inv_freq,
+        positions,
+        positions_3d,
+        requests,
+        starts,
+        counts,
+        state_rows,
+        pool.memory_capacity,
+        rings,
+        eps=1e-6,
+    )
+
+    # Verify accepted tokens match independent round_before_weight RMSNorm + apply_bailing_mrope_interleave_reference.
+    lat_3l = latents.view(tokens, 3, 576)
+    for tok, slot, ring_pos in ((0, 1, 2046), (1, 1, 2047), (2, 1, 0), (5, 2, 10)):
+        for layer in range(3):
+            x = lat_3l[tok, layer, :512].float()
+            rms = torch.rsqrt((x * x).mean() + 1e-6)
+            exp_nope = (kv_norm_w[layer].float() * (x * rms).to(torch.bfloat16).float()).to(torch.bfloat16)
+            exp_nope_fp8 = exp_nope.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+            k_in = lat_3l[tok : tok + 1, layer, 512:].unsqueeze(1)
+            _, k_rot = apply_bailing_mrope_interleave_reference(
+                k_in, k_in, positions_3d[:, tok : tok + 1], inv_freq, mrope_section=(8, 12, 12)
+            )
+            exp_rope_fp8 = k_rot[0, 0].float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+            assert torch.equal(rings[layer][slot, ring_pos, :512].view(torch.uint8), exp_nope_fp8.view(torch.uint8))
+            assert torch.equal(rings[layer][slot, ring_pos, 512:].view(torch.uint8), exp_rope_fp8.view(torch.uint8))
+
+    # Rejected token (pos=2049 -> ring_pos 1 of slot 1) & unused slot 3 MUST retain sentinel untouched!
+    for layer in range(3):
+        assert torch.all(rings[layer][1, 1].view(torch.uint8) == sentinel_fp8.view(torch.uint8))
+        assert torch.all(rings[layer][3].view(torch.uint8) == sentinel_fp8.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    ("world_size", "expected_csa_padded", "expected_qkvg_padded"),
+    [
+        (1, 928, 2176),
+        (2, 896, 2144),
+        (4, 896, 2144),
+        (8, 896, 2144),
+    ],
+)
+def test_wave4_padded_mxfp8_qkvg_csa_input_and_zero_copy_strided_gates(
+    world_size, expected_csa_padded, expected_qkvg_padded
+):
+    """Verify padded 32-aligned MXFP8 geometry for target csa_input_proj & draft qkvg_proj + zero-copy gates."""
+    from hyperflare_recipes.recipes.bailing33.dspark import DraftScratch
+    from hyperflare_recipes.recipes.bailing33.mla import MLAScratch
+
+    heads = 64 // world_size
+    csa_unpadded = 864 + heads
+    qkvg_unpadded = 1536 + 576 + heads
+    assert ((csa_unpadded + 31) // 32) * 32 == expected_csa_padded
+    assert ((qkvg_unpadded + 31) // 32) * 32 == expected_qkvg_padded
+
+    # Target MLAScratch with padded csa_input_width preserves zero-copy strided slices.
+    mla_sc = MLAScratch.allocate(16, heads, 4, "prefill", "cpu", csa_input_width=expected_csa_padded)
+    assert mla_sc.csa_input.shape == (16, expected_csa_padded)
+    assert mla_sc.kv_a.stride() == (expected_csa_padded, 1)
+    assert mla_sc.head_gates.stride() == (expected_csa_padded, 1)
+    assert mla_sc.index.raw_key.stride() == (expected_csa_padded, 1)
+    assert mla_sc.index.gate.stride() == (expected_csa_padded, 1)
+    assert mla_sc.head_gates.data_ptr() == mla_sc.csa_input.data_ptr() + 576 * 2
+
+    # DraftScratch drops staged_pages and uses zero-copy strided head_gates view into padded qkvg.
+    fake_cfg = SimpleNamespace(
+        draft=SimpleNamespace(
+            num_attention_heads=64,
+            q_lora_rank=1536,
+            moe_intermediate_size=1280,
+            num_experts=128,
+            num_experts_per_tok=4,
+        )
+    )
+    shard = TensorParallelShard(0, world_size)
+    draft_sc = DraftScratch.allocate(fake_cfg, shard, 20, 5, "cpu", qkvg_width=expected_qkvg_padded)
+    assert not hasattr(draft_sc, "staged_pages")
+    assert draft_sc.qkvg.shape == (20, expected_qkvg_padded)
+    assert draft_sc.head_gates.shape == (20, heads)
+    assert draft_sc.head_gates.stride() == (expected_qkvg_padded, 1)
+    assert draft_sc.head_gates.data_ptr() == draft_sc.qkvg.data_ptr() + (1536 + 576) * 2
+    assert draft_sc.pages_table.shape == (4, 34)
+
+    # Verify TP4 sharded FP8 markov_head fits easily inside 24 MiB GB10 L2 cache (< 11 MB).
+    if world_size == 4:
+        v0, v1 = shard.partition(VOCABULARY, alignment=64)
+        local_vocab = v1 - v0
+        assert local_vocab == 39_296
+        fp8_bytes = local_vocab * 256 + local_vocab * 4
+        assert fp8_bytes < 11_000_000 < (24 << 20)

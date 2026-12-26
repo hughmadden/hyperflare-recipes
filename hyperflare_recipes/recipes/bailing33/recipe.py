@@ -87,6 +87,16 @@ class Bailing33Parameters(RecipeParameters):
         implicit_default=True,
     )
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+    vocabulary_parallel_sampling: bool = param(
+        True,
+        flag="--vocabulary-parallel-sampling",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="on",
+        help="keep speculative draft and target sampling distributed across tensor-parallel ranks when TP > 1",
+        status_label=lambda v: "vocabulary-parallel sampling" if v else "gathered sampling",
+    )
     copy_drafting: bool = param(
         False,
         flag="--copy-drafting",
@@ -99,6 +109,8 @@ class Bailing33Parameters(RecipeParameters):
     )
 
     def __post_init__(self) -> None:
+        if type(self.vocabulary_parallel_sampling) is not bool:
+            raise TypeError("vocabulary_parallel_sampling must be a boolean")
         if type(self.copy_drafting) is not bool:
             raise TypeError("copy_drafting must be a boolean")
 
@@ -200,10 +212,10 @@ _BASE_RANKS = MappingProxyType({
     8: _costs(35_808_256, _GRAPH_BYTES),
 })
 _DSPARK_RANKS = MappingProxyType({
-    1: _costs(303_940_864, _GRAPH_BYTES),
-    2: _costs(156_337_408, _GRAPH_BYTES),
-    4: _costs(82_535_680, _GRAPH_BYTES),
-    8: _costs(45_634_816, _GRAPH_BYTES),
+    1: _costs(300_625_920, _GRAPH_BYTES),
+    2: _costs(153_022_464, _GRAPH_BYTES),
+    4: _costs(79_220_736, _GRAPH_BYTES),
+    8: _costs(42_319_872, _GRAPH_BYTES),
 })
 
 RECIPE = Recipe(

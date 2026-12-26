@@ -206,6 +206,7 @@ def load_dspark_weights(
     shard: TensorParallelShard,
     target_embedding: torch.Tensor | None = None,
     target_head: torch.Tensor | None = None,
+    vocabulary_parallel_sampling: bool = False,
     progress=None,
 ) -> BailingDSparkWeights:
     """Load ``dspark.*`` weights across TP1/TP2/TP4/TP8 (online MXFP8 on SM120/SM121)."""
@@ -253,14 +254,24 @@ def load_dspark_weights(
             )
         )
         # On SM120/SM121, quantize target_proj [4096, 12288] (100.7 MB -> 51.9 MB MXFP8) and
-        # markov_head [157184, 256] (80.5 MB -> 40.9 MB row-scaled E4M3) from transient BF16 loads.
+        # markov_head (sharded [39296, 256] -> 10.06 MB E4M3 under VP TP4, or full [157184, 256]
+        # -> 40.9 MB E4M3 when gathered) from transient BF16 loads.
         target_proj_raw = loader.load_tensor("dspark.target_proj.weight", temporary=is_sm12x)
         if is_sm12x:
             target_proj: object = quantize_bf16_linear_as_mxfp8(target_proj_raw, retain_scale_rows=False)
             del target_proj_raw
         else:
             target_proj = target_proj_raw
-        markov_head_raw = loader.load_tensor("dspark.markov_head.markov_w2.weight", temporary=is_sm12x)
+        shard_markov_head = bool(vocabulary_parallel_sampling and shard.world_size > 1)
+        markov_extent = None
+        if shard_markov_head:
+            v0, v1 = shard.partition(cfg.vocab_size, alignment=64)
+            markov_extent = (slice(v0, v1), slice(None))
+        markov_head_raw = loader.load_tensor(
+            "dspark.markov_head.markov_w2.weight",
+            extent=markov_extent,
+            temporary=is_sm12x,
+        )
         if is_sm12x:
             markov_head: torch.Tensor | RowScaledFP8MarkovWeight = fp8_markov_head(markov_head_raw.contiguous())
             del markov_head_raw
@@ -282,7 +293,8 @@ def load_dspark_weights(
                 )
             )
             # Fuse q_a_proj [1536, 4096] + kv_a_proj_with_mqa [576, 4096] + g_proj [H_local, 4096]
-            # into ONE native BF16 projection (2-4.6x faster than MXFP8 at small M on SM121, 9 -> 3 GEMMs).
+            # into ONE projection (9 -> 3 GEMMs). On SM120/SM121, zero-pad rows to the next
+            # multiple of 32 (e.g. 2128/2120 -> 2144) and quantize to MXFP8 (retain_scale_rows=False).
             q_a_raw = loader.load_tensor(f"{lp}.attention.q_a_proj.weight", temporary=True)
             kv_a_raw = loader.load_tensor(f"{lp}.attention.kv_a_proj_with_mqa.weight", temporary=True)
             g_proj_raw = loader.load_tensor(
@@ -291,7 +303,17 @@ def load_dspark_weights(
                 temporary=True,
             )
             ctx_kv_parts.append(kv_a_raw)
-            qkvg_proj = persistent_cat((q_a_raw, kv_a_raw, g_proj_raw), dim=0)
+            if is_sm12x:
+                qkvg_bf16 = torch.cat((q_a_raw, kv_a_raw, g_proj_raw), dim=0)
+                del q_a_raw, g_proj_raw
+                unpadded_rows = int(qkvg_bf16.shape[0])
+                padded_rows = ((unpadded_rows + 31) // 32) * 32
+                if padded_rows > unpadded_rows:
+                    qkvg_bf16 = torch.nn.functional.pad(qkvg_bf16, (0, 0, 0, padded_rows - unpadded_rows))
+                qkvg_proj: object = quantize_bf16_linear_as_mxfp8(qkvg_bf16, retain_scale_rows=False)
+                del qkvg_bf16
+            else:
+                qkvg_proj = persistent_cat((q_a_raw, kv_a_raw, g_proj_raw), dim=0)
             use_mxfp8_q_b = is_sm12x and (q_rows[1] - q_rows[0]) % 32 == 0 and cfg.q_lora_rank % 32 == 0
             q_b_raw = loader.load_tensor(
                 f"{lp}.attention.q_b_proj.weight",
