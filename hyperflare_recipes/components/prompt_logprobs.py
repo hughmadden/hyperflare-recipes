@@ -229,7 +229,7 @@ class PreparedPromptScoring:
         elif isinstance(weight, TensorFP8Weight):
             projection_type, options = TensorFP8Projection, {}
         elif logits_dtype == torch.float32:
-            projection_type, options = WidenedQuantizedProjection, dict(activation_mode="auto")
+            projection_type, options = WidenedQuantizedProjection, dict(activation_mode="auto", workspace=workspace)
         else:
             mode = (
                 "a16"
