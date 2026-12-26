@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention import sparse_mla
+from b12x.preparation import PreparedCall
 from flashinfer.triton.norm import rms_norm
 
 from hyperflare_recipes.components import sm103
@@ -24,6 +25,7 @@ from hyperflare_recipes.components.linear import (
 from hyperflare_recipes.components.sparse_mla import PreparedSparseMLA
 from hyperflare_recipes.components.sparse_mla_sm103 import Sm103PrefillSparseMLA, Sm103SparseMLA
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tuning import declare
 
 from .config import Bailing33Config
 from .contract import CSA_LATENT_RECORD_BYTES
@@ -72,6 +74,42 @@ def _write_glm_nsa_656_kernel(
     offs64 = tl.arange(0, 64)
     rope_bf16 = tl.load(src_rope + offs64).to(tl.bfloat16)
     tl.store((dst + 528).to(tl.pointer_type(tl.bfloat16)) + offs64, rope_bf16)
+
+
+def warmup_bailing_mla_cache(
+    kv_nope: torch.Tensor,
+    kv_rope: torch.Tensor,
+    cache: torch.Tensor,
+    slots: torch.Tensor,
+):
+    """Pre-compile and initialize ``_write_glm_nsa_656_kernel`` before freezing a session."""
+    if not cache.is_cuda or int(kv_nope.shape[0]) == 0:
+        return None
+    from ignition.preparation.triton import warmup_triton
+
+    tokens = int(kv_nope.shape[0])
+    page_size = int(cache.shape[1])
+    slot_capacity = int(cache.shape[0]) * page_size
+    compiled = warmup_triton(
+        _write_glm_nsa_656_kernel,
+        (
+            kv_nope,
+            kv_rope,
+            slots,
+            cache,
+            int(kv_nope.stride(0)),
+            int(kv_rope.stride(0)),
+            int(cache.stride(0)),
+            slot_capacity,
+        ),
+        (tokens,),
+        PAGE_SIZE=page_size,
+        num_warps=4,
+    )
+    init_handles = getattr(compiled, "_init_handles", None)
+    if callable(init_handles):
+        init_handles()
+    return compiled
 
 
 def write_bailing_mla_cache(
@@ -421,6 +459,40 @@ class PreparedBailingMLA:
                 workspace=workspace,
             )
 
+        self.mrope_plan = None
+        if source.is_cuda:
+            from b12x.attention.mla_mrope import plan_bailing_mrope_interleave
+
+            q_rot_probe = scratch.query[:, :, 128:]
+            q_out_probe = scratch.absorbed_query[:, :, 512:]
+            k_in_probe = scratch.kv_a[:, 512:].unsqueeze(1)
+            k_out_probe = torch.empty((rows, 1, 64), dtype=torch.bfloat16, device=source.device)
+            self.mrope_plan = plan_bailing_mrope_interleave(
+                q_rot_probe,
+                k_in_probe,
+                metadata.positions_3d,
+                self.inv_freq,
+                mrope_section=self.mrope_section,
+                q_out=q_out_probe,
+                k_out=k_out_probe,
+            )
+            mrope_args = (q_rot_probe, q_out_probe, k_in_probe, k_out_probe, metadata.positions_3d, self.inv_freq)
+            declare(
+                session,
+                (
+                    self.mrope_plan.request(
+                        name=f"{name}.mrope",
+                        prepare_call=lambda st: PreparedCall(run=lambda: st.run(*mrope_args)),
+                    ),
+                ),
+            )
+            warmup_bailing_mla_cache(
+                scratch.kv_nope,
+                k_out_probe.squeeze(1),
+                state.cache,
+                metadata.token_slots,
+            )
+
     def rebind_pages(self) -> None:
         self.cache = self.state.cache
         self.indexer.rebind_pages()
@@ -463,6 +535,7 @@ class PreparedBailingMLA:
         absorbed = torch.empty((rows, h, 576), dtype=torch.bfloat16, device=device)
 
         # Write rotated q_pe directly into absorbed[:, :, 512:] (zero q_pe/k_pe clones or copies).
+        k_out = torch.empty((rows, 1, 64), dtype=torch.bfloat16, device=device)
         _, k_pe_3d = mrope(
             query[:, :, 128:],
             kv_a[:, 512:].unsqueeze(1),
@@ -470,6 +543,8 @@ class PreparedBailingMLA:
             self.inv_freq,
             mrope_section=self.mrope_section,
             q_out=absorbed[:, :, 512:],
+            k_out=k_out,
+            plan=self.mrope_plan,
         )
         k_pe = k_pe_3d.squeeze(1)
 
