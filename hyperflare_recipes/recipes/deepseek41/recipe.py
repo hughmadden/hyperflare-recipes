@@ -32,6 +32,15 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.components.overlay_spec import (
+    LoraOverlayConfig,
+    estimate_dynamic_steering_bytes,
+    estimate_lexotomy_bytes,
+    estimate_observatory_bytes,
+    estimate_router_bias_bytes,
+    estimate_untrusted_spans_bytes,
+    parse_lora_layers,
+)
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
@@ -39,7 +48,17 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .config import (
+    DFLY2_ALLOW_PATTERNS,
+    DFLY2_DRAFT_DIRECTORY,
+    DFLY2_REPOSITORY,
+    DFLY2_REVISION,
+    ModelConfig,
+    QUALIFIED_ENCODER_SCHEDULE,
+    TEXT_GEOMETRY,
+    replicated_attention_bytes,
+    row_shard_attention_encoder_layers,
+)
 from .solospec_weights import (
     GLOBAL_KV_INDEX_ROW_BYTES,
     GLOBAL_KV_TAP_DEVICE_BYTES,
@@ -381,6 +400,81 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    lora_slots: int = param(
+        0,
+        flag="--lora-slots",
+        metavar="K",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="allocate K fixed-address hot-swappable GPU LoRA overlay slots",
+        status_label=lambda v: f"{v} LoRA overlay slots" if v else None,
+    )
+    lora_max_rank: int = param(
+        64,
+        flag="--lora-max-rank",
+        metavar="R",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="64",
+        help="maximum LoRA adapter rank per slot (multiple of 8 in [8, 128])",
+        status_label=lambda v: f"LoRA max rank {v}" if v != 64 else None,
+    )
+    lora_layers: str = param(
+        "0-39",
+        flag="--lora-layers",
+        metavar="START-END",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="0-39",
+        help="inclusive layer range covered by LoRA overlay slots (e.g. '0-39' or '30-37')",
+        status_label=lambda v: f"LoRA layers {v}" if v != "0-39" else None,
+    )
+    dynamic_overlays: bool = param(
+        False,
+        flag="--dynamic-overlays",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="allocate fixed-address mutable dynamic 4-stream steering/ablation and Lexotomy logit-bias tables",
+        status_label=lambda v: "dynamic overlays" if v else None,
+    )
+    steering_profiles: int = param(
+        1,
+        flag="--steering-profiles",
+        metavar="P",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="1",
+        help="number of concurrent 4-stream dynamic steering profiles (P > 1 enables --dynamic-overlays)",
+        status_label=lambda v: f"{v} steering profiles" if v > 1 else None,
+    )
+    router_bias_profiles: int = param(
+        0,
+        flag="--router-bias-profiles",
+        metavar="P",
+        value_type=int,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="allocate P fixed-address hot MoE router logit bias profiles",
+        status_label=lambda v: f"{v} router bias profiles" if v else None,
+    )
+    observatory: bool = param(
+        False,
+        flag="--observatory",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="allocate fixed-address observatory probe, patch, live 8-depth tap, and residual-to-logit projection buffers (enables --prompt-logprobs)",
+        status_label=lambda v: "observatory" if v else None,
+    )
     packed_prefill: bool = param(
         False,
         flag="--packed-prefill",
@@ -518,6 +612,35 @@ class DeepSeek41Parameters(RecipeParameters):
         validate_dcp_degree(self.dcp_degree, allow_none=True)
         if type(self.copy_drafting) is not bool:
             raise TypeError("copy_drafting must be a boolean")
+        if type(self.dynamic_overlays) is not bool:
+            raise TypeError("dynamic_overlays must be a boolean")
+        if type(self.observatory) is not bool:
+            raise TypeError("observatory must be a boolean")
+        if (
+            isinstance(self.steering_profiles, bool)
+            or not isinstance(self.steering_profiles, int)
+            or self.steering_profiles < 1
+        ):
+            raise ValueError("steering_profiles must be a positive integer")
+        if (
+            isinstance(self.router_bias_profiles, bool)
+            or not isinstance(self.router_bias_profiles, int)
+            or self.router_bias_profiles < 0
+        ):
+            raise ValueError("router_bias_profiles must be a non-negative integer")
+        if self.steering_profiles > 1 and not self.dynamic_overlays:
+            object.__setattr__(self, "dynamic_overlays", True)
+        if self.observatory and not (self.prompt_logprobs and self.prompt_logprobs.enabled):
+            object.__setattr__(self, "prompt_logprobs", PromptLogprobsParameters(enabled=True))
+        if isinstance(self.lora_slots, bool) or not isinstance(self.lora_slots, int) or self.lora_slots < 0:
+            raise ValueError("lora_slots must be a non-negative integer")
+        layer_start, layer_end = parse_lora_layers(self.lora_layers)
+        LoraOverlayConfig(
+            slots=self.lora_slots,
+            max_rank=self.lora_max_rank,
+            layer_start=layer_start,
+            layer_end=layer_end,
+        )
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -580,6 +703,37 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError(f"context ({base}) must be at least one DCP superpage ({pt} tokens)")
         return (base // pt) * pt
 
+    @property
+    def effective_dynamic_overlays(self) -> bool:
+        """True when dynamic 4-stream steering and Lexotomy tables are enabled."""
+        return bool(self.dynamic_overlays) or self.steering_profiles > 1
+
+    @property
+    def effective_steering_profiles(self) -> int:
+        """Number of dynamic steering profiles to bind (0 when dynamic overlays are disabled)."""
+        return self.steering_profiles if self.effective_dynamic_overlays else 0
+
+    @property
+    def needs_untrusted_spans(self) -> bool:
+        """True when fixed-address per-token untrusted-span buffers must be allocated."""
+        return (
+            self.lora_slots > 0
+            or self.effective_dynamic_overlays
+            or self.router_bias_profiles > 0
+        )
+
+    @property
+    def lora_config(self) -> LoraOverlayConfig | None:
+        """Return validated ``LoraOverlayConfig`` when ``lora_slots > 0``, else ``None``."""
+        if self.lora_slots <= 0:
+            return None
+        layer_start, layer_end = parse_lora_layers(self.lora_layers)
+        return LoraOverlayConfig(
+            slots=self.lora_slots,
+            max_rank=self.lora_max_rank,
+            layer_start=layer_start,
+            layer_end=layer_end,
+        )
     @staticmethod
     def _is_single_gpu_probe(gpus: tuple[Any, ...]) -> bool:
         """Return whether ``gpus`` is Ignition auto-selection probing one device (replicated or TP=1)."""
@@ -828,6 +982,17 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if (
+            self.effective_dynamic_overlays
+            or self.lora_slots > 0
+            or self.observatory
+            or self.router_bias_profiles > 0
+        ):
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "reference SM103 preparation does not support --dynamic-overlays, --lora-slots, "
+                    "--steering-profiles, --router-bias-profiles, or --observatory"
+                )
         if self.copy_drafting:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError(
@@ -1073,6 +1238,42 @@ class DeepSeek41Parameters(RecipeParameters):
                     multi_host=bool(self.multi_host),
                 ),
             )
+        req_cap = request_capacity(self.max_concurrency)
+        overlay_bytes = 0
+        if self.effective_dynamic_overlays:
+            overlay_bytes += (
+                estimate_dynamic_steering_bytes(
+                    num_profiles=self.steering_profiles,
+                    request_capacity=req_cap,
+                )
+                + estimate_lexotomy_bytes()
+            )
+        if self.router_bias_profiles > 0:
+            overlay_bytes += estimate_router_bias_bytes(
+                self.router_bias_profiles,
+                request_capacity=req_cap,
+            )
+        if self.needs_untrusted_spans:
+            overlay_bytes += estimate_untrusted_spans_bytes(req_cap)
+        if self.observatory:
+            overlay_bytes += estimate_observatory_bytes(req_cap)
+        lora_cfg = self.lora_config
+        if lora_cfg is not None:
+            rsa_covered = 0
+            if self.row_shard_attention and context.world_size > 1:
+                default_cfg = ModelConfig({**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE}, {})
+                rsa_covered = sum(
+                    1
+                    for layer_idx in row_shard_attention_encoder_layers(default_cfg)
+                    if lora_cfg.contains_layer(layer_idx)
+                )
+            overlay_bytes += lora_cfg.estimate_device_bytes(
+                world_size=context.world_size,
+                row_shard_attention_layers=rsa_covered,
+                request_capacity=req_cap,
+            )
+        if overlay_bytes > 0:
+            costs = replace(costs, graph_bytes=costs.graph_bytes + overlay_bytes)
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -1198,6 +1399,18 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if not self.effective_dynamic_overlays:
+            entries = [item for item in entries if item[0] != "dynamic_overlays"]
+        if self.steering_profiles == 1:
+            entries = [item for item in entries if item[0] != "steering_profiles"]
+        if self.router_bias_profiles == 0:
+            entries = [item for item in entries if item[0] != "router_bias_profiles"]
+        if not self.observatory:
+            entries = [item for item in entries if item[0] != "observatory"]
+        if self.lora_slots == 0:
+            entries = [
+                item for item in entries if item[0] not in ("lora_slots", "lora_max_rank", "lora_layers")
+            ]
         policy = self.resolve_policy(context)
         if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
             entries.append((
@@ -1234,6 +1447,17 @@ class DeepSeek41Parameters(RecipeParameters):
             }
         if self.global_kv_tap_checkpoint is None:
             result.pop("global_kv_tap_checkpoint", None)
+        if not self.effective_dynamic_overlays:
+            result.pop("dynamic_overlays", None)
+        if self.steering_profiles == 1:
+            result.pop("steering_profiles", None)
+        if self.router_bias_profiles == 0:
+            result.pop("router_bias_profiles", None)
+        if not self.observatory:
+            result.pop("observatory", None)
+        if self.lora_slots == 0:
+            for key in ("lora_slots", "lora_max_rank", "lora_layers"):
+                result.pop(key, None)
         return result
 
 

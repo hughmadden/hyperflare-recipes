@@ -99,6 +99,7 @@ def _run_shared_expert(
     flags=(),
     flag_indices=None,
     phase: int = 0,
+    lora_ctx=None,
 ):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
@@ -202,8 +203,56 @@ def _run_shared_expert(
     fused_act_down = scale_kinds[1] in (4, 5)
     if not fused_down and not fused_act_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
+    def _unpack_lora_ctx(ctx):
+        if len(ctx) == 4:
+            lora_overlay, lora_layer, token_slots, token_scales = ctx
+            return lora_overlay, lora_layer, token_slots, token_scales, None, None, None
+        return ctx
+
     if phase in (0, 1):
         project(source, 0, gate_up)
+        if lora_ctx is not None:
+            lora_overlay, lora_layer, token_slots, token_scales, span_slots, span_scales, span_active = _unpack_lora_ctx(
+                lora_ctx
+            )
+            from hyperflare_recipes.components.lora_overlay import apply_lora_shared_w13
+
+            use_ext = bool(external_encoded and not quantizers[0])
+            if use_ext:
+                bases0 = encoded[encoding_offsets[0] : encoding_offsets[1]]
+                lora_x = external_encoded[0]
+                if not lora_x.is_contiguous() and bases0:
+                    from b12x import gemm
+
+                    if not getattr(gemm, "MXFP8_MM_BASES_SUPPORTS_STRIDED_A", False):
+                        lora_x = bases0[0]
+                x_sc_mma = (
+                    external_encoded[2]
+                    if (len(external_encoded) >= 3 and external_encoded[2] is not None)
+                    else None
+                )
+                x_sc_rows = (
+                    external_encoded[1]
+                    if (x_sc_mma is None and len(external_encoded) >= 2 and external_encoded[1] is not None)
+                    else None
+                )
+            else:
+                lora_x = source
+                x_sc_rows = None
+                x_sc_mma = None
+            apply_lora_shared_w13(
+                gate_up,
+                lora_x,
+                lora_overlay,
+                lora_layer,
+                token_slots,
+                token_scales,
+                x_scale_rows=x_sc_rows,
+                x_scale_mma=x_sc_mma,
+                span_token_slots=span_slots,
+                span_token_scales=span_scales,
+                span_active_flag=span_active,
+            )
         if not fused_down and not fused_act_down:
             if activation == "relu2":
                 torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
@@ -283,6 +332,46 @@ def _run_shared_expert(
                 )
         else:
             project(intermediate, 1, projected)
+        if lora_ctx is not None:
+            lora_overlay, lora_layer, token_slots, token_scales, span_slots, span_scales, span_active = _unpack_lora_ctx(
+                lora_ctx
+            )
+            if fused_down or fused_act_down:
+                from hyperflare_recipes.components.lora_overlay import apply_lora_swiglu_down
+
+                apply_lora_swiglu_down(
+                    projected,
+                    gate_up,
+                    lora_overlay,
+                    lora_layer,
+                    token_slots,
+                    token_scales,
+                    swiglu_limit=limit,
+                    round_silu=round_silu,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
+                    span_token_slots=span_slots,
+                    span_token_scales=span_scales,
+                    span_active_flag=span_active,
+                )
+            else:
+                from hyperflare_recipes.components.lora_overlay import (
+                    PROJ_SHARED_W2,
+                    apply_lora_linear,
+                )
+
+                apply_lora_linear(
+                    projected,
+                    intermediate,
+                    lora_overlay,
+                    lora_layer,
+                    PROJ_SHARED_W2,
+                    token_slots,
+                    token_scales,
+                    span_token_slots=span_slots,
+                    span_token_scales=span_scales,
+                    span_active_flag=span_active,
+                )
 
 # A stream and its plans can be shared by several layers. Bind a distinct
 # owner at runtime so cached forwards retain the executing rank's resources.
@@ -823,6 +912,304 @@ def _fake_release_shared_expert_preinit(
     pass
 
 
+@torch.library.custom_op("flare::start_shared_expert_lora", mutates_args=("outputs", "workspace", "encoded", "flags"))
+def _start_shared_expert_lora(
+    source: torch.Tensor,
+    external_encoded: list[torch.Tensor],
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    flags: list[torch.Tensor],
+    flag_indices: list[int],
+    plans: list[int],
+    activation: str,
+    limit: float,
+    round_silu: bool,
+    auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    dependencies: list[torch.Tensor],
+    lora_token_slots: torch.Tensor,
+    lora_token_scales: torch.Tensor,
+    lora_tensors: list[torch.Tensor],
+    lora_layer: int,
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    handle: int = 0,
+    span_lora_token_slots: torch.Tensor | None = None,
+    span_lora_token_scales: torch.Tensor | None = None,
+    span_lora_active: torch.Tensor | None = None,
+) -> None:
+    del dependencies
+    owner = _SHARED_OWNERS.get(handle)
+    lora_overlay = None if owner is None else getattr(owner, "lora_overlay", None)
+    if lora_overlay is None:
+        raise RuntimeError("shared expert LoRA op invoked without bound LoraOverlayBuffers owner")
+    span_owners = tuple(
+        t for t in (span_lora_token_slots, span_lora_token_scales, span_lora_active) if t is not None
+    )
+    work = StreamFork(
+        source.device,
+        auxiliary_stream,
+        owner,
+        source,
+        external_encoded,
+        weights,
+        scales,
+        gains,
+        activation_scales,
+        outputs,
+        workspace,
+        encoded,
+        flags,
+        lora_token_slots,
+        lora_token_scales,
+        lora_tensors,
+        *span_owners,
+    )
+    pending = (work, launch_order)
+    if _PENDING_SHARED_WORK.setdefault(handle, pending) is not pending:
+        raise RuntimeError("shared expert already has pending work")
+    run_on_start = launch_order in (0, 2)
+    with work.submit(_abort_shared, handle, launch=run_on_start) as auxiliary:
+        if run_on_start:
+            _run_shared_expert(
+                source,
+                weights,
+                scales,
+                gains,
+                activation_scales,
+                scale_kinds,
+                outputs,
+                workspace,
+                plans,
+                activation,
+                limit,
+                round_silu,
+                auxiliary,
+                encoded,
+                encoding_offsets,
+                quantizers,
+                external_encoded=external_encoded,
+                streamk_offset=streamk_offset,
+                streamk_nbytes=streamk_nbytes,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                flags=flags,
+                flag_indices=flag_indices if flags else None,
+                phase=1 if launch_order == 2 else 0,
+                lora_ctx=(
+                    lora_overlay,
+                    int(lora_layer),
+                    lora_token_slots,
+                    lora_token_scales,
+                    span_lora_token_slots,
+                    span_lora_token_scales,
+                    span_lora_active,
+                ),
+            )
+
+
+@_start_shared_expert_lora.register_fake
+def _fake_start_shared_expert_lora(
+    source,
+    external_encoded,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    flags,
+    flag_indices,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    auxiliary_stream,
+    launch_order,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    dependencies,
+    lora_token_slots,
+    lora_token_scales,
+    lora_tensors,
+    lora_layer,
+    streamk_offset=0,
+    streamk_nbytes=0,
+    swiglu_alpha=1.0,
+    swiglu_beta=0.0,
+    handle=0,
+    span_lora_token_slots=None,
+    span_lora_token_scales=None,
+    span_lora_active=None,
+):
+    pass
+
+
+@torch.library.custom_op("flare::join_shared_expert_lora", mutates_args=("outputs", "workspace", "encoded", "flags"))
+def _join_shared_expert_lora(
+    source: torch.Tensor,
+    external_encoded: list[torch.Tensor],
+    routed: torch.Tensor,
+    weights: list[torch.Tensor],
+    scales: list[torch.Tensor | None],
+    gains: list[torch.Tensor | None],
+    activation_scales: list[torch.Tensor | None],
+    scale_kinds: list[int],
+    outputs: list[torch.Tensor],
+    workspace: torch.Tensor,
+    flags: list[torch.Tensor],
+    flag_indices: list[int],
+    plans: list[int],
+    activation: str,
+    limit: float,
+    round_silu: bool,
+    auxiliary_stream: int,
+    launch_order: int,
+    encoded: list[torch.Tensor],
+    encoding_offsets: list[int],
+    quantizers: list[int],
+    lora_token_slots: torch.Tensor,
+    lora_token_scales: torch.Tensor,
+    lora_tensors: list[torch.Tensor],
+    lora_layer: int,
+    streamk_offset: int = 0,
+    streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    handle: int = 0,
+    span_lora_token_slots: torch.Tensor | None = None,
+    span_lora_token_scales: torch.Tensor | None = None,
+    span_lora_active: torch.Tensor | None = None,
+) -> None:
+    if handle not in _PENDING_SHARED_WORK:
+        raise RuntimeError("shared expert has no pending work")
+    owner = _SHARED_OWNERS.get(handle)
+    lora_overlay = None if owner is None else getattr(owner, "lora_overlay", None)
+    work, expected_order = _PENDING_SHARED_WORK[handle]
+    try:
+        main, auxiliary = work.streams(source.device, auxiliary_stream)
+        if launch_order != expected_order:
+            raise RuntimeError("shared expert launch order changed before join")
+        if launch_order in (1, 2):
+            if lora_overlay is None:
+                raise RuntimeError("shared expert LoRA join invoked without bound LoraOverlayBuffers owner")
+            span_owners = tuple(
+                t for t in (span_lora_token_slots, span_lora_token_scales, span_lora_active) if t is not None
+            )
+            work.owners += (
+                source,
+                external_encoded,
+                weights,
+                scales,
+                gains,
+                activation_scales,
+                outputs,
+                workspace,
+                encoded,
+                flags,
+                lora_token_slots,
+                lora_token_scales,
+                lora_tensors,
+                *span_owners,
+            )
+            with work.submit(_abort_shared, handle, start=False):
+                _run_shared_expert(
+                    source,
+                    weights,
+                    scales,
+                    gains,
+                    activation_scales,
+                    scale_kinds,
+                    outputs,
+                    workspace,
+                    plans,
+                    activation,
+                    limit,
+                    round_silu,
+                    auxiliary,
+                    encoded,
+                    encoding_offsets,
+                    quantizers,
+                    external_encoded=external_encoded,
+                    streamk_offset=streamk_offset,
+                    streamk_nbytes=streamk_nbytes,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
+                    flags=flags,
+                    flag_indices=flag_indices if flags else None,
+                    phase=2 if launch_order == 2 else 0,
+                    lora_ctx=(
+                        lora_overlay,
+                        int(lora_layer),
+                        lora_token_slots,
+                        lora_token_scales,
+                        span_lora_token_slots,
+                        span_lora_token_scales,
+                        span_lora_active,
+                    ),
+                )
+        main.wait_stream(auxiliary)
+    except BaseException as error:
+        if handle in _PENDING_SHARED_WORK and not cuda_work_quarantined():
+            quarantine_cuda_work(work)
+            retire_forward_abort(_abort_shared, handle)
+            error.add_note("shared expert join failed; process quarantined until exit")
+        raise
+    retire_forward_abort(_abort_shared, handle)
+    del _PENDING_SHARED_WORK[handle]
+
+
+@_join_shared_expert_lora.register_fake
+def _fake_join_shared_expert_lora(
+    source,
+    external_encoded,
+    routed,
+    weights,
+    scales,
+    gains,
+    activation_scales,
+    scale_kinds,
+    outputs,
+    workspace,
+    flags,
+    flag_indices,
+    plans,
+    activation,
+    limit,
+    round_silu,
+    auxiliary_stream,
+    launch_order,
+    encoded,
+    encoding_offsets,
+    quantizers,
+    lora_token_slots,
+    lora_token_scales,
+    lora_tensors,
+    lora_layer,
+    streamk_offset=0,
+    streamk_nbytes=0,
+    swiglu_alpha=1.0,
+    swiglu_beta=0.0,
+    handle=0,
+    span_lora_token_slots=None,
+    span_lora_token_scales=None,
+    span_lora_active=None,
+):
+    pass
+
+
 @dataclass(frozen=True)
 class PendingSharedExpert:
     source: torch.Tensor
@@ -830,6 +1217,7 @@ class PendingSharedExpert:
     workspace: torch.Tensor
     encoded: list[torch.Tensor]
     external_encoded: list[torch.Tensor] = ()
+    lora_params: tuple[torch.Tensor | None, ...] | None = None
 
     @property
     def gate(self):
@@ -844,6 +1232,8 @@ class ConcurrentSharedExpert:
     streamk_nbytes: int = 0
     swiglu_alpha: float = 1.0
     swiglu_beta: float = 0.0
+    lora_overlay = None
+    lora_layer: int = -1
 
     def __init__(
         self,
@@ -858,6 +1248,8 @@ class ConcurrentSharedExpert:
         stream=None,
         accept_external_encoded: bool = False,
         stage_strided_external_a: bool = False,
+        lora_overlay=None,
+        lora_layer: int = -1,
     ):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
@@ -881,6 +1273,8 @@ class ConcurrentSharedExpert:
             self._schedule = SHARED_EXPERT_SCHEDULE_SPLIT_DOWN_PRE_ROUTE
         self.accept_external_encoded = bool(accept_external_encoded)
         self.stage_strided_external_a = bool(stage_strided_external_a and accept_external_encoded)
+        self.lora_overlay = lora_overlay
+        self.lora_layer = int(lora_layer)
         self.projections = (mlp.up_projection, mlp.down_projection)
         self.outputs = [mlp.up_projection.output, mlp.intermediate, mlp.down_projection.output]
         if gate_projection is not None:
@@ -1117,6 +1511,22 @@ class ConcurrentSharedExpert:
             if refreshed:
                 self.bound_encoded = refreshed
 
+    def _lora_tensor_list(self) -> list[torch.Tensor]:
+        overlay = getattr(self, "lora_overlay", None)
+        if overlay is None:
+            return []
+        return [
+            overlay.lora_global_active,
+            overlay.lora_active_mask,
+            overlay.lora_slot_peft_scale,
+            overlay.lora_shared_w1_a,
+            overlay.lora_shared_w1_b,
+            overlay.lora_shared_w3_a,
+            overlay.lora_shared_w3_b,
+            overlay.lora_shared_w2_a,
+            overlay.lora_shared_w2_b,
+        ]
+
     def start(
         self,
         source,
@@ -1125,6 +1535,7 @@ class ConcurrentSharedExpert:
         anchors=(),
         out_projected=None,
         launch_order: int | None = None,
+        lora_params=None,
     ):
         active_launch_order = _resolve_launch_order(self, launch_order)
         seen: set[int] = set()
@@ -1132,6 +1543,7 @@ class ConcurrentSharedExpert:
             tensor for tensor in anchors
             if id(tensor) not in seen and not seen.add(id(tensor))
         ]
+        use_lora = getattr(self, "lora_overlay", None) is not None and lora_params is not None
         if self.outputs is None:
             if encoded_bases is not None:
                 ext_enc = list(encoded_bases)
@@ -1167,13 +1579,52 @@ class ConcurrentSharedExpert:
                 encoded = prefix + middle + suffix
             else:
                 encoded = [torch.empty(shape, dtype=dtype, device=source.device) for shape, dtype in self.encoded_layouts]
-            pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc)
+            pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc, lora_params if use_lora else None)
             sk_offset = int(getattr(self, "streamk_offset", 0))
             sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
             swiglu_alpha = float(getattr(self, "swiglu_alpha", 1.0))
             swiglu_beta = float(getattr(self, "swiglu_beta", 0.0))
             flag_tensors = getattr(self, "flag_tensors", None)
-            if ext_enc:
+            if use_lora:
+                from hyperflare_recipes.components.lora_overlay import unpack_lora_params
+
+                req_slots, req_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+                _start_shared_expert_lora(
+                    source,
+                    ext_enc,
+                    self.weights,
+                    self.scales,
+                    self.gains,
+                    self.activation_scales,
+                    self.scale_kinds,
+                    outputs,
+                    workspace,
+                    list(flag_tensors or ()),
+                    list(getattr(self, "flag_indices", ())) if flag_tensors else [],
+                    self.plans,
+                    self.activation,
+                    self.limit,
+                    self.round_silu,
+                    self.stream_handle,
+                    active_launch_order,
+                    encoded,
+                    self.encoding_offsets,
+                    self.quantizers,
+                    dep_list,
+                    req_slots,
+                    req_scales,
+                    self._lora_tensor_list(),
+                    int(self.lora_layer),
+                    sk_offset,
+                    sk_nbytes,
+                    swiglu_alpha,
+                    swiglu_beta,
+                    self.handle,
+                    span_slots,
+                    span_scales,
+                    span_active,
+                )
+            elif ext_enc:
                 _start_shared_expert_preencoded(
                     source,
                     ext_enc,
@@ -1339,7 +1790,48 @@ class ConcurrentSharedExpert:
         flag_tensors = getattr(self, "flag_tensors", None)
         if self.outputs is None:
             pending = source
-            if pending.external_encoded:
+            if pending.lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+                from hyperflare_recipes.components.lora_overlay import unpack_lora_params
+
+                req_slots, req_scales, span_slots, span_scales, span_active = unpack_lora_params(
+                    pending.lora_params
+                )
+                _join_shared_expert_lora(
+                    pending.source,
+                    list(pending.external_encoded),
+                    routed,
+                    self.weights,
+                    self.scales,
+                    self.gains,
+                    self.activation_scales,
+                    self.scale_kinds,
+                    pending.outputs,
+                    pending.workspace,
+                    list(flag_tensors or ()),
+                    list(getattr(self, "flag_indices", ())) if flag_tensors else [],
+                    self.plans,
+                    self.activation,
+                    self.limit,
+                    self.round_silu,
+                    self.stream_handle,
+                    active_launch_order,
+                    pending.encoded,
+                    self.encoding_offsets,
+                    self.quantizers,
+                    req_slots,
+                    req_scales,
+                    self._lora_tensor_list(),
+                    int(self.lora_layer),
+                    sk_offset,
+                    sk_nbytes,
+                    swiglu_alpha,
+                    swiglu_beta,
+                    self.handle,
+                    span_slots,
+                    span_scales,
+                    span_active,
+                )
+            elif pending.external_encoded:
                 _join_shared_expert_preencoded(
                     pending.source,
                     pending.external_encoded,
@@ -1496,9 +1988,12 @@ class ConcurrentSharedExpert:
         if routed is not pending.outputs[2]:
             raise ValueError("release_preinit expects routed to be the pre-initialized shared output tensor")
         scratch_outputs = [tensor for idx, tensor in enumerate(pending.outputs) if idx != 2]
+        keep_alive = list(pending.external_encoded)
+        if pending.lora_params is not None:
+            keep_alive.extend(t for t in pending.lora_params if t is not None)
         _release_shared_expert_preinit(
             pending.source,
-            list(pending.external_encoded),
+            keep_alive,
             routed,
             scratch_outputs,
             pending.workspace,

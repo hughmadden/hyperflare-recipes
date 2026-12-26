@@ -299,6 +299,20 @@ def combine_mixed_metadata(
             0.0,
         )
 
+    request_slots = None
+    if prompt_meta.request_slots is not None or decode_meta.request_slots is not None:
+        if prompt_meta.request_slots is None or decode_meta.request_slots is None:
+            raise ValueError("mixed metadata requires request_slots on both roles")
+        request_slots = torch.where(
+            live,
+            torch.where(
+                is_prompt,
+                prompt_meta.request_slots[prompt_source],
+                decode_meta.request_slots[decode_source],
+            ),
+            -1,
+        )
+
     cols = torch.arange(width, device=device)
     decode_samples = (begins[:, None] + cols).clamp(0, tokens - 1).reshape(-1).to(torch.int64)
     prompt_sample = (ends[prompt_row] - 1).clamp(0, tokens - 1).reshape(1).to(torch.int64)
@@ -319,6 +333,7 @@ def combine_mixed_metadata(
         max_query_tokens=max(prefill, width),
         rotary_positions=rotary,
         steering_scale=steering_scale,
+        request_slots=request_slots,
     )
 
     partitions = None
@@ -377,7 +392,9 @@ class PreparedMixedBatch:
 
         prompt_example = _role_example_inputs(inputs, prefill)
         decode_example = _role_example_inputs(inputs, batch * width)
-        prompt_meta = Metadata.allocate(prefill, 1, blocks, device, samples=1, steering=steering)
+        prompt_meta = Metadata.allocate(
+            prefill, 1, blocks, device, samples=1, steering=steering, request_slots=True
+        )
         decode_meta = Metadata.allocate(
             batch * width,
             batch,
@@ -386,6 +403,7 @@ class PreparedMixedBatch:
             samples=batch * width,
             max_query_tokens=width,
             steering=steering,
+            request_slots=True,
         )
         self.prompt_batch = prepare_batch(
             prompt_example,

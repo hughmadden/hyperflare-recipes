@@ -72,6 +72,7 @@ def _paged_batch_begin_decode_meta_kernel(
     LengthsOut,
     RequestsOut,
     PositionsOut,
+    RequestSlotsOut,
     LiveCountsOut,
     SteeringOut,
     SafeSlotsOut,
@@ -121,8 +122,11 @@ def _paged_batch_begin_decode_meta_kernel(
     pos_r = tl.load(Positions + req_t, mask=live, other=0).to(tl.int64)
     tok_pos = tl.where(live, pos_r + col_t, -1)
     pend_r = tl.load(PendingTokens + req_t, mask=live, other=0).to(tl.int64)
+    req_valid = live & (tok_pos >= 0) & (req_t >= 0) & (req_t < ROWS)
+    raw_slot_t = tl.load(RowSlotIds + req_t, mask=req_valid, other=-1).to(tl.int64)
     tl.store(RequestsOut + t, req_t, mask=in_t)
     tl.store(PositionsOut + t, tok_pos, mask=in_t)
+    tl.store(RequestSlotsOut + t, tl.where(req_valid, raw_slot_t, -1), mask=in_t)
     tl.store(TokenIdsOut + t, tl.where(live, pend_r, 0), mask=in_t)
     if HAS_STEERING:
         sc = tl.load(SteeringScales + req_t, mask=in_t, other=0.0)
@@ -157,6 +161,9 @@ def _metadata_pack_kernel(
     BLOCK_T: tl.constexpr,
     HAS_ROTARY: tl.constexpr,
     HAS_STEERING: tl.constexpr,
+    RowSlotIds=None,
+    RequestSlotsOut=None,
+    HAS_REQUEST_SLOTS: tl.constexpr = False,
 ):
     """1-warp fused Metadata.pack() for decode/verify (0 B SM120 stack, 0 MEMCPY)."""
     r = tl.arange(0, BLOCK_R)
@@ -207,6 +214,10 @@ def _metadata_pack_kernel(
     if HAS_STEERING:
         sc = tl.load(SteeringScales + req_t, mask=in_t, other=0.0)
         tl.store(SteeringOut + t, tl.where(pos_t >= 0, sc, 0.0), mask=in_t)
+    if HAS_REQUEST_SLOTS:
+        req_valid = live & (pos_t >= 0) & (req_t >= 0) & (req_t < ROWS)
+        raw_slot_t = tl.load(RowSlotIds + req_t, mask=req_valid, other=-1).to(tl.int64)
+        tl.store(RequestSlotsOut + t, tl.where(req_valid, raw_slot_t, -1), mask=in_t)
 
 
 @triton.jit
@@ -230,6 +241,7 @@ def _verify_metadata_pack_kernel(
     LengthsOut,
     RequestsOut,
     PositionsOut,
+    RequestSlotsOut,
     LiveCountsOut,
     RotaryOut,
     SteeringOut,
@@ -292,8 +304,11 @@ def _verify_metadata_pack_kernel(
     pos_t = tl.where(live, st_t + col_t, -1)
     tok_idx = tl.minimum(tl.maximum(req_t * WIDTH + col_t, 0), ROWS * WIDTH - 1)
     tok_t = tl.where(live, tl.load(Tokens + tok_idx, mask=live, other=0).to(tl.int64), 0)
+    req_valid = live & (pos_t >= 0) & (req_t >= 0) & (req_t < ROWS)
+    raw_slot_t = tl.load(RowSlotIds + req_t, mask=req_valid, other=-1).to(tl.int64)
     tl.store(RequestsOut + t, req_t, mask=in_t)
     tl.store(PositionsOut + t, pos_t, mask=in_t)
+    tl.store(RequestSlotsOut + t, tl.where(req_valid, raw_slot_t, -1), mask=in_t)
     tl.store(TokenIdsOut + t, tok_t, mask=in_t)
     if HAS_ROTARY:
         rot_t = tl.load(RotaryOffset + req_t, mask=live, other=0).to(tl.int64)
@@ -606,6 +621,24 @@ class RotaryBatchInputs(BatchInputs):
         return buffers
 
 
+def gather_token_request_slots(
+    row_slot_ids: torch.Tensor,
+    requests: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    """Map per-token submission-row indices to persistent request slot IDs.
+
+    Padding tokens (``requests < 0``, ``requests >= rows``, or ``positions < 0``)
+    map to ``-1``.
+    """
+    rows = int(row_slot_ids.shape[0])
+    if rows < 1:
+        return torch.full_like(requests, -1, dtype=torch.int64)
+    safe = requests.long().clamp(0, rows - 1)
+    valid = (requests >= 0) & (requests < rows) & (positions >= 0)
+    return torch.where(valid, row_slot_ids[safe].to(torch.int64), -1)
+
+
 @dataclass(frozen=True)
 class Metadata:
     token_ids: torch.Tensor
@@ -622,6 +655,7 @@ class Metadata:
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
     steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
+    request_slots: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
     def allocate(
@@ -635,6 +669,7 @@ class Metadata:
         buffers=None,
         max_query_tokens=None,
         steering=False,
+        request_slots=False,
     ):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
@@ -659,9 +694,10 @@ class Metadata:
             zeros(2),
             query_capacity,
             steering_scale=zeros((tokens, 1), torch.float32) if steering else None,
+            request_slots=zeros(tokens, torch.int64).fill_(-1) if request_slots else None,
         )
 
-    def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None):
+    def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None, row_slot_ids=None):
         rows, width = tokens.shape
         offsets = torch.arange(self.token_ids.numel(), device=tokens.device)
         ends = lengths.cumsum(0)
@@ -693,6 +729,12 @@ class Metadata:
             self.steering_scale.copy_(
                 gather_token_steering_scale(steering_scales, request, self.positions >= 0)
             )
+        if self.request_slots is not None:
+            if row_slot_ids is None:
+                raise ValueError("request_slots metadata requires submission-row slot IDs")
+            self.request_slots.copy_(
+                gather_token_request_slots(row_slot_ids[:rows], request, self.positions)
+            )
 
     @classmethod
     def pack(
@@ -709,6 +751,7 @@ class Metadata:
         max_query_tokens=None,
         rotary_offset=None,
         steering_scales=None,
+        row_slot_ids=None,
         page_row_indices=None,
         fuse_decode_prologue: bool = False,
     ):
@@ -796,7 +839,15 @@ class Metadata:
                     query_capacity,
                     rotary_positions=out_rotary_positions,
                 )
-                return cls._with_steering_scale(packed, steering_scales)
+                packed = cls._with_steering_scale(packed, steering_scales)
+                if row_slot_ids is not None:
+                    packed = replace(
+                        packed,
+                        request_slots=gather_token_request_slots(
+                            row_slot_ids[:rows], packed.requests, packed.positions
+                        ),
+                    )
+                return packed
         device = tokens.device
         sample_cols = sample_count // rows
         can_fuse = bool(
@@ -813,6 +864,14 @@ class Metadata:
             and pages.stride(1) == 1
             and (page_row_indices is None or page_row_indices.is_contiguous())
             and (rotary_offset is None or rotary_offset.is_contiguous())
+            and (
+                row_slot_ids is None
+                or (
+                    row_slot_ids.ndim == 1
+                    and row_slot_ids.shape[0] >= rows
+                    and row_slot_ids.is_contiguous()
+                )
+            )
             and (
                 steering_scales is None
                 or (
@@ -843,6 +902,11 @@ class Metadata:
                 if steering_scales is not None
                 else token_positions
             )
+            request_slots_out = (
+                torch.empty((token_capacity,), dtype=torch.int64, device=device)
+                if row_slot_ids is not None
+                else torch.empty((1,), dtype=torch.int64, device=device)
+            )
             torch.library.wrap_triton(_metadata_pack_kernel)[(1,)](
                 starts,
                 lengths,
@@ -870,6 +934,9 @@ class Metadata:
                 BLOCK_T=max(16, triton.next_power_of_2(token_capacity)),
                 HAS_ROTARY=rotary_offset is not None,
                 HAS_STEERING=steering_scales is not None,
+                RowSlotIds=starts if row_slot_ids is None else row_slot_ids,
+                RequestSlotsOut=request_slots_out,
+                HAS_REQUEST_SLOTS=row_slot_ids is not None,
                 num_warps=1,
             )
             packed_pages, token_pages = cls._pack_pages_fused(
@@ -890,6 +957,7 @@ class Metadata:
                 query_capacity,
                 rotary_positions=rotary_out if rotary_offset is not None else None,
                 steering_scale=steering_out if steering_scales is not None else None,
+                request_slots=request_slots_out if row_slot_ids is not None else None,
             )
         if page_row_indices is not None:
             pages = pages[page_row_indices]
@@ -904,6 +972,12 @@ class Metadata:
         packed_pages = pages.to(dtype=torch.int32, copy=True)
         if rows == 1 and packed_pages.is_cuda:
             packed_pages = torch.ops.flare.snapshot(packed_pages)
+        packed_positions = torch.where(live, starts[request] + column, -1).to(torch.int64)
+        request_slots = (
+            None
+            if row_slot_ids is None
+            else gather_token_request_slots(row_slot_ids[:rows], request, packed_positions)
+        )
         packed = cls(
             torch.where(live, tokens.reshape(-1)[indices], 0).to(torch.int64),
             (begins[:, None] + columns).clamp(0, token_capacity - 1).reshape(-1).to(torch.int64),
@@ -912,11 +986,12 @@ class Metadata:
             starts.to(dtype=torch.int64, copy=True),
             lengths.to(dtype=torch.int32, copy=True),
             request,
-            torch.where(live, starts[request] + column, -1).to(torch.int64),
+            packed_positions,
             packed_pages,
             packed_pages.expand(token_capacity, -1) if rows == 1 else packed_pages[request],
             torch.cat((ends[-1:].to(torch.int32), live_rows.clamp(0, rows).reshape(1).to(torch.int32))),
             query_capacity,
+            request_slots=request_slots,
         )
         packed = cls._with_steering_scale(packed, steering_scales)
         if rotary_offset is None:
@@ -1064,6 +1139,7 @@ class Metadata:
         lengths_out = torch.empty((rows,), dtype=torch.int32, device=device)
         request = torch.empty((token_capacity,), dtype=torch.int64, device=device)
         token_positions = torch.empty((token_capacity,), dtype=torch.int64, device=device)
+        request_slots = torch.empty((token_capacity,), dtype=torch.int64, device=device)
         live_counts = torch.empty((2,), dtype=torch.int32, device=device)
         rotary_out = (
             torch.empty((token_capacity, 1), dtype=torch.int64, device=device)
@@ -1095,6 +1171,7 @@ class Metadata:
             lengths_out,
             request,
             token_positions,
+            request_slots,
             live_counts,
             rotary_out,
             steering_out,
@@ -1129,6 +1206,7 @@ class Metadata:
             query_capacity,
             rotary_positions=rotary_out if rotary_offset is not None else None,
             steering_scale=steering_out if steering_scales is not None else None,
+            request_slots=request_slots,
         )
 
     @staticmethod
@@ -1382,6 +1460,7 @@ class PreparedBatch:
             lengths = torch.empty((self.rows,), dtype=torch.int32, device=device)
             request = torch.empty((self.tokens,), dtype=torch.int64, device=device)
             token_positions = torch.empty((self.tokens,), dtype=torch.int64, device=device)
+            request_slots = torch.empty((self.tokens,), dtype=torch.int64, device=device)
             live_counts = torch.empty((2,), dtype=torch.int32, device=device)
             safe_slots = torch.empty((self.rows,), dtype=torch.int64, device=device)
             steering_out = (
@@ -1404,6 +1483,7 @@ class PreparedBatch:
                 lengths,
                 request,
                 token_positions,
+                request_slots,
                 live_counts,
                 steering_out,
                 safe_slots,
@@ -1454,6 +1534,7 @@ class PreparedBatch:
                 live_counts,
                 self.max_query_tokens,
                 steering_scale=steering_out if self._has_steering else None,
+                request_slots=request_slots,
             ), None
         active = active.bool()
         slots = b.row_slot_ids[: self.rows].long().clamp(0, r.capacity - 1)
@@ -1485,6 +1566,7 @@ class PreparedBatch:
         else:
             tokens = pending_tokens[request]
         token_positions = torch.where(live, positions[request] + within, -1)
+        request_slots = gather_token_request_slots(b.row_slot_ids[: self.rows], request, token_positions)
         if self._has_steering:
             if steering_scales is None:
                 raise ValueError("steering metadata requires submission-row steering scales")
@@ -1505,6 +1587,7 @@ class PreparedBatch:
             torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             self.max_query_tokens,
             steering_scale=steering_scale,
+            request_slots=request_slots,
         )
         return metadata, source_offsets
 

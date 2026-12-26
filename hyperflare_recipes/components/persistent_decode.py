@@ -597,6 +597,11 @@ def inspect_persistent_decode_layer(
     has_image_mask: bool = False,
     steering=None,
     boundary=None,
+    lora_overlay=None,
+    dynamic_steering=None,
+    router_bias=None,
+    observatory=None,
+    untrusted_spans=None,
     fuse_inv_rope: bool = True,
     top_k: int | None = None,
 ) -> tuple[PersistentDecodeSpec, dict[str, torch.Tensor | None], object | None] | None:
@@ -606,7 +611,15 @@ def inspect_persistent_decode_layer(
         return None
     if mode not in ("decode", "verify", "draft"):
         return None
-    if steering is not None or boundary is not None:
+    if (
+        steering is not None
+        or boundary is not None
+        or lora_overlay is not None
+        or dynamic_steering is not None
+        or router_bias is not None
+        or observatory is not None
+        or untrusted_spans is not None
+    ):
         return None
     tokens = int(tokens)
     cap = min(int(max_tokens_cap), GB202_MID_M_MAX_TOKENS)

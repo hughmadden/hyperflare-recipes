@@ -229,8 +229,8 @@ def test_batch_validation_and_packing_preserve_slot_contract(cpu_token_kernels, 
     pages = batch.inputs.page_tables[slot_ids].masked_fill(~active[:, None], -1)
     tokens = (batch.inputs.token_ids.view(1, -1) if mode == "prefill"
               else batch.requests.pending_token[slot_ids].view(-1, 1))
-    expected = Metadata.allocate(batch.tokens, batch.rows, 4, "cpu")
-    expected.set(starts, lengths, states, pages, tokens, batch.inputs.live_rows)
+    expected = Metadata.allocate(batch.tokens, batch.rows, 4, "cpu", request_slots=True)
+    expected.set(starts, lengths, states, pages, tokens, batch.inputs.live_rows, row_slot_ids=slot_ids)
     expected.sample_indices.copy_((lengths.cumsum(0) - 1).clamp_min(0))
     _assert_metadata_equal(actual, expected)
     batch.finish(actual)

@@ -10,6 +10,9 @@ from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from hyperflare_recipes.components.copy_draft import bind_copy_contract
+from hyperflare_recipes.components.dynamic_steering import bind_dynamic_steering_contract
+from hyperflare_recipes.components.lora_overlay import bind_lora_contract
+from hyperflare_recipes.components.router_bias import bind_router_bias_contract
 from hyperflare_recipes.components.steering import bind_steering_contract
 from .tp3_policy import dcp_page_tokens
 
@@ -43,7 +46,8 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False, copy_drafting=False, dcp_degree: int = 1):
+            regions=(), steering=False, copy_drafting=False, dcp_degree: int = 1,
+            lora_slots=0, steering_profiles=0, router_bias_profiles=0):
     if isinstance(dcp_degree, bool) or not isinstance(dcp_degree, int):
         raise TypeError("dcp_degree must be an integer")
     expected_page_tokens = dcp_page_tokens(dcp_degree)
@@ -63,7 +67,12 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
         regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
             tokens_per_record=int(ratio) * dcp_degree, replicated=is_replicated))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
-    core_parameters = bind_steering_contract(inputs, enabled=steering)
+    core_parameters = (
+        *bind_steering_contract(inputs, enabled=steering),
+        *bind_lora_contract(inputs, slots=lora_slots),
+        *bind_dynamic_steering_contract(inputs, profiles=steering_profiles),
+        *bind_router_bias_contract(inputs, profiles=router_bias_profiles),
+    )
     bind_copy_contract(inputs, enabled=copy_drafting)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)

@@ -178,6 +178,7 @@ class _MetadataLayout:
     has_rotary_positions: bool
     has_steering_scale: bool
     device: torch.device
+    has_request_slots: bool = False
 
     @classmethod
     def from_metadata(cls, meta: Metadata) -> _MetadataLayout:
@@ -190,12 +191,13 @@ class _MetadataLayout:
             has_rotary_positions=meta.rotary_positions is not None,
             has_steering_scale=meta.steering_scale is not None,
             device=meta.token_ids.device,
+            has_request_slots=getattr(meta, "request_slots", None) is not None,
         )
 
     @classmethod
     def from_batch(cls, batch) -> _MetadataLayout:
         if getattr(batch, "metadata", None) is not None:
-            return cls.from_metadata(batch.metadata)
+            return replace(cls.from_metadata(batch.metadata), has_request_slots=True)
         inputs = batch.inputs
         return cls(
             tokens=int(batch.tokens),
@@ -206,12 +208,13 @@ class _MetadataLayout:
             has_rotary_positions=hasattr(batch, "rotary_offset"),
             has_steering_scale=getattr(inputs, "steering_scales", None) is not None,
             device=inputs.page_tables.device,
+            has_request_slots=True,
         )
 
     @classmethod
     def from_round(cls, round_, *, has_rotary_positions: bool) -> _MetadataLayout:
         if getattr(round_, "metadata", None) is not None:
-            return cls.from_metadata(round_.metadata)
+            return replace(cls.from_metadata(round_.metadata), has_request_slots=True)
         owner = round_.owner
         inputs = owner.inputs
         return cls(
@@ -223,6 +226,7 @@ class _MetadataLayout:
             has_rotary_positions=bool(has_rotary_positions),
             has_steering_scale=getattr(inputs, "steering_scales", None) is not None,
             device=inputs.page_tables.device,
+            has_request_slots=True,
         )
 
     @classmethod
@@ -237,6 +241,7 @@ class _MetadataLayout:
             has_rotary_positions=False,
             has_steering_scale=source_layout.has_steering_scale,
             device=source_layout.device,
+            has_request_slots=source_layout.has_request_slots,
         )
 
     @property
@@ -247,6 +252,8 @@ class _MetadataLayout:
         if self.has_rotary_positions:
             count += 1
         if self.has_steering_scale:
+            count += 1
+        if self.has_request_slots:
             count += 1
         return count
 
@@ -270,6 +277,8 @@ class _MetadataLayout:
             out.append(StageTensorSpec((self.tokens, 1), torch.int64, d))
         if self.has_steering_scale:
             out.append(StageTensorSpec((self.tokens, 1), torch.float32, d))
+        if self.has_request_slots:
+            out.append(StageTensorSpec((self.tokens,), torch.int64, d))
         return tuple(out)
 
 
@@ -292,6 +301,8 @@ def _pack_metadata(meta: Metadata, layout: _MetadataLayout) -> tuple[torch.Tenso
         items.append(meta.rotary_positions)
     if layout.has_steering_scale:
         items.append(meta.steering_scale)
+    if layout.has_request_slots:
+        items.append(meta.request_slots)
     return tuple(items)
 
 
@@ -320,6 +331,10 @@ def _unpack_metadata(args: tuple, pos: int, layout: _MetadataLayout) -> tuple[Me
     if layout.has_steering_scale:
         steering_scale = args[cur]
         cur += 1
+    request_slots = None
+    if layout.has_request_slots:
+        request_slots = args[cur]
+        cur += 1
     meta = Metadata(
         token_ids=token_ids,
         sample_indices=sample_indices,
@@ -335,6 +350,7 @@ def _unpack_metadata(args: tuple, pos: int, layout: _MetadataLayout) -> tuple[Me
         max_query_tokens=layout.max_query_tokens,
         rotary_positions=rotary_positions,
         steering_scale=steering_scale,
+        request_slots=request_slots,
     )
     return meta, cur
 
@@ -2828,6 +2844,7 @@ class _PackedTargetStemStage:
             max_query_tokens=w,
             rotary_offset=rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None),
+            row_slot_ids=row_slots,
             page_row_indices=safe,
         )
         gd = getattr(t.operations[0], "grammar_delivery", None) if getattr(t, "operations", ()) else None
@@ -2988,6 +3005,7 @@ class _ParallelDraftStemStage:
             max_query_tokens=w,
             rotary_offset=proposal.rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None),
+            row_slot_ids=row_slots,
             page_row_indices=safe,
         )
         gd = getattr(r.operations[0], "grammar_delivery", None) if getattr(r, "operations", ()) else None
@@ -7414,6 +7432,18 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
 # ---------------------------------------------------------------------------
 
 
+def _decoder_has_runtime_overlays(decoder) -> bool:
+    """True when any fixed-address runtime overlay (LoRA, steering, Lexotomy, router bias, observatory) is bound."""
+    return (
+        getattr(decoder, "lora_overlay", None) is not None
+        or getattr(decoder, "dynamic_steering", None) is not None
+        or getattr(decoder, "lexotomy", None) is not None
+        or getattr(decoder, "observatory", None) is not None
+        or getattr(decoder, "router_bias", None) is not None
+        or getattr(decoder, "untrusted_spans", None) is not None
+    )
+
+
 def wrap_staged_forward(
     forward,
     *,
@@ -7440,6 +7470,7 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or _decoder_has_runtime_overlays(decoder)
             or getattr(forward, "_can_defer_early_prefetch", False)
             or any(
                 getattr(subject, attribute, False)
@@ -7463,6 +7494,7 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or _decoder_has_runtime_overlays(decoder)
             or getattr(forward, "copy_drafting", False)
             or getattr(forward, "copy_only", False)
             or not getattr(forward, "generate_proposals", True)
@@ -7479,6 +7511,7 @@ def wrap_staged_forward(
             or getattr(decoder, "dfly2_indices", False)
             or getattr(decoder, "global_kv_index_layer", None) is not None
             or getattr(decoder, "global_kv_index_state", None) is not None
+            or _decoder_has_runtime_overlays(decoder)
             or getattr(decoder, "row_shard_roce", False)
             or (
                 packing is not None

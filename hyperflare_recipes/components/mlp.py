@@ -17,6 +17,13 @@ from hyperflare_recipes.components.dense_epilogues import (
     supports_fused_swiglu_down,
 )
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.lora_overlay import (
+    PROJ_SHARED_W2,
+    apply_lora_linear,
+    apply_lora_shared_w13,
+    apply_lora_swiglu_down,
+    unpack_lora_params,
+)
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.tuning import declare
 
@@ -58,6 +65,9 @@ class PreparedMLP:
                  swiglu_alpha=1., swiglu_beta=0., encoded=None, strided_a: bool = False):
         self.gate_up, self.intermediate, self.output = gate_up, intermediate, output
         self.swiglu_limit, self.round_silu = swiglu_limit, round_silu
+        self.clamp_after_silu = bool(clamp_after_silu)
+        self.swiglu_alpha = float(swiglu_alpha)
+        self.swiglu_beta = float(swiglu_beta)
         if source.ndim != 2 or intermediate.ndim != 2:
             raise ValueError("MLP input and intermediate must be matrices")
         tokens, hidden = source.shape
@@ -162,30 +172,143 @@ class PreparedMLP:
             self.gate_up = self.intermediate = self.output = None
         return self
 
-    def __call__(self, source, *, encoded_bases=None, residual=None):
+    @staticmethod
+    def _apply_gate_up_lora(
+        gate_up, source, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma=None
+    ):
+        token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+        apply_lora_shared_w13(
+            gate_up,
+            source,
+            lora_overlay,
+            lora_layer,
+            token_slots,
+            token_scales,
+            x_scale_rows=x_scale_rows,
+            x_scale_mma=x_scale_mma,
+            span_token_slots=span_slots,
+            span_token_scales=span_scales,
+            span_active_flag=span_active,
+        )
+
+    def __call__(
+        self,
+        source,
+        *,
+        encoded_bases=None,
+        residual=None,
+        lora_overlay=None,
+        lora_layer=None,
+        lora_params=None,
+    ):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
+        lora_active = lora_overlay is not None and lora_layer is not None and lora_params is not None
+        use_encoded_x = bool(
+            lora_active
+            and encoded_bases is not None
+            and (
+                source.dtype == torch.float8_e4m3fn
+                or getattr(self.up_projection, "quantizer_plan", None) is None
+            )
+        )
+        lora_x = encoded_bases[0] if use_encoded_x else source
+        x_scale_mma = (
+            encoded_bases[2]
+            if (use_encoded_x and len(encoded_bases) >= 3 and encoded_bases[2] is not None)
+            else None
+        )
+        x_scale_rows = (
+            encoded_bases[1]
+            if (
+                use_encoded_x
+                and x_scale_mma is None
+                and len(encoded_bases) >= 2
+                and encoded_bases[1] is not None
+            )
+            else None
+        )
         fused_down = self.fused_swiglu_down or self.fused_act_down
         if fused_down is not None:
             if self._functional_layout is not None:
                 gate_up = self.up_projection(source, **up_kwargs)
-                return fused_down(gate_up, residual=residual)
-            self.up_projection(source, **up_kwargs)
-            return fused_down(self.gate_up, residual=residual)
+            else:
+                self.up_projection(source, **up_kwargs)
+                gate_up = self.gate_up
+            if lora_active:
+                self._apply_gate_up_lora(
+                    gate_up, lora_x, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma
+                )
+            result = fused_down(gate_up, residual=residual)
+            if lora_active:
+                token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+                apply_lora_swiglu_down(
+                    result,
+                    gate_up,
+                    lora_overlay,
+                    lora_layer,
+                    token_slots,
+                    token_scales,
+                    swiglu_limit=self.swiglu_limit,
+                    round_silu=self.round_silu,
+                    clamp_after_silu=self.clamp_after_silu,
+                    swiglu_alpha=self.swiglu_alpha,
+                    swiglu_beta=self.swiglu_beta,
+                    span_token_slots=span_slots,
+                    span_token_scales=span_scales,
+                    span_active_flag=span_active,
+                )
+            return result
         if self._functional_layout is not None:
             _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source, **up_kwargs)
+            if lora_active:
+                self._apply_gate_up_lora(
+                    gate_up, lora_x, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma
+                )
             intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
                                                device=source.device)
             hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
                                       round_silu=self.round_silu, out=intermediate,
                                       plan=self.activation_plan)
             result = self.down_projection(intermediate)
+            if lora_active:
+                token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+                apply_lora_linear(
+                    result,
+                    intermediate,
+                    lora_overlay,
+                    lora_layer,
+                    PROJ_SHARED_W2,
+                    token_slots,
+                    token_scales,
+                    span_token_slots=span_slots,
+                    span_token_scales=span_scales,
+                    span_active_flag=span_active,
+                )
             return result if residual is None else result + residual
         self.up_projection(source, **up_kwargs)
+        if lora_active:
+            self._apply_gate_up_lora(
+                self.gate_up, lora_x, lora_overlay, lora_layer, lora_params, x_scale_rows, x_scale_mma
+            )
         hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
                                   round_silu=self.round_silu, out=self.intermediate,
                                   plan=self.activation_plan)
         result = self.down_projection(self.intermediate)
+        if lora_active:
+            token_slots, token_scales, span_slots, span_scales, span_active = unpack_lora_params(lora_params)
+            apply_lora_linear(
+                result,
+                self.intermediate,
+                lora_overlay,
+                lora_layer,
+                PROJ_SHARED_W2,
+                token_slots,
+                token_scales,
+                span_token_slots=span_slots,
+                span_token_scales=span_scales,
+                span_active_flag=span_active,
+            )
         return result if residual is None else result + residual
 
 
