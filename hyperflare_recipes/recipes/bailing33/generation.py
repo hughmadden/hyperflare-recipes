@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import torch
 
@@ -19,6 +18,14 @@ from ignition.components.state import save_hidden
 from .batch import PreparedBatch
 from .decoder import PreparedBailingDecoder
 from .state import DecoderMetadata
+
+
+@dataclass(frozen=True)
+class ContextMetadata:
+    positions: torch.Tensor
+    requests: torch.Tensor
+    starts: torch.Tensor
+    state_rows: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -156,7 +163,7 @@ class PreparedGeneration:
             auxiliary = torch.cat(tapped, dim=-1)
             indexed = metadata.indexed
             lengths = (indexed.query_start_loc[1:] - indexed.query_start_loc[:-1]).clamp_min(0)
-            ctx_meta = SimpleNamespace(
+            ctx_meta = ContextMetadata(
                 positions=indexed.positions,
                 requests=indexed.requests,
                 starts=before,
