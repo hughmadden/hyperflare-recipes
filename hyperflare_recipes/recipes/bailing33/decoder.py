@@ -53,8 +53,8 @@ class DecoderScratch:
         sample_rows: int,
         context_ranks: int = 1,
     ) -> DecoderScratch:
-        if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
-            raise ValueError("Ling-3.3-Flash sampling capacity must be positive and fit within token capacity")
+        if type(sample_rows) is not int or sample_rows <= 0:
+            raise ValueError("Ling-3.3-Flash sampling capacity must be positive")
 
         def buf(*shape) -> torch.Tensor:
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
@@ -117,6 +117,7 @@ class PreparedBailingLayer:
         workspace,
         max_cache_pages: int | None = None,
         context=None,
+        kda_record=None,
     ):
         self.layer = layer
         self.kind = weights.kind
@@ -136,6 +137,7 @@ class PreparedBailingLayer:
                 session=session,
                 name=f"{name}.kda",
                 workspace=workspace,
+                records=kda_record,
             )
             attn_out_buf = scratch.kda.output
         else:
@@ -162,6 +164,8 @@ class PreparedBailingLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.attn_reduce",
+            has_addend=True,
+            has_live_rows=True,
         )
 
         if config.is_dense_mlp(layer):
@@ -198,6 +202,8 @@ class PreparedBailingLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.mlp_reduce",
+            has_addend=True,
+            has_live_rows=True,
         )
 
     def rebind_pages(self) -> None:
@@ -211,26 +217,32 @@ class PreparedBailingLayer:
         self.mlp_reduce.functional(session=session)
         return self
 
-    def __call__(self, hidden: torch.Tensor, metadata: DecoderMetadata) -> torch.Tensor:
+    def __call__(self, hidden: torch.Tensor, metadata: DecoderMetadata, *, kda_record=None) -> torch.Tensor:
         # Keep flashinfer.triton.norm.rms_norm(..., round_before_weight=True) for exact BF16 parity
         # with BailingMoeV3RMSNorm (hyperconnection PreparedRMSNorm multiplies weights in FP32).
         normed = torch.empty_like(hidden)
         rms_norm(hidden, self.in_norm_weight, normed, self.eps, round_before_weight=True)
         attn_partial = (
-            self.attention(normed, metadata.recurrent)
+            self.attention(normed, metadata.recurrent, records=kda_record)
             if self.kind == "linear_attention"
             else self.attention(normed, metadata.indexed)
         )
-        hidden = hidden + self.attention_reduce(attn_partial)
+        live_rows = metadata.recurrent.num_tokens
+        if self.attention_reduce.fused_addend or self.attention_reduce.single:
+            hidden = self.attention_reduce(attn_partial, addend=hidden, live_rows=live_rows)
+        else:
+            hidden = hidden + self.attention_reduce(attn_partial, live_rows=live_rows)
 
         normed_mlp = torch.empty_like(hidden)
         rms_norm(hidden, self.post_norm_weight, normed_mlp, self.eps, round_before_weight=True)
         mlp_partial = (
-            self.mlp(normed_mlp, num_valid_tokens=metadata.recurrent.num_tokens)
+            self.mlp(normed_mlp, num_valid_tokens=live_rows)
             if isinstance(self.mlp, PreparedBailingMoe)
             else self.mlp(normed_mlp)
         )
-        return hidden + self.mlp_reduce(mlp_partial)
+        if self.mlp_reduce.fused_addend or self.mlp_reduce.single:
+            return self.mlp_reduce(mlp_partial, addend=hidden, live_rows=live_rows)
+        return hidden + self.mlp_reduce(mlp_partial, live_rows=live_rows)
 
 
 class PreparedBailingDecoder:
@@ -255,6 +267,8 @@ class PreparedBailingDecoder:
         vision=None,
         sample: bool = True,
         tap_layers: tuple[int, ...] = (),
+        kda_records=None,
+        compact_logits: bool = False,
     ):
         self.config = weights.config
         self.weights = weights
@@ -263,10 +277,21 @@ class PreparedBailingDecoder:
         self.metadata = metadata
         self.mode = mode
         self.sample = bool(sample)
+        self.compact_logits = bool(compact_logits)
         self.eps = weights.config.rms_norm_eps
         self.norm_weight = weights.norm
         self.vision = vision if mode == "prefill" else None
         self.tap_layers = tuple(sorted(set(tap_layers)))
+        self.auxiliary = (
+            torch.zeros(
+                (scratch.hidden.shape[0], weights.config.hidden_size * len(self.tap_layers)),
+                dtype=torch.bfloat16,
+                device=scratch.hidden.device,
+            )
+            if self.tap_layers
+            else None
+        )
+        self.kda_records = kda_records
 
         self.embedding = PreparedEmbedding(
             weights.embedding,
@@ -292,6 +317,11 @@ class PreparedBailingDecoder:
                 workspace=workspace,
                 max_cache_pages=max_cache_pages,
                 context=context,
+                kda_record=(
+                    None
+                    if kda_records is None or weights.layers[idx].kind != "linear_attention"
+                    else kda_records.layer(idx)
+                ),
             )
             for idx in range(weights.config.num_hidden_layers)
         )
@@ -324,16 +354,21 @@ class PreparedBailingDecoder:
         self.scratch = self.metadata = None
         return self
 
-    def __call__(self, metadata: DecoderMetadata):
+    def __call__(self, metadata: DecoderMetadata, *, kda_records=None):
         hidden = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
         if self.vision is not None:
             self.vision.inject(metadata, hidden)
         tapped: list[torch.Tensor] = []
         for idx, layer in enumerate(self.layers):
-            hidden = layer(hidden, metadata)
+            rec = (
+                None
+                if kda_records is None or layer.kind != "linear_attention"
+                else kda_records.layer(idx)
+            )
+            hidden = layer(hidden, metadata, kda_record=rec)
             if idx in self.tap_layers:
                 tapped.append(hidden)
-        selected = hidden.index_select(0, metadata.sample_indices)
+        selected = hidden if self.compact_logits else hidden.index_select(0, metadata.sample_indices)
         normed_last = torch.empty_like(selected)
         rms_norm(selected, self.norm_weight, normed_last, self.eps, round_before_weight=True)
         if not self.sample:

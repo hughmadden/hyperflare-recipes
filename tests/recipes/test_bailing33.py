@@ -798,7 +798,8 @@ def test_recipe_registry_discovers_ling33_aliases(alias, expected_repo, tmp_path
     assert RECIPE.served_model_name == "Ling-3.3-Flash"
     assert RECIPE.max_images == 4
     assert RECIPE.parameters.vision is not None
-    assert RECIPE.parameters.speculation is None
+    assert RECIPE.parameters.speculation is not None
+    assert RECIPE.parameters.speculation.method == "dspark"
     assert "dspark" in RECIPE.speculative_methods
 
     # Absent local checkpoint directory raises clean UsageError (matching kimi-k3-mxfp4-csf / qwen4-35b-a3b).
@@ -1352,9 +1353,10 @@ def test_bailing33_recipe_parameters_ranks_and_weight_accounting():
         "linear_attention" if flag == 1 else "indexed_attention" for flag in EXPECTED_LAYER_GROUP_SIZE
     )
     for ws in (1, 2, 4, 8):
-        expected_bytes = continuation_layout(expected_layer_types, ws, speculative=False).row_bytes
-        assert RECIPE.ranks[ws].state_row_bytes == expected_bytes
-        assert RECIPE.plain_ranks[ws].state_row_bytes == expected_bytes
+        expected_plain = continuation_layout(expected_layer_types, ws, speculative=False).row_bytes
+        expected_spec = continuation_layout(expected_layer_types, ws, speculative=True).row_bytes
+        assert RECIPE.ranks[ws].state_row_bytes == expected_spec
+        assert RECIPE.plain_ranks[ws].state_row_bytes == expected_plain
 
     # Standard parameter groups composed cleanly; bespoke/unwired flags absent.
     params = RECIPE.parameters
@@ -1372,14 +1374,20 @@ def test_bailing33_recipe_parameters_ranks_and_weight_accounting():
     assert parsed.model == "ling-3.3-flash-mxfp4"
     assert parsed.expert_scale_compression == "csf"
 
-    # adjust_weights_bytes applies CSF compression + replicated non-sharded bytes + TP4/TP8 shared-expert BF16 expansion.
+    # adjust_weights_bytes applies CSF compression + replicated non-sharded bytes + TP4/TP8 shared-expert BF16 expansion
+    # (+ DSpark draft budget when speculation is enabled).
     by_alias = {ckpt.alias: ckpt for ckpt in RECIPE.checkpoints}
     ckpt_mxfp4 = by_alias["ling-3.3-flash-mxfp4"]
-    ctx_tp4 = ParameterContext(recipe=RECIPE, checkpoint=ckpt_mxfp4, world_size=4, root=params)
-    tp4_per_rank = params.adjust_weights_bytes(ckpt_mxfp4.device_bytes // 4, ctx_tp4)
-    # 295 GB CSF / 4 + 3/4 * ~2.65 GB replicated + 1.07 GB / 4 shared-expert BF16 ~ 76.0 GB (~70.8 GiB)
-    assert 74_000_000_000 <= tp4_per_rank <= 78_000_000_000
-    assert tp4_per_rank < ckpt_mxfp4.device_bytes // 4 + 2_500_000_000
+    plain_params = replace(params, speculation=None)
+    ctx_tp4_plain = ParameterContext(recipe=RECIPE, checkpoint=ckpt_mxfp4, world_size=4, root=plain_params)
+    tp4_plain = plain_params.adjust_weights_bytes(ckpt_mxfp4.device_bytes // 4, ctx_tp4_plain)
+    assert 74_000_000_000 <= tp4_plain <= 78_000_000_000
+    assert tp4_plain < ckpt_mxfp4.device_bytes // 4 + 2_500_000_000
+
+    ctx_tp4_dspark = ParameterContext(recipe=RECIPE, checkpoint=ckpt_mxfp4, world_size=4, root=params)
+    tp4_dspark = params.adjust_weights_bytes(ckpt_mxfp4.device_bytes // 4, ctx_tp4_dspark)
+    assert 77_000_000_000 <= tp4_dspark <= 81_000_000_000
+    assert tp4_dspark > tp4_plain
 
     # Verify MXFP8 (no CSF) falls back cleanly to uncompressed device_bytes.
     ckpt_mxfp8 = by_alias["ling-3.3-flash-mxfp8"]

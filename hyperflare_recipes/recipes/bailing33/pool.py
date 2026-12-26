@@ -48,6 +48,9 @@ def continuation_layout(layer_types, world_size: int, *, speculative: bool = Fal
             ))
         else:
             raise ValueError(f"unsupported Ling-3.3-Flash attention layer type: {kind!r}")
+    if speculative:
+        for draft_idx in range(3):
+            regions.append((f"draft{draft_idx}.latent", (2048, 576), torch.bfloat16))
     regions.extend((
         ("last_hidden", (4096,), torch.bfloat16),
         ("consumed_tokens", (1,), torch.int64),
@@ -64,6 +67,10 @@ class ContinuationPool(StateStorage):
     consumed_tokens: torch.Tensor
     last_hidden: torch.Tensor
     mrope_position_delta: torch.Tensor
+    draft_latents: tuple[torch.Tensor, ...] = ()
+
+    def draft_latent(self, index: int) -> torch.Tensor:
+        return self.draft_latents[index]
 
     @classmethod
     def allocate(
@@ -140,6 +147,11 @@ class ContinuationPool(StateStorage):
                         peers=peers,
                     )
                 )
+        draft_latents = (
+            tuple(state_storage.region(f"draft{draft_idx}.latent") for draft_idx in range(3))
+            if speculative
+            else ()
+        )
         state_storage.memory_capacity[1] = pages
         return cls(
             backing=state_storage.backing,
@@ -149,6 +161,7 @@ class ContinuationPool(StateStorage):
             consumed_tokens=state_storage.region("consumed_tokens"),
             last_hidden=state_storage.region("last_hidden"),
             mrope_position_delta=state_storage.region("mrope_position_delta"),
+            draft_latents=draft_latents,
         )
 
     def replace_pages(self, pages: int, *, metadata_mode=None, ranks: int = 1, share=None):

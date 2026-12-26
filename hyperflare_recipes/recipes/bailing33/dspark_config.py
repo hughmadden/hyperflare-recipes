@@ -152,6 +152,67 @@ class BailingDSparkConfig:
     def v_head_dim(self) -> int:
         return int(self.raw["v_head_dim"])
 
+    @property
+    def noise_token(self) -> int:
+        return self.mask_token_id
+
+    @property
+    def layers(self) -> int:
+        return self.num_hidden_layers
+
+    @property
+    def heads(self) -> int:
+        return self.num_attention_heads
+
+    @property
+    def experts(self) -> int:
+        return self.num_experts
+
+    @property
+    def top_k(self) -> int:
+        return self.num_experts_per_tok
+
+    @property
+    def window(self) -> int:
+        return self.swa_window_size
+
+    @property
+    def hidden(self) -> int:
+        return self.hidden_size
+
+    @property
+    def vocabulary(self) -> int:
+        return self.vocab_size
+
+    @property
+    def eps(self) -> float:
+        return float(self.target_text.get("rms_norm_eps", 1e-6))
+
+    @property
+    def n_group(self) -> int:
+        return int(self.target_text.get("n_group", 8))
+
+    @property
+    def topk_group(self) -> int:
+        return int(self.target_text.get("topk_group", 4))
+
+    @property
+    def routed_scaling_factor(self) -> float:
+        return float(self.target_text.get("routed_scaling_factor", 2.5))
+
+    @property
+    def rope_theta(self) -> float:
+        return float(self.target_text.get("rope_theta", 20_000_000.0))
+
+    @property
+    def mrope_section(self) -> tuple[int, int, int]:
+        sec = self.target_text.get("mrope_section", (8, 12, 12))
+        return (int(sec[0]), int(sec[1]), int(sec[2]))
+
+    @property
+    def mla_softmax_scale(self) -> float:
+        return float((self.qk_nope_head_dim + self.qk_rope_head_dim) ** -0.5)
+
     def validate_shard(self, shard: TensorParallelShard) -> None:
         if shard.world_size not in (1, 2, 4, 8):
             raise ValueError(f"Ling-3.3-Flash DSpark supports TP1/2/4/8, got {shard.world_size}")

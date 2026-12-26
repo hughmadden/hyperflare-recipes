@@ -33,7 +33,12 @@ from hyperflare_recipes.components.prompt_logprobs import (
 )
 from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
-from ignition.components.capacity import batch_capacities, request_capacity
+from ignition.components.capacity import (
+    batch_capacities,
+    parallel_speculative_shapes,
+    request_capacity,
+    serving_modes,
+)
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
@@ -78,6 +83,7 @@ _COMPILED_KINDS = (
     "prefill",
     "terminal_prefill",
     "decode",
+    "speculative",
     "resume",
     "vision",
     "init",
@@ -175,6 +181,12 @@ def build_graph_input_fields(
             for field_name in base_inputs
             if field_name not in ("token_ids", "query_lengths", "prefill_positions")
         )
+    if kind == "speculative":
+        return tuple(
+            field_name
+            for field_name in base_inputs
+            if field_name not in ("token_ids", "prefill_positions")
+        )
     if kind == "resume":
         return (*row_inputs, "sampling_grammar_mask")
     if kind in ("init", "restore", "snapshot"):
@@ -250,6 +262,35 @@ class PreparationConfig(BasePreparationConfig):
     chat_template: dict | None = None
     expert_activation: str = "auto"
     scale_compression: str | None = "auto"
+    draft_checkpoint: str | None = None
+
+    @property
+    def drafting(self) -> bool:
+        return self.parameters.speculation is not None and self.draft_checkpoint is not None
+
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        if not self.drafting:
+            return ()
+        return parallel_speculative_shapes(
+            self.max_active,
+            self.speculative_widths,
+            self.speculative_token_capacity,
+            self.speculative_graph_budget or 32,
+            fixed_width=self.speculative_fixed_width,
+        )
+
+    @property
+    def draft_tokens(self) -> int:
+        return max(self.speculative_widths) - 1 if self.drafting else 0
+
+    @property
+    def decode_tokens(self) -> int:
+        return max((p for _, _, p in self.speculative_round_shapes), default=self.request_capacity)
+
+    @property
+    def decode_samples(self) -> int:
+        return max((b * w for b, w, _ in self.speculative_round_shapes), default=self.request_capacity)
 
     @property
     def native_dense_activations(self) -> bool:
@@ -261,7 +302,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self) -> int:
-        return 1
+        return max((w for _, w, _ in self.speculative_round_shapes), default=1)
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Bailing33Parameters):
@@ -378,6 +419,12 @@ def prepare_rank(
 
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+        if config.drafting:
+            from .dspark_weights import inspect_dspark_checkpoint
+
+            draft_manifest = inspect_dspark_checkpoint(Path(config.draft_checkpoint).resolve())
+        else:
+            draft_manifest = None
     from hyperflare_recipes.components.model import validate_max_position_embeddings
 
     validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="Ling-3.3-Flash")
@@ -393,18 +440,22 @@ def prepare_rank(
             language_model_only=config.language_model_only,
             expert_activation=config.expert_activation,
             scale_compression=config.scale_compression,
+            dspark_manifest=draft_manifest,
         )
+    model_config = weights.config
     torch.cuda.empty_cache()
     # On DGX Spark GB10 (SM121 UMA), drop OS page cache after weight staging to reclaim ~40+ GiB/rank for KV.
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
         release_page_cache(manifest.shard_paths)
+        if draft_manifest is not None:
+            release_page_cache(draft_manifest.shard_paths)
     memory("after weights")
 
     with phase(progress, "Allocate model state and collectives"):
         layer_types = model_config.layer_types
-        layout = continuation_layout(layer_types, shard.world_size, speculative=False)
+        layout = continuation_layout(layer_types, shard.world_size, speculative=config.drafting)
         snapshots = 1 if core_storage is not None else layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("Ling-3.3-Flash snapshot budget must hold at least one continuation row")
@@ -427,7 +478,7 @@ def prepare_rank(
             state_rows + 1,
             pages,
             device,
-            speculative=False,
+            speculative=config.drafting,
             storage=core_storage,
             maximum_pages=max_cache_pages,
             virtual=virtual_pages,
@@ -456,16 +507,19 @@ def prepare_rank(
         collective = prefill_collective = vocabulary_collective = None
         if coordinator is not None and coordinator.spans_hosts:
             # Multi-host DGX Spark (SM121) 4x TP4 RoCEv2 Orbit.
+            decode_cap = max(slots, config.decode_tokens)
+            draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
+            gather_rows = max(slots, config.decode_samples, draft_rows)
             gather_bytes = compute_roce_gather_bytes(
                 world_size,
-                slots,
+                gather_rows,
                 context_parallel=False,
-                decode_tokens=slots,
+                decode_tokens=decode_cap,
             )
             collective = prefill_collective = vocabulary_collective = create_roce_runtime(
                 group,
                 device,
-                max_tokens=slots,
+                max_tokens=decode_cap,
                 pipe_tokens=config.token_capacity,
                 hidden_size=model_config.hidden_size,
                 gather_bytes=gather_bytes,
@@ -477,6 +531,7 @@ def prepare_rank(
         elif group is not None:
             ar_tokens = max(
                 slots,
+                config.decode_tokens,
                 max((c for c in config.prefill_capacities if c < _DMA_PREFILL_TOKENS), default=1),
             )
             collective = create_all_reduce_runtime(
@@ -493,10 +548,11 @@ def prepare_rank(
                 hidden_size=model_config.hidden_size,
                 ipc=ipc,
             )
+            draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
             vocabulary_collective = create_all_gather_runtime(
                 group,
                 device,
-                max_rows=slots,
+                max_rows=max(slots, config.decode_samples, draft_rows),
                 columns=VOCABULARY,
                 ipc=ipc,
             )
@@ -504,9 +560,11 @@ def prepare_rank(
         tuning_payload = {
             "config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards],
+            "draft_headers": [] if draft_manifest is None else [s.header_sha256 for s in draft_manifest.shards],
             "world_size": shard.world_size,
-            "contract": "bailing33.graph-inputs.v1",
+            "contract": "bailing33.graph-inputs.v2",
             "vision": vision_enabled,
+            "dspark": config.drafting,
         }
         forward_namespace: dict[str, object] = {}
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -584,14 +642,39 @@ def prepare_rank(
             sample_rows=1,
         )
         decoder_storage = DecoderScratch.allocate(
-            slots,
+            max(slots, config.decode_tokens),
             blocks,
             "decode",
             device,
             shard=shard,
-            sample_rows=slots,
+            sample_rows=max(slots, config.decode_samples),
         )
+        speculation = None
+        if config.drafting:
+            from .dspark import SpeculativePreparation
 
+            speculation = SpeculativePreparation(
+                weights,
+                pool,
+                requests,
+                inputs,
+                decoder_storage,
+                completion=completion,
+                frame=frame,
+                sequence=sequence,
+                session=session,
+                workspace=arena,
+                collectives={
+                    "runtime": collective,
+                    "vocabulary_runtime": vocabulary_collective,
+                    "coordinator": coordinator,
+                },
+                draft_tokens=config.draft_tokens,
+                max_cache_pages=max_cache_pages,
+                page_tokens=config.page_tokens,
+            )
+
+    modes = serving_modes(config.drafting, config.mtp_only)
     terminal_capacities = set(
         terminal_prefill_capacities(
             config.prefill_capacities,
@@ -599,16 +682,34 @@ def prepare_rank(
         )
     )
     graph_count = (
-        prefill_graph_count(config.prefill_capacities, None, terminal=terminal_capacities)
-        + 5 * len(config.batch_capacities)
+        len(modes) * prefill_graph_count(config.prefill_capacities, None, terminal=terminal_capacities)
+        + len(config.speculative_round_shapes)
+        + (len(modes) * 4 + (1 if (not config.drafting or False in modes) else 0)) * len(config.batch_capacities)
         + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
     )
     memory(f"after model state (continuation {pool.backing.nbytes >> 20} MiB, {state_rows} rows)")
 
     with phase(progress, "Construct graph catalog", total=graph_count) as stage:
-        def add(name: str, function, kind: str, rows: int, tokens: int, fields: tuple[str, ...], *, enabled=None):
+        def add(
+            name: str,
+            function,
+            kind: str,
+            rows: int,
+            tokens: int,
+            fields: tuple[str, ...],
+            *,
+            enabled=None,
+            packed: int = 0,
+        ):
             forwards[name] = function
-            signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled)
+            signatures[name] = GraphSignature(
+                kind,
+                rows,
+                tokens,
+                tuple(fields),
+                speculation_enabled=enabled,
+                packed_token_capacity=packed,
+            )
             stage.update(advance=1)
 
         if vision_state is not None:
@@ -643,136 +744,188 @@ def prepare_rank(
                 add(name, forward, "vision", 1, capacity, fields)
                 vision_owners.extend((vision_metadata, encoder, forward))
 
-        for kind, mode, capacities in prefill_modes(config.prefill_capacities, config.batch_capacities, None):
-            for capacity in capacities:
-                rows = 1 if mode == "prefill" else capacity
-                for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
-                    name = f"{graph_kind}{capacity}"
-                    metadata[name] = DecoderMetadata.allocate(capacity, rows, blocks, device, samples=rows)
-                    storage = prefill_storage if mode == "prefill" else decoder_storage
-                    scratch[name] = storage.rows(capacity, mode, sample_rows=rows)
-                    decoders[name] = PreparedBailingDecoder(
-                        weights,
-                        scratch[name],
-                        pool.decoder,
-                        metadata[name],
-                        mode=mode,
-                        runtime=(
-                            prefill_collective
-                            if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
-                            else collective
-                        ),
-                        vocabulary_runtime=vocabulary_collective,
-                        coordinator=coordinator,
-                        session=session,
-                        name=name,
-                        workspace=arena,
-                        max_cache_pages=max_cache_pages,
-                        vision=vision_state if mode == "prefill" else None,
-                        sample=sample,
-                    )
-                    batch = PreparedBatch(
-                        inputs,
-                        requests,
-                        metadata[name],
-                        mode=mode,
-                        shard=shard,
-                        pages=pool.memory_capacity[1:],
-                        page_tokens=config.page_tokens,
-                        mrope_position_delta=pool.mrope_position_delta,
-                        validate_prefill=(
-                            vision_state.validate_prefill
-                            if vision_state is not None and mode == "prefill"
-                            else None
-                        ),
-                    )
-                    forward = PreparedGeneration(
-                        decoders[name],
-                        batch,
-                        completion,
-                        frame,
-                        sequence,
-                        pool=pool,
-                        runtime=collective,
-                        coordinator=coordinator,
-                        session=session,
-                        name=f"{name}.generation",
-                        sample=sample,
-                    )
-                    fields = build_graph_input_fields(
-                        forward_inputs,
-                        kind=graph_kind,
-                        vision_enabled=vision_state is not None,
-                    )
-                    add(
-                        name,
-                        forward,
-                        graph_kind,
-                        rows,
-                        capacity if mode == "prefill" else 1,
-                        fields,
-                        enabled=False,
-                    )
+        for enabled in modes:
+            suffix = "-no-mtp" if config.drafting and not enabled else ""
+            decode_caps = () if enabled else config.batch_capacities
+            for kind, mode, capacities in prefill_modes(config.prefill_capacities, decode_caps, None):
+                for capacity in capacities:
+                    rows = 1 if mode == "prefill" else capacity
+                    for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        metadata[name] = DecoderMetadata.allocate(capacity, rows, blocks, device, samples=rows)
+                        storage = prefill_storage if mode == "prefill" else decoder_storage
+                        scratch[name] = storage.rows(capacity, mode, sample_rows=rows)
+                        taps = (
+                            weights.dspark.config.target_layer_ids
+                            if (enabled and mode == "prefill" and weights.dspark is not None)
+                            else ()
+                        )
+                        decoders[name] = PreparedBailingDecoder(
+                            weights,
+                            scratch[name],
+                            pool.decoder,
+                            metadata[name],
+                            mode=mode,
+                            runtime=(
+                                prefill_collective
+                                if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS
+                                else collective
+                            ),
+                            vocabulary_runtime=vocabulary_collective,
+                            coordinator=coordinator,
+                            session=session,
+                            name=name,
+                            workspace=arena,
+                            max_cache_pages=max_cache_pages,
+                            vision=vision_state if mode == "prefill" else None,
+                            sample=sample,
+                            tap_layers=taps,
+                        )
+                        batch = PreparedBatch(
+                            inputs,
+                            requests,
+                            metadata[name],
+                            mode=mode,
+                            shard=shard,
+                            pages=pool.memory_capacity[1:],
+                            page_tokens=config.page_tokens,
+                            mrope_position_delta=pool.mrope_position_delta,
+                            validate_prefill=(
+                                vision_state.validate_prefill
+                                if vision_state is not None and mode == "prefill"
+                                else None
+                            ),
+                        )
+                        forward = PreparedGeneration(
+                            decoders[name],
+                            batch,
+                            completion,
+                            frame,
+                            sequence,
+                            pool=pool,
+                            runtime=collective,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"{name}.generation",
+                            sample=sample,
+                            workspace=arena,
+                            context_factory=(
+                                speculation.forwards.context
+                                if (enabled and mode == "prefill" and speculation is not None)
+                                else None
+                            ),
+                            absorb_context=bool(enabled and mode == "prefill" and speculation is not None),
+                        )
+                        fields = build_graph_input_fields(
+                            forward_inputs,
+                            kind=graph_kind,
+                            vision_enabled=vision_state is not None,
+                        )
+                        add(
+                            name,
+                            forward,
+                            graph_kind,
+                            rows,
+                            capacity if mode == "prefill" else 1,
+                            fields,
+                            enabled=enabled,
+                        )
+
+        if speculation is not None:
+            from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+            spec_fields = build_graph_input_fields(
+                forward_inputs,
+                kind="speculative",
+                vision_enabled=vision_enabled,
+            )
+            for batch_cap, width, packed in sorted(
+                config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
+            ):
+                name = f"speculative{batch_cap}x{width}-tokens{packed}"
+                forward = PreparedParallelDraftRound(
+                    speculation,
+                    batch_cap,
+                    width,
+                    name,
+                    target_token_capacity=packed,
+                    fuse_decode_prologue=True,
+                )
+                forward.prepare()
+                add(
+                    name,
+                    forward,
+                    "speculative",
+                    batch_cap,
+                    width,
+                    spec_fields,
+                    enabled=True,
+                    packed=packed,
+                )
 
         admission_fields = tuple(admission.__dataclass_fields__)
         command_fields = tuple(commands.buffers())
-        for capacity in config.batch_capacities:
-            resume_name = f"resume{capacity}"
-            resume = PreparedResume(
-                weights,
-                requests,
-                pool,
-                inputs,
-                completion,
-                frame,
-                sequence,
-                rows=capacity,
-                runtime=collective,
-                vocabulary_runtime=vocabulary_collective,
-                coordinator=coordinator,
-                session=session,
-                name=resume_name,
-                workspace=arena,
-            )
-            add(
-                resume_name,
-                resume,
-                "resume",
-                capacity,
-                1,
-                build_graph_input_fields(forward_inputs, kind="resume", vision_enabled=vision_enabled),
-                enabled=False,
-            )
-            for mode in ("init", "restore", "snapshot"):
-                name = f"{mode}{capacity}"
-                operation = PreparedMaintenance(
-                    mode,
+        for enabled in modes:
+            suffix = "-no-mtp" if config.drafting and not enabled else ""
+            for capacity in config.batch_capacities:
+                resume_name = f"resume{capacity}{suffix}"
+                resume = PreparedResume(
+                    weights,
                     requests,
                     pool,
-                    commands,
                     inputs,
                     completion,
                     frame,
                     sequence,
+                    rows=capacity,
                     runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
                     session=session,
-                    name=name,
-                    capacity=capacity,
-                    admission_buffers=admission,
-                    page_tokens=config.page_tokens,
+                    name=resume_name,
+                    workspace=arena,
                 )
-                fields = build_graph_input_fields(
-                    forward_inputs,
-                    kind=mode,
-                    vision_enabled=vision_enabled,
-                    admission_fields=admission_fields,
-                    command_fields=command_fields,
+                add(
+                    resume_name,
+                    resume,
+                    "resume",
+                    capacity,
+                    1,
+                    build_graph_input_fields(forward_inputs, kind="resume", vision_enabled=vision_enabled),
+                    enabled=enabled,
                 )
-                add(name, operation, mode, capacity, 1, fields, enabled=False)
+                for mode in ("init", "restore", "snapshot"):
+                    name = f"{mode}{capacity}{suffix}"
+                    operation = PreparedMaintenance(
+                        mode,
+                        requests,
+                        pool,
+                        commands,
+                        inputs,
+                        completion,
+                        frame,
+                        sequence,
+                        runtime=collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=name,
+                        capacity=capacity,
+                        admission_buffers=admission,
+                        page_tokens=config.page_tokens,
+                    )
+                    fields = build_graph_input_fields(
+                        forward_inputs,
+                        kind=mode,
+                        vision_enabled=vision_enabled,
+                        admission_fields=admission_fields,
+                        command_fields=command_fields,
+                    )
+                    add(name, operation, mode, capacity, 1, fields, enabled=enabled)
 
     scratch.clear()
     metadata.clear()
+    if speculation is not None:
+        speculation.release_examples()
     decoder_storage = prefill_storage = vision_storage = None
     storage = vision_metadata = None
     torch.cuda.empty_cache()
@@ -963,7 +1116,7 @@ def prepare_rank(
             buffers,
             pool,
             page_tokens=config.page_tokens,
-            draft_lag=None,
+            draft_lag=0 if config.drafting else None,
             regions=cache_regions,
             image_slots=config.image_concurrency,
         ),

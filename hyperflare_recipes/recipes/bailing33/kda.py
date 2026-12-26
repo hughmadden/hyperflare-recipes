@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from types import SimpleNamespace
 
 import torch
 from b12x.preparation import PreparedCall
@@ -532,3 +533,88 @@ class PreparedBailingKDA:
         )
         normed = self.output_norm(recurrence, z, live=metadata.num_tokens)
         return self.projections["o_proj"](normed.view(tokens, self.width))
+
+    def run_fused(self, reads, recurrent_state, output, corrections, keys_gates, convolution_state):
+        (
+            qkv,
+            raw_g,
+            raw_beta,
+            z,
+            A_log,
+            dt_bias,
+            norm_weight,
+            conv_weight,
+            query_start_loc,
+            convolution_slots,
+            fresh,
+            accepted_tokens,
+            state_indices,
+            num_seqs,
+            num_tokens,
+        ) = reads
+        binding = SimpleNamespace(
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            recurrent_state=recurrent_state,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            num_accepted_tokens=accepted_tokens,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=output,
+            z=z,
+            norm_weight=norm_weight,
+            correction_cache=corrections,
+            kg_cache=keys_gates,
+        )
+        convolution = SimpleNamespace(
+            x=qkv,
+            conv_weight=conv_weight,
+            state_slot_ids=convolution_slots,
+            state_is_fresh=fresh,
+            num_accepted_tokens=accepted_tokens,
+            conv_state=convolution_state,
+            query_start_loc=query_start_loc,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+        )
+        self.fused.run_dynamic(binding, convolution, scale=128**-0.5, lower_bound=self.lower_bound, eps=self.eps)
+
+    def run_recorded(self, reads, recurrent_state, output, corrections, keys_gates, scratch):
+        (
+            mixed_qkv,
+            raw_g,
+            raw_beta,
+            z,
+            A_log,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            num_accepted_tokens,
+            state_indices,
+            num_seqs,
+            num_tokens,
+        ) = reads
+        binding = gdn_decode.bind_kda(
+            self.recurrent_plan,
+            scratch=scratch,
+            mixed_qkv=mixed_qkv,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            z=z,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            norm_weight=norm_weight,
+            recurrent_state=recurrent_state,
+            query_start_loc=query_start_loc,
+            num_accepted_tokens=num_accepted_tokens,
+            state_indices=state_indices,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=output,
+            correction_cache=corrections,
+            kg_cache=keys_gates,
+        )
+        gdn_decode.run_kda(binding, lower_bound=self.lower_bound, eps=self.eps)

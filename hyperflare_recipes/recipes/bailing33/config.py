@@ -41,6 +41,7 @@ class Bailing33Config:
     vision: dict[str, Any]
     quantization: dict[str, Any]
     expert_format: str
+    draft: Any = None
 
     @classmethod
     def load(cls, snapshot: str | Path) -> Bailing33Config:
@@ -340,6 +341,14 @@ class Bailing33Config:
     @property
     def csa_layers(self) -> tuple[int, ...]:
         return tuple(i for i, g in enumerate(self.text["layer_group_size"]) if g == 0)
+
+    @property
+    def vocabulary(self) -> int:
+        return self.vocab_size
+
+    @property
+    def hidden(self) -> int:
+        return self.hidden_size
 
     def is_kda_layer(self, layer: int) -> bool:
         return self.text["layer_group_size"][layer] == 1

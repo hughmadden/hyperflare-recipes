@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import torch
 
@@ -45,6 +46,9 @@ class PreparedGeneration:
         session,
         name: str,
         sample: bool = True,
+        workspace=None,
+        context_factory=None,
+        absorb_context: bool = False,
     ):
         if decoder.metadata is not batch.metadata or decoder.weights.shard != batch.shard:
             raise ValueError("Ling-3.3-Flash generation requires the decoder's metadata and rank")
@@ -103,6 +107,20 @@ class PreparedGeneration:
         self.completion.functional(session=session)
         self.batch.functional()
         self.decoder.functional(session=session)
+        self.absorb_context = bool(absorb_context and context_factory is not None and decoder.auxiliary is not None)
+        self.context = (
+            context_factory(
+                decoder.weights,
+                decoder.auxiliary,
+                batch.metadata.indexed,
+                pool,
+                session=session,
+                name=f"{name}.context",
+                workspace=workspace,
+            ).functional()
+            if self.absorb_context
+            else None
+        )
         self.compilation_variant = (
             "sample.g"
             if (self.sample and getattr(self.completion, "grammar_delivery", None) is not None)
@@ -119,6 +137,8 @@ class PreparedGeneration:
 
     def forward(self) -> GenerationOutput:
         validation_input, present = self.batch.validate()
+        slot = self.batch.inputs.row_slot_ids[: self._rows].long().clamp(0, self.batch.requests.capacity - 1)
+        before = self.batch.requests.consumed_tokens[slot].clone() if self.absorb_context else None
         metadata = self.batch.begin(self.validation(validation_input), present)
         if self.sample:
             b = self.batch.inputs
@@ -130,6 +150,17 @@ class PreparedGeneration:
                 self.sequence,
             )
         hidden, logits, tapped = self.decoder(metadata)
+        if self.context is not None and tapped:
+            auxiliary = torch.cat(tapped, dim=-1)
+            indexed = metadata.indexed
+            lengths = (indexed.query_start_loc[1:] - indexed.query_start_loc[:-1]).clamp_min(0)
+            ctx_meta = SimpleNamespace(
+                positions=indexed.positions,
+                requests=indexed.requests,
+                starts=before,
+                state_rows=indexed.state_slots,
+            )
+            self.context(auxiliary, lengths, ctx_meta, positions_3d=indexed.positions_3d)
         if hidden is not None:
             # Always persist post-model.norm hidden state so PreparedResume can sample later.
             save_hidden(

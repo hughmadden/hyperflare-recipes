@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -21,6 +22,7 @@ from ignition.declaration import (
 from ignition.parameters import (
     ParameterContext,
     RecipeParameters,
+    SpeculationParameters,
     VisionParameters,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -113,6 +115,20 @@ def prepare(
     )
     encoding = plan.parameters.expert_scale_compression.encoding
     scale_compression = "csf" if encoding == "csf" else None
+    draft_checkpoint = None
+    if plan.speculation is not None:
+        local_draft = Path(snapshot) / "dspark"
+        if (local_draft / "draft_model.safetensors").is_file() and (local_draft / "config.json").is_file():
+            draft_checkpoint = str(local_draft)
+        else:
+            from huggingface_hub import snapshot_download
+            from .dspark_config import DSPARK_REPOSITORY
+
+            draft_checkpoint = snapshot_download(
+                DSPARK_REPOSITORY,
+                cache_dir=plan.hub_cache,
+                allow_patterns=("config.json", "draft_model.safetensors*"),
+            )
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -120,6 +136,7 @@ def prepare(
         minimum_pages=plan.minimum_pages,
         expert_activation="auto",
         scale_compression=scale_compression,
+        draft_checkpoint=draft_checkpoint,
     )
     config = replace(config, chat_template=chat_template_asset(snapshot))
     if plan.world_size == 1:
@@ -140,12 +157,18 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
-# Exact continuation_layout(EXPECTED_LAYER_TYPES, world_size, speculative=False).row_bytes.
+# Exact continuation_layout(EXPECTED_LAYER_TYPES, world_size, speculative=False/True).row_bytes.
 _BASE_RANKS = MappingProxyType({
     1: _costs(275_147_776, _GRAPH_BYTES),
     2: _costs(138_382_336, _GRAPH_BYTES),
     4: _costs(69_999_616, _GRAPH_BYTES),
     8: _costs(35_808_256, _GRAPH_BYTES),
+})
+_DSPARK_RANKS = MappingProxyType({
+    1: _costs(303_940_864, _GRAPH_BYTES),
+    2: _costs(156_337_408, _GRAPH_BYTES),
+    4: _costs(82_535_680, _GRAPH_BYTES),
+    8: _costs(45_634_816, _GRAPH_BYTES),
 })
 
 RECIPE = Recipe(
@@ -193,20 +216,28 @@ RECIPE = Recipe(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        speculation=None,
+        speculation=SpeculationParameters(
+            draft_tokens=5,
+            max_draft_tokens=5,
+            token_capacity=64,
+            packed_verification=True,
+            graph_budget=32,
+            method="dspark",
+            supported_methods=("dspark",),
+        ),
         vision=VisionParameters(separable_encoder=True),
     ),
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    ranks=_BASE_RANKS,
+    ranks=_DSPARK_RANKS,
     plain_ranks=_BASE_RANKS,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(
-            ranks=_BASE_RANKS,
+            ranks=_DSPARK_RANKS,
             draft_bytes=_DSPARK_DRAFT_BYTES,
-            label="DSpark 3L SWA-2048 MLA + 128E MoE (Wave 2)",
-            mixed_prefill=True,
+            label="DSpark 3L SWA-2048 MLA + 128E MoE (block_size=5)",
+            mixed_prefill=False,
         ),
     }),
 )

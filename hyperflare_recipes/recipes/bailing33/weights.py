@@ -149,6 +149,10 @@ class Bailing33Weights:
     vision: object | None = None
     dspark: object | None = None
 
+    @property
+    def draft(self):
+        return self.dspark
+
     @classmethod
     def load(
         cls,
@@ -219,8 +223,13 @@ class Bailing33Weights:
                 target_config=config,
                 dspark_config=dspark_config,
                 shard=shard,
+                target_embedding=embedding,
+                target_head=head,
                 progress=progress if shard.rank == 0 else None,
             )
+            from dataclasses import replace as _replace
+
+            config = _replace(config, draft=dspark.config)
 
         torch.cuda.synchronize(device)
         return cls(
@@ -481,7 +490,7 @@ class BailingWeightLoader(DirectWeightLoader):
         return MLPWeights(gate_up=gate_up, down=down)
 
     def load_shared_expert(self, layer: int) -> MLPWeights:
-        """Load one MoE shared expert (BlockFP8 at TP1/TP2; exact BF16 slice at TP4/TP8)."""
+        """Load one MoE shared expert (Block-FP8 at TP1/TP2; native BF16 at TP4/TP8 — 2-4.6x faster than MXFP8 on SM121)."""
         prefix = f"model.layers.{layer}.mlp.shared_experts"
         r0, r1 = self.shard.partition(self.config.shared_expert_intermediate_size, alignment=16)
         if self.config.shared_expert_uses_block_fp8(self.shard):
@@ -493,9 +502,9 @@ class BailingWeightLoader(DirectWeightLoader):
             return MLPWeights(gate_up=gate_up, down=down)
         gate = self.load_block_fp8_as_bf16(f"{prefix}.gate_proj", rows=(r0, r1), temporary=True)
         up = self.load_block_fp8_as_bf16(f"{prefix}.up_proj", rows=(r0, r1), temporary=True)
+        down_bf16 = self.load_block_fp8_as_bf16(f"{prefix}.down_proj", columns=(r0, r1), temporary=False)
         gate_up = persistent_cat((gate, up), dim=0)
-        down = self.load_block_fp8_as_bf16(f"{prefix}.down_proj", columns=(r0, r1))
-        return MLPWeights(gate_up=gate_up, down=down)
+        return MLPWeights(gate_up=gate_up, down=down_bf16)
 
     def load_moe(self, layer: int, *, scale_scratch: dict) -> MoEWeights:
         """Load one MoE layer (layers 4..71: 512 routed experts + 1 shared expert)."""
