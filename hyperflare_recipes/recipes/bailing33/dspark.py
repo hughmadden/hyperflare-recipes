@@ -22,15 +22,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-import itertools
-import weakref
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 from b12x.attention import dense_mla
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, plan_from_handle
 from flashinfer.triton.norm import fused_add_rms_norm, rms_norm
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, order_barrier
@@ -41,6 +39,8 @@ from hyperflare_recipes.components.linear import (
     BatchedUnquantizedProjection,
     QuantizedProjection,
     UnquantizedProjection,
+    ensure_persistent_flags,
+    pack_persistent_flags,
     prepare_projection,
 )
 from hyperflare_recipes.components.markov_sampling import (
@@ -58,7 +58,7 @@ from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare
+from ignition.preparation.tuning import declare, register_finalizer
 
 from .contract import VOCABULARY
 from .decoder import DecoderScratch, PreparedBailingDecoder
@@ -554,46 +554,171 @@ class PreparedBailingDSpark:
         return F.rms_norm(projected, (projected.shape[-1],), self.weights.target_norm, self.eps)
 
 
-_BAILING_CONTEXT_HANDLES = itertools.count(1)
-_BAILING_CONTEXT_OWNERS: weakref.WeakValueDictionary[int, "PreparedBailingDSparkContext"] = weakref.WeakValueDictionary()
+_SCALE_KINDS = ("none", "multiplier", "reciprocal")
+
+
+def _run_explicit_quant_proj(
+    source: torch.Tensor,
+    weight_vals: torch.Tensor,
+    weight_scales: torch.Tensor,
+    gain: torch.Tensor | None,
+    act_scale: torch.Tensor | None,
+    scale_kind: int,
+    gemm_plan_handle: int,
+    quant_plan_handle: int,
+    output: torch.Tensor,
+    workspace: torch.Tensor,
+    bases: list[torch.Tensor],
+    flags: torch.Tensor | None,
+) -> None:
+    """Execute a prepared MXFP8/blockscaled projection using only explicit traced tensors/handles (W3-P0-1)."""
+    if quant_plan_handle >= 0:
+        from b12x import gemm
+        from b12x.quantization import mxfp8
+
+        mxfp8.quantize_dense_rows(source, *bases, plan=plan_from_handle(quant_plan_handle))
+        gemm.mxfp8_mm_bases(
+            bases[0],
+            bases[2],
+            weight_vals,
+            weight_scales,
+            output,
+            workspace,
+            plan=plan_from_handle(gemm_plan_handle),
+        )
+        return
+    from hyperflare_recipes.components.sm103_projection import packed_out_workspace
+
+    extra = {} if flags is None else {"flags": flags}
+    packed_out_workspace(
+        source,
+        weight_vals,
+        weight_scales,
+        gain,
+        act_scale,
+        output,
+        workspace,
+        _SCALE_KINDS[scale_kind],
+        None,
+        gemm_plan_handle,
+        "any",
+        **extra,
+    )
 
 
 @torch.library.custom_op(
     "flare::start_bailing_dspark_context",
-    mutates_args=("projected", "context", "latents", "target_ws", "kv_ws", "bases"),
+    mutates_args=("projected", "context", "latents", "target_ws", "kv_ws", "target_bases", "kv_bases", "flags"),
 )
 def _start_bailing_dspark_context(
     auxiliary: torch.Tensor,
+    target_w: torch.Tensor,
+    target_s: torch.Tensor,
+    target_gain: torch.Tensor | None,
+    target_act_scale: torch.Tensor | None,
+    target_scale_kind: int,
+    target_plan: int,
+    target_quant_plan: int,
+    target_norm: torch.Tensor,
+    eps: float,
+    kv_w: torch.Tensor,
+    kv_s: torch.Tensor,
+    kv_gain: torch.Tensor | None,
+    kv_act_scale: torch.Tensor | None,
+    kv_scale_kind: int,
+    kv_plan: int,
+    kv_quant_plan: int,
     projected: torch.Tensor,
     context: torch.Tensor,
     latents: torch.Tensor,
     target_ws: torch.Tensor,
     kv_ws: torch.Tensor,
-    bases: list[torch.Tensor],
-    handle: int,
+    target_bases: list[torch.Tensor],
+    kv_bases: list[torch.Tensor],
+    flags: list[torch.Tensor],
+    flag_indices: list[int],
     stream: int,
 ) -> None:
-    """Overlap target_proj -> target_norm -> context_kv_proj on auxiliary_stream with sampling + KDA replay."""
-    owner = _BAILING_CONTEXT_OWNERS[handle]
+    """Overlap target_proj -> target_norm -> context_kv_proj on auxiliary_stream with explicit traced tensors."""
+    t_flags = None if (not flag_indices or flag_indices[0] < 0) else flags[flag_indices[0]]
+    k_flags = None if (len(flag_indices) < 2 or flag_indices[1] < 0) else flags[flag_indices[1]]
+
+    def _body() -> None:
+        _run_explicit_quant_proj(
+            auxiliary,
+            target_w,
+            target_s,
+            target_gain,
+            target_act_scale,
+            target_scale_kind,
+            target_plan,
+            target_quant_plan,
+            projected,
+            target_ws,
+            target_bases,
+            t_flags,
+        )
+        rms_norm(projected, target_norm, context, eps, round_before_weight=True)
+        _run_explicit_quant_proj(
+            context,
+            kv_w,
+            kv_s,
+            kv_gain,
+            kv_act_scale,
+            kv_scale_kind,
+            kv_plan,
+            kv_quant_plan,
+            latents,
+            kv_ws,
+            kv_bases,
+            k_flags,
+        )
+
     if auxiliary.is_cuda and stream != 0:
         aux = torch.cuda.ExternalStream(stream, device=auxiliary.device)
         aux.wait_stream(torch.cuda.current_stream(auxiliary.device))
         with torch.cuda.stream(aux):
-            owner._run_prepare_eager(auxiliary, projected, context, latents, target_ws, kv_ws, bases)
+            _body()
     else:
-        owner._run_prepare_eager(auxiliary, projected, context, latents, target_ws, kv_ws, bases)
+        _body()
 
 
 @_start_bailing_dspark_context.register_fake
 def _fake_start_bailing_dspark_context(
-    auxiliary, projected, context, latents, target_ws, kv_ws, bases, handle, stream
+    auxiliary,
+    target_w,
+    target_s,
+    target_gain,
+    target_act_scale,
+    target_scale_kind,
+    target_plan,
+    target_quant_plan,
+    target_norm,
+    eps,
+    kv_w,
+    kv_s,
+    kv_gain,
+    kv_act_scale,
+    kv_scale_kind,
+    kv_plan,
+    kv_quant_plan,
+    projected,
+    context,
+    latents,
+    target_ws,
+    kv_ws,
+    target_bases,
+    kv_bases,
+    flags,
+    flag_indices,
+    stream,
 ):
     pass
 
 
 @torch.library.custom_op(
     "flare::join_bailing_dspark_context",
-    mutates_args=("projected", "context", "latents", "target_ws", "kv_ws", "bases"),
+    mutates_args=("projected", "context", "latents", "target_ws", "kv_ws", "target_bases", "kv_bases"),
 )
 def _join_bailing_dspark_context(
     counts: torch.Tensor,
@@ -604,7 +729,8 @@ def _join_bailing_dspark_context(
     latents: torch.Tensor,
     target_ws: torch.Tensor,
     kv_ws: torch.Tensor,
-    bases: list[torch.Tensor],
+    target_bases: list[torch.Tensor],
+    kv_bases: list[torch.Tensor],
     stream: int,
 ) -> None:
     """Join auxiliary_stream after sampling + 63L KDA replay before fused 3-layer FP8 ring commit."""
@@ -616,7 +742,7 @@ def _join_bailing_dspark_context(
 
 @_join_bailing_dspark_context.register_fake
 def _fake_join_bailing_dspark_context(
-    counts, order_dep, auxiliary, projected, context, latents, target_ws, kv_ws, bases, stream
+    counts, order_dep, auxiliary, projected, context, latents, target_ws, kv_ws, target_bases, kv_bases, stream
 ):
     pass
 
@@ -713,16 +839,74 @@ class PreparedBailingDSparkContext:
             and device.type == "cuda"
             and self.stream_handle is not None
             and len(self.rings) == 3
-            and hasattr(self.target_proj, "allocate")
-            and hasattr(self.target_proj, "run_into")
-            and hasattr(self.context_kv_proj, "allocate")
-            and hasattr(self.context_kv_proj, "run_into")
+            and isinstance(self.target_proj, QuantizedProjection)
+            and isinstance(self.context_kv_proj, QuantizedProjection)
+            and not getattr(self.target_proj, "sm103", False)
+            and not getattr(self.context_kv_proj, "sm103", False)
         )
-        self._target_base_count = 0
-        self._overlap_handle = None
+        self._target_weights = None
+        self._target_gain = None
+        self._target_act_scale = None
+        self._target_scale_kind = 0
+        self._kv_weights = None
+        self._kv_gain = None
+        self._kv_act_scale = None
+        self._kv_scale_kind = 0
+        self._context_flag_tensors: list[torch.Tensor] = []
+        self._context_flag_indices: list[int] = [-1, -1]
+        self._plans: tuple[int, int, int, int] = (-1, -1, -1, -1)
         if self._overlap_supported:
-            self._overlap_handle = next(_BAILING_CONTEXT_HANDLES)
-            _BAILING_CONTEXT_OWNERS[self._overlap_handle] = self
+            from b12x.gemm.blockscaled import weight_parts as _weight_parts
+
+            def _extract_parts(proj: QuantizedProjection):
+                if proj.parts is not None and proj.quantizer_plan is not None:
+                    w_vals, w_scales = proj.parts[0], proj.parts[1]
+                    gain = None
+                    is_fp4 = False
+                else:
+                    w_vals, w_scales, gain, is_fp4 = _weight_parts(proj.weight)
+                    if w_scales.dtype == torch.float8_e8m0fnu:
+                        w_scales = w_scales.view(torch.uint8)
+                act_scale = getattr(proj, "activation_scale", None)
+                kind_name = (
+                    proj.weight.global_scale_kind
+                    if is_fp4
+                    else (
+                        getattr(proj.weight, "global_scale_kind", "multiplier")
+                        if gain is not None
+                        else "none"
+                    )
+                )
+                return (w_vals, w_scales), gain, act_scale, _SCALE_KINDS.index(kind_name)
+
+            (
+                self._target_weights,
+                self._target_gain,
+                self._target_act_scale,
+                self._target_scale_kind,
+            ) = _extract_parts(self.target_proj)
+            (
+                self._kv_weights,
+                self._kv_gain,
+                self._kv_act_scale,
+                self._kv_scale_kind,
+            ) = _extract_parts(self.context_kv_proj)
+            register_finalizer(session, self._finalize_overlap)
+
+    def _finalize_overlap(self) -> None:
+        t_flags = ensure_persistent_flags(self.target_proj)
+        k_flags = ensure_persistent_flags(self.context_kv_proj)
+        flag_tensors, flag_indices = pack_persistent_flags((t_flags, k_flags))
+        self._context_flag_tensors = list(flag_tensors)
+        self._context_flag_indices = list(flag_indices)
+        t_quant = -1 if self.target_proj.quantizer_plan is None else self.target_proj.quantizer_plan.handle
+        k_quant = -1 if self.context_kv_proj.quantizer_plan is None else self.context_kv_proj.quantizer_plan.handle
+        self._plans = (
+            self.target_proj.plan.handle,
+            t_quant,
+            self.context_kv_proj.plan.handle,
+            k_quant,
+        )
 
     def functional(self):
         return self
@@ -740,29 +924,6 @@ class PreparedBailingDSparkContext:
         out = proj.allocate(device)
         return out, torch.empty((1,), dtype=torch.uint8, device=device), []
 
-    @staticmethod
-    def _run_projection_eager(proj, source, output, workspace, bases) -> None:
-        if isinstance(proj, QuantizedProjection):
-            proj.run_into(source, output, workspace, encoded_bases=tuple(bases) if bases else None)
-        else:
-            proj.run_into(source, output)
-
-    def _run_prepare_eager(
-        self,
-        auxiliary: torch.Tensor,
-        projected: torch.Tensor,
-        context: torch.Tensor,
-        latents: torch.Tensor,
-        target_ws: torch.Tensor,
-        kv_ws: torch.Tensor,
-        bases: list[torch.Tensor],
-    ) -> None:
-        target_bases = bases[: self._target_base_count]
-        kv_bases = bases[self._target_base_count :]
-        self._run_projection_eager(self.target_proj, auxiliary, projected, target_ws, target_bases)
-        rms_norm(projected, self.target_norm, context, self.eps, round_before_weight=True)
-        self._run_projection_eager(self.context_kv_proj, context, latents, kv_ws, kv_bases)
-
     def start_prepare(self, auxiliary: torch.Tensor, metadata, *, anchors=()):
         """Launch ``target_proj -> target_norm -> context_kv_proj`` asynchronously on ``auxiliary_stream``."""
         if not self._overlap_supported:
@@ -772,22 +933,39 @@ class PreparedBailingDSparkContext:
         projected, target_ws, target_bases = self._allocate_projection(self.target_proj, device)
         context = torch.empty_like(projected)
         latents, kv_ws, kv_bases = self._allocate_projection(self.context_kv_proj, device)
-        self._target_base_count = len(target_bases)
-        bases = [*target_bases, *kv_bases]
+        t_plan, t_quant, k_plan, k_quant = self._plans
         _start_bailing_dspark_context(
             auxiliary,
+            self._target_weights[0],
+            self._target_weights[1],
+            self._target_gain,
+            self._target_act_scale,
+            self._target_scale_kind,
+            t_plan,
+            t_quant,
+            self.target_norm,
+            self.eps,
+            self._kv_weights[0],
+            self._kv_weights[1],
+            self._kv_gain,
+            self._kv_act_scale,
+            self._kv_scale_kind,
+            k_plan,
+            k_quant,
             projected,
             context,
             latents,
             target_ws,
             kv_ws,
-            bases,
-            self._overlap_handle,
+            target_bases,
+            kv_bases,
+            self._context_flag_tensors,
+            self._context_flag_indices,
             self.stream_handle,
         )
         for anchor in anchors:
             order_barrier(anchor, [latents])
-        return auxiliary, projected, context, latents, target_ws, kv_ws, bases
+        return auxiliary, projected, context, latents, target_ws, kv_ws, target_bases, kv_bases
 
     def _commit_latents_3l(
         self,
@@ -860,7 +1038,7 @@ class PreparedBailingDSparkContext:
         """Join ``auxiliary_stream`` and commit accepted tokens into all 3 FP8 draft SWA rings in 1 kernel."""
         if not self._overlap_supported:
             raise RuntimeError("overlapped Ling-3.3-Flash DSpark context preparation is not enabled")
-        auxiliary, projected, context, latents, target_ws, kv_ws, bases = state
+        auxiliary, projected, context, latents, target_ws, kv_ws, target_bases, kv_bases = state
         _join_bailing_dspark_context(
             counts,
             self.pool.last_hidden,
@@ -870,7 +1048,8 @@ class PreparedBailingDSparkContext:
             latents,
             target_ws,
             kv_ws,
-            bases,
+            target_bases,
+            kv_bases,
             self.stream_handle,
         )
         self._commit_latents_3l(latents, counts, metadata)

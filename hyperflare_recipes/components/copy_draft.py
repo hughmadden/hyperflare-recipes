@@ -150,12 +150,15 @@ def compute_copy_override(
     grammar_row_mask_index=None,
     row_offsets=None,
     stochastic_exact: bool = False,
+    filters_supported: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute device-side copy eligibility, bitmask, and sanitized copied tokens."""
     if type(max_drafts) is not int or max_drafts < 1:
         raise ValueError("copy override max_drafts must be a positive integer")
     if type(stochastic_exact) is not bool:
         raise TypeError("stochastic_exact must be a boolean")
+    if type(filters_supported) is not bool:
+        raise TypeError("filters_supported must be a boolean")
     if not isinstance(slots, torch.Tensor):
         slots = torch.as_tensor(slots)
     if slots.ndim != 1:
@@ -262,13 +265,25 @@ def compute_copy_override(
 
     greedy_ok = torch.isfinite(temp) & (temp >= 0.0) & ((temp == 0.0) | (top_k == 1))
     if stochastic_exact:
-        coupled_ok = (
-            torch.isfinite(temp)
-            & (temp > 0.0)
-            & (top_p == 1.0)
-            & ((top_k == 0) | (top_k == -1))
-            & (min_p == 0.0)
-        )
+        if filters_supported:
+            # Target verifier applies exact top_k / top_p / min_p filtering and renormalization
+            # before POINT_MASS_PROPOSAL=True verification, preserving exact filtered marginals (W3-P0-2).
+            coupled_ok = (
+                torch.isfinite(temp)
+                & (temp > 0.0)
+                & (top_p >= 0.0)
+                & (top_p <= 1.0)
+                & (min_p >= 0.0)
+                & (min_p <= 1.0)
+            )
+        else:
+            coupled_ok = (
+                torch.isfinite(temp)
+                & (temp > 0.0)
+                & (top_p == 1.0)
+                & ((top_k == 0) | (top_k == -1))
+                & (min_p == 0.0)
+            )
     else:
         coupled_ok = torch.zeros_like(live_row)
     eligible = (

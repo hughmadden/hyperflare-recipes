@@ -377,12 +377,17 @@ class PreparationConfig(BasePreparationConfig):
     def packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
         if not self.packed_verification:
             return ()
-        return _packed_speculative_shapes(
+        max_width = max(self.speculative_widths)
+        shapes = _packed_speculative_shapes(
             self.max_active,
-            max(self.speculative_widths),
+            max_width,
             self.speculative_token_capacity,
             self.speculative_graph_budget,
         )
+        # Parallel 5-token DSpark always drafts all 5 positions in one forward, and at B=1 on SM121
+        # target verify costs identically for packed=4..6 (0.0 ms savings). Keep only full width
+        # (1, max_width) for B=1 so B=1 never prunes drafts 4..5 or pays 4 extra learning probes (W3-P1-2).
+        return tuple((b, p) for (b, p) in shapes if b > 1 or p == max_width)
 
     @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:

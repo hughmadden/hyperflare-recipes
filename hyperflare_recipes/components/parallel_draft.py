@@ -1229,6 +1229,7 @@ class PreparedParallelDraftRound:
                 getattr(self, "point_mass_proposal", False)
                 and getattr(self, "vocabulary_parallel", False)
             ),
+            filters_supported=bool(getattr(target, "apply_filters", False)),
         )
         candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
         candidates[:, 0].copy_(torch.where(active, pending_token, 0))

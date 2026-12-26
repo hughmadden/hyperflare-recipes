@@ -1951,3 +1951,70 @@ def test_wave4_padded_mxfp8_qkvg_csa_input_and_zero_copy_strided_gates(
         assert local_vocab == 39_296
         fp8_bytes = local_vocab * 256 + local_vocab * 4
         assert fp8_bytes < 11_000_000 < (24 << 20)
+
+
+def test_wave3_carbon_high_pre_export_blockers_p0_1_p0_2_and_p1_2():
+    """Regression tests for W3-P0-1 (explicit context custom-op), W3-P0-2 (filtered copy), W3-P1-2 (B=1 pruning)."""
+    import inspect
+    from dataclasses import replace
+    import hyperflare_recipes.recipes.bailing33.dspark as dspark_mod
+    from hyperflare_recipes.components.copy_draft import CopyDraftInputs, compute_copy_override
+    from hyperflare_recipes.recipes.bailing33.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.bailing33.recipe import RECIPE
+    from ignition.components.sampling import DeviceRequestState
+
+    # 1. W3-P0-1: No global owner registry or lazy _target_base_count mutation on PreparedBailingDSparkContext.
+    assert not hasattr(dspark_mod, "_BAILING_CONTEXT_OWNERS")
+    assert not hasattr(dspark_mod, "_BAILING_CONTEXT_HANDLES")
+    schema_args = {arg.name for arg in dspark_mod._start_bailing_dspark_context._opoverload._schema.arguments}
+    for param_name in ("target_w", "target_s", "target_norm", "kv_w", "kv_s", "target_bases", "kv_bases", "flags", "flag_indices"):
+        assert param_name in schema_args, f"missing {param_name!r} in {sorted(schema_args)}"
+
+    # 2. W3-P0-2: compute_copy_override accepts top_p=0.95 & top_k=20 when stochastic_exact=True, filters_supported=True,
+    # while still rejecting repetition/presence/frequency penalties!
+    from ignition.components.sampling import RUNNING
+
+    reqs = DeviceRequestState.allocate("cpu", vocab_size=157_184, capacity=4)
+    reqs.status[0] = RUNNING
+    reqs.generation[0] = 1
+    reqs.consumed_tokens[0] = 42
+    reqs.parameters[0] = torch.tensor([1.0, 0.95, 0.0, 1.0, 0.0, 0.0], dtype=torch.float32)
+    reqs.top_k[0] = 20
+    copy_in = CopyDraftInputs.allocate(4, max_drafts=7, device="cpu", persistent=False)
+    copy_in.copy_generation[0] = 1
+    copy_in.copy_consumed_tokens[0] = 42
+    copy_in.copy_token_count[0] = 7
+    copy_in.copy_token_ids[0] = torch.tensor([10, 20, 30, 40, 50, 60, 70], dtype=torch.int64)
+    slots = torch.tensor([0], dtype=torch.int32)
+    gens = torch.tensor([1], dtype=torch.int64)
+    live = torch.tensor([1], dtype=torch.int32)
+
+    # Without filters_supported, top_p=0.95/top_k=20 is rejected (old behavior preserved when unfiltered).
+    cnt_no_filt, mask_no_filt, _ = compute_copy_override(
+        reqs, slots, gens, live, copy_in, max_drafts=7, stochastic_exact=True, filters_supported=False
+    )
+    assert int(cnt_no_filt[0]) == 0 and int(mask_no_filt[0]) == 0
+
+    # With filters_supported=True (vocabulary_filter_targets=True), exact filtered copy succeeds!
+    cnt_filt, mask_filt, toks_filt = compute_copy_override(
+        reqs, slots, gens, live, copy_in, max_drafts=7, stochastic_exact=True, filters_supported=True
+    )
+    assert int(cnt_filt[0]) == 7
+    assert int(mask_filt[0]) == (1 << 7) - 1
+    assert toks_filt[0].tolist() == [10, 20, 30, 40, 50, 60, 70]
+
+    # Penalties must STILL disqualify copy override even with filters_supported=True.
+    reqs.parameters[0, 3] = 1.1
+    cnt_pen, mask_pen, _ = compute_copy_override(
+        reqs, slots, gens, live, copy_in, max_drafts=7, stochastic_exact=True, filters_supported=True
+    )
+    assert int(cnt_pen[0]) == 0 and int(mask_pen[0]) == 0
+
+    # 3. W3-P1-2: B=1 packed_speculative_shapes keeps ONLY (1, 6), pruning redundant (1, 2..5).
+    cfg = PreparationConfig(
+        parameters=replace(RECIPE.parameters, copy_drafting=True, vocabulary_parallel_sampling=True),
+        devices=(0, 1, 2, 3),
+        draft_checkpoint="/tmp/mock-dspark",
+    )
+    b1_shapes = [shape for shape in cfg.packed_speculative_shapes if shape[0] == 1]
+    assert b1_shapes == [(1, 6)], f"expected only (1, 6) for B=1, got {b1_shapes}"
