@@ -34,7 +34,11 @@ from .speculation import (
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
 )
-from .copy_draft import apply_copy_override_to_proposal, compute_copy_override
+from .copy_draft import (
+    apply_copy_override_to_proposal,
+    compute_copy_override,
+    resolve_copy_valid_vocabulary,
+)
 from .vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
 from ignition.components.state import save_hidden
 
@@ -1229,8 +1233,12 @@ class PreparedParallelDraftRound:
         )
         operations = getattr(self, "operations", None)
         target = None if operations is None else operations[0]
+        commit = None if operations is None or len(operations) < 4 else operations[3]
         gd = getattr(target, "grammar_delivery", None)
         grammar_row_mask_index = getattr(gd, "row_mask_index", None) if gd is not None else None
+        valid_vocabulary = resolve_copy_valid_vocabulary(
+            target, commit, getattr(self, "shortlisted_selector", None), o
+        )
         applied_count, copy_offered_mask, override_tokens = compute_copy_override(
             o.requests,
             row_slots,
@@ -1250,6 +1258,7 @@ class PreparedParallelDraftRound:
                 getattr(self, "point_mass_proposal", False)
                 and getattr(self, "vocabulary_parallel", False)
             ),
+            valid_vocabulary=valid_vocabulary,
         )
         candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
         candidates[:, 0].copy_(torch.where(active, pending_token, 0))
@@ -1310,9 +1319,13 @@ class PreparedParallelDraftRound:
             )
             operations = getattr(self, "operations", None)
             target = None if operations is None else operations[0]
+            commit = None if operations is None or len(operations) < 4 else operations[3]
             gd = getattr(target, "grammar_delivery", None)
             grammar_row_mask_index = (
                 getattr(gd, "row_mask_index", None) if gd is not None else None
+            )
+            valid_vocabulary = resolve_copy_valid_vocabulary(
+                target, commit, getattr(self, "shortlisted_selector", None), o
             )
             applied_count, copy_offered_mask, override_tokens = compute_copy_override(
                 o.requests,
@@ -1326,6 +1339,7 @@ class PreparedParallelDraftRound:
                 grammar_row_mask_index=grammar_row_mask_index,
                 row_offsets=None,
                 stochastic_exact=False,
+                valid_vocabulary=valid_vocabulary,
             )
             proposal, new_confidence = apply_copy_override_to_proposal(
                 proposal, applied_count, override_tokens, confidence=proposal.confidence

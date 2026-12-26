@@ -29,6 +29,7 @@ from .copy_draft import (
     apply_copy_override_to_proposal,
     compute_copy_override,
     copy_offered_mask_from_count,
+    resolve_copy_valid_vocabulary,
 )
 from .paged_batch import pack_engram_metadata
 from .split_draft import PreparedDraftConfidence
@@ -558,8 +559,12 @@ class PreparedPackedSpeculativeRound:
             )
             t_ops = getattr(t, "operations", None)
             softmax = None if t_ops is None else t_ops[0]
+            commit = None if t_ops is None or len(t_ops) < 4 else t_ops[3]
             gd = getattr(softmax, "grammar_delivery", None)
             grammar_rmi = getattr(gd, "row_mask_index", None) if gd is not None else None
+            valid_vocabulary = resolve_copy_valid_vocabulary(
+                softmax, commit, getattr(s, "shortlisted_selector", None), t, s, o
+            )
             active_prefix_lim = torch.where(
                 proposal.active, prefix_lim, torch.zeros_like(prefix_lim)
             )
@@ -576,6 +581,7 @@ class PreparedPackedSpeculativeRound:
                 grammar_row_mask_index=grammar_rmi,
                 row_offsets=None,
                 stochastic_exact=False,
+                valid_vocabulary=valid_vocabulary,
             )
             proposal, confidence = apply_copy_override_to_proposal(
                 proposal, applied_count, override_tokens, confidence=confidence

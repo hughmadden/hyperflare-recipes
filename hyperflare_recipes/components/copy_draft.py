@@ -137,6 +137,18 @@ def _optional_flag_tensor(value, *, device: torch.device) -> torch.Tensor:
     return torch.as_tensor(value, device=device)
 
 
+def resolve_copy_valid_vocabulary(*sources) -> int | None:
+    """Return the narrowest positive integer ``valid_vocabulary`` exposed by any source."""
+    limits = [
+        value
+        for source in sources
+        if source is not None
+        for value in (getattr(source, "valid_vocabulary", None),)
+        if type(value) is int and value >= 1
+    ]
+    return min(limits) if limits else None
+
+
 def compute_copy_override(
     requests,
     slots,
@@ -150,12 +162,15 @@ def compute_copy_override(
     grammar_row_mask_index=None,
     row_offsets=None,
     stochastic_exact: bool = False,
+    valid_vocabulary: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute device-side copy eligibility, bitmask, and sanitized copied tokens."""
     if type(max_drafts) is not int or max_drafts < 1:
         raise ValueError("copy override max_drafts must be a positive integer")
     if type(stochastic_exact) is not bool:
         raise TypeError("stochastic_exact must be a boolean")
+    if valid_vocabulary is not None and (type(valid_vocabulary) is not int or valid_vocabulary < 1):
+        raise ValueError("copy override valid_vocabulary must be a positive integer")
     if not isinstance(slots, torch.Tensor):
         slots = torch.as_tensor(slots)
     if slots.ndim != 1:
@@ -293,7 +308,12 @@ def compute_copy_override(
             limit_t = limit_t[:batch]
         cap_k = torch.minimum(cap_k, limit_t.to(torch.int64).clamp(min=0, max=max_drafts))
     col = torch.arange(max_drafts, dtype=torch.int64, device=device)[None, :]
-    tok_ok = (raw_tokens >= 0) & (raw_tokens < int(requests.vocab_size))
+    vocab_limit = (
+        int(requests.vocab_size)
+        if valid_vocabulary is None
+        else min(int(requests.vocab_size), int(valid_vocabulary))
+    )
+    tok_ok = (raw_tokens >= 0) & (raw_tokens < vocab_limit)
     step_ok = (col < cap_k[:, None]) & tok_ok
     prefix_ok = step_ok.to(torch.int64).cumprod(dim=1).to(torch.bool)
     valid_prefix_len = prefix_ok.sum(dim=1)

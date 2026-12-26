@@ -23,7 +23,6 @@ from hyperflare_recipes.components._l2_prefetch_cute import (
     close_session_l2_prefetches,
     collect_l2_prefetch_resources,
 )
-from hyperflare_recipes.components.stream_fork import cuda_work_quarantined
 from hyperflare_recipes.components.prefill_capacity import (
     aligned_prefill_capacities,
     row_shard_prefill_alignment,

@@ -3813,3 +3813,112 @@ def test_production_vocabulary_verification_hybrid_copy_mask_changes_acceptance(
     assert result["captured"] == result["masked"]
     assert result["captured_kw"] == result["masked"]
 
+
+def test_copy_override_respects_valid_vocabulary():
+    from hyperflare_recipes.components import parallel_draft
+    from hyperflare_recipes.components.copy_draft import (
+        CopyDraftInputs,
+        compute_copy_override,
+    )
+
+    state = _pb_copy_state(capacity=1, vocab=129280)
+    slots = torch.tensor([0], dtype=torch.int32)
+    generations = torch.tensor([5], dtype=torch.int64)
+    live_rows = torch.tensor([1], dtype=torch.int32)
+    copy_inputs = CopyDraftInputs.allocate(1, 4, torch.device("cpu"))
+    copy_inputs.copy_token_ids[0] = torch.tensor([10, 127999, 128500, 12], dtype=torch.int64)
+    copy_inputs.copy_token_count[0] = 4
+    copy_inputs.copy_consumed_tokens[0] = 10
+    copy_inputs.copy_generation[0] = 5
+
+    # Padded-vocabulary candidate token 128500 at index 2 truncates valid_prefix_len to 2.
+    applied, mask, overrides = compute_copy_override(
+        state,
+        slots,
+        generations,
+        live_rows,
+        copy_inputs,
+        max_drafts=4,
+        valid_vocabulary=128000,
+    )
+    assert applied.tolist() == [2]
+    assert mask.tolist() == [3]
+    assert overrides[0].tolist() == [10, 127999, 0, 0]
+
+    # Without valid_vocabulary, requests.vocab_size (129280) admits all 4 tokens.
+    applied_full, mask_full, overrides_full = compute_copy_override(
+        state,
+        slots,
+        generations,
+        live_rows,
+        copy_inputs,
+        max_drafts=4,
+    )
+    assert applied_full.tolist() == [4]
+    assert mask_full.tolist() == [15]
+    assert overrides_full[0].tolist() == [10, 127999, 128500, 12]
+
+    # Exact boundary token == valid_vocabulary at index 0 yields empty prefix.
+    boundary = CopyDraftInputs.allocate(1, 4, torch.device("cpu"))
+    boundary.copy_token_ids[0] = torch.tensor([128000, 10, 11, 12], dtype=torch.int64)
+    boundary.copy_token_count[0] = 4
+    boundary.copy_consumed_tokens[0] = 10
+    boundary.copy_generation[0] = 5
+    applied_b, mask_b, overrides_b = compute_copy_override(
+        state, slots, generations, live_rows, boundary, max_drafts=4, valid_vocabulary=128000,
+    )
+    assert applied_b.tolist() == [0] and mask_b.tolist() == [0] and overrides_b.eq(0).all()
+
+    # Oversized valid_vocabulary clamps to requests.vocab_size (129280).
+    oversized = CopyDraftInputs.allocate(1, 4, torch.device("cpu"))
+    oversized.copy_token_ids[0] = torch.tensor([10, 129279, 129280, 12], dtype=torch.int64)
+    oversized.copy_token_count[0] = 4
+    oversized.copy_consumed_tokens[0] = 10
+    oversized.copy_generation[0] = 5
+    applied_o, _, overrides_o = compute_copy_override(
+        state, slots, generations, live_rows, oversized, max_drafts=4, valid_vocabulary=200000,
+    )
+    assert applied_o.tolist() == [2]
+    assert overrides_o[0].tolist() == [10, 129279, 0, 0]
+
+    for bad_vocab in (0, -1, True, 128000.0):
+        with pytest.raises(ValueError, match="valid_vocabulary"):
+            compute_copy_override(
+                state, slots, generations, live_rows, copy_inputs,
+                max_drafts=4, valid_vocabulary=bad_vocab,
+            )
+
+    # PreparedParallelDraftRound.propose_copy forwards target.valid_vocabulary to compute_copy_override.
+    owner = SimpleNamespace(
+        requests=state,
+        inputs=SimpleNamespace(
+            row_slot_ids=slots,
+            row_generations=generations,
+            live_rows=live_rows,
+            query_lengths=torch.tensor([5], dtype=torch.int32),
+        ),
+        generation=torch.tensor([5], dtype=torch.int64),
+        offset=torch.tensor([0], dtype=torch.int64),
+        copy_inputs=copy_inputs,
+        completion=None,
+    )
+    op = object.__new__(parallel_draft.PreparedParallelDraftRound)
+    op.owner, op.batch, op.width = owner, 1, 5
+    op.copy_only, op.copy_drafting = True, True
+    op.draft = None
+    op.point_mass_proposal = True
+    op.vocabulary_parallel = True
+    op.operations = (SimpleNamespace(valid_vocabulary=128000, grammar_delivery=None), (), None, None)
+    validated = SimpleNamespace(lengths=torch.tensor([5], dtype=torch.int32), positions=torch.zeros(5, dtype=torch.int32))
+    op.validator = SimpleNamespace(
+        validate=lambda: (None, None),
+        begin=lambda _totals, present=None: validated,
+    )
+    op.validation = lambda x: x
+    captured = {}
+    op.verify = lambda **kwargs: (captured.update(kwargs), "ok")[1]
+    proposal, _ = op.propose_copy()
+    assert captured["token_limits"].tolist() == [3]
+    assert captured["copy_offered_mask"].tolist() == [3]
+    assert proposal.drafts[0].tolist() == [10, 127999, 0, 0]
+

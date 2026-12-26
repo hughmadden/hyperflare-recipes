@@ -325,3 +325,151 @@ def test_t066_confidence_causal_allocation_contract(monkeypatch):
     counts = allocate_draft_budget([row], budget=2)
     assert counts == (2,)
     assert sum(counts) == 2
+
+
+def test_t066_confidence_temperature_retains_weight_provenance_and_records_numeric_storage(
+    monkeypatch,
+):
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    batch, width, hidden, rank = 1, 4, 6, 4
+    depth = width - 1
+    embed_weight = torch.ones((8, rank), dtype=torch.bfloat16)
+    weight = torch.zeros((1, hidden + rank), dtype=torch.bfloat16)
+    weight_temp = torch.tensor([0.5, 1.25, 2.0, 4.0], dtype=torch.float32)
+
+    with NumericStorage() as numeric:
+        confidence = _prepared_confidence(
+            monkeypatch,
+            weight=weight,
+            embed_weight=embed_weight,
+            bias=None,
+            temperature=weight_temp,
+            batch=batch,
+            width=width,
+            hidden=hidden,
+        )
+        recorded_ranges = numeric.ranges()
+
+    assert confidence.temperature is not None
+    assert confidence.temperature.shape == (depth,)
+    assert confidence.temperature.dtype == torch.float32
+    assert confidence.temperature.device == embed_weight.device
+    # Direct @weight_container slice retains exact backing storage and data_ptr().
+    assert confidence.temperature.data_ptr() == weight_temp.data_ptr()
+    assert confidence.temperature.untyped_storage().data_ptr() == weight_temp.untyped_storage().data_ptr()
+    expected_span = (
+        confidence.temperature.data_ptr(),
+        confidence.temperature.data_ptr() + confidence.temperature.nbytes,
+    )
+    assert any(start <= expected_span[0] and expected_span[1] <= end for start, end in recorded_ranges)
+
+    # Meta tensor path retains slice and skips numeric registration without error.
+    meta_embed = torch.empty((8, rank), dtype=torch.bfloat16, device="meta")
+    meta_weight = torch.empty((1, hidden + rank), dtype=torch.bfloat16, device="meta")
+    meta_temp = torch.empty((4,), dtype=torch.float32, device="meta")
+    with NumericStorage() as meta_numeric:
+        meta_conf = _prepared_confidence(
+            monkeypatch,
+            weight=meta_weight,
+            embed_weight=meta_embed,
+            bias=None,
+            temperature=meta_temp,
+            batch=batch,
+            width=width,
+            hidden=hidden,
+        )
+        assert meta_numeric.ranges() == []
+    assert meta_conf.temperature is not None
+    assert meta_conf.temperature.is_meta
+    assert meta_conf.temperature.shape == (depth,)
+    assert meta_conf.temperature.dtype == torch.float32
+
+
+def test_t066_confidence_temperature_tuple_materializes_in_init_without_call_to_device(
+    monkeypatch,
+):
+    import ast
+    import inspect
+    import textwrap
+
+    batch, width, hidden, rank = 1, 3, 6, 4
+    depth = width - 1
+    embed_weight = torch.ones((8, rank), dtype=torch.bfloat16)
+    weight = torch.zeros((1, hidden + rank), dtype=torch.bfloat16)
+    bias = torch.tensor([0.5], dtype=torch.float32)
+
+    confidence = _prepared_confidence(
+        monkeypatch,
+        weight=weight,
+        embed_weight=embed_weight,
+        bias=bias,
+        temperature=(1.25, 1.5),
+        batch=batch,
+        width=width,
+        hidden=hidden,
+    )
+    assert isinstance(confidence.temperature, torch.Tensor)
+    assert confidence.temperature.device == embed_weight.device
+    assert confidence.temperature.dtype == torch.float32
+    torch.testing.assert_close(
+        confidence.temperature,
+        torch.tensor([1.25, 1.5], dtype=torch.float32),
+        rtol=0,
+        atol=0,
+    )
+
+    # Verify zero `.to(device=...)` calls and zero `.to(...)` calls on temperature inside __call__.
+    call_src = textwrap.dedent(inspect.getsource(PreparedDraftConfidence.__call__))
+    call_ast = ast.parse(call_src)
+    for node in ast.walk(call_ast):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "to":
+            assert not any(kw.arg == "device" for kw in node.keywords), (
+                "PreparedDraftConfidence.__call__ must not perform .to(device=...) transfers"
+            )
+            assert not (isinstance(node.func.value, ast.Name) and node.func.value.id == "temperature"), (
+                "PreparedDraftConfidence.__call__ must not call temperature.to(...)"
+            )
+
+    proposal = _proposal(batch=batch, width=width, hidden=hidden, seed=19)
+    proposal.features["head_hidden"].zero_()
+    proposal.candidates.zero_()
+    proposal.drafts.zero_()
+
+    orig_to = torch.Tensor.to
+    temp_ptr = confidence.temperature.data_ptr()
+    observed_device_transfers = []
+
+    def _spy_to(self, *args, **kwargs):
+        if self.data_ptr() == temp_ptr:
+            observed_device_transfers.append(("temperature.to", args, kwargs))
+        if "device" in kwargs or any(isinstance(a, (torch.device, str)) for a in args):
+            observed_device_transfers.append(("device.to", args, kwargs))
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _spy_to)
+    actual = confidence(proposal)
+    assert observed_device_transfers == []
+    expected = (
+        (torch.full((batch, depth), 0.5) / torch.tensor([1.25, 1.5], dtype=torch.float32))
+        .clamp(-60.0, 60.0)
+        .sigmoid()
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+
+    # Non-FP32 tensor input also materializes as float32 on embedding.device in __init__.
+    bf16_temp = torch.tensor([1.25, 1.5, 2.0], dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.Tensor, "to", orig_to)
+    bf16_conf = _prepared_confidence(
+        monkeypatch,
+        weight=weight,
+        embed_weight=embed_weight,
+        bias=bias,
+        temperature=bf16_temp,
+        batch=batch,
+        width=width,
+        hidden=hidden,
+    )
+    assert bf16_conf.temperature.dtype == torch.float32
+    assert bf16_conf.temperature.device == embed_weight.device
+    torch.testing.assert_close(bf16_conf(proposal), expected, rtol=0, atol=1e-6)

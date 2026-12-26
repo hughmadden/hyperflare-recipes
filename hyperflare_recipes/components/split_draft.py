@@ -9,6 +9,9 @@ import heapq
 
 import torch
 
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
+
 from .linear import UnquantizedProjection
 
 
@@ -116,15 +119,36 @@ class PreparedDraftConfidence:
         self.batch, self.depth, self.offset = batch, width - 1, offset
         self.feature_dtype = weight.dtype
         if temperature is not None:
-            temperature = torch.as_tensor(temperature, dtype=torch.float32)
-            if temperature.ndim != 1 or temperature.numel() < self.depth:
+            is_direct = (
+                isinstance(temperature, torch.Tensor)
+                and temperature.device == embedding.device
+                and temperature.dtype == torch.float32
+            )
+            if isinstance(temperature, torch.Tensor):
+                temp_f32 = (
+                    temperature
+                    if temperature.dtype == torch.float32
+                    else temperature.to(dtype=torch.float32)
+                )
+            else:
+                temp_f32 = torch.as_tensor(temperature, dtype=torch.float32)
+            if temp_f32.ndim != 1 or temp_f32.numel() < self.depth:
                 raise ValueError(
                     f"confidence temperature requires at least {self.depth} per-step values, "
-                    f"got shape {tuple(temperature.shape)}"
+                    f"got shape {tuple(temp_f32.shape)}"
                 )
-            if not bool((torch.isfinite(temperature) & (temperature > 0)).all()):
+            if not temp_f32.is_meta and not bool((torch.isfinite(temp_f32) & (temp_f32 > 0)).all()):
                 raise ValueError("confidence temperature values must be positive and finite")
-            self.temperature = temperature[:self.depth].clone()
+            if is_direct:
+                self.temperature = temperature[:self.depth]
+            else:
+                temp_device = temp_f32[:self.depth].to(device=embedding.device, dtype=torch.float32)
+                if embedding.device.type == "cuda":
+                    self.temperature = persistent_copy(temp_device.contiguous())
+                else:
+                    self.temperature = temp_device.clone()
+            if not self.temperature.is_meta:
+                record_numeric_tensor(self.temperature)
         else:
             self.temperature = None
 
@@ -149,6 +173,5 @@ class PreparedDraftConfidence:
         logits = self.projection(features.view(self.batch * self.depth, -1)).view(self.batch, self.depth)
         temperature = getattr(self, "temperature", None)
         if temperature is not None:
-            temperature = temperature.to(device=logits.device, dtype=torch.float32)
             return (logits.float() / temperature).clamp(-60.0, 60.0).sigmoid()
         return logits.sigmoid()
