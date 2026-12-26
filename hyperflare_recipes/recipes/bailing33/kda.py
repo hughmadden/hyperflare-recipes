@@ -246,12 +246,14 @@ class PreparedBailingKDA:
             set_binding=lambda binding: setattr(self, "conv_binding", binding),
         )
 
+        recurrent = state.recurrent if records is None else state.recurrent[: records[0].shape[0]]
+        self.recurrent_state = recurrent
         common = {
             "raw_g": scratch.raw_g.view(self.tokens, self.heads, 128),
             "raw_beta": scratch.raw_beta,
             "A_log": weights["A_log"],
             "dt_bias": weights["dt_bias"].view(self.heads, 128),
-            "recurrent_state": state.recurrent,
+            "recurrent_state": recurrent,
             "num_seqs": metadata.num_seqs,
             "num_tokens": metadata.num_tokens,
             "output": (scratch.gated if mode == "decode" else scratch.recurrence).view(
@@ -265,7 +267,7 @@ class PreparedBailingKDA:
                 device=self.device,
                 max_tokens=self.tokens,
                 max_seqs=self.sequences,
-                max_state_slots=state.recurrent.shape[0],
+                max_state_slots=recurrent.shape[0],
                 key_heads=self.heads,
                 value_heads=self.heads,
                 state_index_columns=self.columns,
@@ -426,7 +428,7 @@ class PreparedBailingKDA:
                     metadata.num_seqs,
                     metadata.num_tokens,
                 ],
-                self.state.recurrent,
+                self.recurrent_state,
                 gated,
                 *records,
                 self.state.convolution,
@@ -469,7 +471,7 @@ class PreparedBailingKDA:
                     metadata.num_seqs,
                     metadata.num_tokens,
                 ],
-                self.state.recurrent,
+                self.recurrent_state,
                 gated,
                 *records,
                 record_scratch,
