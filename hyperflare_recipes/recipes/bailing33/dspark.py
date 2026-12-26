@@ -29,7 +29,7 @@ import triton
 import triton.language as tl
 from b12x.attention import dense_mla
 from b12x.preparation import PreparedCall
-from flashinfer.triton.norm import rms_norm
+from flashinfer.triton.norm import fused_add_rms_norm, rms_norm
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
@@ -46,6 +46,7 @@ from hyperflare_recipes.components.markov_sampling import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState, _commit_convolution
 from hyperflare_recipes.components.speculation import SpeculativeRngState
@@ -280,38 +281,6 @@ class BailingCopyTargetRound(PreparedParallelDraftRound):
         )
 
 
-@triton.jit
-def _commit_convolution_kernel(
-    Halves,
-    Offsets,
-    StateRows,
-    Counts,
-    row_halves,
-    CHANNELS: tl.constexpr,
-    COLUMNS: tl.constexpr,
-    CHANNEL_BLOCK: tl.constexpr,
-):
-    """Shift each KDA layer's live convolution ring past accepted speculative tokens."""
-    layer = tl.program_id(0).to(tl.int64)
-    row = tl.program_id(1).to(tl.int64)
-    chunk = tl.program_id(2).to(tl.int64)
-    count = tl.load(Counts + row).to(tl.int64)
-    if count <= 1:
-        return
-    live = tl.load(StateRows + row).to(tl.int64)
-    if live < 0:
-        return
-    channels = chunk * CHANNEL_BLOCK + tl.arange(0, CHANNEL_BLOCK)
-    present = channels < CHANNELS
-    base = Halves + live * row_halves + tl.load(Offsets + layer) + channels * COLUMNS
-    c0 = tl.load(base + count - 1, mask=present)
-    c1 = tl.load(base + count, mask=present)
-    c2 = tl.load(base + count + 1, mask=present)
-    tl.store(base + 0, c0, mask=present)
-    tl.store(base + 1, c1, mask=present)
-    tl.store(base + 2, c2, mask=present)
-
-
 def _positions_3d_for_decode(positions: torch.Tensor, requests: torch.Tensor, state_rows: torch.Tensor, mrope_delta: torch.Tensor) -> torch.Tensor:
     """Compute text-decode 3D MRoPE coordinates ``[3, tokens]`` from logical positions + per-slot delta."""
     req = requests.long().clamp(0, state_rows.numel() - 1)
@@ -378,7 +347,18 @@ class PreparedBailingDSparkContext:
     ):
         draft: BailingDSparkWeights = weights.dspark
         cfg = draft.config
-        tokens, device = auxiliary.shape[0], auxiliary.device
+        full_tokens, device = int(auxiliary.shape[0]), auxiliary.device
+        # On single-sequence prefill chunks wider than SWA-2048 (e.g., prefill4096), only the trailing
+        # 2,048 live tokens survive in the SWA ring; slice before target_proj/context_kv_proj (W2-P1-3).
+        single_seq = hasattr(metadata, "state_slots") and int(metadata.state_slots.numel()) == 1
+        self.full_tokens = full_tokens
+        self.tail_slice = bool(full_tokens > DSPARK_SWA_WINDOW and single_seq)
+        tokens = DSPARK_SWA_WINDOW if self.tail_slice else full_tokens
+        self.tail_offsets = (
+            persistent_copy(torch.arange(DSPARK_SWA_WINDOW, dtype=torch.int64, device=device))
+            if self.tail_slice
+            else None
+        )
         self.pool = pool
         self.eps = cfg.eps
         self.mrope_section = cfg.mrope_section
@@ -395,8 +375,9 @@ class PreparedBailingDSparkContext:
         latents = ex("latents", len(draft.layers) * 576)
 
         # Auto-dispatches QuantizedProjection when SM12x online MXFP8 weights are loaded, else BF16 GEMV.
+        aux_example = auxiliary[:tokens] if self.tail_slice else auxiliary
         self.target_proj = prepare_projection(
-            auxiliary,
+            aux_example,
             draft.target_proj,
             projected,
             session=session,
@@ -421,7 +402,8 @@ class PreparedBailingDSparkContext:
         if device.type == "cuda":
             from b12x.attention.mla_mrope import plan_bailing_mrope_interleave
 
-            k_in = latents[:, 512:576].contiguous().unsqueeze(1)
+            # Bind strided [tokens, 1, 64] view matching latents_all[:, idx, 512:576] (zero .contiguous() clone).
+            k_in = latents.view(tokens, len(draft.layers), 576)[:, 0, 512:576].unsqueeze(1)
             k_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
             q_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
             pos3d = torch.zeros((3, tokens), dtype=torch.int64, device=device)
@@ -456,13 +438,8 @@ class PreparedBailingDSparkContext:
         *,
         positions_3d: torch.Tensor | None = None,
     ) -> None:
-        tokens = int(auxiliary.shape[0])
         device = auxiliary.device
         mrope = _apply_bailing_mrope_interleave()
-        projected = self.target_proj(auxiliary)
-        context = torch.empty_like(projected)
-        rms_norm(projected, self.target_norm, context, self.eps, round_before_weight=True)
-
         if positions_3d is None:
             positions_3d = _positions_3d_for_decode(
                 metadata.positions,
@@ -475,12 +452,25 @@ class PreparedBailingDSparkContext:
         requests = metadata.requests
         positions = metadata.positions
 
+        if self.tail_slice:
+            base = (counts[0].to(torch.int64) - DSPARK_SWA_WINDOW).clamp_min(0)
+            idx = (base + self.tail_offsets).clamp(0, self.full_tokens - 1)
+            auxiliary = auxiliary.index_select(0, idx)
+            positions = positions.index_select(0, idx)
+            requests = requests.index_select(0, idx)
+            positions_3d = positions_3d.index_select(1, idx)
+
+        tokens = int(auxiliary.shape[0])
+        projected = self.target_proj(auxiliary)
+        context = torch.empty_like(projected)
+        rms_norm(projected, self.target_norm, context, self.eps, round_before_weight=True)
+
         latents_all = self.context_kv_proj(context).view(tokens, len(self.rings), 576)
         for idx, (kv_norm, ring) in enumerate(zip(self.kv_norms, self.rings, strict=True)):
             latent = latents_all[:, idx]
             k_nope = torch.empty((tokens, 512), dtype=torch.bfloat16, device=device)
-            rms_norm(latent[:, :512].contiguous(), kv_norm, k_nope, self.eps, round_before_weight=True)
-            k_in = latent[:, 512:].contiguous().unsqueeze(1)
+            rms_norm(latent[:, :512], kv_norm, k_nope, self.eps, round_before_weight=True)
+            k_in = latent[:, 512:].unsqueeze(1)
             q_tmp = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
             k_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
             _, k_pe_3d = mrope(
@@ -732,6 +722,8 @@ class PreparedDraftSwaMLA:
             session=session,
             name=f"{name}.dense_mla",
             workspace=workspace,
+            # Zero padded tail rows on multi-row batches so varlen dense_mla never exposes recycled NaNs (W2-P0-2).
+            zero_output=(rows > 1),
         ).functional(session=session, cache=None)
 
         self.mrope_plan = None
@@ -740,7 +732,7 @@ class PreparedDraftSwaMLA:
 
             q_rot = scratch.query[:, :, 128:]
             q_out = scratch.absorbed_query[:, :, 512:]
-            k_in = scratch.kv_a[:, 512:].unsqueeze(1)
+            k_in = scratch.qkvg[:, self.cfg.q_lora_rank + 512 : self.cfg.q_lora_rank + 576].unsqueeze(1)
             k_out = torch.empty((tokens, 1, 64), dtype=torch.bfloat16, device=device)
             pos3d = torch.zeros((3, tokens), dtype=torch.int64, device=device)
             self.mrope_plan = plan_bailing_mrope_interleave(
@@ -770,10 +762,10 @@ class PreparedDraftSwaMLA:
         mrope = _apply_bailing_mrope_interleave()
 
         qkvg = self.qkvg_proj(normed)
-        q_a = qkvg[:, : self.cfg.q_lora_rank].contiguous()
-        kv_a = qkvg[:, self.cfg.q_lora_rank : self.cfg.q_lora_rank + 576].contiguous()
+        q_a = qkvg[:, : self.cfg.q_lora_rank]
+        kv_a = qkvg[:, self.cfg.q_lora_rank : self.cfg.q_lora_rank + 576]
         gates = qkvg[:, self.cfg.q_lora_rank + 576 :].contiguous()
-        q_norm = torch.empty_like(q_a)
+        q_norm = torch.empty((tokens, self.cfg.q_lora_rank), dtype=qkvg.dtype, device=device)
         rms_norm(q_a, self.q_norm_weight, q_norm, self.eps, round_before_weight=True)
         query = self.q_b_proj(q_norm).view(tokens, h, 192)
 
@@ -894,13 +886,35 @@ class PreparedDraftMoE:
             router=self.routing,
             skip_zero_scatter=False,
         )
+        self.concurrent_shared = None
+        if scratch.normed.shape[0] <= 256 and getattr(workspace, "overlap", False):
+            self.concurrent_shared = ConcurrentSharedExpert(
+                self.shared,
+                parallel_plans=(self.routing.plan, self.experts.plan),
+                session=session,
+                workspace=workspace,
+                defer_launch=scratch.normed.shape[0] == 1,
+            )
         self.router_projection.functional(session=session)
         self.routing.functional(session=session)
         self.shared.functional(session=session)
         self.experts.functional(session=session)
+        if self.concurrent_shared is not None:
+            self.concurrent_shared.functional(session=session)
 
-    def __call__(self, normed: torch.Tensor, num_valid_tokens: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        normed: torch.Tensor,
+        num_valid_tokens: torch.Tensor,
+        *,
+        combine_output: bool = True,
+    ):
         logits = self.router_projection(normed)
+        pending = (
+            None
+            if self.concurrent_shared is None
+            else self.concurrent_shared.start(normed, anchors=(logits,))
+        )
         if getattr(self.experts, "integrated_routing", False):
             routes = self.experts.route(logits, num_valid_tokens=num_valid_tokens)
             routed = self.experts(
@@ -914,9 +928,12 @@ class PreparedDraftMoE:
         else:
             routes = self.routing(logits, num_valid_tokens=num_valid_tokens)
             routed = self.experts(normed, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
-        if getattr(self.shared, "supports_residual", False):
+        if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
             return self.shared(normed, residual=routed)
-        return torch.add(routed, self.shared(normed))
+        shared = self.shared(normed) if pending is None else self.concurrent_shared.finish(pending, routed)
+        if not combine_output:
+            return routed, shared
+        return torch.add(routed, shared)
 
 
 class PreparedDSparkLayer:
@@ -966,6 +983,10 @@ class PreparedDSparkLayer:
             name=f"{name}.moe",
             workspace=workspace,
         )
+        use_moe_addend = (
+            self.mlp.concurrent_shared is not None
+            or not getattr(self.mlp.shared, "supports_residual", False)
+        )
         self.mlp_reduce = PreparedAllReduce(
             scratch.routed,
             scratch.mlp_output,
@@ -973,18 +994,42 @@ class PreparedDSparkLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.mlp_reduce",
+            has_addend=use_moe_addend,
         ).functional(session=session)
+
+    def forward_with_normed(
+        self,
+        hidden: torch.Tensor,
+        normed: torch.Tensor,
+        metadata,
+        positions_3d: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        attn_partial = self.attention(normed, metadata, positions_3d)
+        attn_out = self.attn_reduce(attn_partial)
+        hidden_after_attn = torch.empty_like(hidden)
+        normed_mlp = torch.empty_like(hidden)
+        fused_add_rms_norm(
+            attn_out,
+            hidden,
+            self.post_norm,
+            hidden_after_attn,
+            normed_mlp,
+            self.eps,
+            round_before_weight=True,
+        )
+        if getattr(self.mlp_reduce, "fused_addend", False):
+            routed, shared = self.mlp(normed_mlp, metadata.live_counts[:1], combine_output=False)
+            mlp_out = self.mlp_reduce(routed, addend=shared)
+        else:
+            mlp_partial = self.mlp(normed_mlp, metadata.live_counts[:1])
+            mlp_out = self.mlp_reduce(mlp_partial)
+        return hidden_after_attn, mlp_out
 
     def __call__(self, hidden: torch.Tensor, metadata, positions_3d: torch.Tensor) -> torch.Tensor:
         normed = torch.empty_like(hidden)
         rms_norm(hidden, self.in_norm, normed, self.eps, round_before_weight=True)
-        attn_partial = self.attention(normed, metadata, positions_3d)
-        hidden = hidden + self.attn_reduce(attn_partial)
-
-        normed_mlp = torch.empty_like(hidden)
-        rms_norm(hidden, self.post_norm, normed_mlp, self.eps, round_before_weight=True)
-        mlp_partial = self.mlp(normed_mlp, metadata.live_counts[:1])
-        return hidden + self.mlp_reduce(mlp_partial)
+        hidden_after_attn, mlp_out = self.forward_with_normed(hidden, normed, metadata, positions_3d)
+        return hidden_after_attn + mlp_out
 
 
 class PreparedBailingDSparkDraft:
@@ -1111,22 +1156,42 @@ class PreparedBailingDSparkDraft:
             metadata.state_rows,
             self.pool.mrope_position_delta,
         )
-        for layer in self.layers:
-            hidden = layer(hidden, metadata, positions_3d)
+        normed_in = torch.empty_like(hidden)
+        rms_norm(hidden, self.layers[0].in_norm, normed_in, self.eps, round_before_weight=True)
+        num_layers = len(self.layers)
+        for idx, layer in enumerate(self.layers):
+            hidden_after_attn, mlp_out = layer.forward_with_normed(hidden, normed_in, metadata, positions_3d)
+            if idx + 1 < num_layers:
+                hidden = torch.empty_like(hidden_after_attn)
+                normed_in = torch.empty_like(hidden_after_attn)
+                fused_add_rms_norm(
+                    mlp_out,
+                    hidden_after_attn,
+                    self.layers[idx + 1].in_norm,
+                    hidden,
+                    normed_in,
+                    self.eps,
+                    round_before_weight=True,
+                )
+            else:
+                hidden = hidden_after_attn + mlp_out
+        # Unpack left-compacted batch rows back into (rows * block, hidden) via metadata.sample_indices
+        # so sparse partial batches (e.g. active=[False, True, ...]) never mix lanes or read padding (W2-P0-1).
+        unpacked = hidden.index_select(0, metadata.sample_indices)
         rows = int(metadata.starts.numel())
         if self.logit_slice is not None:
             start, stop = self.logit_slice
             depth = stop - start
             if start == 0 and stop == self.block:
-                pre_norm_hidden = hidden
+                pre_norm_hidden = unpacked
             else:
                 pre_norm_hidden = (
-                    hidden.view(rows, self.block, -1)[:, start:stop, :]
+                    unpacked.view(rows, self.block, -1)[:, start:stop, :]
                     .reshape(rows * depth, -1)
                     .contiguous()
                 )
         else:
-            pre_norm_hidden = hidden
+            pre_norm_hidden = unpacked
             depth = self.block
         normed = torch.empty_like(pre_norm_hidden)
         rms_norm(pre_norm_hidden, self.norm_weight, normed, self.eps, round_before_weight=True)

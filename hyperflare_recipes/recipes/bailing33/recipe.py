@@ -44,7 +44,10 @@ _TARGET_CSA_LAYERS = 9
 _GRAPH_BYTES = 6656 << 20
 _VOCAB_SIZE = 157_184
 _HIDDEN_SIZE = 4_096
-_DSPARK_DRAFT_BYTES = 12_860_000_000
+# Online-MXFP8 DSpark weights on SM12x: ~6.15 GB sharded (3L x 128E MoE + attn + shared) + ~0.27 GB replicated.
+_DSPARK_DRAFT_SHARDED_BYTES = 6_250_000_000
+_DSPARK_DRAFT_REPLICATED_BYTES = 270_000_000
+_DSPARK_DRAFT_BYTES = _DSPARK_DRAFT_SHARDED_BYTES + _DSPARK_DRAFT_REPLICATED_BYTES
 
 # Non-sharded replicated weights per rank (beyond uniform total / world_size):
 # - word_embeddings: 157,184 x 4,096 BF16 = 1,287,651,328 B
@@ -113,8 +116,11 @@ class Bailing33Parameters(RecipeParameters):
         if context.world_size is not None and context.world_size > 1:
             vision_disabled = bool(self.vision is not None and self.vision.language_model_only)
             replicated = _REPLICATED_TEXT_BYTES + (0 if vision_disabled else _VISION_TOWER_BYTES)
+            if self.speculation is not None and self.speculation.draft_tokens > 0:
+                replicated += _DSPARK_DRAFT_REPLICATED_BYTES
             weights_bytes += replicated - replicated // context.world_size
-            if context.world_size >= 4:
+            is_sm12x = bool(context.gpus) and all(g.capability in ((12, 0), (12, 1)) for g in context.gpus)
+            if context.world_size >= 4 and not is_sm12x:
                 weights_bytes += _SHARED_EXPERT_BF16_EXPANSION_BYTES // context.world_size
         return weights_bytes
 

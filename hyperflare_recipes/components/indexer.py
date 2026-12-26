@@ -87,11 +87,13 @@ class PreparedSparseIndexer:
         self.inputs = {"index_k_cache": self.inputs["index_k_cache"]}
         self.output = self.scores = self.binding = self._finalize = None
 
-    def __call__(self, query=None, weights=None, page_table=None, lengths=None, active_width=None, *, cache=None):
+    def __call__(self, query=None, weights=None, page_table=None, lengths=None, active_width=None, *, cache=None,
+                 output=None):
         if self.output is not None:
             return dsa_indexer.run(self.binding)
         shape, stride, dtype = self.output_layout
-        output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        if output is None:
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
         scores = None if self.score_layout is None else torch.empty_strided(self.score_layout[0], self.score_layout[1],
             dtype=self.score_layout[2], device=query.device)
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)

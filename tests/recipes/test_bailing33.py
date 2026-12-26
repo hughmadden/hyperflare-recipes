@@ -1399,3 +1399,73 @@ def test_bailing33_recipe_parameters_ranks_and_weight_accounting():
     ctx_tp8 = ParameterContext(recipe=RECIPE, checkpoint=ckpt_mxfp8, world_size=8, root=params)
     tp8_per_rank = params.adjust_weights_bytes(ckpt_mxfp8.device_bytes // 8, ctx_tp8)
     assert tp8_per_rank > ckpt_mxfp8.device_bytes // 8
+
+
+def test_dspark_draft_unpacks_sample_indices_on_sparse_partial_batch(monkeypatch):
+    """Regression test for W2-P0-1: sparse partial batches must unpack compacted tokens via sample_indices."""
+    from types import SimpleNamespace
+    import hyperflare_recipes.recipes.bailing33.dspark as dspark_mod
+
+    rows, block, hidden_dim, vocab = 4, 5, 16, 32
+    tokens = rows * block
+    # Simulate Metadata.pack for active=[False, True, False, False]:
+    # live tokens for active lane 1 are left-compacted at indices [0..4]; inactive lanes point to [5..19].
+    sample_indices = torch.tensor(
+        [5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+        dtype=torch.int64,
+    )
+    compacted_hidden = torch.zeros((tokens, hidden_dim), dtype=torch.bfloat16)
+    for step in range(block):
+        compacted_hidden[step] = float(step + 1)
+    # Put distinct non-zero sentinel on padding slots [5..19] to prove lane 1 never reads padding.
+    compacted_hidden[block:] = -7.0
+
+    def fake_rms_norm(x, weight, out, eps, *, round_before_weight=False):
+        del weight, eps, round_before_weight
+        out.copy_(x)
+
+    monkeypatch.setattr(dspark_mod, "rms_norm", fake_rms_norm)
+    monkeypatch.setattr(
+        dspark_mod,
+        "_positions_3d_for_decode",
+        lambda positions, requests, state_rows, delta: torch.zeros((3, tokens), dtype=torch.int64),
+    )
+
+    class IdentityLayer:
+        in_norm = torch.ones(hidden_dim, dtype=torch.bfloat16)
+
+        def forward_with_normed(self, hidden, normed, metadata, positions_3d):
+            del normed, metadata, positions_3d
+            return hidden, torch.zeros_like(hidden)
+
+    metadata = SimpleNamespace(
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+        live_counts=torch.tensor([block, 1], dtype=torch.int32),
+        positions=torch.zeros(tokens, dtype=torch.int32),
+        requests=torch.zeros(tokens, dtype=torch.int32),
+        state_rows=torch.zeros(rows, dtype=torch.int32),
+        starts=torch.zeros(rows, dtype=torch.int32),
+        sample_indices=sample_indices,
+    )
+
+    for logit_slice, exp_depth in ((None, block), ((0, 3), 3)):
+        draft = object.__new__(dspark_mod.PreparedBailingDSparkDraft)
+        draft.pool = SimpleNamespace(mrope_position_delta=torch.zeros((8, 1), dtype=torch.int64))
+        draft.block = block
+        draft.eps = 1e-6
+        draft.norm_weight = torch.ones(hidden_dim, dtype=torch.bfloat16)
+        draft.logit_slice = logit_slice
+        draft.embedding = lambda *, token_ids, num_rows: compacted_hidden.clone()
+        draft.layers = (IdentityLayer(),)
+        draft.head = lambda normed: normed[:, :1].expand(-1, vocab).contiguous()
+
+        logits, _, features = draft(metadata)
+        head_hidden = features["head_hidden"]
+        assert tuple(head_hidden.shape) == (rows, exp_depth, hidden_dim)
+        assert tuple(logits.shape) == (rows * exp_depth, vocab)
+        # Active lane 1 MUST receive compacted tokens [0..exp_depth-1], NOT padding [-7.0]!
+        for step in range(exp_depth):
+            assert torch.allclose(head_hidden[1, step], torch.full((hidden_dim,), float(step + 1), dtype=torch.bfloat16))
+            assert torch.allclose(logits[1 * exp_depth + step], torch.full((vocab,), float(step + 1), dtype=torch.bfloat16))
+        # Inactive lane 0 receives its mapped padding sentinel (-7.0), never stealing lane 1's tokens.
+        assert torch.allclose(head_hidden[0, 0], torch.full((hidden_dim,), -7.0, dtype=torch.bfloat16))

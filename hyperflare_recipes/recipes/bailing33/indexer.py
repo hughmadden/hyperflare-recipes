@@ -506,22 +506,44 @@ class PreparedBailingIndexer:
         else:
             page_table = metadata.block_table[metadata.requests.long()]
 
-        pools = torch.empty((rows, 512), dtype=torch.int32, device=device)
         step = _SELECT_ROWS if self.mode == "prefill" else rows
         flat_cache = self.cache.view(self.cache.shape[0], -1)
-        for selector, start in zip(self.selectors, range(0, rows, step), strict=True):
-            end = min(rows, start + step)
-            selected = selector(
-                query_fp8[start:end].view(end - start, 32, 128),
-                weights[start:end],
-                page_table[start:end],
-                pool_lengths[start:end],
+        if len(self.selectors) == 1:
+            selected = self.selectors[0](
+                query_fp8.view(rows, 32, 128),
+                weights,
+                page_table,
+                pool_lengths,
                 None,
                 cache=flat_cache,
             )
-            if isinstance(selected, tuple):
-                selected = selected[0]
-            pools[start:end].copy_(selected)
+            pools = selected[0] if isinstance(selected, tuple) else selected
+        else:
+            pools = torch.empty((rows, 512), dtype=torch.int32, device=device)
+            for selector, start in zip(self.selectors, range(0, rows, step), strict=True):
+                end = min(rows, start + step)
+                if isinstance(selector, PreparedSparseIndexer):
+                    selector(
+                        query_fp8[start:end].view(end - start, 32, 128),
+                        weights[start:end],
+                        page_table[start:end],
+                        pool_lengths[start:end],
+                        None,
+                        cache=flat_cache,
+                        output=pools[start:end],
+                    )
+                else:
+                    selected = selector(
+                        query_fp8[start:end].view(end - start, 32, 128),
+                        weights[start:end],
+                        page_table[start:end],
+                        pool_lengths[start:end],
+                        None,
+                        cache=flat_cache,
+                    )
+                    if isinstance(selected, tuple):
+                        selected = selected[0]
+                    pools[start:end].copy_(selected)
 
         physical = torch.empty((rows, 2051), dtype=torch.int32, device=device)
         selected_lengths = torch.empty(rows, dtype=torch.int32, device=device)

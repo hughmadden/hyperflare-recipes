@@ -174,21 +174,27 @@ def _load_bf16_experts_as_mxfp8(
         w2[e].copy_(q_d.values)
         s2[e].copy_(q_d.scale_rows.view(torch.uint8).reshape(hidden_size, local // 32))
 
-    ones = persistent_copy(torch.ones(num_experts, dtype=torch.float32, device=device))
-    for plane in (w13, w2, ones):
+    for plane in (w13, w2):
         record_numeric_tensor(plane)
-    return prepare_experts_weights(
+    prepared = prepare_experts_weights(
         plan=plan,
         weights=moe.PackedWeights(
             w13=w13,
             w2=w2,
             w13_block_scales=s13,
             w2_block_scales=s2,
-            w13_global_scales=ones,
-            w2_global_scales=ones,
+            w13_global_scales=None,
+            w2_global_scales=None,
         ),
         allocate=persistent_empty,
     )
+    impl = getattr(prepared, "_impl", None)
+    if impl is not None:
+        for attr in ("w1_blockscale", "w2_blockscale", "w1_alphas", "w2_alphas"):
+            tensor = getattr(impl, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                record_numeric_tensor(tensor)
+    return prepared
 
 
 def load_dspark_weights(
@@ -286,14 +292,28 @@ def load_dspark_weights(
             )
             ctx_kv_parts.append(kv_a_raw)
             qkvg_proj = persistent_cat((q_a_raw, kv_a_raw, g_proj_raw), dim=0)
-            q_b_proj = loader.load_tensor(
+            use_mxfp8_q_b = is_sm12x and (q_rows[1] - q_rows[0]) % 32 == 0 and cfg.q_lora_rank % 32 == 0
+            q_b_raw = loader.load_tensor(
                 f"{lp}.attention.q_b_proj.weight",
                 extent=(slice(*q_rows), slice(None)),
+                temporary=use_mxfp8_q_b,
             )
-            dense = loader.load_tensor(
+            if use_mxfp8_q_b:
+                q_b_proj: object = quantize_bf16_linear_as_mxfp8(q_b_raw, retain_scale_rows=False)
+                del q_b_raw
+            else:
+                q_b_proj = q_b_raw
+            use_mxfp8_dense = is_sm12x and (v_cols[1] - v_cols[0]) % 32 == 0 and cfg.hidden_size % 32 == 0
+            dense_raw = loader.load_tensor(
                 f"{lp}.attention.dense.weight",
                 extent=(slice(None), slice(*v_cols)),
+                temporary=use_mxfp8_dense,
             )
+            if use_mxfp8_dense:
+                dense: object = quantize_bf16_linear_as_mxfp8(dense_raw, retain_scale_rows=False)
+                del dense_raw
+            else:
+                dense = dense_raw
             # Pre-absorb kv_b_proj [H_local * 256, 512] into w_kc [H_local, 128, 512] and w_vc [H_local, 512, 128]
             # matching LingV3ForCausalLMDSparkMLA._post_load_mla_weights() and PreparedBailingMLA.
             kv_b = loader.load_tensor(
@@ -326,6 +346,7 @@ def load_dspark_weights(
             )
             if correction.dtype != torch.float32:
                 correction = persistent_copy(correction.to(torch.float32))
+            use_mxfp8_shared = is_sm12x and (r1 - r0) % 32 == 0 and cfg.hidden_size % 32 == 0
             sh_gate = loader.load_tensor(
                 f"{lp}.mlp.shared_experts.gate_proj.weight",
                 extent=(slice(r0, r1), slice(None)),
@@ -336,12 +357,20 @@ def load_dspark_weights(
                 extent=(slice(r0, r1), slice(None)),
                 temporary=True,
             )
-            sh_down = loader.load_tensor(
+            sh_down_raw = loader.load_tensor(
                 f"{lp}.mlp.shared_experts.down_proj.weight",
                 extent=(slice(None), slice(r0, r1)),
+                temporary=use_mxfp8_shared,
             )
-            # Keep draft shared expert in native BF16 (proven 2-4.6x faster than MXFP8 at M=1..4096 on SM121).
-            shared = MLPWeights(gate_up=persistent_cat((sh_gate, sh_up), dim=0), down=sh_down)
+            if use_mxfp8_shared:
+                sh_gu_bf16 = torch.cat((sh_gate, sh_up), dim=0)
+                sh_gu = quantize_bf16_linear_as_mxfp8(sh_gu_bf16, retain_scale_rows=False)
+                del sh_gu_bf16, sh_gate, sh_up
+                sh_down = quantize_bf16_linear_as_mxfp8(sh_down_raw, retain_scale_rows=False)
+                del sh_down_raw
+                shared = MLPWeights(gate_up=sh_gu, down=sh_down)
+            else:
+                shared = MLPWeights(gate_up=persistent_cat((sh_gate, sh_up), dim=0), down=sh_down_raw)
             if use_mxfp8_experts:
                 experts = _load_bf16_experts_as_mxfp8(
                     loader,

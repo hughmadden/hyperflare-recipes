@@ -57,7 +57,7 @@ class PreparedDenseMLA:
     """
 
     def __init__(self, query, cache, output, page_table, lengths, starts, *, caps, scale, session, name, workspace,
-                 lse=None, kv_scale=None, q_scale=None):
+                 lse=None, kv_scale=None, q_scale=None, zero_output: bool = False):
         if cache.dtype == torch.float8_e4m3fn:
             if kv_scale is None:
                 kv_scale = persistent_empty((1,), torch.float32, cache.device).fill_(1)
@@ -68,6 +68,7 @@ class PreparedDenseMLA:
         self.plan = dense_mla.plan(caps, invocation=dense_mla.invocation_from_tensors(caps, **self.arguments))
         self.output, self.scale = output, float(scale)
         self.lse = lse
+        self.zero_output = bool(zero_output)
 
         declaration = self.arguments
 
@@ -153,6 +154,8 @@ class PreparedDenseMLA:
             return output
         shape, stride, dtype = self.output_layout
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        if self.zero_output:
+            output.zero_()
         lse = torch.empty_strided(*self.lse_layout, dtype=torch.float32, device=query.device) if self.return_lse else None
         scratch = [torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout]
         if page_table.stride() != self.page_table_stride:

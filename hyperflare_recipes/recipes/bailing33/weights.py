@@ -572,7 +572,7 @@ class BailingWeightLoader(DirectWeightLoader):
         return MLPWeights(gate_up=gate_up, down=down)
 
     def load_shared_expert(self, layer: int) -> MLPWeights:
-        """Load one MoE shared expert (MXFP8/Block-FP8 at TP1/TP2; native BF16 at TP4/TP8 — 1.7-4.6x faster on SM121)."""
+        """Load one MoE shared expert (online MXFP8 on SM12x when 32-aligned; Block-FP8 TP1/2 or BF16 elsewhere)."""
         prefix = f"model.layers.{layer}.mlp.shared_experts"
         r0, r1 = self.shard.partition(self.config.shared_expert_intermediate_size, alignment=16)
         if self.config.shared_expert_uses_block_fp8(self.shard):
@@ -582,9 +582,17 @@ class BailingWeightLoader(DirectWeightLoader):
             )
             down = self.load_dense_block_fp8_group((f"{prefix}.down_proj",), column_range=(r0, r1))
             return MLPWeights(gate_up=gate_up, down=down)
+        use_mxfp8 = self.dense_mxfp8 and (r1 - r0) % 32 == 0 and self.config.hidden_size % 32 == 0
         gate = self.load_block_fp8_as_bf16(f"{prefix}.gate_proj", rows=(r0, r1), temporary=True)
         up = self.load_block_fp8_as_bf16(f"{prefix}.up_proj", rows=(r0, r1), temporary=True)
-        down_bf16 = self.load_block_fp8_as_bf16(f"{prefix}.down_proj", columns=(r0, r1), temporary=False)
+        down_bf16 = self.load_block_fp8_as_bf16(f"{prefix}.down_proj", columns=(r0, r1), temporary=use_mxfp8)
+        if use_mxfp8:
+            gu_bf16 = torch.cat((gate, up), dim=0)
+            gate_up = quantize_bf16_linear_as_mxfp8(gu_bf16, retain_scale_rows=False)
+            del gu_bf16, gate, up
+            down = quantize_bf16_linear_as_mxfp8(down_bf16, retain_scale_rows=False)
+            del down_bf16
+            return MLPWeights(gate_up=gate_up, down=down)
         gate_up = persistent_cat((gate, up), dim=0)
         return MLPWeights(gate_up=gate_up, down=down_bf16)
 

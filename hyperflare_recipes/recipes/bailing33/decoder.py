@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from flashinfer.triton.norm import rms_norm
+from flashinfer.triton.norm import fused_add_rms_norm, rms_norm
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding
@@ -235,37 +235,55 @@ class PreparedBailingLayer:
         self.mlp_reduce.functional(session=session)
         return self
 
-    def __call__(self, hidden: torch.Tensor, metadata: DecoderMetadata, *, kda_record=None) -> torch.Tensor:
-        # Keep flashinfer.triton.norm.rms_norm(..., round_before_weight=True) for exact BF16 parity
-        # with BailingMoeV3RMSNorm (hyperconnection PreparedRMSNorm multiplies weights in FP32).
-        normed = torch.empty_like(hidden)
-        rms_norm(hidden, self.in_norm_weight, normed, self.eps, round_before_weight=True)
+    def forward_with_normed(
+        self,
+        hidden: torch.Tensor,
+        normed: torch.Tensor,
+        metadata: DecoderMetadata,
+        *,
+        kda_record=None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run attention + fused (hidden + attn_out -> post_norm) + MLP, returning ``(hidden_after_attn, mlp_out)``."""
         attn_partial = (
             self.attention(normed, metadata.recurrent, records=kda_record)
             if self.kind == "linear_attention"
             else self.attention(normed, metadata.indexed)
         )
-        # Note: PreparedAllReduce(has_addend=True) adds a pre-reduce rank-partial addend
-        # sum_r(partial_r + addend_r), NOT a replicated residual; add replicated hidden post-reduce.
-        hidden = hidden + self.attention_reduce(attn_partial)
-
+        attn_out = self.attention_reduce(attn_partial)
+        hidden_after_attn = torch.empty_like(hidden)
         normed_mlp = torch.empty_like(hidden)
-        rms_norm(hidden, self.post_norm_weight, normed_mlp, self.eps, round_before_weight=True)
+        fused_add_rms_norm(
+            attn_out,
+            hidden,
+            self.post_norm_weight,
+            hidden_after_attn,
+            normed_mlp,
+            self.eps,
+            round_before_weight=True,
+        )
         if isinstance(self.mlp, PreparedBailingMoe) and getattr(self.mlp_reduce, "fused_addend", False):
             # Both routed and shared are rank-partial; fuse sum_r(routed_r + shared_r) inside AllReduce
-            # and add the replicated residual stream `hidden` strictly post-reduce.
+            # and add the replicated residual stream strictly post-reduce.
             routed, shared = self.mlp(
                 normed_mlp,
                 num_valid_tokens=metadata.recurrent.num_tokens,
                 combine_output=False,
             )
-            return hidden + self.mlp_reduce(routed, addend=shared)
-        mlp_partial = (
-            self.mlp(normed_mlp, num_valid_tokens=metadata.recurrent.num_tokens)
-            if isinstance(self.mlp, PreparedBailingMoe)
-            else self.mlp(normed_mlp)
-        )
-        return hidden + self.mlp_reduce(mlp_partial)
+            mlp_out = self.mlp_reduce(routed, addend=shared)
+        else:
+            mlp_partial = (
+                self.mlp(normed_mlp, num_valid_tokens=metadata.recurrent.num_tokens)
+                if isinstance(self.mlp, PreparedBailingMoe)
+                else self.mlp(normed_mlp)
+            )
+            mlp_out = self.mlp_reduce(mlp_partial)
+        return hidden_after_attn, mlp_out
+
+    def __call__(self, hidden: torch.Tensor, metadata: DecoderMetadata, *, kda_record=None) -> torch.Tensor:
+        normed = torch.empty_like(hidden)
+        rms_norm(hidden, self.in_norm_weight, normed, self.eps, round_before_weight=True)
+        hidden_after_attn, mlp_out = self.forward_with_normed(hidden, normed, metadata, kda_record=kda_record)
+        return hidden_after_attn + mlp_out
 
 
 class PreparedBailingDecoder:
@@ -384,18 +402,51 @@ class PreparedBailingDecoder:
         if self.vision is not None:
             self.vision.inject(metadata, hidden)
         tapped: list[torch.Tensor] = []
+        normed_in = torch.empty_like(hidden)
+        rms_norm(hidden, self.layers[0].in_norm_weight, normed_in, self.eps, round_before_weight=True)
+        num_layers = len(self.layers)
+        normed_last = None
         for idx, layer in enumerate(self.layers):
             rec = (
                 None
                 if kda_records is None or layer.kind != "linear_attention"
                 else kda_records.layer(idx)
             )
-            hidden = layer(hidden, metadata, kda_record=rec)
+            hidden_after_attn, mlp_out = layer.forward_with_normed(
+                hidden, normed_in, metadata, kda_record=rec
+            )
+            if idx + 1 < num_layers:
+                hidden = torch.empty_like(hidden_after_attn)
+                normed_in = torch.empty_like(hidden_after_attn)
+                fused_add_rms_norm(
+                    mlp_out,
+                    hidden_after_attn,
+                    self.layers[idx + 1].in_norm_weight,
+                    hidden,
+                    normed_in,
+                    self.eps,
+                    round_before_weight=True,
+                )
+            elif self.compact_logits:
+                hidden = torch.empty_like(hidden_after_attn)
+                normed_last = torch.empty_like(hidden_after_attn)
+                fused_add_rms_norm(
+                    mlp_out,
+                    hidden_after_attn,
+                    self.norm_weight,
+                    hidden,
+                    normed_last,
+                    self.eps,
+                    round_before_weight=True,
+                )
+            else:
+                hidden = hidden_after_attn + mlp_out
             if idx in self.tap_layers:
                 tapped.append(hidden)
-        selected = hidden if self.compact_logits else hidden.index_select(0, metadata.sample_indices)
-        normed_last = torch.empty_like(selected)
-        rms_norm(selected, self.norm_weight, normed_last, self.eps, round_before_weight=True)
+        if normed_last is None:
+            selected = hidden if self.compact_logits else hidden.index_select(0, metadata.sample_indices)
+            normed_last = torch.empty_like(selected)
+            rms_norm(selected, self.norm_weight, normed_last, self.eps, round_before_weight=True)
         if not self.sample:
             return normed_last, None, tuple(tapped)
         logits = self.lm_head(normed_last)

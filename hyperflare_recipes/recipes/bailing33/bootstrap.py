@@ -576,7 +576,9 @@ def prepare_rank(
             raise ValueError("Ling-3.3-Flash snapshot budget must hold at least one continuation row")
         pages, blocks = config.preparation_pages, config.context // config.page_tokens
         slots = config.request_capacity
-        state_rows = snapshots + slots
+        # Floor state_rows >= 5 (pool_slots >= 6) so b12x kda_prefill's fast segment backend stays
+        # eligible even on low-concurrency (--max-concurrency 1..2) exports (W2-P2-3).
+        state_rows = max(snapshots + slots, 5)
         page_bytes = layer_types.count("indexed_attention") * (
             4 * 64 * CSA_LATENT_RECORD_BYTES + 64 * CSA_INDEX_RECORD_BYTES
         )
