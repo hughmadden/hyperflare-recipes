@@ -164,8 +164,6 @@ class PreparedBailingLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.attn_reduce",
-            has_addend=True,
-            has_live_rows=True,
         )
 
         if config.is_dense_mlp(layer):
@@ -202,8 +200,6 @@ class PreparedBailingLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.mlp_reduce",
-            has_addend=True,
-            has_live_rows=True,
         )
 
     def rebind_pages(self) -> None:
@@ -227,22 +223,18 @@ class PreparedBailingLayer:
             if self.kind == "linear_attention"
             else self.attention(normed, metadata.indexed)
         )
-        live_rows = metadata.recurrent.num_tokens
-        if self.attention_reduce.fused_addend or self.attention_reduce.single:
-            hidden = self.attention_reduce(attn_partial, addend=hidden, live_rows=live_rows)
-        else:
-            hidden = hidden + self.attention_reduce(attn_partial, live_rows=live_rows)
+        # Note: PreparedAllReduce(has_addend=True) adds a pre-reduce rank-partial addend
+        # sum_r(partial_r + addend_r), NOT a replicated residual; add replicated hidden post-reduce.
+        hidden = hidden + self.attention_reduce(attn_partial)
 
         normed_mlp = torch.empty_like(hidden)
         rms_norm(hidden, self.post_norm_weight, normed_mlp, self.eps, round_before_weight=True)
         mlp_partial = (
-            self.mlp(normed_mlp, num_valid_tokens=live_rows)
+            self.mlp(normed_mlp, num_valid_tokens=metadata.recurrent.num_tokens)
             if isinstance(self.mlp, PreparedBailingMoe)
             else self.mlp(normed_mlp)
         )
-        if self.mlp_reduce.fused_addend or self.mlp_reduce.single:
-            return self.mlp_reduce(mlp_partial, addend=hidden, live_rows=live_rows)
-        return hidden + self.mlp_reduce(mlp_partial, live_rows=live_rows)
+        return hidden + self.mlp_reduce(mlp_partial)
 
 
 class PreparedBailingDecoder:

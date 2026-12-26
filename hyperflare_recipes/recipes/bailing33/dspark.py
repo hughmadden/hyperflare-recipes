@@ -128,35 +128,40 @@ def _stage_dspark_swa_pages_kernel(
     MAX_TOKENS: tl.constexpr,
     MAX_SLOTS: tl.constexpr,
 ):
-    """Stage ``[committed SWA-2048 history, current 5-token block]`` into contiguous BF16 pages."""
+    """Stage ``[committed SWA-2048 history, current 5-token block]`` into contiguous BF16 pages (1 CTA per 64-tok page)."""
     r = tl.program_id(0).to(tl.int64)
     page_in_row = tl.program_id(1).to(tl.int64)
-    pos_in_page = tl.program_id(2).to(tl.int64)
-    off = page_in_row * PAGE_SIZE + pos_in_page
     start = tl.load(Starts + r).to(tl.int64)
     length = tl.load(Lengths + r).to(tl.int64)
     prefix = tl.minimum(tl.maximum(start, 0), WINDOW)
     total = tl.where(length > 0, prefix + length, 0)
-    if (page_in_row == 0) & (pos_in_page == 0):
+    if page_in_row == 0:
         tl.store(LengthsOut + r, total.to(tl.int32))
-    if off >= total:
+    page_base = page_in_row * PAGE_SIZE
+    if page_base >= total:
         return
     state_row = tl.load(StateRows + r).to(tl.int64)
+    safe_slot = tl.minimum(tl.maximum(state_row, 0), MAX_SLOTS - 1)
     q_start = tl.load(QStartLoc + r).to(tl.int64)
     dst_page = r * PAGES_PER_ROW + page_in_row
-    dst = StagedPages + dst_page * page_stride + pos_in_page * slot_stride
+    dst_page_ptr = StagedPages + dst_page * page_stride
+    ring_slot_ptr = Ring + safe_slot * ring_row_stride
     c512 = tl.arange(0, 512)
     c64 = tl.arange(0, 64)
-    if off < prefix:
-        safe_slot = tl.minimum(tl.maximum(state_row, 0), MAX_SLOTS - 1)
-        ring_pos = (start - prefix + off) % WINDOW
-        src = Ring + safe_slot * ring_row_stride + ring_pos * ring_pos_stride
-        tl.store(dst + c512, tl.load(src + c512))
-        tl.store(dst + 512 + c64, tl.load(src + 512 + c64))
-    else:
-        tok = tl.minimum(tl.maximum(q_start + (off - prefix), 0), MAX_TOKENS - 1)
-        tl.store(dst + c512, tl.load(CurKNope + tok * cur_nope_stride + c512))
-        tl.store(dst + 512 + c64, tl.load(CurKRope + tok * cur_rope_stride + c64))
+    page_end = tl.minimum(page_base + PAGE_SIZE, total)
+    count = (page_end - page_base).to(tl.int32)
+    for pos_in_page in range(0, count):
+        off = page_base + pos_in_page
+        dst = dst_page_ptr + pos_in_page * slot_stride
+        if off < prefix:
+            ring_pos = (start - prefix + off) % WINDOW
+            src = ring_slot_ptr + ring_pos * ring_pos_stride
+            tl.store(dst + c512, tl.load(src + c512))
+            tl.store(dst + 512 + c64, tl.load(src + 512 + c64))
+        else:
+            tok = tl.minimum(tl.maximum(q_start + (off - prefix), 0), MAX_TOKENS - 1)
+            tl.store(dst + c512, tl.load(CurKNope + tok * cur_nope_stride + c512))
+            tl.store(dst + 512 + c64, tl.load(CurKRope + tok * cur_rope_stride + c64))
 
 
 @triton.jit
@@ -673,7 +678,7 @@ class PreparedDraftSwaMLA:
         staged_pages = torch.empty(self.staged_shape, dtype=torch.bfloat16, device=device)
         staged_lengths = torch.empty((self.rows,), dtype=torch.int32, device=device)
         torch.library.wrap_triton(_stage_dspark_swa_pages_kernel)[
-            (self.rows, DSPARK_PAGES_PER_ROW, DSPARK_PAGE_SIZE)
+            (self.rows, DSPARK_PAGES_PER_ROW)
         ](
             self.ring,
             k_nope,
@@ -830,7 +835,6 @@ class PreparedDSparkLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.attn_reduce",
-            has_addend=True,
         ).functional(session=session)
         self.mlp = PreparedDraftMoE(
             cfg,
@@ -848,23 +852,17 @@ class PreparedDSparkLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.mlp_reduce",
-            has_addend=True,
         ).functional(session=session)
 
     def __call__(self, hidden: torch.Tensor, metadata, positions_3d: torch.Tensor) -> torch.Tensor:
         normed = torch.empty_like(hidden)
         rms_norm(hidden, self.in_norm, normed, self.eps, round_before_weight=True)
         attn_partial = self.attention(normed, metadata, positions_3d)
-        if self.attn_reduce.fused_addend or self.attn_reduce.single:
-            hidden = self.attn_reduce(attn_partial, addend=hidden)
-        else:
-            hidden = hidden + self.attn_reduce(attn_partial)
+        hidden = hidden + self.attn_reduce(attn_partial)
 
         normed_mlp = torch.empty_like(hidden)
         rms_norm(hidden, self.post_norm, normed_mlp, self.eps, round_before_weight=True)
         mlp_partial = self.mlp(normed_mlp, metadata.live_counts[:1])
-        if self.mlp_reduce.fused_addend or self.mlp_reduce.single:
-            return self.mlp_reduce(mlp_partial, addend=hidden)
         return hidden + self.mlp_reduce(mlp_partial)
 
 
