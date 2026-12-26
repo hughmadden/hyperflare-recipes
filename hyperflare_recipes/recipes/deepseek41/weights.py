@@ -7,6 +7,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
+from pathlib import Path
 import sys
 
 import torch
@@ -20,11 +21,23 @@ from hyperflare_recipes.components.weights import (
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
-from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
-from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.vocabulary import (
+    mxfp8_draft_head,
+    norm_channel_importance,
+    nvfp4_draft_head,
+)
+from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight, fp8_markov_head
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
+from .solospec_weights import (
+    GlobalKVTapWeights,
+    STAGE1_GLOBAL_KV_TAP_SPECS,
+    STAGE1_MERGED_MTP_MODULES,
+    STAGE1_OPTIONAL_LOSSLESS_MARKOV_SPECS,
+    load_verified_stage1_snapshot,
+)
 from .steering import SteeringSidecar
 from ignition.preparation.rebuild_manifest import (
     CONTAINER_FIELDS,
@@ -142,7 +155,7 @@ def _retain_wo_scale_rows() -> bool:
     return not hasattr(wo_projection, "run_inv_rope_out")
 
 
-@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
+@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head', 'global_kv_tap'))
 @dataclass(frozen=True)
 class DSparkWeights:
     layers: tuple[LayerWeights, ...]
@@ -154,17 +167,42 @@ class DSparkWeights:
     markov_head: object
     confidence_head: torch.Tensor | None = None
     draft_head: object | None = None
+    global_kv_tap: GlobalKVTapWeights | None = None
+    global_kv_tap_sha256: str | None = None
 
     @classmethod
     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
              park_markov_embedding=None):
         config = loader.config.draft
+        text = loader.config.text
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
         main_rows = main_projection_partition(
-            loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+            text["hidden_size"], loader.shard, block_size=loader.block_size
         )
+        global_kv_tap_checkpoint = getattr(loader, "global_kv_tap_checkpoint", None)
+        if global_kv_tap_checkpoint is not None:
+            tap_info = getattr(loader, "_global_kv_tap_info", None)
+            if not isinstance(tap_info, Mapping):
+                raise RuntimeError(
+                    "global_kv_tap_checkpoint is configured on loader without verified snapshot metadata"
+                )
+            tap_cfg = tap_info.get("global_kv_tap", {})
+            global_kv_tap = GlobalKVTapWeights.load_from_loader(
+                loader,
+                prefix=str(tap_cfg["prefix"]),
+                head_dim=int(tap_cfg["head_dim"]),
+                kv_source_layer=int(tap_cfg["kv_source_layer"]),
+                index_source_layer=int(tap_cfg["index_source_layer"]),
+                k_sel=int(tap_cfg["k_sel"]),
+            )
+            global_kv_tap_sha256 = tap_info.get("checkpoint_sha256")
+            if not isinstance(global_kv_tap_sha256, str) or not global_kv_tap_sha256:
+                raise RuntimeError("GlobalKVTap checkpoint loaded without a verified SHA-256 digest")
+        else:
+            global_kv_tap = None
+            global_kv_tap_sha256 = None
         embed_name = last + ".markov_head.embed.weight"
         if park_markov_embedding is None:
             markov_embedding = loader.load_tensor(embed_name)
@@ -173,6 +211,41 @@ class DSparkWeights:
                 markov_embedding = _park_on_host(
                     park_markov_embedding, embed_name, loader.load_tensor(embed_name, temporary=True),
                 )
+        loader_sources = getattr(loader, "_sources", ())
+        verified_overlay_tensors = getattr(loader, "_global_kv_tap_tensors", None)
+        fp8_vals_name = last + ".markov_head.head.fp8_values"
+        fp8_scale_name = last + ".markov_head.head.fp8_scale"
+        has_verified_fp8_markov = (
+            isinstance(verified_overlay_tensors, Mapping)
+            and fp8_vals_name in verified_overlay_tensors
+            and fp8_scale_name in verified_overlay_tensors
+            and fp8_vals_name in loader_sources
+            and fp8_scale_name in loader_sources
+        )
+        if (
+            markov_head_quantization == "fp8"
+            and global_kv_tap_checkpoint is not None
+            and has_verified_fp8_markov
+        ):
+            if vocabulary_parallel_sampling:
+                mk_rows = loader.shard.padded_partition(129280, alignment=64)
+                fp8_vals = loader.load_padded_tensor(fp8_vals_name, rows=mk_rows, temporary=False)
+                fp8_scale = loader.load_padded_tensor(fp8_scale_name, rows=mk_rows, temporary=False)
+                valid_rows = max(0, min(mk_rows[1], 129280) - mk_rows[0])
+                if valid_rows < fp8_scale.shape[0]:
+                    fp8_scale[valid_rows:].fill_(1.0)
+            else:
+                fp8_vals = loader.load_tensor(fp8_vals_name, dtype=torch.float8_e4m3fn)
+                fp8_scale = loader.load_tensor(fp8_scale_name, dtype=torch.float32)
+            markov_head = RowScaledFP8MarkovWeight(fp8_vals.contiguous(), fp8_scale.contiguous())
+        elif vocabulary_parallel_sampling:
+            markov_head = loader.load_padded_tensor(
+                markov_name,
+                rows=loader.shard.padded_partition(129280, alignment=64),
+                temporary=temporary,
+            )
+        else:
+            markov_head = loader.load_tensor(markov_name, temporary=temporary)
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             loader.load_linear("mtp.0.main_proj", rows=main_rows),
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
@@ -180,10 +253,10 @@ class DSparkWeights:
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
             loader.load_tensor(last + ".norm.weight"), markov_embedding,
-            loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
-                                      temporary=temporary) if vocabulary_parallel_sampling
-            else loader.load_tensor(markov_name, temporary=temporary),
-            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None)
+            markov_head,
+            confidence_head=loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None,
+            global_kv_tap=global_kv_tap,
+            global_kv_tap_sha256=global_kv_tap_sha256)
 
 
 @dataclass(frozen=True)
@@ -192,7 +265,7 @@ class ModelWeights:
     shard: object
     embedding: torch.Tensor
     norm: torch.Tensor
-    head: torch.Tensor
+    head: object
     layers: tuple[LayerWeights, ...]
     draft: DSparkWeights | None
     allocated_bytes: int
@@ -205,8 +278,9 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
+             sharded_embedding=False, shared_mxfp8_head=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None, global_kv_tap_checkpoint=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -226,12 +300,17 @@ class ModelWeights:
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
-                                 peers=peers) as loader:
+                                 peers=peers,
+                                 global_kv_tap_checkpoint=global_kv_tap_checkpoint) as loader:
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
                         host_allocator, "embed.weight", loader.load_tensor("embed.weight", temporary=True),
                     )
+                norm = loader.load_tensor("norm.weight")
+            elif sharded_embedding and shard.world_size > 1:
+                columns = slice(*shard.partition(config.text["hidden_size"], alignment=64))
+                embedding = loader.load_tensor("embed.weight", extent=(slice(None), columns))
                 norm = loader.load_tensor("norm.weight")
             else:
                 embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
@@ -251,20 +330,35 @@ class ModelWeights:
                 vision = None
             if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
-            head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+            head_rows = shard.padded_partition(129280, alignment=64)
+            if shared_mxfp8_head:
+                head = mxfp8_draft_head(
+                    loader.load_padded_tensor("head.weight", rows=head_rows, temporary=True)
+                )
+            else:
+                head = loader.load_padded_tensor("head.weight", rows=head_rows)
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 markov_head_quantization=markov_head_quantization,
                 park_markov_embedding=park_markov) if dspark else None
             if draft is not None:
-                if draft_head_quantization == "nvfp4":
-                    draft = replace(draft, draft_head=nvfp4_draft_head(head))
-                elif draft_head_quantization == "mxfp8":
-                    draft = replace(draft, draft_head=mxfp8_draft_head(head))
+                if not shared_mxfp8_head:
+                    if draft_head_quantization == "nvfp4":
+                        importance = (
+                            None if draft.norm is None else norm_channel_importance(draft.norm)
+                        )
+                        draft = replace(
+                            draft,
+                            draft_head=nvfp4_draft_head(head, channel_importance=importance),
+                        )
+                    elif draft_head_quantization == "mxfp8":
+                        draft = replace(draft, draft_head=mxfp8_draft_head(head))
                 if markov_head_quantization == "nvfp4":
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
-                elif markov_head_quantization == "fp8":
+                elif markov_head_quantization == "fp8" and not isinstance(
+                    draft.markov_head, RowScaledFP8MarkovWeight
+                ):
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
             if config.vision is not None and not park_vision:
                 vision = {name: loader.load_tensor(name) for name in loader._sources
@@ -303,13 +397,21 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
+                 global_kv_tap_checkpoint=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
+        self.global_kv_tap_checkpoint = (
+            None if global_kv_tap_checkpoint is None else Path(global_kv_tap_checkpoint).expanduser()
+        )
+        self._global_kv_tap_info = None
+        self._global_kv_tap_bf16_overrides = {}
+        self._global_kv_tap_tensors = {}
+        self._overlay_storage_ptrs = set()
         self.expert_scale_compression = expert_scale_compression
         if self.config.is_exl3:
             self.trellismx_source = None
@@ -369,10 +471,77 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             else frozenset()
         )
 
+    def __enter__(self):
+        snapshot = None
+        if self.dspark and self.global_kv_tap_checkpoint is not None:
+            # Single-read zero-TOCTOU verification BEFORE opening the base loader context so
+            # any checkpoint/whitelist/digest failure leaves base resources & threads untouched.
+            with torch.inference_mode(False):
+                snapshot = load_verified_stage1_snapshot(
+                    self.global_kv_tap_checkpoint, verify_sha256=True
+                )
+        super().__enter__()
+        if snapshot is not None:
+            try:
+                info = snapshot.info
+                output_dtype = info["output_dtype"]
+                merged_mods = frozenset(STAGE1_MERGED_MTP_MODULES)
+                self._global_kv_tap_info = info
+                self._global_kv_tap_tensors = dict(snapshot.tensors)
+                self._overlay_storage_ptrs = {
+                    t.untyped_storage().data_ptr() for t in self._global_kv_tap_tensors.values()
+                }
+                for name, tensor in self._global_kv_tap_tensors.items():
+                    if (
+                        output_dtype == "bf16"
+                        and name.endswith(".weight")
+                        and name[: -len(".weight")] in merged_mods
+                    ):
+                        self._global_kv_tap_bf16_overrides[name[: -len(".weight")]] = tensor
+                        continue
+                    if (
+                        name in STAGE1_GLOBAL_KV_TAP_SPECS
+                        or name in STAGE1_OPTIONAL_LOSSLESS_MARKOV_SPECS
+                    ):
+                        self._sources[name] = tensor
+                        continue
+                    if name in self._sources:
+                        self._sources[name] = tensor
+                    elif getattr(self, "prefixes", None) is None:
+                        raise ValueError(
+                            "Base checkpoint is missing expected Stage-1 MTP override target: "
+                            f"{name!r}"
+                        )
+            except BaseException:
+                self.close()
+                super().__exit__(*sys.exc_info())
+                raise
+        return self
+
+    def _copy(self, destination, source, *, numeric=True):
+        overlay_ptrs = getattr(self, "_overlay_storage_ptrs", None)
+        if (
+            overlay_ptrs
+            and isinstance(source, torch.Tensor)
+            and source.device.type == "cpu"
+            and source.untyped_storage().data_ptr() in overlay_ptrs
+        ):
+            src = source if source.dtype == destination.dtype else source.to(dtype=destination.dtype)
+            if not src.is_contiguous():
+                src = src.contiguous()
+            destination.copy_(src)
+            if numeric:
+                record_numeric_tensor(destination)
+            return
+        super()._copy(destination, source, numeric=numeric)
+
     def close(self) -> None:
         """Release loader-scoped transient GPU helper caches."""
         self._exl3_cache.clear()
         self._expert_scale_scratch.clear()
+        self._global_kv_tap_bf16_overrides.clear()
+        self._global_kv_tap_tensors.clear()
+        self._overlay_storage_ptrs.clear()
 
     def __exit__(self, *exc):
         shared, self.shared_columns = self.shared_columns, None
@@ -494,6 +663,37 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
 
     def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
+        if prefix in self._global_kv_tap_bf16_overrides:
+            from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+            from hyperflare_recipes.components.weights import _aligned_range
+            from ignition.preparation.persistent import persistent_empty
+
+            self._require_open()
+            src = self._global_kv_tap_bf16_overrides[prefix]
+            n_dim, k_dim = int(src.shape[0]), int(src.shape[1])
+            r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
+            c0, c1 = _aligned_range(columns, max(k_dim, columns[1]) if pad and columns else k_dim, 32)
+            out_rows, out_cols = r1 - r0, c1 - c0
+            allocate = torch.empty if temporary or out_cols % k_alignment else persistent_empty
+            values = allocate((out_rows, out_cols), dtype=torch.float8_e4m3fn, device=self.device)
+            scales = torch.empty((out_rows, out_cols // 32), dtype=torch.uint8, device=self.device)
+            nr = max(0, min(r1, n_dim) - r0)
+            nc = max(0, min(c1, k_dim) - c0)
+            if nr != out_rows or nc != out_cols:
+                values.zero_()
+                scales.fill_(127)
+            if nr > 0 and nc > 0:
+                buf = torch.empty((nr, nc), dtype=torch.bfloat16, device=self.device)
+                self._copy(buf, src[r0 : r0 + nr, c0 : c0 + nc])
+                self._session.flush()
+                block = quantize_mxfp8_rows_torch(buf)
+                del buf
+                values[:nr, :nc].copy_(block.values)
+                scales[:nr, : nc // 32].copy_(
+                    block.scale_rows.view(torch.uint8).reshape(nr, nc // 32)
+                )
+                del block
+            return values, scales, 1, 32
         if getattr(self.config, "is_exl3", False):
             self._reject_conflicting_exl3_weight(prefix)
             weight_key = f"{prefix}.weight"
@@ -605,11 +805,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 raise ValueError(
                     f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
                 )
-        elif name.endswith(".markov_head.head.weight"):
+        elif name.endswith((".markov_head.head.weight", ".markov_head.head.fp8_values")):
             expected = (
                 int(self.config.text["vocab_size"]),
                 int(self.config.text.get("dspark_markov_rank", 256)),
             )
+            if tuple(source.shape) != expected:
+                raise ValueError(
+                    f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
+                )
+        elif name.endswith(".markov_head.head.fp8_scale"):
+            expected = (int(self.config.text["vocab_size"]),)
             if tuple(source.shape) != expected:
                 raise ValueError(
                     f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
@@ -717,6 +923,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     or name in ("embed.weight", "norm.weight", "head.weight",
                                 "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name
+                and ".global_kv_tap." not in name
+                and not name.endswith((".markov_head.head.fp8_values", ".markov_head.head.fp8_scale"))
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
 
@@ -1027,6 +1235,9 @@ def _annotate_mxfp8_dim0(
             annotate_partition(scale_rows, _partition_contiguous_bytes(scale_rows, lcm_shards, shard_indices))
         else:
             annotate_partition(scale_rows, Opaque())
+    if scale_mma is scale_rows:
+        # Ada reads the already annotated linear scale rows directly.
+        return
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
     m_local = int(values.shape[0])
     m_tiles = int(scale_mma.shape[2])
@@ -1044,7 +1255,8 @@ def _annotate_wo_a(
     count = len(shard_indices)
     can_split = unpadded and groups % count == 0
     # Physical storage is contiguous along the leading group axis for values, scale_rows, and scale_mma.
-    for tensor in (wo_a.values, wo_a.scale_rows, wo_a.scale_mma):
+    scale_mma = None if wo_a.scale_mma is wo_a.scale_rows else wo_a.scale_mma
+    for tensor in (wo_a.values, wo_a.scale_rows, scale_mma):
         if tensor is None:
             continue
         if can_split and (tensor.numel() * tensor.element_size()) % count == 0:
@@ -1094,6 +1306,9 @@ def _annotate_mxfp8_dim1(
             )
         else:
             annotate_partition(scale_rows, Opaque())
+    if scale_mma is scale_rows:
+        # Ada reads the already annotated linear scale rows directly.
+        return
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
     # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
     # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
@@ -1141,6 +1356,8 @@ def _annotate_mxfp8_dual_half(
             )
         else:
             annotate_partition(scale_rows, Opaque())
+    if scale_mma is scale_rows:
+        return
     if (
         unpadded
         and local_intermediate % (128 * count) == 0
@@ -1296,9 +1513,14 @@ def annotate_deepseek41_weights(
     opaque = Opaque()
 
     vocab_size = int(text["vocab_size"])
+    head_rows = (
+        int(weights.head.shape[0])
+        if isinstance(weights.head, torch.Tensor)
+        else int(weights.head.out_features)
+    )
     unpadded_vocab = (
         vocab_size % (lcm_shards * 64) == 0
-        and int(weights.head.shape[0]) * shard.world_size == vocab_size
+        and head_rows * shard.world_size == vocab_size
     )
     o_groups = int(text["o_groups"])
     unpadded_groups = o_groups % lcm_shards == 0
@@ -1306,12 +1528,24 @@ def annotate_deepseek41_weights(
     unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
     local_intermediate = intermediate_size // shard.world_size
 
-    annotate_partition(weights.embedding, replicated)
-    annotate_partition(weights.norm, replicated)
-    if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
-        annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
+    if shard.world_size > 1 and "hidden_size" in text and weights.embedding.shape[1] * shard.world_size == text["hidden_size"]:
+        embedding_layout = (
+            partition_dim1(weights.embedding, lcm_shards, my_shards)
+            if weights.embedding.shape[1] % atoms_per_rank == 0 else opaque
+        )
+        annotate_partition(weights.embedding, embedding_layout)
     else:
-        annotate_partition(weights.head, opaque)
+        annotate_partition(weights.embedding, replicated)
+    annotate_partition(weights.norm, replicated)
+    if isinstance(weights.head, torch.Tensor):
+        if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
+            annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
+        else:
+            annotate_partition(weights.head, opaque)
+    elif hasattr(weights.head, "weight") and hasattr(weights.head.weight, "scale_mma"):
+        _annotate_mxfp8_dim0(weights.head, lcm_shards, my_shards, unpadded=unpadded_vocab)
+    else:
+        _annotate_tree(weights.head, opaque)
 
     def _annotate_layer(layer: LayerWeights, *, draft: bool) -> None:
         attn = layer.attention
@@ -1485,6 +1719,8 @@ def annotate_deepseek41_weights(
                 _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
             else:
                 _annotate_tree(draft.draft_head, opaque)
+        if draft.global_kv_tap is not None:
+            _annotate_tree(draft.global_kv_tap, replicated)
     elif weights.draft is not None:
         _annotate_tree(weights.draft, opaque)
 

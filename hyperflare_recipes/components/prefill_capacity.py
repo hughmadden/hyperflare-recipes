@@ -3,6 +3,8 @@
 
 """Row-shard-aligned prefill capacity catalogs shared by multi-rank recipes."""
 
+import math
+
 from ignition.components.capacity import prefill_capacities
 
 
@@ -12,12 +14,17 @@ def row_shard_prefill_alignment(
     world_size: int,
     stream_overlap: bool,
     supported_world_sizes: tuple[int, ...] | None = None,
+    min_shard_align: int | None = None,
 ) -> int | None:
     """Return the token alignment quantum needed for row-sharded prefill graphs.
 
-    Overlapped two-half row-sharded prefill requires `2 * world_size * 128`
+    Overlapped two-half row-sharded prefill defaults to `2 * world_size * 128`
     tokens so each half splits into 128-row tiles across every rank; single-pass
-    row-sharded prefill (without stream overlap) requires `world_size * 128`.
+    row-sharded prefill (without stream overlap) defaults to `world_size * 128`.
+    When `min_shard_align` is supplied (a positive multiple of 32, e.g. 32 on
+    Ada SM89 TP8), lowers the per-rank shard floor while keeping each gathered
+    half (or full pass) 128-aligned via `lcm(128 * passes, passes * world_size * min_shard_align)`
+    (yielding 512 overlapped / 256 single-pass on TP8 for `min_shard_align=32`).
     Returns `None` when row-sharded prefill is disabled, single-rank, or
     outside `supported_world_sizes`.
     """
@@ -27,11 +34,17 @@ def row_shard_prefill_alignment(
         raise TypeError("stream_overlap must be a boolean")
     if type(world_size) is not int or world_size < 1:
         raise ValueError("world_size must be a positive integer")
+    if min_shard_align is not None and (
+        type(min_shard_align) is not int or min_shard_align < 32 or min_shard_align % 32 != 0
+    ):
+        raise ValueError("min_shard_align must be a positive multiple of 32")
     if not row_shard_prefill or world_size <= 1:
         return None
     if supported_world_sizes is not None and world_size not in supported_world_sizes:
         return None
-    return (2 if stream_overlap else 1) * world_size * 128
+    passes = 2 if stream_overlap else 1
+    shard_align = 128 if min_shard_align is None else min_shard_align
+    return math.lcm(passes * 128, passes * world_size * shard_align)
 
 
 def aligned_prefill_capacities(

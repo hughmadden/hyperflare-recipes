@@ -458,6 +458,14 @@ def _check_strength(strength, rank, device):
         raise ValueError("strength must be an FP32[1] or FP32[R] tensor on the output device")
 
 
+_STEERING_MAX_PERSISTENT_CTAS = 256
+
+
+def _steering_grid_ctas(tokens: int) -> int:
+    """Bound Triton grid CTAs for persistent row-strided subspace steering."""
+    return min(int(tokens), _STEERING_MAX_PERSISTENT_CTAS)
+
+
 def _project_subspace_steering_torch(
     output: torch.Tensor,
     basis_2d: torch.Tensor,
@@ -533,6 +541,8 @@ def project_subspace_steering(
     separate ``read_input`` may be BF16, FP16 or FP32 regardless of the output dtype.
     Read projections accumulate in FP32.
     """
+    if not isinstance(inplace, bool):
+        raise TypeError("inplace must be a bool")
     if (read_input is None) != (read_basis is None):
         raise ValueError("read_input and read_basis must be supplied together")
     basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis

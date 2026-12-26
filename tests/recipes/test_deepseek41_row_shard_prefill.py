@@ -123,6 +123,7 @@ def _build_decoder_for_eligibility(
     monkeypatch,
     *,
     tokens: int = 1024,
+    batch: int = 1,
     rank: int = 0,
     world_size: int = 4,
     mode: str = "prefill",
@@ -257,9 +258,9 @@ def _build_decoder_for_eligibility(
         local_logits=torch.zeros((1, 16), dtype=torch.float32),
         logits=torch.zeros((1, 16), dtype=torch.float32),
     )
-    rows = 1 if mode == "prefill" else tokens
+    rows = batch if mode == "prefill" else tokens
     metadata = Metadata.allocate(tokens, rows, max(2, tokens // 128 + 2), "cpu")
-    metadata.lengths.fill_(tokens)
+    metadata.lengths.fill_(tokens // rows)
     metadata.live_counts.copy_(torch.tensor([tokens, rows], dtype=torch.int32))
     arena = ScratchArena("cpu", overlap=overlap)
     scoring_obj = None if scoring is None else SimpleNamespace(prepare=lambda *a, **kw: (lambda x: None))
@@ -2754,3 +2755,45 @@ def test_prepared_layer_roce_row_shard_passes_two_tuple_to_prepared_engram(monke
         assert inst.shard_rows == shard_tokens
         expected_idx = torch.arange(rank * shard_tokens, (rank + 1) * shard_tokens, dtype=torch.int64)
         assert torch.equal(inst.row_shard_indices, expected_idx)
+
+
+def test_prepared_decoder_packed_multi_request_dma_disables_row_shard_dma(monkeypatch):
+    """Regression: B > 1 packed prefill on DMA disables row_shard_dma so _embed_incoming matches layer_pipelined."""
+    # Packed multi-request prefill (B=4, total tokens=2048, encoder_only=False -> self.packing active)
+    # disables layer_pipelined; row_shard_dma must also be False so _embed_incoming returns a Tensor pre_mix.
+    dec, metadata, built_layers, built_boundaries, layer_inputs = _build_decoder_for_eligibility(
+        monkeypatch,
+        tokens=2048,
+        batch=4,
+        rank=0,
+        world_size=8,
+        mode="prefill",
+        row_shard_prefill=True,
+        overlap=True,
+        encoder_only=False,
+    )
+    assert dec.packing is not None
+    assert dec.row_shard_dma is False
+    assert all(layer.row_shard_dma is False for layer in built_layers)
+    assert all(layer.pipelined_ffn is False for layer in built_layers)
+    assert len(built_boundaries) == 1 and built_boundaries[0].row_shard_dma is False
+    dec.compact_head = False
+    dec(metadata)
+    incoming0, pre_mix0 = layer_inputs[0]
+    assert isinstance(incoming0, tuple) and len(incoming0) == 1 and isinstance(incoming0[0], torch.Tensor)
+    assert isinstance(pre_mix0, torch.Tensor)
+
+    # Single-request prefill (B=1, tokens=2048, world_size=8) still keeps row_shard_dma enabled.
+    dec1, _, built_layers1, _, _ = _build_decoder_for_eligibility(
+        monkeypatch,
+        tokens=2048,
+        batch=1,
+        rank=0,
+        world_size=8,
+        mode="prefill",
+        row_shard_prefill=True,
+        overlap=True,
+        encoder_only=False,
+    )
+    assert dec1.row_shard_dma is True
+    assert all(layer.row_shard_dma is True for layer in built_layers1[:20])

@@ -357,6 +357,7 @@ class PrefillSchedulePolicy:
     chunked_live_rows_ar: bool = False
     share_kv_on_prefill: bool = False
     non_ar_packed_prefill_max_tokens: int = 1024
+    packed_prefill_max_tokens: int | None = None
     prefill_graphs: tuple[int, ...] | None = None
     prefill_skip_suffix: tuple[int, ...] | None = None
 
@@ -441,6 +442,7 @@ class PrefillSchedulePolicy:
     # Staged compilation (-12.7x compile speedup).
     staged_compile: bool = True
     staged_row_shard_max_tokens: int = 6144
+    packed_prefill_max_tokens: int | None = None
 
     # Optional asymmetric row-shard weights across ranks.
     row_shard_weights: tuple[int, ...] | None = None
@@ -466,6 +468,12 @@ class PrefillSchedulePolicy:
             raise ValueError(f"engram_prefetch_blk0 must be in (0, 1, 2, 3), got {self.engram_prefetch_blk0!r}")
         if self.pace_engram_cr_mlp1 not in (0, 1, 2):
             raise ValueError(f"pace_engram_cr_mlp1 must be in (0, 1, 2), got {self.pace_engram_cr_mlp1!r}")
+        if self.packed_prefill_max_tokens is not None and (
+            type(self.packed_prefill_max_tokens) is not int or self.packed_prefill_max_tokens <= 0
+        ):
+            raise ValueError(
+                f"packed_prefill_max_tokens must be None or a positive int, got {self.packed_prefill_max_tokens!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -524,6 +532,8 @@ class DecodeFusionPolicy:
 
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
+    # Fused router projection + top-k kernel on SM120/SM121 non-megakernel MoE layers.
+    fused_router_topk: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
@@ -851,6 +861,7 @@ class DeepSeek41TP3Policy:
         is_dfly2: bool = False,
         is_sm103: bool = False,
         is_sm121: bool = False,
+        is_sm89: bool = False,
         is_roce: bool = False,
         tiered_offload: bool = False,
         shared_extents: bool = False,
@@ -879,6 +890,7 @@ class DeepSeek41TP3Policy:
         is_pcie_resident = (
             not is_sm103
             and not is_sm121
+            and not is_sm89
             and not is_roce
             and not tiered_offload
             and not trellismx
@@ -1251,6 +1263,7 @@ class DeepSeek41TP3Policy:
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 roce_l2_prefetch=True,
+                fused_router_topk=True,
             )
             return cls(
                 world_size=world,
@@ -1489,17 +1502,25 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
-        # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
+        # Conservative baseline for SM89, SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
+        # SM89 48 GB cards keep 38.4 GiB of resident TP8 weights alongside 128+ exported graphs
+        # (including packed prefill, CERT head, and copy-drafting), so enable the same 8-pool
+        # prefill scratch split, 16 MiB examples flush, and shared vision slab used by SM120/SM121.
         memory = MemoryPlacementPolicy(
             share_engram_token_map=not is_sm103,
             share_engram_residual=not is_sm103,
+            shared_vision_slab=bool(is_sm89),
+            scratch_pool_split=8 if is_sm89 else 0,
+            examples_pool_flush_bytes=(16 << 20) if is_sm89 else 0,
         )
         prefill = PrefillSchedulePolicy(
+            packed_prefill_max_tokens=2048 if is_sm89 else None,
             staged_compile=bool(staged_compile) and not is_sm103,
             staged_row_shard_max_tokens=0 if dcp_degree > 1 else 6144,
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
+            defer_aux_mhc=bool(is_sm89),
         )
         return cls(
             world_size=world,

@@ -9,6 +9,7 @@ import torch
 from b12x.attention import varlen
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components.sm89 import is_sm89
 from hyperflare_recipes.fixtures import varlen_attention as fixtures
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
@@ -26,6 +27,20 @@ class PreparedVarlenAttention:
             raise ValueError("maximum attention sequence must fit the prepared query capacity")
         if type(self.softmax_scale) is not float or not 0 < self.softmax_scale < float("inf"):
             raise ValueError("attention softmax_scale must be a positive finite float")
+        self.sm89 = is_sm89(q.device)
+        if self.sm89:
+            if (
+                window is not None
+                or sink is not None
+                or math_mode != "flash"
+                or (softmax_scale is not None and softmax_scale != q.shape[-1] ** -0.5)
+            ):
+                raise ValueError(
+                    "SM89 varlen attention does not support custom softmax_scale, windows, sinks or non-flash arithmetic"
+                )
+            self.plan = None
+            self.scratch = None
+            return
         arithmetic = {} if math_mode == "flash" else {"math_mode": math_mode}
         self.plan = varlen.plan(q, k, v, cu, max_seqlen_q=self.max_seqlen, max_seqlen_k=self.max_seqlen,
                                causal=False, window_size=window, attention_sink_bias=sink, **arithmetic)
@@ -64,6 +79,8 @@ class PreparedVarlenAttention:
         register_finalizer(session, self.rebind, workspace=workspace)
 
     def rebind(self):
+        if getattr(self, "sm89", False):
+            return
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
 
     def functional(self, *, session):
@@ -72,10 +89,28 @@ class PreparedVarlenAttention:
         return self
 
     def _finalize_functional(self):
-        self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
+        if not getattr(self, "sm89", False):
+            self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self.q = self.k = self.v = self.cu = self.out = self.workspace = self.scratch = None
 
     def __call__(self, q=None, k=None, v=None, cu=None):
+        if getattr(self, "sm89", False):
+            from torch.nn.attention.varlen import varlen_attn_out
+
+            if self.out is None:
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device).zero_()
+            else:
+                q, k, v, cu, output = self.q, self.k, self.v, self.cu, self.out
+                output.zero_()
+            # Inactive rows lie outside the cumulative lengths and need defined output.
+            if output.is_contiguous():
+                varlen_attn_out(output, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen)
+            else:
+                contiguous = torch.zeros_like(q, memory_format=torch.contiguous_format)
+                varlen_attn_out(contiguous, q, k, v, cu, cu, self.max_seqlen, self.max_seqlen)
+                output.copy_(contiguous)
+            return output
         if self.out is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=q.device).zero_()
