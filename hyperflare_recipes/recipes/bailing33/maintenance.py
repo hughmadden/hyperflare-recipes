@@ -31,6 +31,7 @@ class PreparedMaintenance:
         name: str,
         capacity: int = 4,
         admission_buffers=None,
+        draft_state: bool = True,
         page_tokens: int = 256,
     ):
         self.pool = pool
@@ -39,6 +40,11 @@ class PreparedMaintenance:
         self.requests = requests
         self.state_rows = inputs.request_state_rows
         self.page_tokens = int(page_tokens)
+        self.excluded_regions = (
+            ()
+            if draft_state
+            else tuple(r.name for r in pool.layout.regions if r.name.startswith("draft"))
+        )
 
         transfer = self._transfer()
         if mode == "snapshot":
@@ -85,6 +91,7 @@ class PreparedMaintenance:
             page_tokens=self.page_tokens,
             state_rows=self.state_rows,
             requests=self.requests,
+            excluded_regions=self.excluded_regions,
         )
 
     def rebind_pages(self, pages) -> None:

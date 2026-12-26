@@ -38,6 +38,7 @@ from ignition.components.capacity import (
     parallel_speculative_shapes,
     request_capacity,
     serving_modes,
+    speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
@@ -911,6 +912,7 @@ def prepare_rank(
                         name=name,
                         capacity=capacity,
                         admission_buffers=admission,
+                        draft_state=enabled,
                         page_tokens=config.page_tokens,
                     )
                     fields = build_graph_input_fields(
@@ -1121,6 +1123,20 @@ def prepare_rank(
             image_slots=config.image_concurrency,
         ),
     }
+    if config.drafting:
+        server_config.update(
+            speculative_widths=tuple(sorted({w for _, w, _ in config.speculative_round_shapes})),
+            speculative_token_capacity=speculative_token_capacity(
+                config.max_active,
+                max(config.speculative_widths),
+                config.speculative_token_capacity,
+            ),
+            speculative_fixed_width=config.speculative_fixed_width,
+        )
+        memory_report.update(
+            speculative_round_shapes=config.speculative_round_shapes,
+            speculative_graph_budget=config.speculative_graph_budget,
+        )
     resources = (
         weights,
         pool,
@@ -1143,6 +1159,7 @@ def prepare_rank(
         prefill_collective,
         vocabulary_collective,
         coordinator,
+        speculation,
         vision_state,
         vision_inputs,
         vision_prefill,
