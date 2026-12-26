@@ -14926,11 +14926,11 @@ class PreparedDecoder:
                     sh_pt = (pt_a, pt_b)
 
                 active_a = r2.lengths[: self.half_tokens].amax().view(1)
-            sh_lora_slots = _shard_pair(lora_params[0], realized=True) if lora_params is not None else None
-            sh_lora_scales = _shard_pair(lora_params[1], realized=True) if lora_params is not None else None
+            sh_lora_slots = _shard_pair(lora_params[0], realized=False) if lora_params is not None else None
+            sh_lora_scales = _shard_pair(lora_params[1], realized=False) if lora_params is not None else None
             has_span_lora = lora_params is not None and len(lora_params) == 5
-            sh_span_lora_slots = _shard_pair(lora_params[2], realized=True) if has_span_lora else None
-            sh_span_lora_scales = _shard_pair(lora_params[3], realized=True) if has_span_lora else None
+            sh_span_lora_slots = _shard_pair(lora_params[2], realized=False) if has_span_lora else None
+            sh_span_lora_scales = _shard_pair(lora_params[3], realized=False) if has_span_lora else None
             sh_span_lora_active = lora_params[4] if has_span_lora else None
             shard_inputs = ShardAttentionInputs(
                 window_indices=_shard_pair(indices.window_indices, realized=False),
