@@ -206,7 +206,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 buffers=graph_buffers.cursor(), decoder_buffers=target_buffers.cursor(),
                 context_buffers=context_buffers.cursor())
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     forwards, signatures, metadata = {}, {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
     with phase(progress, "Construct graph catalog"):

@@ -61,6 +61,7 @@ def _target_scores_kernel(
     MAX_PACKED_ROWS: tl.constexpr, ASYNC_MASK_WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
     COL_OFFSET: tl.constexpr, TOTAL_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+    VALID_V: tl.constexpr = 0,
 ):
     pid0 = tl.program_id(0)
     block = tl.program_id(1)
@@ -141,10 +142,15 @@ def _target_scores_kernel(
         else:
             word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
         score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    if VALID_V > 0 and VALID_V < V:
+        valid_tok = token < VALID_V
+        score = tl.where(valid_tok, score, -float("inf"))
+    else:
+        valid_tok = inside
     tl.store(Scores + pid0.to(tl.int64) * V + token, score, mask=inside)
-    has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
-    maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))
-    arg_id = (block * BLOCK + tl.argmax(tl.where(inside, score, -float("inf")), 0, tie_break_left=True)).to(tl.int32)
+    has_nan = tl.max((valid_tok & (score != score)).to(tl.int32), 0)
+    maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(valid_tok, score, -float("inf")), 0))
+    arg_id = (block * BLOCK + tl.argmax(tl.where(valid_tok, score, -float("inf")), 0, tie_break_left=True)).to(tl.int32)
     tl.store(BlockMax + pid0 * BLOCKS + block, maximum)
     tl.store(BlockArgmax + pid0 * BLOCKS + block, arg_id)
 
@@ -166,6 +172,7 @@ def _target_scores_finish(
     HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
     BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
     COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0,
+    VALID_V: tl.constexpr = 0,
 ):
     pid0 = tl.program_id(0)
     row = pid0 // WIDTH
@@ -184,11 +191,12 @@ def _target_scores_finish(
         other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
         sharing += (other_selected & (other_slot == slot)).to(tl.int32)
     live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING_STATE)
+    eff_v = VALID_V if VALID_V > 0 else V
     prefix_valid = True
     for idx in tl.static_range(MAX_PREFIX):
         if idx < prefix:
             cand = tl.load(Candidates + row * candidate_stride + idx)
-            prefix_valid &= (cand >= 0) & (cand < V)
+            prefix_valid &= (cand >= 0) & (cand < eff_v)
     finite = (maximum == maximum) & (tl.abs(maximum) < float("inf"))
     valid = live & prefix_valid & finite
     if HAS_TOKEN_LIMITS:
@@ -209,7 +217,7 @@ def _target_scores_finish(
     tl.store(Maximum + pid0, tl.where(greedy_ok, 0.0, maximum))
     tl.store(Valid + pid0, valid)
     top_k = tl.load(TopK + safe)
-    tl.store(PackedTopK + pid0, tl.where(top_k > 0, top_k, V))
+    tl.store(PackedTopK + pid0, tl.where(top_k > 0, tl.minimum(top_k, eff_v), eff_v))
     tl.store(PackedTopP + pid0, tl.load(Params + safe * 6 + 1))
 
 
@@ -335,6 +343,7 @@ def _fused_speculative_commit_kernel(
     ERR_INVALID_DIST: tl.constexpr = 0, ERR_DUP_SLOT: tl.constexpr = 0,
     ERR_INVALID_SPEC: tl.constexpr = 0,
     HAS_COPY_OFFERED_MASK: tl.constexpr = False,
+    VALID_VOCAB_SIZE: tl.constexpr = 0,
 ):
     r = tl.arange(0, BLOCK_B).to(tl.int64)
     w = tl.arange(0, BLOCK_W).to(tl.int64)
@@ -394,11 +403,12 @@ def _fused_speculative_commit_kernel(
     inps = tl.load(Inputs + src_row[:, None] * WIDTH + w[None, :], mask=rwm, other=0)
     inp0 = tl.sum(tl.where(w[None, :] == 0, inps, 0), axis=1)
 
+    eff_vocab = VALID_VOCAB_SIZE if VALID_VOCAB_SIZE > 0 else VOCAB_SIZE
     remaining = tl.maximum(max_new - generated_before, 0)
     enabled = (count == 1) & (status_before == RUNNING_STATE) & (remaining > 0)
     in_prop = w[None, :] < proposed[:, None]
-    tok_valid = ((ids >= 0) & (ids < VOCAB_SIZE)) | (~in_prop) | (~wm[None, :])
-    inp_valid = ((inps >= 0) & (inps < VOCAB_SIZE)) | (~in_prop) | (~wm[None, :])
+    tok_valid = ((ids >= 0) & (ids < eff_vocab)) | (~in_prop) | (~wm[None, :])
+    inp_valid = ((inps >= 0) & (inps < eff_vocab)) | (~in_prop) | (~wm[None, :])
     tok_ok = tl.min(tok_valid.to(tl.int32), axis=1) != 0
     inp_ok = tl.min(inp_valid.to(tl.int32), axis=1) != 0
     inc_ok = (increment >= 0) if HAS_RNG else (increment == 0)
@@ -406,7 +416,7 @@ def _fused_speculative_commit_kernel(
         (offered >= 0)
         & (offered <= WIDTH - 1)
         & (pending_before >= 0)
-        & (pending_before < VOCAB_SIZE)
+        & (pending_before < eff_vocab)
         & (inp0 == pending_before)
         & tok_ok
         & inp_ok
@@ -738,7 +748,7 @@ class PreparedSpeculativeDistributions:
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                  *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
                  row_offsets=None, workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None,
-                 grammar_delivery=None):
+                 grammar_delivery=None, valid_vocabulary=None):
         device = logits.device
         if sample_indices is not None:
             if logits.ndim != 2 or logits.shape[0] < 1:
@@ -756,6 +766,10 @@ class PreparedSpeculativeDistributions:
             if logits.dtype not in (torch.float32, torch.bfloat16) or not logits.is_contiguous() or vocab != requests.vocab_size:
                 raise ValueError("conditional logits require contiguous FP32/BF16 [B,W,vocabulary]")
         self.batch, self.width = batch, width
+        if valid_vocabulary is not None:
+            if type(valid_vocabulary) is not int or not 1 <= valid_vocabulary <= vocab:
+                raise ValueError(f"valid_vocabulary must be an integer in [1,{vocab}], got {valid_vocabulary!r}")
+        self.valid_vocabulary = vocab if valid_vocabulary is None else valid_vocabulary
         self.sample_indices = sample_indices
         self._has_sample_indices = sample_indices is not None
         _metadata(requests, slots, generations, live_rows, batch, device)
@@ -946,6 +960,7 @@ class PreparedSpeculativeDistributions:
                 MAX_PACKED_ROWS=max_packed_rows, ASYNC_MASK_WORDS=async_words, MAX_MASK_ROWS=max_packed_rows,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
                 BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
+                VALID_V=self.valid_vocabulary,
                 enable_fp_fusion=False,
             )
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
@@ -961,6 +976,7 @@ class PreparedSpeculativeDistributions:
                 HAS_TOKEN_LIMITS=token_limits is not None,
                 BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
+                VALID_V=self.valid_vocabulary,
             )
             torch.library.wrap_triton(_target_greedy_one_hot_kernel)[(batch * width, blocks)](
                 scratch["scores"], greedy_argmax, V=vocab, BLOCK=_SCORE_BLOCK,
@@ -972,12 +988,13 @@ class PreparedSpeculativeDistributions:
         eff_total_width = width if total_width is None else total_width
         safe, live = _live(state, slots, generations, live_rows, rows)
         counts = state.histogram[safe, None, :]
+        eff_vocab = self.valid_vocabulary
         prefix = columns + self.prefix_offset
         prefix_valid = torch.ones_like(scratch["valid"])
         for index in range(width - 1 + eff_prefix_offset):
             ids = candidates[:, index]
             used = index < prefix
-            valid = (ids >= 0) & (ids < state.vocab_size)
+            valid = (ids >= 0) & (ids < eff_vocab)
             prefix_valid &= valid[:, None] | ~used[None, :]
             matches = self.vocab_ids[None, None, :] == ids[:, None, None]
             additions = matches & valid[:, None, None] & used[None, :, None]
@@ -1003,6 +1020,8 @@ class PreparedSpeculativeDistributions:
         else:
             words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
         allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
+        if eff_vocab < state.vocab_size:
+            allowed = allowed & (self.vocab_ids[None, None, :] < eff_vocab)
         masked = torch.where(allowed, scores, -torch.inf)
         maximum = _sliced(masked).amax(-1).amax(-1)
         valid = live[:, None] & prefix_valid & torch.isfinite(maximum)
@@ -1022,7 +1041,7 @@ class PreparedSpeculativeDistributions:
         scratch["scores"].copy_(torch.where(greedy_ok, greedy_scores, masked))
         scratch["maximum"].copy_(torch.where(greedy_ok[:, :, 0], 0.0, maximum))
         scratch["valid"].copy_(valid)
-        scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(scratch["valid"]).reshape(-1))
+        scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe].clamp(max=eff_vocab), eff_vocab)[:, None].expand_as(scratch["valid"]).reshape(-1))
         scratch["packed_top_p"].copy_(params[:, 1:2].expand_as(scratch["valid"]).reshape(-1))
         return safe, params
 
@@ -1447,7 +1466,7 @@ class PreparedSpeculativeStateCommit:
     def __init__(self, requests: DeviceRequestState, acceptance: SpeculativeAcceptance,
                  input_ids, slots, generations, live_rows, completion, frame_index,
                  submission_sequence, *, logits=None, logprobs=None, rng=None, draft_context_lag=1, token_limits=None, buffers=None,
-                 verification_width=None, compact_logits=False, grammar_delivery=None):
+                 verification_width=None, compact_logits=False, grammar_delivery=None, valid_vocabulary=None):
         records = None if completion is None else completion.records
         batch, width = input_ids.shape
         tokens = width if completion is None else completion.token_capacity
@@ -1479,6 +1498,12 @@ class PreparedSpeculativeStateCommit:
         self.token_limits = token_limits
         self._batch = batch
         self._width = width
+        if valid_vocabulary is not None:
+            if type(valid_vocabulary) is not int or not 1 <= valid_vocabulary <= requests.vocab_size:
+                raise ValueError(
+                    f"valid_vocabulary must be an integer in [1,{requests.vocab_size}], got {valid_vocabulary!r}"
+                )
+        self.valid_vocabulary = requests.vocab_size if valid_vocabulary is None else valid_vocabulary
         self._replicated_compact_logits = bool(compact_logits and completion is not None and logprobs is None)
         if completion is None:
             if logits is not None or logprobs is not None:
@@ -1518,8 +1543,13 @@ class PreparedSpeculativeStateCommit:
             if self._replicated_compact_logits
             else logits
         )
-        self.logprobs = None if completion is None else (PreparedLogprobs(logprob_logits, completion, slots, generations, live_rows, frame_index)
-                        if logprobs is None else logprobs)
+        self.logprobs = None if completion is None else (
+            PreparedLogprobs(
+                logprob_logits, completion, slots, generations, live_rows, frame_index,
+                **({"valid_vocabulary": self.valid_vocabulary} if self.valid_vocabulary != requests.vocab_size else {}),
+            )
+            if logprobs is None else logprobs
+        )
         self.state, self.acceptance, self.inputs, self.slots = requests, acceptance, input_ids, slots
         self.generations, self.live, self.records, self.frame, self.sequence = generations, live_rows, records, frame_index, submission_sequence
         from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
@@ -1712,6 +1742,7 @@ class PreparedSpeculativeStateCommit:
             out = self
         if (
             self.history is None
+            and self.valid_vocabulary == state.vocab_size
             and inputs.is_cuda
             and inputs.shape[0] <= 64
             and inputs.shape[1] == self.verification_width
@@ -1854,6 +1885,7 @@ class PreparedSpeculativeStateCommit:
                 ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
                 ERR_INVALID_SPEC=INVALID_SPECULATION,
                 HAS_COPY_OFFERED_MASK=has_copy_mask,
+                VALID_VOCAB_SIZE=self.valid_vocabulary,
                 num_warps=num_warps, num_stages=1,
             )
             if stage_pool:
@@ -1915,11 +1947,12 @@ class PreparedSpeculativeStateCommit:
         remaining = (max_new_tokens - generated_before).clamp_min(0)
         enabled = (count == 1) & (status_before == RUNNING) & (remaining > 0)
         proposal = columns[None, :] < proposed[:, None]
+        eff_vocab = self.valid_vocabulary
         framing_valid = ((offered >= 0) & (offered <= width - 1)
-            & (pending_before >= 0) & (pending_before < state.vocab_size)
+            & (pending_before >= 0) & (pending_before < eff_vocab)
             & (inputs[:, 0] == pending_before))
-        framing_valid &= (((ids >= 0) & (ids < state.vocab_size)) | ~proposal).all(-1)
-        framing_valid &= (((inputs >= 0) & (inputs < state.vocab_size)) | ~proposal).all(-1)
+        framing_valid &= (((ids >= 0) & (ids < eff_vocab)) | ~proposal).all(-1)
+        framing_valid &= (((inputs >= 0) & (inputs < eff_vocab)) | ~proposal).all(-1)
         framing_valid &= ((ids[:, :-1] == inputs[:, 1:]) | ~(columns[None, :-1] < accepted[:, None])).all(-1)
         if self.rng is None:
             framing_valid &= increment == 0

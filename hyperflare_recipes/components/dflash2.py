@@ -12,7 +12,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
 from hyperflare_recipes.components.dflash2_geometry import conv_channels, conv_geometry
-from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
+from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
 from hyperflare_recipes.components.grouped_convolution import (
     PreparedGroupedConvolution, can_qwen3_rmsnorm, qwen3_rmsnorm,
 )
@@ -528,9 +528,14 @@ class PreparedDraft:
         c = weights.config.draft
         s = (_draft_templates(weights.config.draft, weights.shard, scratch, embedding.device, examples=examples)
              if templates is None else templates)
-        self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
-            runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
-            num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
+        if weights.shard.world_size > 1 and embedding.shape[-1] == s.embedding.shape[-1]:
+            self.embedding = PreparedEmbedding(embedding, metadata.token_ids, s.embedding,
+                session=session, name=name + ".embedding",
+                num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
+        else:
+            self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
+                runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
+                num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
         _, conv_group = conv_geometry(c)
         shared_inverse = (_inverse(c.attention, embedding.device)
@@ -904,9 +909,14 @@ class PooledPreparedDraft:
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         c, s = weights.config.draft, scratch
         stages = buffers.fork()
-        self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
-            runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
-            num_rows=metadata.live_counts[:1])
+        if weights.shard.world_size > 1 and embedding.shape[-1] == s.embedding.shape[-1]:
+            self.embedding = PreparedEmbedding(embedding, metadata.token_ids, s.embedding,
+                session=session, name=name + ".embedding",
+                num_rows=metadata.live_counts[:1])
+        else:
+            self.embedding = PreparedShardedEmbedding(embedding, metadata.token_ids, s.local_embedding, s.embedding,
+                runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
+                num_rows=metadata.live_counts[:1])
         self.layers = []
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"

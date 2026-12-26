@@ -267,8 +267,9 @@ class _FunctionalPromptScoring:
 class PromptScoring:
     """Prompt-logprob outputs and their prepared communication channel."""
 
-    def __init__(self, capacity, device, *, frame, group=None, ipc=None, remote_runtime=None):
+    def __init__(self, capacity, device, *, frame, group=None, ipc=None, remote_runtime=None, workspace=None):
         self.outputs = PromptOutputs(capacity, device)
+        self.workspace = workspace
         self.frame = frame
         self.runtime = remote_runtime
         self.owns_runtime = False
@@ -286,13 +287,16 @@ class PromptScoring:
     def close(self):
         if self.owns_runtime:
             self.runtime.close()
+        self.workspace = None
 
     @classmethod
-    def allocate(cls, config, device, buffers, *, frame, group=None, ipc=None, runtime=None, coordinator=None):
+    def allocate(cls, config, device, buffers, *, frame, group=None, ipc=None, runtime=None, coordinator=None,
+                 workspace=None):
         if not config.prompt_logprobs:
             return None
         scoring = cls(config.prefill_chunk_size, device, frame=frame, group=group, ipc=ipc,
-            remote_runtime=runtime if coordinator is not None and coordinator.spans_hosts else None)
+            remote_runtime=runtime if coordinator is not None and coordinator.spans_hosts else None,
+            workspace=workspace)
         buffers.update(scoring.outputs.buffers())
         return scoring
 
@@ -306,10 +310,11 @@ class PromptScoring:
 
     def prepare(self, source, weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name,
                 logits_dtype=torch.bfloat16, workspace=None):
+        resolved_workspace = getattr(self, "workspace", None) if workspace is None else workspace
         operation = PreparedPromptScoring(source, weight, self.outputs, self.frame, vocabulary=vocabulary,
             valid_vocabulary=valid_vocabulary,
             rank=self.rank, runtime=self.runtime, session=session, coordinator=coordinator,
-            name=name, logits_dtype=logits_dtype, workspace=workspace)
+            name=name, logits_dtype=logits_dtype, workspace=resolved_workspace)
         return operation.functional(session=session)
 
 

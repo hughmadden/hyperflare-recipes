@@ -483,7 +483,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
-                                     runtime=collective, coordinator=coordinator)
+                                     runtime=collective, coordinator=coordinator, workspace=arena)
     forwards, signatures, metadata = {}, {}, {}
     batch_sizes = (batch_capacities(config.max_active) if config.benchmark_selection is None
                    else config.benchmark_selection.batches)

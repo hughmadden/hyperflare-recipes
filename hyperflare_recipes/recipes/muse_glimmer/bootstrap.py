@@ -399,6 +399,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         ipc=None if core_storage is None else core_storage.peer_storage,
         runtime=collective,
         coordinator=coordinator,
+        workspace=arena,
     )
     forwards, signatures, metadata = {}, {}, {}
     prefills = prefill_capacities(config.prefill_chunk_size)

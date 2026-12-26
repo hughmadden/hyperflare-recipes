@@ -383,7 +383,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             )
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     del manifest
     modes = serving_modes(config.dflash, config.mtp_only)
     count = (

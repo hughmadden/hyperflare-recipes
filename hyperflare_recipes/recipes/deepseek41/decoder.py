@@ -184,7 +184,7 @@ def _row_shard_dma_alignment(world: int) -> int:
 
 
 def _p2p_kv_gather_mode() -> str:
-    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', 'sync', or 'overlap')."""
+    """Resolve FLARE_SM89_P2P_KV_GATHER toggle ('auto', '0', '1'->sync, 'sync', or 'overlap')."""
     raw = sm89_env_raw("FLARE_SM89_P2P_KV_GATHER")
     if not raw or raw == "auto":
         return "auto"
@@ -192,7 +192,12 @@ def _p2p_kv_gather_mode() -> str:
         return "0"
     if raw == "sync":
         return "sync"
-    if raw in ("overlap", "1", "true", "on", "yes"):
+    if raw in ("1", "true", "on", "yes"):
+        # Legacy W2C boolean values meant synchronous P2P gather. Keep them as sync so
+        # existing launch scripts do not silently switch to the overlap path; overlap
+        # is strictly opt-in via the explicit word "overlap".
+        return "sync"
+    if raw == "overlap":
         return "overlap"
     raise ValueError(
         f"FLARE_SM89_P2P_KV_GATHER must be 'auto', '0', 'sync', or 'overlap', got {raw!r}"
@@ -11998,7 +12003,9 @@ class PreparedDecoder:
             else None
         )
         kv_is_separate_dma = bool(kv_runtime is not None and _is_dma_runtime(kv_runtime) and kv_runtime is not runtime)
-        p2p_kv_gather_enabled = _p2p_kv_gather_enabled(device=scratch.residual.device)
+        p2p_kv_gather_enabled = _p2p_kv_gather_enabled(
+            device=getattr(getattr(scratch, "residual", None), "device", None)
+        )
         kv_layer_runtime = (
             kv_runtime
             if (
@@ -12151,7 +12158,10 @@ class PreparedDecoder:
             pipelined_attn_hc = prev_defer_mlp_b and pipelined_ffn
             next_has_boundary = (self.packing is not None or self.encoder_only) and index + 1 == decoder_start
             next_engram_defer = False
-            engram_min_tokens = engram_allgather_min_tokens(scratch.residual.device, world_size=world)
+            engram_min_tokens = engram_allgather_min_tokens(
+                getattr(getattr(scratch, "residual", None), "device", torch.device("cpu")),
+                world_size=world,
+            )
             if (
                 layer_row_shard_dma
                 and not defer
@@ -12227,7 +12237,9 @@ class PreparedDecoder:
             layer_kv_factor = 1
             if pipelined_attn == "mla_wo" and "compressor" in layer.attention:
                 layer_kv_factor = 5 if ratios[index] == 2 else 2
-            kv_max_factor = _p2p_kv_gather_max_factor(device=scratch.residual.device)
+            kv_max_factor = _p2p_kv_gather_max_factor(
+                device=getattr(getattr(scratch, "residual", None), "device", None)
+            )
             layer_kv_runtime = (
                 kv_layer_runtime
                 if (
@@ -12970,6 +12982,7 @@ class PreparedDecoder:
                     coordinator=coordinator,
                     name=name + ".prompt",
                     logits_dtype=torch.float32,
+                    workspace=workspace,
                 )
             )
             self._prepare_head(

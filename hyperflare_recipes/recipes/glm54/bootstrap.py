@@ -879,6 +879,7 @@ def prepare_rank(
             ipc=ipc,
             runtime=collective,
             coordinator=coordinator,
+            workspace=arena,
         )
         graph_modes = serving_modes(config.mtp, config.mtp_only)
         terminal_capacities = set(

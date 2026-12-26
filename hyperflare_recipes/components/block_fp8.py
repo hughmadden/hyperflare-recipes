@@ -9,7 +9,6 @@ from dataclasses import dataclass
 import torch
 from b12x.gemm import blockscaled
 from b12x.preparation import PreparedCall, plan_from_handle, require_prepared
-from flashinfer.quantization import per_token_group_quant_8bit
 
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
@@ -31,6 +30,8 @@ class BlockFP8Weight:
 
 @torch.library.custom_op("flare::block_fp8_quantize_out", mutates_args=("quantized", "scales"))
 def _quantize_out(source: torch.Tensor, quantized: torch.Tensor, scales: torch.Tensor) -> None:
+    from flashinfer.quantization import per_token_group_quant_8bit
+
     per_token_group_quant_8bit(source, 128, out=(quantized, scales))
 
 

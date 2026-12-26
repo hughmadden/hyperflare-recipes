@@ -1989,8 +1989,25 @@ def _restore_dynamic_regions(unbacked_dynamic):
         unbacked_dynamic.pop()
 
 
-def _bind_reference_draft_heads(model, config):
-    if model.draft is None or (config.draft_head_quantization is None and config.markov_head_quantization is None):
+def _bind_reference_draft_heads(model, config, *, shared_mxfp8_head=None):
+    if shared_mxfp8_head is None:
+        shared_mxfp8_head = getattr(config, "shared_mxfp8_head", None)
+    if shared_mxfp8_head is None:
+        cfg_sm89 = getattr(config, "is_sm89", None)
+        if cfg_sm89 is None:
+            caps = getattr(config, "preparation_capabilities", None) or ()
+            devices = getattr(config, "devices", None) or ()
+            cfg_sm89 = (bool(caps) and all(cap == (8, 9) for cap in caps)) or (
+                (8, 9) in caps and _devices_are_sm89(devices)
+            )
+        shared_mxfp8_head = _sm89_shared_mxfp8_head_enabled(
+            sm89=bool(cfg_sm89),
+            world_size=len(getattr(config, "devices", None) or ()),
+        )
+    if model.draft is None or (
+            not shared_mxfp8_head
+            and config.draft_head_quantization is None
+            and config.markov_head_quantization is None):
         return
     if model.draft_head is not None or model.target_head is not None or model.markov_head is not None:
         return
@@ -1998,7 +2015,9 @@ def _bind_reference_draft_heads(model, config):
     from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 
     draft_head = target_head = None
-    if config.draft_head_quantization == "nvfp4":
+    if shared_mxfp8_head:
+        target_head = draft_head = mxfp8_draft_head(model.lm_head.weight)
+    elif config.draft_head_quantization == "nvfp4":
         draft_head = nvfp4_draft_head(model.lm_head.weight)
     elif config.draft_head_quantization == "mxfp8":
         draft_head = mxfp8_draft_head(model.lm_head.weight)
@@ -2025,6 +2044,10 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
 
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
+    if config.sm103 is not None and config.sm103.dynamic_mover is not None:
+        bind_worker = getattr(core_storage, "bind_worker_sm_count", None)
+        if callable(bind_worker):
+            bind_worker(config.sm103.dynamic_mover.worker_sm_count)
     if rank != 0 or group is not None or len(config.devices) != 1:
         raise ValueError("reference SM103 preparation requires one local GPU rank")
     snapshot = Path(snapshot).resolve()
@@ -3908,6 +3931,12 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
+        if shared_mxfp8_head:
+            tuning_payload["shared_mxfp8_head"] = True
+        if config.draft_head_quantization is not None:
+            tuning_payload["draft_head_quantization"] = config.draft_head_quantization
+        if config.markov_head_quantization is not None:
+            tuning_payload["markov_head_quantization"] = config.markov_head_quantization
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         if getattr(weights, "vision_host_region", None) is not None:
@@ -4144,7 +4173,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             l2_prefetch_guard.arm_extra(speculation)
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
-        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
+        ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     del manifest
     modes = serving_modes(config.dspark, config.mtp_only)
     has_terminal_op = _has_terminal_prefill_op()

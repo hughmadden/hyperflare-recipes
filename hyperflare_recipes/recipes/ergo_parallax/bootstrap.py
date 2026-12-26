@@ -538,7 +538,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 )
 
     scoring = PromptScoring.allocate(
-        config, device, buffers, frame=frame, group=None, ipc=None, runtime=None, coordinator=None
+        config, device, buffers, frame=frame, group=None, ipc=None, runtime=None, coordinator=None, workspace=arena
     )
     del manifest
 
