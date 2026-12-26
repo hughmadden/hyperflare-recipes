@@ -426,7 +426,7 @@ def packed_shapes(max_active, width, token_capacity, graph_budget, policy: DeepS
 def vocabulary_channels(config, sample_rows):
     policy = getattr(config, "policy", None)
     parallel = config.vocabulary_parallel_sampling
-    if len(config.devices) == 8 and parallel:
+    if len(getattr(config, "devices", ())) == 8 and parallel:
         return config.request_capacity, False
     rows = sample_rows
     if parallel and (policy is None or policy.memory.trim_vocab_gather):
@@ -1106,6 +1106,7 @@ class PreparationConfig(BasePreparationConfig):
             if (self.is_dfly2 or self.tiered_moe_offload.uses_shared_extents
                     or self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None):
                 raise ValueError("DeepSeek V4.1 TP8 requires resident experts without DFly2 or TrellisMX")
+        caps = self.preparation_capabilities
         resolved_sm89 = (
             bool(self.is_sm89)
             if self.is_sm89 is not None
@@ -3541,22 +3542,46 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 
 
 def _prepare_rank_impl(
-    snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
+    snapshot,
+    config,
+    *,
+    rank,
+    group,
+    progress=None,
+    core_storage=None,
+    _dcp_cleanup: list[object] | None = None,
 ):
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
     with _PreparedL2PrefetchGuard() as l2_prefetch_guard:
-        model = _prepare_rank_impl(
-            snapshot, config, rank=rank, group=group,
-            progress=progress, core_storage=core_storage,
+        model = _prepare_rank_body(
+            snapshot,
+            config,
+            rank=rank,
+            group=group,
+            progress=progress,
+            core_storage=core_storage,
+            _dcp_cleanup=_dcp_cleanup,
             l2_prefetch_guard=l2_prefetch_guard,
         )
         l2_prefetch_guard.disarm()
         return model
 
 
-def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, l2_prefetch_guard=None):
+def _prepare_rank_body(
+    snapshot,
+    config,
+    *,
+    rank,
+    group,
+    progress=None,
+    core_storage=None,
+    _dcp_cleanup: list[object] | None = None,
+    l2_prefetch_guard=None,
+):
+    if _dcp_cleanup is None:
+        _dcp_cleanup = []
     if l2_prefetch_guard is None:
         l2_prefetch_guard = _PreparedL2PrefetchGuard()
     if core_storage is None:
@@ -5218,7 +5243,7 @@ def _finalize_prepared_rank_model(
             embedding_tables=range(len(tables.sources)),
             steering=has_steering,
             copy_drafting=getattr(config, "copy_drafting", False),
-            dcp_degree=config.dcp_degree,
+            dcp_degree=getattr(config, "dcp_degree", 1),
             lora_slots=getattr(config, "lora_slots", 0),
             steering_profiles=getattr(config, "effective_steering_profiles", 0),
             router_bias_profiles=getattr(config, "router_bias_profiles", 0))}
@@ -5286,7 +5311,7 @@ def _finalize_prepared_rank_model(
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * layout.row_bytes,
         "pages": pages, "page_bytes": bytes_per_page, "page_tokens": page_tokens,
-        **({"dcp_degree": config.dcp_degree} if config.dcp_degree > 1 else {}),
+        **({"dcp_degree": getattr(config, "dcp_degree", 1)} if getattr(config, "dcp_degree", 1) > 1 else {}),
         "kv_bytes": pages * bytes_per_page, "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes,
         "graphs": len(graphs), "prefill_capacities": config.prefill_capacities,
         "indexer_query_rows": INDEXER_QUERY_ROWS,

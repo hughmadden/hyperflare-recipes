@@ -128,11 +128,38 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
     # Reset to SM120 for negative cases.
     _patch_cuda_arch(monkeypatch, capability=(12, 0))
 
-    # Non-prefill modes remain unfused.
-    for mode in ("decode", "verify", "draft"):
-        assert not ds_attention._supports_fused_mxfp8_wo(
+    # Draft always stays unfused even at wide head-token shapes.
+    assert not ds_attention._supports_fused_mxfp8_wo(
+        mode="draft", mla_tokens=64, heads=64,
+        output_weight=w_h64, angles=split_angles, device=cuda0,
+    )
+
+    # Wide-head (heads >= 32) decode and verify qualify for single-pass extend fusion
+    # once mla_tokens > 32 and mla_tokens * heads >= 1536 (e.g. 64H at M=64).
+    for mode in ("decode", "verify"):
+        assert ds_attention._supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=64, heads=64,
             output_weight=w_h64, angles=split_angles, device=cuda0,
+        )
+        assert not ds_attention._supports_fused_mxfp8_wo(
+            mode=mode, mla_tokens=32, heads=64,
+            output_weight=w_h64, angles=split_angles, device=cuda0,
+        )
+
+    # Narrow head partitions (heads < 32, e.g. TP4 16H / TP3 24H) keep decode unfused
+    # and require mla_tokens >= 128 for wide-verify fusion.
+    for heads, weights in ((16, w_tp4), (24, w_tp3)):
+        assert not ds_attention._supports_fused_mxfp8_wo(
+            mode="decode", mla_tokens=64, heads=heads,
+            output_weight=weights, angles=split_angles, device=cuda0,
+        )
+        assert not ds_attention._supports_fused_mxfp8_wo(
+            mode="verify", mla_tokens=64, heads=heads,
+            output_weight=weights, angles=split_angles, device=cuda0,
+        )
+        assert ds_attention._supports_fused_mxfp8_wo(
+            mode="verify", mla_tokens=128, heads=heads,
+            output_weight=weights, angles=split_angles, device=cuda0,
         )
 
     # Small M <= 32 stays on unfused a16_tc_gemv path.
@@ -222,7 +249,16 @@ def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypa
     mla_op.scratch_layout = (((4096,), torch.uint8),)
 
     wo_op = object.__new__(attention_output.PreparedGroupedOutputProjection)
-    wo_op.plan = SimpleNamespace(handle=2)
+    wo_op.plan = SimpleNamespace(
+        handle=2,
+        query=SimpleNamespace(
+            groups=groups,
+            group_width=group_width,
+            rank=1024,
+            hidden=hidden,
+            sfb_k_replicated=False,
+        ),
+    )
     wo_op.weights = _fake_wo_weights(groups=groups, group_width=group_width)
     wo_op.prequantized = True
     wo_op._fused_inv_rope = False

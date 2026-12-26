@@ -3034,6 +3034,7 @@ def test_copy_drafting_exported_widths_capacity_union_and_serving_contract(monke
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **kw: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 2 << 30))
+    monkeypatch.setattr(bootstrap, "device_memory_info", lambda device=None: (1 << 30, 2 << 30))
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
     monkeypatch.setattr(bootstrap, "release_unused", lambda: None)

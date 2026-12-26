@@ -37,7 +37,7 @@ import pytest
 import torch
 
 from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
-from ignition.components.contract import GraphSignature
+from ignition.preparation.execution import GraphSignature
 from ignition.parameters import ParameterContext
 
 from hyperflare_recipes.components import persistent_decode as pd_mod
@@ -498,13 +498,13 @@ def test_p0_4_eight_sm120_devices_are_not_misclassified_as_sm89():
     assert cfg_sm120.policy.prefill.packed_prefill_max_tokens is None
 
     # 8x SM120 must NOT trigger the SM89-only mla_compute_mode="auto" guard.
-    cfg_sm120_fp8_mla = bootstrap.PreparationConfig(
-        parameters=replace(ds41_recipe.RECIPE.parameters, mla_compute_mode="fp8"),
+    cfg_sm120_bf16_mla = bootstrap.PreparationConfig(
+        parameters=replace(ds41_recipe.RECIPE.parameters, mla_compute_mode="bf16"),
         devices=tuple(range(8)),
         preparation_capabilities=sm120_caps,
     )
-    assert cfg_sm120_fp8_mla.mla_compute_mode == "fp8"
-    assert cfg_sm120_fp8_mla.policy.memory.shared_vision_slab is False
+    assert cfg_sm120_bf16_mla.mla_compute_mode == "bf16"
+    assert cfg_sm120_bf16_mla.policy.memory.shared_vision_slab is False
 
     # Contrast: 8x SM89 (8, 9) devices DO resolve as SM89.
     cfg_sm89 = bootstrap.PreparationConfig(
@@ -543,7 +543,7 @@ def test_p0_4_eight_sm120_devices_are_not_misclassified_as_sm89():
 
 def test_vision_always_on_across_default_config_dcp_and_contract():
     default_params = ds41_recipe.RECIPE.parameters
-    assert default_params.image_concurrency > 0
+    assert default_params.vision is not None and default_params.vision.language_model_only is False
 
     cfg_default = bootstrap.PreparationConfig(
         parameters=default_params,

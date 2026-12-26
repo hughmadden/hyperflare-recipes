@@ -14665,79 +14665,96 @@ class PreparedDecoder:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         dev = metadata.token_ids.device
 
+        untrusted_spans = getattr(self, "untrusted_spans", None)
+        lora_overlay = getattr(self, "lora_overlay", None)
+        dynamic_steering = getattr(self, "dynamic_steering", None)
+        router_bias = getattr(self, "router_bias", None)
+        has_steer_profiles = (
+            dynamic_steering is not None and dynamic_steering.steer_profiles is not None
+        )
+        has_router_profiles = (
+            router_bias is not None and router_bias.router_profiles is not None
+        )
+        has_overlay_inputs = bool(
+            untrusted_spans is not None
+            or lora_overlay is not None
+            or has_steer_profiles
+            or has_router_profiles
+        )
+
         def _gather_overlay_token_inputs(cur_meta):
-            live_mask = cur_meta.positions >= 0
-            span_row_ids = (
-                cur_meta.request_slots
-                if getattr(cur_meta, "request_slots", None) is not None
-                else cur_meta.requests
-            )
-            cur_untrusted_mask = (
-                compute_untrusted_token_mask(
-                    self.untrusted_spans,
+            if not has_overlay_inputs:
+                return None, None, None, None
+            cur_untrusted_mask = None
+            if untrusted_spans is not None:
+                span_row_ids = (
+                    cur_meta.request_slots
+                    if getattr(cur_meta, "request_slots", None) is not None
+                    else cur_meta.requests
+                )
+                cur_untrusted_mask = compute_untrusted_token_mask(
+                    untrusted_spans,
                     span_row_ids,
                     cur_meta.positions,
                 )
-                if self.untrusted_spans is not None
-                else None
+            need_live_mask = bool(
+                lora_overlay is not None or has_steer_profiles or has_router_profiles
             )
+            live_mask = (cur_meta.positions >= 0) if need_live_mask else None
             cur_lora_params = None
-            if self.lora_overlay is not None:
+            if lora_overlay is not None:
                 req_slots, req_scales = gather_token_lora_params(
-                    self.lora_overlay.lora_slots,
-                    self.lora_overlay.lora_scales,
+                    lora_overlay.lora_slots,
+                    lora_overlay.lora_scales,
                     cur_meta.requests,
                     live_mask,
                 )
                 if (
                     cur_untrusted_mask is not None
-                    and self.lora_overlay.span_lora_slots is not None
-                    and self.lora_overlay.span_lora_scales is not None
+                    and lora_overlay.span_lora_slots is not None
+                    and lora_overlay.span_lora_scales is not None
                 ):
                     span_slots, span_scales = gather_token_span_lora_params(
-                        self.lora_overlay.span_lora_slots,
-                        self.lora_overlay.span_lora_scales,
+                        lora_overlay.span_lora_slots,
+                        lora_overlay.span_lora_scales,
                         cur_meta.requests,
                         cur_meta.positions,
-                        self.untrusted_spans,
+                        untrusted_spans,
                         untrusted_mask=cur_untrusted_mask,
                     )
                     span_gate = (
-                        (self.lora_overlay.lora_global_active[:1] != 0)
-                        & (self.untrusted_spans.obs_untrusted_active[:1] != 0)
+                        (lora_overlay.lora_global_active[:1] != 0)
+                        & (untrusted_spans.obs_untrusted_active[:1] != 0)
                     ).to(torch.int32)
                     cur_lora_params = (req_slots, req_scales, span_slots, span_scales, span_gate)
                 else:
                     cur_lora_params = (req_slots, req_scales)
             cur_steer_profiles = (
                 gather_token_profile_ids(
-                    self.dynamic_steering.steer_profiles,
+                    dynamic_steering.steer_profiles,
                     cur_meta.requests,
                     live_mask,
                 )
-                if (
-                    self.dynamic_steering is not None
-                    and self.dynamic_steering.steer_profiles is not None
-                )
+                if has_steer_profiles
                 else None
             )
             cur_router_profiles = (
                 gather_token_profile_ids(
-                    self.router_bias.router_profiles,
+                    router_bias.router_profiles,
                     cur_meta.requests,
                     live_mask,
                 )
-                if (
-                    self.router_bias is not None
-                    and self.router_bias.router_profiles is not None
-                )
+                if has_router_profiles
                 else None
             )
             return cur_untrusted_mask, cur_lora_params, cur_steer_profiles, cur_router_profiles
 
-        untrusted_mask, lora_params, steer_token_profiles, router_token_profiles = (
-            _gather_overlay_token_inputs(metadata)
-        )
+        if has_overlay_inputs:
+            untrusted_mask, lora_params, steer_token_profiles, router_token_profiles = (
+                _gather_overlay_token_inputs(metadata)
+            )
+        else:
+            untrusted_mask = lora_params = steer_token_profiles = router_token_profiles = None
         offload_runtime = getattr(self, "_offload_runtime", None)
         has_draft_ctx = draft_ctx is not None
         defer_l15_publish = bool(getattr(self, "defer_l15_engram_publish", False))
@@ -15051,9 +15068,12 @@ class PreparedDecoder:
                 if token_scale is not None:
                     token_scale = suffix.gather(token_scale)
                 metadata = suffix.metadata
-                untrusted_mask, lora_params, steer_token_profiles, router_token_profiles = (
-                    _gather_overlay_token_inputs(metadata)
-                )
+                if has_overlay_inputs:
+                    untrusted_mask, lora_params, steer_token_profiles, router_token_profiles = (
+                        _gather_overlay_token_inputs(metadata)
+                    )
+                else:
+                    untrusted_mask = lora_params = steer_token_profiles = router_token_profiles = None
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
                 boundary = state, attn_mix
                 selection = (

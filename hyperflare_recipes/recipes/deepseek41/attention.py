@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib
 import inspect
@@ -20,7 +21,6 @@ from b12x.attention import mla_compress
 from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 from b12x.quantization import mla_norm_mxfp8, mxfp8
-from hyperflare_recipes.components.stream_fork import forward_execution
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.sm89 import is_sm89
@@ -3185,6 +3185,7 @@ class PreparedAttention:
     dcp_tiled_mla = False
     dcp_tiled_persist_indices = False
     dcp_tiled_follower_reuse = False
+    lora_overlay = None
     dcp_tile_scratch_indices = None
     dcp_mla_tile_rows = 0
     dcp_gather_rows = 0
@@ -4791,7 +4792,7 @@ class PreparedAttention:
             extra["pad_rows"] = pad_rows
         if weights is not None:
             extra["weights"] = weights
-        if self.lora_overlay is None or lora_params is None:
+        if getattr(self, "lora_overlay", None) is None or lora_params is None:
             return self.output_projection(
                 attended,
                 positions=positions,
@@ -4831,18 +4832,20 @@ class PreparedAttention:
                 projected = qkv(source_shard, encoded_bases=qkv_encoded_bases)
         else:
             projected = qkv(source_shard)
-        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
-        self._apply_qkv_lora(
-            projected,
-            source_shard,
-            active_lora,
-            qkv_encoded=qkv_encoded,
-            prequantized=bool(
-                qkv_encoded is not None
-                and _is_quantized_projection(qkv)
-                and getattr(qkv, "encoded_layout", None) is not None
-            ),
-        )
+        if getattr(self, "lora_overlay", None) is not None:
+            active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+            if active_lora is not None:
+                self._apply_qkv_lora(
+                    projected,
+                    source_shard,
+                    active_lora,
+                    qkv_encoded=qkv_encoded,
+                    prequantized=bool(
+                        qkv_encoded is not None
+                        and _is_quantized_projection(qkv)
+                        and getattr(qkv, "encoded_layout", None) is not None
+                    ),
+                )
         encoded_bases = None
         angle_key = (bool(self.ratio), 0)
         layer_angles = (
@@ -4896,7 +4899,11 @@ class PreparedAttention:
     def _run_shard_qkv_core(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
                             on_norm_ready=None, on_kv_ready=None, before_q_b=None, q_b_weight=None,
                             quantize_swa_kv: bool = False, qkv_encoded=None, lora_params=None):
-        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+        active_lora = (
+            self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+            if getattr(self, "lora_overlay", None) is not None
+            else None
+        )
         query_low, window_values, layer_angles, encoded_bases = self._run_shard_qkv_norm(
             source_shard, indices=indices, shard_rows=shard_rows, half_idx=half_idx, shard_inputs=shard_inputs,
             quantize_swa_kv=quantize_swa_kv, qkv_encoded=qkv_encoded, lora_params=active_lora,
@@ -4908,7 +4915,8 @@ class PreparedAttention:
         if before_q_b is not None:
             before_q_b(query_low, window_values)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
-        self._apply_qb_lora(query, query_low, layer_angles, active_lora, encoded_bases=encoded_bases)
+        if active_lora is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qb_lora(query, query_low, layer_angles, active_lora, encoded_bases=encoded_bases)
         return query, query_low, window_values, layer_angles, encoded_bases
 
     def run_shard_qkv_q(self, source_shard, *, indices, shard_rows, half_idx=None, shard_inputs=None,
@@ -5038,7 +5046,11 @@ class PreparedAttention:
                 page_table=page_table, window=window,
                 positions=positions, cos_sin_cache=layer_angles,
             )
-            post_chunk = self._make_wo_lora_post_chunk(None, lora_params)
+            post_chunk = (
+                self._make_wo_lora_post_chunk(None, lora_params)
+                if (lora_params is not None and getattr(self, "lora_overlay", None) is not None)
+                else None
+            )
             return attended, self.output_projection(
                 attended, **({} if post_chunk is None else {"post_chunk": post_chunk})
             )
@@ -5122,8 +5134,10 @@ class PreparedAttention:
         """Complete deferred Half-B ``q_b`` (+ fallback ``index_q``) after Half-A MLA+Wo finishes."""
         query_low, encoded_bases, kv_pack_sh, iq_sh, iw_sh, layer_angles, idx_angles, iq_quant = pre_qb_state
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases, weight=q_b_weight)
-        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
-        self._apply_qb_lora(query, query_low, layer_angles, active_lora, encoded_bases=encoded_bases)
+        if getattr(self, "lora_overlay", None) is not None:
+            active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+            if active_lora is not None:
+                self._apply_qb_lora(query, query_low, layer_angles, active_lora, encoded_bases=encoded_bases)
         if self.selectors and iq_sh is None and iq_quant is None:
             iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
             iq_sh = self._project_index_q_with_rope(query_low, idx_angles, self.shard_tokens, encoded_bases=iq_bases)
@@ -5538,13 +5552,16 @@ class PreparedAttention:
     def run_output_projection_split(self, attended_or_scratch, *, wo_a, finish_wo_b_fn,
                                     positions=None, cos_sin_cache=None, pad_rows=None, lora_params=None):
         """Run WO-A, join ``wo_b`` via ``finish_wo_b_fn(wo_a_dep)``, then run WO-B."""
+        has_lora = lora_params is not None and getattr(self, "lora_overlay", None) is not None
         if getattr(self, "mla_fuses_mxfp8_wo", False):
-            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
+            pre_wo_a, post_chunk = (
+                self._make_prequantized_wo_lora_callbacks(lora_params) if has_lora else (None, None)
+            )
             return self.output_projection.run_prequantized_split(
                 attended_or_scratch, wo_a=wo_a, finish_wo_b_fn=finish_wo_b_fn, pad_rows=pad_rows,
                 **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
             )
-        post_chunk = self._make_wo_lora_post_chunk(cos_sin_cache, lora_params)
+        post_chunk = self._make_wo_lora_post_chunk(cos_sin_cache, lora_params) if has_lora else None
         return self.output_projection.run_split(
             attended_or_scratch, wo_a=wo_a, finish_wo_b_fn=finish_wo_b_fn,
             positions=positions, cos_sin_cache=cos_sin_cache, pad_rows=pad_rows,
@@ -5554,15 +5571,18 @@ class PreparedAttention:
     def run_output_projection(self, attended_or_scratch, *, positions=None, cos_sin_cache=None,
                               pad_rows=None, weights=None, lora_params=None):
         """Run WO from BF16 ``attended`` or fused prequantized ``wo_scratch`` / MXFP8 bases."""
+        has_lora = lora_params is not None and getattr(self, "lora_overlay", None) is not None
         if getattr(self, "fused_mxfp8_wo", False):
-            post_chunk = self._make_wo_lora_post_chunk(None, lora_params)
+            post_chunk = self._make_wo_lora_post_chunk(None, lora_params) if has_lora else None
             return self.output_projection(
                 attended_or_scratch,
                 **({} if weights is None else {"weights": weights}),
                 **({} if post_chunk is None else {"post_chunk": post_chunk}),
             )
         if getattr(self, "mla_fuses_mxfp8_wo", False):
-            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
+            pre_wo_a, post_chunk = (
+                self._make_prequantized_wo_lora_callbacks(lora_params) if has_lora else (None, None)
+            )
             return self.output_projection.run_prequantized(
                 attended_or_scratch, pad_rows=pad_rows, weights=weights,
                 **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
@@ -5583,7 +5603,11 @@ class PreparedAttention:
         """Write full half-chunk SWA KV cache [h, 512], then run rank-local [st, 64, 512] MLA + Wo."""
         if not getattr(self, "row_shard_attention", False):
             raise ValueError("run_shard_mla_wo requires row-sharded attention")
-        active_lora = self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+        active_lora = (
+            self._resolve_shard_lora_params(lora_params, shard_inputs, half_idx)
+            if getattr(self, "lora_overlay", None) is not None
+            else None
+        )
         attended = self.run_shard_mla_only(
             query_shard, window_values_full, metadata, selection,
             indices=indices, window_cache=window_cache, half_idx=half_idx,
@@ -5883,7 +5907,8 @@ class PreparedAttention:
             projected = qkv(source_half, encoded_bases=qkv_encoded_bases)
         else:
             projected = qkv(source_half)
-        self._apply_qkv_lora(projected, source_half, lora_params, qkv_encoded=qkv_encoded_bases)
+        if lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qkv_lora(projected, source_half, lora_params, qkv_encoded=qkv_encoded_bases)
         encoded_bases = None
         layer_angles = indices.angles[(bool(self.ratio), 0)][sl]
         if self.fused_qkv_norm_rope:
@@ -5908,7 +5933,8 @@ class PreparedAttention:
             if not fuse_kv:
                 self.angles.apply(window_values, layer_angles)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-        self._apply_qb_lora(query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases)
+        if lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qb_lora(query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases)
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
         selected, sel_cands, sel_counts = selection
         geometry = indices.compressed(self.ratio) if self.ratio else None
@@ -5963,7 +5989,11 @@ class PreparedAttention:
                 wo_handle=self.output_projection.plan.handle,
                 inv_rope_angles=layer_angles,
             )
-            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
+            pre_wo_a, post_chunk = (
+                self._make_prequantized_wo_lora_callbacks(lora_params)
+                if (lora_params is not None and getattr(self, "lora_overlay", None) is not None)
+                else (None, None)
+            )
             return self.output_projection.run_prequantized(
                 wo_scratch, pad_rows=pad_rows,
                 **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
@@ -6003,7 +6033,8 @@ class PreparedAttention:
         else:
             projected = qkv(source)
             qkv_encoded_bases = None
-        self._apply_qkv_lora(projected, source, lora_params, qkv_encoded=qkv_encoded_bases)
+        if lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qkv_lora(projected, source, lora_params, qkv_encoded=qkv_encoded_bases)
         encoded_bases = None
         layer_angles = indices.angles[(bool(self.ratio), 0)]
         if self.fused_qkv_norm_rope:
@@ -6031,7 +6062,8 @@ class PreparedAttention:
             source, query_low, indices.angles[(True, 0)], encoded_bases=encoded_bases,
         )
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-        self._apply_qb_lora(query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases)
+        if lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qb_lora(query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases)
         defer_window_write = side is not None and bool(self.ratio)
         if not defer_window_write:
             self.window_writer(window_values, indices.window_slots, cache=window_cache)
@@ -6255,7 +6287,11 @@ class PreparedAttention:
                 wo_handle=self.output_projection.plan.handle,
                 inv_rope_angles=layer_angles[sl],
             )
-            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(lora_params)
+            pre_wo_a, post_chunk = (
+                self._make_prequantized_wo_lora_callbacks(lora_params)
+                if (lora_params is not None and getattr(self, "lora_overlay", None) is not None)
+                else (None, None)
+            )
             return self.output_projection.run_prequantized(
                 wo_scratch, pad_rows=pad_rows,
                 **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
@@ -6291,648 +6327,668 @@ class PreparedAttention:
         )
         return output, records, selection
 
-    def _run(self, *args, **kwargs):
+    def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+             mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
+             prequant_qkv_bases=None, shard_inputs=None, dcp_recon_kv=None, dcp_recon_index=None,
+             wo_l2_prefetch=None, committed_selected_capture=None, lora_params=None):
         # The compiled artifact owns its execution scope, not the trace.
-        if torch.compiler.is_compiling() or (
-            getattr(self, "concurrent_query", None) is None
-            and getattr(self, "wo_l2_prefetch", None) is None
-            and kwargs.get("wo_l2_prefetch") is None
-        ):
-            return self._run_attention(*args, **kwargs)
-        with forward_execution(self, args, kwargs):
-            return self._run_attention(*args, **kwargs)
-
-    def _run_attention(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
-                       mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
-                       prequant_qkv_bases=None, shard_inputs=None, dcp_recon_kv=None, dcp_recon_index=None,
-                       wo_l2_prefetch=None, committed_selected_capture=None, lora_params=None):
-        if self.dcp_prefill_recon and dcp_recon_kv is None:
-            raise ValueError("dcp_recon_kv must be provided when active-KV prefill reconstruction is enabled")
-        if self.dcp_prefill_recon and self.dcp_index_recon is not None and dcp_recon_index is None:
-            raise ValueError("dcp_recon_index must be provided when active-index prefill reconstruction is enabled")
-        if prequant_qkv_bases is None:
-            prequant_qkv_bases = qkv_encoded_bases
-        m = metadata
-        indices = (
-            self.window_metadata(m, replay_start=replay_start)
-            if self.owns_window_metadata else indices
-        )
-        if window_cache is None:
-            if self.mode == "decode":
-                window_cache = self.window
-            else:
-                staging_page_size = getattr(self, "staging_page_size", self.window_page_size)
-                window_cache = torch.empty(
-                    (m.starts.numel(), staging_page_size * 528), dtype=torch.uint8, device=source.device,
+        scope = (
+            nullcontext()
+            if (
+                torch.compiler.is_compiling()
+                or (
+                    getattr(self, "concurrent_query", None) is None
+                    and getattr(self, "wo_l2_prefetch", None) is None
+                    and wo_l2_prefetch is None
                 )
-        if self.mode == "prefill":
-            gather_rows(self.window, m.state_rows, window_cache[:, : 128 * 528])
-
-        def rank_rows(tensor):
-            shard_rows = getattr(self, "shard_rows", None)
-            if shard_rows is None:
-                return tensor
-            return torch.index_select(tensor, 0, shard_rows)
-
-        def rank_page_table(table):
-            shard_rows = getattr(self, "shard_rows", None)
-            if shard_rows is None:
-                return table
-            return _slice_shard_page_table(table, shard_rows.shape[0], shard_rows)
-
-        qkv = self.projections["qkv_a"]
-        _is_qp = isinstance(QuantizedProjection, type) and isinstance(qkv, QuantizedProjection)
-        qkv_prequantized = (
-            prequant_qkv_bases is not None
-            and _is_qp
-            and getattr(qkv, "encoded_layout", None) is not None
-        )
-        if qkv_prequantized:
-            qkv_encoded_bases = prequant_qkv_bases
-        elif (
-            _is_quantized_projection(qkv)
-            and getattr(qkv, "encoded_layout", None) is not None
-            and getattr(qkv, "quantizer_plan", None) is not None
-        ):
-            qkv_encoded_bases = dense_bases_with_pads(qkv.encoded_layout, source.device, mma_pads)
-        else:
-            qkv_encoded_bases = None
-        encoded_bases = None
-        angle_key = (bool(self.use_compressed_rope), 0)
-        layer_angles = (
-            shard_inputs.angles[angle_key]
-            if shard_inputs is not None and angle_key in shard_inputs.angles
-            else rank_rows(indices.angles[angle_key])
-        )
-        window_indices = (
-            shard_inputs.window_indices
-            if shard_inputs is not None
-            else rank_rows(indices.window_indices)
-        )
-        window_lengths = (
-            shard_inputs.window_lengths
-            if shard_inputs is not None
-            else rank_rows(indices.window_lengths)
-        )
-        page_table = (
-            None
-            if (not self.ratio and not self.dfly_indexed)
-            else (
-                shard_inputs.page_table
-                if shard_inputs is not None and shard_inputs.page_table is not None
-                else rank_page_table(m.token_page_table)
+            )
+            else forward_execution(
+                self, source, metadata, selection, indices, replay_start, window_cache,
+                mma_pads, pad_rows, after_q_b, qkv_encoded_bases, prequant_qkv_bases,
+                shard_inputs, dcp_recon_kv, dcp_recon_index, wo_l2_prefetch,
+                committed_selected_capture, lora_params,
             )
         )
-        active_lora_params = self._resolve_shard_lora_params(lora_params, shard_inputs)
-        kv_rotated = False
-        swa_written = False
-        if self.split_k_norm:
-            write_qbf = bool(self.selectors and not self.index_query_uses_norm_quant)
-            if self.fuse_window_writer and window_cache is not None:
-                projected, query_low, window_values, encoded_bases = self.norm_quant.project_and_normalize(
-                    qkv, source, qkv_encoded_bases, mma_pads=mma_pads,
-                    angles=layer_angles, write_projected=False,
-                    write_qbf=write_qbf, prequantized=qkv_prequantized,
-                    swa_cache=window_cache, swa_slots=indices.window_slots,
-                    swa_page_size=getattr(self, "staging_page_size", self.window_page_size), write_kv=False,
-                )
-                swa_written = True
-            else:
-                projected, query_low, window_values, encoded_bases = self.norm_quant.project_and_normalize(
-                    qkv, source, qkv_encoded_bases, mma_pads=mma_pads,
-                    angles=layer_angles, write_projected=False,
-                    write_qbf=write_qbf, prequantized=qkv_prequantized,
-                )
-            kv_rotated = True
-        else:
-            if _is_quantized_projection(qkv):
-                if qkv_prequantized and getattr(qkv, "quantizer_plan", None) is not None:
-                    projected = qkv(source, encoded_bases=qkv_encoded_bases, prequantized=True)
+        with scope:
+            if self.dcp_prefill_recon and dcp_recon_kv is None:
+                raise ValueError("dcp_recon_kv must be provided when active-KV prefill reconstruction is enabled")
+            if self.dcp_prefill_recon and self.dcp_index_recon is not None and dcp_recon_index is None:
+                raise ValueError("dcp_recon_index must be provided when active-index prefill reconstruction is enabled")
+            if prequant_qkv_bases is None:
+                prequant_qkv_bases = qkv_encoded_bases
+            m = metadata
+            indices = (
+                self.window_metadata(m, replay_start=replay_start)
+                if self.owns_window_metadata else indices
+            )
+            if window_cache is None:
+                if self.mode == "decode":
+                    window_cache = self.window
                 else:
-                    projected = qkv(source, encoded_bases=qkv_encoded_bases)
-            else:
-                projected = qkv(source)
-            self._apply_qkv_lora(
-                projected,
-                source,
-                active_lora_params,
-                qkv_encoded=qkv_encoded_bases,
-                prequantized=bool(qkv_prequantized),
+                    staging_page_size = getattr(self, "staging_page_size", self.window_page_size)
+                    window_cache = torch.empty(
+                        (m.starts.numel(), staging_page_size * 528), dtype=torch.uint8, device=source.device,
+                    )
+            if self.mode == "prefill":
+                gather_rows(self.window, m.state_rows, window_cache[:, : 128 * 528])
+
+            def rank_rows(tensor):
+                shard_rows = getattr(self, "shard_rows", None)
+                if shard_rows is None:
+                    return tensor
+                return torch.index_select(tensor, 0, shard_rows)
+
+            def rank_page_table(table):
+                shard_rows = getattr(self, "shard_rows", None)
+                if shard_rows is None:
+                    return table
+                return _slice_shard_page_table(table, shard_rows.shape[0], shard_rows)
+
+            qkv = self.projections["qkv_a"]
+            _is_qp = isinstance(QuantizedProjection, type) and isinstance(qkv, QuantizedProjection)
+            qkv_prequantized = (
+                prequant_qkv_bases is not None
+                and _is_qp
+                and getattr(qkv, "encoded_layout", None) is not None
             )
-            if self.fused_qkv_norm_rope:
-                query_low, window_values = _q_kv_norm_rope(
-                    projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps,
+            if qkv_prequantized:
+                qkv_encoded_bases = prequant_qkv_bases
+            elif (
+                _is_quantized_projection(qkv)
+                and getattr(qkv, "encoded_layout", None) is not None
+                and getattr(qkv, "quantizer_plan", None) is not None
+            ):
+                qkv_encoded_bases = dense_bases_with_pads(qkv.encoded_layout, source.device, mma_pads)
+            else:
+                qkv_encoded_bases = None
+            encoded_bases = None
+            angle_key = (bool(self.use_compressed_rope), 0)
+            layer_angles = (
+                shard_inputs.angles[angle_key]
+                if shard_inputs is not None and angle_key in shard_inputs.angles
+                else rank_rows(indices.angles[angle_key])
+            )
+            window_indices = (
+                shard_inputs.window_indices
+                if shard_inputs is not None
+                else rank_rows(indices.window_indices)
+            )
+            window_lengths = (
+                shard_inputs.window_lengths
+                if shard_inputs is not None
+                else rank_rows(indices.window_lengths)
+            )
+            page_table = (
+                None
+                if (not self.ratio and not self.dfly_indexed)
+                else (
+                    shard_inputs.page_table
+                    if shard_inputs is not None and shard_inputs.page_table is not None
+                    else rank_page_table(m.token_page_table)
                 )
-                kv_rotated = True
-            elif self.norm_quant is None:
-                query_low = self.query_norm(projected[:, :1280])
-                window_values = None
-            elif getattr(self, "norm_quant_fused_kv_rope", False):
-                query_low, window_values, encoded_bases = (
-                    self.norm_quant(projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:])
-                    if mma_pads is None
-                    else self.norm_quant(projected, mma_pads=mma_pads,
-                                         cos=layer_angles[:, :32], sin=layer_angles[:, 32:])
-                )
+            )
+            active_lora_params = (
+                self._resolve_shard_lora_params(lora_params, shard_inputs)
+                if getattr(self, "lora_overlay", None) is not None
+                else None
+            )
+            kv_rotated = False
+            swa_written = False
+            if self.split_k_norm:
+                write_qbf = bool(self.selectors and not self.index_query_uses_norm_quant)
+                if self.fuse_window_writer and window_cache is not None:
+                    projected, query_low, window_values, encoded_bases = self.norm_quant.project_and_normalize(
+                        qkv, source, qkv_encoded_bases, mma_pads=mma_pads,
+                        angles=layer_angles, write_projected=False,
+                        write_qbf=write_qbf, prequantized=qkv_prequantized,
+                        swa_cache=window_cache, swa_slots=indices.window_slots,
+                        swa_page_size=getattr(self, "staging_page_size", self.window_page_size), write_kv=False,
+                    )
+                    swa_written = True
+                else:
+                    projected, query_low, window_values, encoded_bases = self.norm_quant.project_and_normalize(
+                        qkv, source, qkv_encoded_bases, mma_pads=mma_pads,
+                        angles=layer_angles, write_projected=False,
+                        write_qbf=write_qbf, prequantized=qkv_prequantized,
+                    )
                 kv_rotated = True
             else:
-                fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
-                if fuse_kv:
-                    query_low, window_values, encoded_bases = (
-                        self.norm_quant(projected, angles=layer_angles)
-                        if mma_pads is None
-                        else self.norm_quant(projected, mma_pads=mma_pads, angles=layer_angles)
-                    )
+                if _is_quantized_projection(qkv):
+                    if qkv_prequantized and getattr(qkv, "quantizer_plan", None) is not None:
+                        projected = qkv(source, encoded_bases=qkv_encoded_bases, prequantized=True)
+                    else:
+                        projected = qkv(source, encoded_bases=qkv_encoded_bases)
                 else:
-                    query_low, window_values, encoded_bases = (
-                        self.norm_quant(projected)
-                        if mma_pads is None
-                        else self.norm_quant(projected, mma_pads=mma_pads)
+                    projected = qkv(source)
+                if active_lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+                    self._apply_qkv_lora(
+                        projected,
+                        source,
+                        active_lora_params,
+                        qkv_encoded=qkv_encoded_bases,
+                        prequantized=bool(qkv_prequantized),
                     )
-                kv_rotated = fuse_kv
+                if self.fused_qkv_norm_rope:
+                    query_low, window_values = _q_kv_norm_rope(
+                        projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps,
+                    )
+                    kv_rotated = True
+                elif self.norm_quant is None:
+                    query_low = self.query_norm(projected[:, :1280])
+                    window_values = None
+                elif getattr(self, "norm_quant_fused_kv_rope", False):
+                    query_low, window_values, encoded_bases = (
+                        self.norm_quant(projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:])
+                        if mma_pads is None
+                        else self.norm_quant(projected, mma_pads=mma_pads,
+                                             cos=layer_angles[:, :32], sin=layer_angles[:, 32:])
+                    )
+                    kv_rotated = True
+                else:
+                    fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
+                    if fuse_kv:
+                        query_low, window_values, encoded_bases = (
+                            self.norm_quant(projected, angles=layer_angles)
+                            if mma_pads is None
+                            else self.norm_quant(projected, mma_pads=mma_pads, angles=layer_angles)
+                        )
+                    else:
+                        query_low, window_values, encoded_bases = (
+                            self.norm_quant(projected)
+                            if mma_pads is None
+                            else self.norm_quant(projected, mma_pads=mma_pads)
+                        )
+                    kv_rotated = fuse_kv
 
-        pending = None
-        if self.concurrent_query is not None:
-            aux_anchor = (
-                projected
-                if (not self.split_k_norm and not self.fused_qkv_norm_rope and self.norm_quant is None)
-                else (window_cache if swa_written else window_values)
+            pending = None
+            if self.concurrent_query is not None:
+                aux_anchor = (
+                    projected
+                    if (not self.split_k_norm and not self.fused_qkv_norm_rope and self.norm_quant is None)
+                    else (window_cache if swa_written else window_values)
+                )
+                pending = self.concurrent_query.start(
+                    query_low, source, None if self.mla_fused_q_rope else layer_angles,
+                    index_angles=indices.angles[(True, 0)] if self.concurrent_query.has_indexer else None,
+                    encoded_bases=encoded_bases,
+                    anchors=(aux_anchor,),
+                )
+
+            side_runs_selector = bool(
+                self.index_side is not None
+                and getattr(self.index_side, "runs_selector", False)
+                and self.ratio
+                and selection[1] is not None
+                and selection[2] is not None
             )
-            pending = self.concurrent_query.start(
-                query_low, source, None if self.mla_fused_q_rope else layer_angles,
-                index_angles=indices.angles[(True, 0)] if self.concurrent_query.has_indexer else None,
+            side_selector_inputs = None
+            if side_runs_selector:
+                sel_geom = indices.compressed(self.ratio)
+                side_selector_inputs = (
+                    m.token_page_table, sel_geom.lengths, sel_geom.active_width,
+                    selection[1], selection[2], m.page_table, m.query_start_loc,
+                )
+            side = None if self.index_side is None else self.index_side.start(
+                source, query_low, indices.angles[(True, 0)],
                 encoded_bases=encoded_bases,
-                anchors=(aux_anchor,),
+                **({} if side_selector_inputs is None else {"selector_inputs": side_selector_inputs}),
             )
 
-        side_runs_selector = bool(
-            self.index_side is not None
-            and getattr(self.index_side, "runs_selector", False)
-            and self.ratio
-            and selection[1] is not None
-            and selection[2] is not None
-        )
-        side_selector_inputs = None
-        if side_runs_selector:
-            sel_geom = indices.compressed(self.ratio)
-            side_selector_inputs = (
-                m.token_page_table, sel_geom.lengths, sel_geom.active_width,
-                selection[1], selection[2], m.page_table, m.query_start_loc,
-            )
-        side = None if self.index_side is None else self.index_side.start(
-            source, query_low, indices.angles[(True, 0)],
-            encoded_bases=encoded_bases,
-            **({} if side_selector_inputs is None else {"selector_inputs": side_selector_inputs}),
-        )
+            if not kv_rotated:
+                if self.window_norm is not None:
+                    window_values = self.window_norm(projected[:, 1280:])
+                self.angles.apply(window_values, layer_angles)
 
-        if not kv_rotated:
-            if self.window_norm is not None:
-                window_values = self.window_norm(projected[:, 1280:])
-            self.angles.apply(window_values, layer_angles)
-
-        cr_window_gather = getattr(self, "cr_window_gather", None)
-        if cr_window_gather is not None:
-            win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
-            pending_window = cr_window_gather.start(window_values, anchors=win_anchors)
-            query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-            self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
-            window_values_full = cr_window_gather.finish(pending_window, query)
-            if after_q_b is not None:
-                after_q_b(query)
-                after_q_b = None
-        else:
-            if self.concurrent_query is None:
+            cr_window_gather = getattr(self, "cr_window_gather", None)
+            if cr_window_gather is not None:
+                win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
+                pending_window = cr_window_gather.start(window_values, anchors=win_anchors)
                 query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
-                self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
+                if active_lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+                    self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
+                window_values_full = cr_window_gather.finish(pending_window, query)
                 if after_q_b is not None:
                     after_q_b(query)
                     after_q_b = None
-            window_gather = getattr(self, "window_gather", None)
-            window_values_full = window_values if window_gather is None else window_gather(window_values)
+            else:
+                if self.concurrent_query is None:
+                    query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+                    if active_lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+                        self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
+                    if after_q_b is not None:
+                        after_q_b(query)
+                        after_q_b = None
+                window_gather = getattr(self, "window_gather", None)
+                window_values_full = window_values if window_gather is None else window_gather(window_values)
 
-        defer_window_write = (
-            not swa_written
-            and not side_runs_selector
-            and self.concurrent_query is None
-            and side is not None
-            and bool(self.ratio)
-        )
-        writer_has_history = (
-            getattr(self.window_writer, "history", None) is not None
-            if hasattr(self.window_writer, "history")
-            else self.mode in ("verify", "draft")
-        )
-        if not swa_written and not defer_window_write:
-            self.window_writer(
-                window_values_full, indices.window_slots,
-                history_rows=m.state_rows if writer_has_history else None,
-                cache=window_cache,
+            defer_window_write = (
+                not swa_written
+                and not side_runs_selector
+                and self.concurrent_query is None
+                and side is not None
+                and bool(self.ratio)
             )
+            writer_has_history = (
+                getattr(self.window_writer, "history", None) is not None
+                if hasattr(self.window_writer, "history")
+                else self.mode in ("verify", "draft")
+            )
+            if not swa_written and not defer_window_write:
+                self.window_writer(
+                    window_values_full, indices.window_slots,
+                    history_rows=m.state_rows if writer_has_history else None,
+                    cache=window_cache,
+                )
 
-        dependency = query if (swa_written and side_runs_selector) else window_cache
-        selected, candidates, candidate_counts = selection
-        dcp_gathered_kv = (
-            dcp_recon_kv
-            if self.dcp_prefill_recon
-            else (self.dcp_consumer_kv_view if (self.dcp_enabled and not self.dcp_tiled_mla) else None)
-        )
-        obs_selected = selected
-        records = None
-        joined_query = False
-        index_lengths = None
-        if self.ratio:
-            geometry = indices.compressed(self.ratio)
-            if (shard_inputs is not None
-                    and isinstance(shard_inputs.compressed_lengths, dict)
-                    and self.ratio in shard_inputs.compressed_lengths):
-                lengths = shard_inputs.compressed_lengths[self.ratio]
-            elif shard_inputs is not None and isinstance(shard_inputs.compressed_lengths, torch.Tensor):
-                lengths = shard_inputs.compressed_lengths
-            else:
-                lengths = rank_rows(geometry.lengths)
-            if (shard_inputs is not None
-                    and isinstance(shard_inputs.index_lengths, dict)
-                    and self.ratio in shard_inputs.index_lengths):
-                index_lengths = shard_inputs.index_lengths[self.ratio]
-            elif shard_inputs is not None and isinstance(shard_inputs.index_lengths, torch.Tensor):
-                index_lengths = shard_inputs.index_lengths
-            else:
-                index_lengths = rank_rows(geometry.index_lengths)
-            global_dep = None
-            if self.global_kv is not None:
-                kv_gates = None if side is None else self.index_side.gates(side)
-                records = self.global_kv(
-                    source, self.selectors[0], m, geometry,
-                    **({} if kv_gates is None else {"gates": kv_gates}),
-                    angles=indices.angles[(True, self.ratio)],
-                )
-                global_dep = self.selectors[0].cache
-            if self.dcp_prefill_recon and self.dcp_latent_recon is not None:
-                base_deps = tuple(d for d in (self.dcp_latent_cache, global_dep, dependency) if d is not None)
-                recon_dep = self.dcp_latent_recon.reconstruct_full(
-                    self.dcp_latent_cache,
-                    m.page_table,
-                    m.positions,
-                    dcp_recon_kv,
-                    dependencies=base_deps,
-                )
-                if self.dcp_index_recon is not None:
-                    recon_dep = self.dcp_index_recon.reconstruct_full(
-                        self.selectors[0].cache,
+            dependency = query if (swa_written and side_runs_selector) else window_cache
+            selected, candidates, candidate_counts = selection
+            dcp_gathered_kv = (
+                dcp_recon_kv
+                if self.dcp_prefill_recon
+                else (self.dcp_consumer_kv_view if (self.dcp_enabled and not self.dcp_tiled_mla) else None)
+            )
+            obs_selected = selected
+            records = None
+            joined_query = False
+            index_lengths = None
+            if self.ratio:
+                geometry = indices.compressed(self.ratio)
+                if (shard_inputs is not None
+                        and isinstance(shard_inputs.compressed_lengths, dict)
+                        and self.ratio in shard_inputs.compressed_lengths):
+                    lengths = shard_inputs.compressed_lengths[self.ratio]
+                elif shard_inputs is not None and isinstance(shard_inputs.compressed_lengths, torch.Tensor):
+                    lengths = shard_inputs.compressed_lengths
+                else:
+                    lengths = rank_rows(geometry.lengths)
+                if (shard_inputs is not None
+                        and isinstance(shard_inputs.index_lengths, dict)
+                        and self.ratio in shard_inputs.index_lengths):
+                    index_lengths = shard_inputs.index_lengths[self.ratio]
+                elif shard_inputs is not None and isinstance(shard_inputs.index_lengths, torch.Tensor):
+                    index_lengths = shard_inputs.index_lengths
+                else:
+                    index_lengths = rank_rows(geometry.index_lengths)
+                global_dep = None
+                if self.global_kv is not None:
+                    kv_gates = None if side is None else self.index_side.gates(side)
+                    records = self.global_kv(
+                        source, self.selectors[0], m, geometry,
+                        **({} if kv_gates is None else {"gates": kv_gates}),
+                        angles=indices.angles[(True, self.ratio)],
+                    )
+                    global_dep = self.selectors[0].cache
+                if self.dcp_prefill_recon and self.dcp_latent_recon is not None:
+                    base_deps = tuple(d for d in (self.dcp_latent_cache, global_dep, dependency) if d is not None)
+                    recon_dep = self.dcp_latent_recon.reconstruct_full(
+                        self.dcp_latent_cache,
                         m.page_table,
                         m.positions,
-                        dcp_recon_index,
-                        dependencies=(recon_dep, self.selectors[0].cache),
+                        dcp_recon_kv,
+                        dependencies=base_deps,
                     )
-                global_dep = recon_dep
-            if self.selectors:
-                is_producer = (
-                    self.is_candidate_producer
-                    if self.is_candidate_producer is not None
-                    else (self.layer == self.candidate_source)
-                )
-                if side_runs_selector:
-                    if (
-                        after_q_b is not None
-                        and self.concurrent_query is not None
-                        and getattr(self, "dsa_mhc_early_start", False)
-                        and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
-                    ):
-                        after_q_b(query_low)
-                        after_q_b = None
-                    if self.dcp_enabled:
-                        # Join ds41-index back to the main stream before DCP collectives.
-                        local_sel, local_scores = self.index_side.finish_selected(side, dependency)
-                        selected, candidates, candidate_counts, dcp_gathered_kv = self._dcp_merge_and_gather(
-                            local_sel,
-                            local_scores,
-                            metadata=m,
-                            local_lengths=lengths,
-                            active_rows=(rank_rows(m.positions) >= 0).contiguous(),
-                            is_producer=False,
-                            candidates=candidates,
-                            candidate_counts=candidate_counts,
-                            gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
-                            selected_out=selected,
-                            dependencies=(local_sel,),
+                    if self.dcp_index_recon is not None:
+                        recon_dep = self.dcp_index_recon.reconstruct_full(
+                            self.selectors[0].cache,
+                            m.page_table,
+                            m.positions,
+                            dcp_recon_index,
+                            dependencies=(recon_dep, self.selectors[0].cache),
                         )
-                    else:
-                        selected = self.index_side.finish_selected(side, dependency)
-                    dependency = selected
-                else:
-                    quantized_list = None
-                    if self.concurrent_query is not None and self.concurrent_query.has_indexer:
-                        iq_flat, index_weights, quantized_list = self.concurrent_query.finish_indexer(
-                            pending, window_cache, global_dependency=global_dep,
-                        )
-                        index_query = iq_flat.view(source.shape[0], 32, 128)
-                    elif side is not None:
-                        index_dep = (
-                            (query if defer_window_write else window_cache)
-                            if records is None
-                            else (records[1] if records[1] is not None else records[0])
-                        )
-                        index_query, index_weights, quantized_list = self.index_side.finish(side, index_dep)
-                    else:
-                        index_layer_angles = (
-                            shard_inputs.angles[(True, 0)]
-                            if shard_inputs is not None and (True, 0) in shard_inputs.angles
-                            else rank_rows(indices.angles[(True, 0)])
-                        )
-                        iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
-                        index_query = self._project_index_q_with_rope(
-                            query_low, index_layer_angles, query_low.shape[0],
-                            **({} if iq_bases is None else {"encoded_bases": iq_bases}),
-                        )
-                        index_weights = self.index_weight(source)
-
-                    use_req_table = getattr(self, "use_request_page_table", False)
-                    use_req_any = use_req_table and any(
-                        getattr(sel, "uses_multiquery", False) for sel in self.selectors
+                    global_dep = recon_dep
+                if self.selectors:
+                    is_producer = (
+                        self.is_candidate_producer
+                        if self.is_candidate_producer is not None
+                        else (self.layer == self.candidate_source)
                     )
-                    selector_req_ids = (
-                        (
-                            shard_inputs.requests
-                            if shard_inputs is not None and shard_inputs.requests is not None
-                            else rank_rows(m.requests)
-                        )[: source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
-                        if use_req_any else None
-                    )
-                    if self.dcp_prefill_recon:
-                        pages_sel = self._dcp_identity_page_table
-                        lengths_sel = dcp_global_record_counts(rank_rows(m.positions), self.ratio)
-                        active_sel = dcp_global_record_counts(m.positions, self.ratio).amax().view(1)
-                    else:
-                        pages_sel, lengths_sel = page_table, lengths
-                        active_sel = geometry.active_width
-                    step = self.indexer_query_rows
-                    if quantized_list is None and len(self.selectors) > 1 and index_query.is_cuda:
-                        iq_rows = index_query.shape[0]
-                        q_mxfp4_all = torch.empty((iq_rows, 32, 64), dtype=torch.uint8, device=source.device)
-                        q_scales_all = torch.empty((iq_rows, 32, 4), dtype=torch.uint8, device=source.device)
-                        _index_quantize(index_query, q_mxfp4_all, q_scales_all, self.selectors[0].plan.handle)
-                        quantized_list = tuple(
-                            (
-                                q_mxfp4_all[i * step : min(iq_rows, (i + 1) * step)],
-                                q_scales_all[i * step : min(iq_rows, (i + 1) * step)],
+                    if side_runs_selector:
+                        if (
+                            after_q_b is not None
+                            and self.concurrent_query is not None
+                            and getattr(self, "dsa_mhc_early_start", False)
+                            and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
+                        ):
+                            after_q_b(query_low)
+                            after_q_b = None
+                        if self.dcp_enabled:
+                            # Join ds41-index back to the main stream before DCP collectives.
+                            local_sel, local_scores = self.index_side.finish_selected(side, dependency)
+                            selected, candidates, candidate_counts, dcp_gathered_kv = self._dcp_merge_and_gather(
+                                local_sel,
+                                local_scores,
+                                metadata=m,
+                                local_lengths=lengths,
+                                active_rows=(rank_rows(m.positions) >= 0).contiguous(),
+                                is_producer=False,
+                                candidates=candidates,
+                                candidate_counts=candidate_counts,
+                                gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
+                                selected_out=selected,
+                                dependencies=(local_sel,),
                             )
-                            for i in range(len(self.selectors))
-                        )
-                    if (
-                        after_q_b is not None
-                        and self.concurrent_query is not None
-                        and getattr(self, "dsa_mhc_early_start", False)
-                        and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
-                    ):
-                        early_anchor = query if joined_query else index_query
-                        after_q_b(early_anchor)
-                        after_q_b = None
-
-                    uses_cands = (
-                        self.uses_candidates
-                        if self.uses_candidates is not None
-                        else (self.layer > self.candidate_source)
-                    )
-                    dcp_local_merge = bool(self.dcp_enabled and not self.dcp_prefill_recon)
-                    if dcp_local_merge and is_producer and indices.force_newest_rows is None:
-                        raise ValueError(
-                            f"DeepSeek V4.1 DCP candidate-producer layer {self.layer} requires indices.force_newest_rows"
-                        )
-                    outputs, score_outputs, candidate_outputs, count_outputs = [], [], [], []
-                    blk_idx_outputs, blk_sc_outputs = [], []
-                    for ordinal, selector in enumerate(self.selectors):
-                        first = ordinal * step
-                        last = min(index_query.shape[0], first + step)
-                        use_req = use_req_table and getattr(selector, "uses_multiquery", False)
-                        dcp_call_kw = {}
-                        if dcp_local_merge and is_producer:
-                            dcp_call_kw["force_newest_rows"] = rank_rows(indices.force_newest_rows)[first:last]
-                        elif self.dcp_prefill_recon:
-                            dcp_call_kw["cache"] = dcp_recon_index
-                        sel_pages_chunk = (
-                            pages_sel.expand(last - first, -1)
-                            if self.dcp_prefill_recon
-                            else (m.page_table if use_req else pages_sel[first:last])
-                        )
-                        result = selector(
-                            index_query[first:last], index_weights[first:last],
-                            sel_pages_chunk,
-                            lengths_sel[first:last], active_sel,
-                            candidates=candidates[first:last] if uses_cands else None,
-                            counts=candidate_counts[first:last] if uses_cands else None,
-                            quantized=None if quantized_list is None else quantized_list[ordinal],
-                            request_ids=None if (not use_req or self.dcp_prefill_recon) else selector_req_ids[first:last],
-                            **dcp_call_kw,
-                        )
-                        if dcp_local_merge and is_producer:
-                            out_idx, out_sc, next_candidates, next_counts, blk_idx, blk_sc = result
-                            outputs.append(out_idx)
-                            score_outputs.append(out_sc)
-                            candidate_outputs.append(next_candidates)
-                            count_outputs.append(next_counts)
-                            blk_idx_outputs.append(blk_idx)
-                            blk_sc_outputs.append(blk_sc)
-                        elif dcp_local_merge:
-                            out_idx, out_sc = result
-                            outputs.append(out_idx)
-                            score_outputs.append(out_sc)
-                        elif is_producer:
-                            result, next_candidates, next_counts = result
-                            candidate_outputs.append(next_candidates)
-                            count_outputs.append(next_counts)
-                            outputs.append(result)
                         else:
-                            outputs.append(result)
-                    sel_dst_run = selected
-                    selected = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
-                    if dcp_local_merge:
-                        local_scores = score_outputs[0] if len(score_outputs) == 1 else torch.cat(score_outputs, dim=0)
-                        local_blk_idx = (
-                            (blk_idx_outputs[0] if len(blk_idx_outputs) == 1 else torch.cat(blk_idx_outputs, dim=0))
-                            if is_producer else None
-                        )
-                        local_blk_sc = (
-                            (blk_sc_outputs[0] if len(blk_sc_outputs) == 1 else torch.cat(blk_sc_outputs, dim=0))
-                            if is_producer else None
-                        )
-                        selected, candidates, candidate_counts, dcp_gathered_kv = self._dcp_merge_and_gather(
-                            selected,
-                            local_scores,
-                            metadata=m,
-                            local_lengths=lengths_sel,
-                            active_rows=(rank_rows(m.positions) >= 0).contiguous(),
-                            is_producer=is_producer,
-                            local_block_indices=local_blk_idx,
-                            local_block_scores=local_blk_sc,
-                            candidates=candidates,
-                            candidate_counts=candidate_counts,
-                            gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
-                            selected_out=sel_dst_run,
-                            dependencies=(selected,),
-                        )
-                    elif is_producer:
-                        candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
-                        candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
-                    dependency = selected
-                obs_selected = selected
-                if committed_selected_capture is not None and obs_selected is not None:
-                    is_functional = (
-                        all(sel.arguments is None for sel in self.selectors)
-                        if self.selectors
-                        else True
-                    )
-                    captured_sel = obs_selected if is_functional else obs_selected.clone()
-                    committed_selected_capture.append((captured_sel, getattr(self, "shard_rows", None)))
-                if getattr(self, "dedup_map_indexed", False) and selected is not None and selected.is_cuda:
-                    use_req_pt_r = getattr(self, "mla_uses_request_page_table", False)
-                    map_pt_r = m.page_table if use_req_pt_r else page_table
-                    map_req_r = (
-                        (
-                            shard_inputs.requests
-                            if shard_inputs is not None and shard_inputs.requests is not None
-                            else rank_rows(m.requests)
-                        ).to(torch.int32).contiguous()
-                        if use_req_pt_r else None
-                    )
-                    selected = self._map_indexed_once(selected, index_lengths, map_pt_r, map_req_r)
-                    dependency = selected
+                            selected = self.index_side.finish_selected(side, dependency)
+                        dependency = selected
+                    else:
+                        quantized_list = None
+                        if self.concurrent_query is not None and self.concurrent_query.has_indexer:
+                            iq_flat, index_weights, quantized_list = self.concurrent_query.finish_indexer(
+                                pending, window_cache, global_dependency=global_dep,
+                            )
+                            index_query = iq_flat.view(source.shape[0], 32, 128)
+                        elif side is not None:
+                            index_dep = (
+                                (query if defer_window_write else window_cache)
+                                if records is None
+                                else (records[1] if records[1] is not None else records[0])
+                            )
+                            index_query, index_weights, quantized_list = self.index_side.finish(side, index_dep)
+                        else:
+                            index_layer_angles = (
+                                shard_inputs.angles[(True, 0)]
+                                if shard_inputs is not None and (True, 0) in shard_inputs.angles
+                                else rank_rows(indices.angles[(True, 0)])
+                            )
+                            iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
+                            index_query = self._project_index_q_with_rope(
+                                query_low, index_layer_angles, query_low.shape[0],
+                                **({} if iq_bases is None else {"encoded_bases": iq_bases}),
+                            )
+                            index_weights = self.index_weight(source)
 
-        if self.concurrent_query is not None and not joined_query:
-            query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
-            self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
-        if after_q_b is not None:
-            after_q_b(query)
-            after_q_b = None
-        if defer_window_write:
-            self.window_writer(
-                window_values_full, indices.window_slots,
-                history_rows=m.state_rows if writer_has_history else None,
-                cache=window_cache,
-            )
+                        use_req_table = getattr(self, "use_request_page_table", False)
+                        use_req_any = use_req_table and any(
+                            getattr(sel, "uses_multiquery", False) for sel in self.selectors
+                        )
+                        selector_req_ids = (
+                            (
+                                shard_inputs.requests
+                                if shard_inputs is not None and shard_inputs.requests is not None
+                                else rank_rows(m.requests)
+                            )[: source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
+                            if use_req_any else None
+                        )
+                        if self.dcp_prefill_recon:
+                            pages_sel = self._dcp_identity_page_table
+                            lengths_sel = dcp_global_record_counts(rank_rows(m.positions), self.ratio)
+                            active_sel = dcp_global_record_counts(m.positions, self.ratio).amax().view(1)
+                        else:
+                            pages_sel, lengths_sel = page_table, lengths
+                            active_sel = geometry.active_width
+                        step = self.indexer_query_rows
+                        if quantized_list is None and len(self.selectors) > 1 and index_query.is_cuda:
+                            iq_rows = index_query.shape[0]
+                            q_mxfp4_all = torch.empty((iq_rows, 32, 64), dtype=torch.uint8, device=source.device)
+                            q_scales_all = torch.empty((iq_rows, 32, 4), dtype=torch.uint8, device=source.device)
+                            _index_quantize(index_query, q_mxfp4_all, q_scales_all, self.selectors[0].plan.handle)
+                            quantized_list = tuple(
+                                (
+                                    q_mxfp4_all[i * step : min(iq_rows, (i + 1) * step)],
+                                    q_scales_all[i * step : min(iq_rows, (i + 1) * step)],
+                                )
+                                for i in range(len(self.selectors))
+                            )
+                        if (
+                            after_q_b is not None
+                            and self.concurrent_query is not None
+                            and getattr(self, "dsa_mhc_early_start", False)
+                            and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
+                        ):
+                            early_anchor = query if joined_query else index_query
+                            after_q_b(early_anchor)
+                            after_q_b = None
 
-        use_req_pt = getattr(self, "mla_uses_request_page_table", False)
-        already_mapped = bool(
-            getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
-        )
-        split_swa_kw = (
-            {"swa_history": self.window, "swa_history_rows": m.state_rows}
-            if self.split_swa_h24
-            else {}
-        )
-        wo_pf = wo_l2_prefetch if wo_l2_prefetch is not None else getattr(self, "wo_l2_prefetch", None)
-        if self.dfly_indexed:
-            wo_pf_token = None if wo_pf is None else wo_pf.start(query)
-            attended = self.attention(
-                query, window_indices, window_lengths,
-                indexed_indices=selected, indexed_lengths=candidates,
-                page_table=page_table, window=window_cache,
-                **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
-                **split_swa_kw,
-            )
-            if wo_pf_token is not None:
-                wo_pf.finish(wo_pf_token, query, (attended,))
-            output = self._call_output_projection(
-                attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
-                pad_rows=pad_rows, lora_params=active_lora_params,
-            )
-        elif getattr(self, "fused_mxfp8_wo", False) and not self.external_tail:
-            attended, output = self._attend_and_project(
-                query, window_indices, window_lengths,
-                indexed=dcp_gathered_kv if self.dcp_enabled else None,
-                indexed_indices=selected if self.ratio else None,
-                indexed_lengths=index_lengths if self.ratio else None,
-                page_table=None if (self.dcp_enabled or already_mapped) else (page_table if self.ratio else None),
-                window=window_cache,
-                positions=self.token_offsets,
-                layer_angles=layer_angles,
-                lora_params=active_lora_params,
-            )
-        elif getattr(self, "mla_fuses_mxfp8_wo", False) and not self.external_tail:
-            wo_scratch = self.output_projection.allocate_scratch(query.device)
-            wo_pf_token = None if wo_pf is None else wo_pf.start(query)
-            self.attention(
-                query, window_indices, window_lengths,
-                indexed=dcp_gathered_kv if self.dcp_enabled else None,
-                indexed_indices=selected if self.ratio else None,
-                indexed_lengths=index_lengths if self.ratio else None,
-                page_table=None if (self.dcp_enabled or already_mapped) else ((m.page_table if use_req_pt else page_table) if self.ratio else None),
-                window=window_cache,
-                **({"request_ids": m.requests.to(torch.int32).contiguous()} if (not self.dcp_enabled and self.ratio and use_req_pt and not already_mapped) else {}),
-                **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
-                wo_scratch=wo_scratch,
-                wo_handle=self.output_projection.plan.handle,
-                inv_rope_angles=layer_angles,
-            )
-            if wo_pf_token is not None:
-                wo_pf.finish(wo_pf_token, query, (wo_scratch,))
-            attended = None
-            pre_wo_a, post_chunk = self._make_prequantized_wo_lora_callbacks(active_lora_params)
-            output = self.output_projection.run_prequantized(
-                wo_scratch, pad_rows=pad_rows,
-                **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
-            )
-        else:
-            wo_pf_token = None if (wo_pf is None or self.external_tail) else wo_pf.start(query)
-            if self.dcp_enabled and self.dcp_tiled_mla:
-                tiled_deps = (candidates, candidate_counts) if (candidates is not None and candidate_counts is not None) else ()
-                attended = self._dcp_run_tiled_mla(
-                    query,
-                    window_indices,
-                    window_lengths,
-                    global_selected=selected,
-                    idx_len=index_lengths,
-                    metadata=m,
-                    window_cache=window_cache,
-                    layer_angles=layer_angles,
-                    extra_deps=tiled_deps,
+                        uses_cands = (
+                            self.uses_candidates
+                            if self.uses_candidates is not None
+                            else (self.layer > self.candidate_source)
+                        )
+                        dcp_local_merge = bool(self.dcp_enabled and not self.dcp_prefill_recon)
+                        if dcp_local_merge and is_producer and indices.force_newest_rows is None:
+                            raise ValueError(
+                                f"DeepSeek V4.1 DCP candidate-producer layer {self.layer} requires indices.force_newest_rows"
+                            )
+                        outputs, score_outputs, candidate_outputs, count_outputs = [], [], [], []
+                        blk_idx_outputs, blk_sc_outputs = [], []
+                        for ordinal, selector in enumerate(self.selectors):
+                            first = ordinal * step
+                            last = min(index_query.shape[0], first + step)
+                            use_req = use_req_table and getattr(selector, "uses_multiquery", False)
+                            dcp_call_kw = {}
+                            if dcp_local_merge and is_producer:
+                                dcp_call_kw["force_newest_rows"] = rank_rows(indices.force_newest_rows)[first:last]
+                            elif self.dcp_prefill_recon:
+                                dcp_call_kw["cache"] = dcp_recon_index
+                            sel_pages_chunk = (
+                                pages_sel.expand(last - first, -1)
+                                if self.dcp_prefill_recon
+                                else (m.page_table if use_req else pages_sel[first:last])
+                            )
+                            result = selector(
+                                index_query[first:last], index_weights[first:last],
+                                sel_pages_chunk,
+                                lengths_sel[first:last], active_sel,
+                                candidates=candidates[first:last] if uses_cands else None,
+                                counts=candidate_counts[first:last] if uses_cands else None,
+                                quantized=None if quantized_list is None else quantized_list[ordinal],
+                                request_ids=None if (not use_req or self.dcp_prefill_recon) else selector_req_ids[first:last],
+                                **dcp_call_kw,
+                            )
+                            if dcp_local_merge and is_producer:
+                                out_idx, out_sc, next_candidates, next_counts, blk_idx, blk_sc = result
+                                outputs.append(out_idx)
+                                score_outputs.append(out_sc)
+                                candidate_outputs.append(next_candidates)
+                                count_outputs.append(next_counts)
+                                blk_idx_outputs.append(blk_idx)
+                                blk_sc_outputs.append(blk_sc)
+                            elif dcp_local_merge:
+                                out_idx, out_sc = result
+                                outputs.append(out_idx)
+                                score_outputs.append(out_sc)
+                            elif is_producer:
+                                result, next_candidates, next_counts = result
+                                candidate_outputs.append(next_candidates)
+                                count_outputs.append(next_counts)
+                                outputs.append(result)
+                            else:
+                                outputs.append(result)
+                        sel_dst_run = selected
+                        selected = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+                        if dcp_local_merge:
+                            local_scores = score_outputs[0] if len(score_outputs) == 1 else torch.cat(score_outputs, dim=0)
+                            local_blk_idx = (
+                                (blk_idx_outputs[0] if len(blk_idx_outputs) == 1 else torch.cat(blk_idx_outputs, dim=0))
+                                if is_producer else None
+                            )
+                            local_blk_sc = (
+                                (blk_sc_outputs[0] if len(blk_sc_outputs) == 1 else torch.cat(blk_sc_outputs, dim=0))
+                                if is_producer else None
+                            )
+                            selected, candidates, candidate_counts, dcp_gathered_kv = self._dcp_merge_and_gather(
+                                selected,
+                                local_scores,
+                                metadata=m,
+                                local_lengths=lengths_sel,
+                                active_rows=(rank_rows(m.positions) >= 0).contiguous(),
+                                is_producer=is_producer,
+                                local_block_indices=local_blk_idx,
+                                local_block_scores=local_blk_sc,
+                                candidates=candidates,
+                                candidate_counts=candidate_counts,
+                                gather_request_ids=rank_rows(m.requests).clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous(),
+                                selected_out=sel_dst_run,
+                                dependencies=(selected,),
+                            )
+                        elif is_producer:
+                            candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
+                            candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
+                        dependency = selected
+                    obs_selected = selected
+                    if committed_selected_capture is not None and obs_selected is not None:
+                        is_functional = (
+                            all(sel.arguments is None for sel in self.selectors)
+                            if self.selectors
+                            else True
+                        )
+                        captured_sel = obs_selected if is_functional else obs_selected.clone()
+                        committed_selected_capture.append((captured_sel, getattr(self, "shard_rows", None)))
+                    if getattr(self, "dedup_map_indexed", False) and selected is not None and selected.is_cuda:
+                        use_req_pt_r = getattr(self, "mla_uses_request_page_table", False)
+                        map_pt_r = m.page_table if use_req_pt_r else page_table
+                        map_req_r = (
+                            (
+                                shard_inputs.requests
+                                if shard_inputs is not None and shard_inputs.requests is not None
+                                else rank_rows(m.requests)
+                            ).to(torch.int32).contiguous()
+                            if use_req_pt_r else None
+                        )
+                        selected = self._map_indexed_once(selected, index_lengths, map_pt_r, map_req_r)
+                        dependency = selected
+
+            if self.concurrent_query is not None and not joined_query:
+                query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
+                if active_lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+                    self._apply_qb_lora(query, query_low, layer_angles, active_lora_params, encoded_bases=encoded_bases)
+            if after_q_b is not None:
+                after_q_b(query)
+                after_q_b = None
+            if defer_window_write:
+                self.window_writer(
+                    window_values_full, indices.window_slots,
+                    history_rows=m.state_rows if writer_has_history else None,
+                    cache=window_cache,
                 )
-            elif self.dcp_enabled:
+
+            use_req_pt = getattr(self, "mla_uses_request_page_table", False)
+            already_mapped = bool(
+                getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
+            )
+            split_swa_kw = (
+                {"swa_history": self.window, "swa_history_rows": m.state_rows}
+                if self.split_swa_h24
+                else {}
+            )
+            wo_pf = wo_l2_prefetch if wo_l2_prefetch is not None else getattr(self, "wo_l2_prefetch", None)
+            if self.dfly_indexed:
+                wo_pf_token = None if wo_pf is None else wo_pf.start(query)
                 attended = self.attention(
                     query, window_indices, window_lengths,
-                    indexed=dcp_gathered_kv,
-                    indexed_indices=selected,
-                    indexed_lengths=index_lengths,
-                    page_table=None,
-                    window=window_cache,
+                    indexed_indices=selected, indexed_lengths=candidates,
+                    page_table=page_table, window=window_cache,
                     **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                     **split_swa_kw,
                 )
-            else:
-                attended = self.attention(
+                if wo_pf_token is not None:
+                    wo_pf.finish(wo_pf_token, query, (attended,))
+                output = self._call_output_projection(
+                    attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
+                    pad_rows=pad_rows, lora_params=active_lora_params,
+                )
+            elif getattr(self, "fused_mxfp8_wo", False) and not self.external_tail:
+                attended, output = self._attend_and_project(
                     query, window_indices, window_lengths,
+                    indexed=dcp_gathered_kv if self.dcp_enabled else None,
                     indexed_indices=selected if self.ratio else None,
                     indexed_lengths=index_lengths if self.ratio else None,
-                    page_table=None if already_mapped else ((m.page_table if use_req_pt else page_table) if self.ratio else None),
+                    page_table=None if (self.dcp_enabled or already_mapped) else (page_table if self.ratio else None),
                     window=window_cache,
-                    **({"request_ids": m.requests.to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+                    positions=self.token_offsets,
+                    layer_angles=layer_angles,
+                    lora_params=active_lora_params,
+                )
+            elif getattr(self, "mla_fuses_mxfp8_wo", False) and not self.external_tail:
+                wo_scratch = self.output_projection.allocate_scratch(query.device)
+                wo_pf_token = None if wo_pf is None else wo_pf.start(query)
+                self.attention(
+                    query, window_indices, window_lengths,
+                    indexed=dcp_gathered_kv if self.dcp_enabled else None,
+                    indexed_indices=selected if self.ratio else None,
+                    indexed_lengths=index_lengths if self.ratio else None,
+                    page_table=None if (self.dcp_enabled or already_mapped) else ((m.page_table if use_req_pt else page_table) if self.ratio else None),
+                    window=window_cache,
+                    **({"request_ids": m.requests.to(torch.int32).contiguous()} if (not self.dcp_enabled and self.ratio and use_req_pt and not already_mapped) else {}),
                     **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
-                    **split_swa_kw,
+                    wo_scratch=wo_scratch,
+                    wo_handle=self.output_projection.plan.handle,
+                    inv_rope_angles=layer_angles,
                 )
-            if self.external_tail:
-                record = window_cache, records
-                if self.mode == "prefill":
-                    self.commit(m.lengths, record, m)
-                observations = dict(
-                    projected=projected, query_low=query_low, query=query,
-                    window_values=window_values, qkv_encoded_bases=qkv_encoded_bases,
-                    query_encoded_bases=encoded_bases, selected=obs_selected, attended=attended,
+                if wo_pf_token is not None:
+                    wo_pf.finish(wo_pf_token, query, (wo_scratch,))
+                attended = None
+                pre_wo_a, post_chunk = (
+                    self._make_prequantized_wo_lora_callbacks(active_lora_params)
+                    if (active_lora_params is not None and getattr(self, "lora_overlay", None) is not None)
+                    else (None, None)
                 )
-                return attended, record, (selected, candidates, candidate_counts), observations
-            if wo_pf_token is not None:
-                wo_pf.finish(wo_pf_token, query, (attended,))
-            output = self._call_output_projection(
-                attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
-                pad_rows=pad_rows, lora_params=active_lora_params,
+                output = self.output_projection.run_prequantized(
+                    wo_scratch, pad_rows=pad_rows,
+                    **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
+                )
+            else:
+                wo_pf_token = None if (wo_pf is None or self.external_tail) else wo_pf.start(query)
+                if self.dcp_enabled and self.dcp_tiled_mla:
+                    tiled_deps = (candidates, candidate_counts) if (candidates is not None and candidate_counts is not None) else ()
+                    attended = self._dcp_run_tiled_mla(
+                        query,
+                        window_indices,
+                        window_lengths,
+                        global_selected=selected,
+                        idx_len=index_lengths,
+                        metadata=m,
+                        window_cache=window_cache,
+                        layer_angles=layer_angles,
+                        extra_deps=tiled_deps,
+                    )
+                elif self.dcp_enabled:
+                    attended = self.attention(
+                        query, window_indices, window_lengths,
+                        indexed=dcp_gathered_kv,
+                        indexed_indices=selected,
+                        indexed_lengths=index_lengths,
+                        page_table=None,
+                        window=window_cache,
+                        **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+                        **split_swa_kw,
+                    )
+                else:
+                    attended = self.attention(
+                        query, window_indices, window_lengths,
+                        indexed_indices=selected if self.ratio else None,
+                        indexed_lengths=index_lengths if self.ratio else None,
+                        page_table=None if already_mapped else ((m.page_table if use_req_pt else page_table) if self.ratio else None),
+                        window=window_cache,
+                        **({"request_ids": m.requests.to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+                        **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+                        **split_swa_kw,
+                    )
+                if self.external_tail:
+                    record = window_cache, records
+                    if self.mode == "prefill":
+                        self.commit(m.lengths, record, m)
+                    observations = dict(
+                        projected=projected, query_low=query_low, query=query,
+                        window_values=window_values, qkv_encoded_bases=qkv_encoded_bases,
+                        query_encoded_bases=encoded_bases, selected=obs_selected, attended=attended,
+                    )
+                    return attended, record, (selected, candidates, candidate_counts), observations
+                if wo_pf_token is not None:
+                    wo_pf.finish(wo_pf_token, query, (attended,))
+                output = self._call_output_projection(
+                    attended, positions=self.token_offsets, cos_sin_cache=layer_angles,
+                    pad_rows=pad_rows, lora_params=active_lora_params,
+                )
+            record = window_cache, records
+            if self.mode == "prefill":
+                self.commit(m.lengths, record, m)
+            observations = dict(
+                projected=projected, query_low=query_low, query=query,
+                window_values=window_values, qkv_encoded_bases=qkv_encoded_bases,
+                query_encoded_bases=encoded_bases, selected=obs_selected, attended=attended, output=output,
             )
-        record = window_cache, records
-        if self.mode == "prefill":
-            self.commit(m.lengths, record, m)
-        observations = dict(
-            projected=projected, query_low=query_low, query=query,
-            window_values=window_values, qkv_encoded_bases=qkv_encoded_bases,
-            query_encoded_bases=encoded_bases, selected=obs_selected, attended=attended, output=output,
-        )
-        return output, record, (selected, candidates, candidate_counts), observations
+            return output, record, (selected, candidates, candidate_counts), observations
 
     def l2_prefetch_resources(self) -> tuple:
         pf = getattr(self, "wo_l2_prefetch", None)
