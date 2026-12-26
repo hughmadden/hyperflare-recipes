@@ -398,9 +398,6 @@ class PreparedDraft:
             )
 
             def _is_mxfp4_weight(weight) -> bool:
-                from hyperflare_recipes.components.vocabulary import MXFP4GroupedOutputWeight
-                if isinstance(weight, MXFP4GroupedOutputWeight):
-                    return True
                 if not isinstance(weight, torch.Tensor) and isinstance(getattr(weight, "wo_a", None), tuple):
                     return True
                 try:

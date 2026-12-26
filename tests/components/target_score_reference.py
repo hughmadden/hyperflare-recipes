@@ -92,21 +92,31 @@ class UnfusedSpeculativeDistributions:
         scores = torch.where(self.counts > 0, adjusted, scores)
         scores = scores - (self.counts > 0) * params[:, None, 4:5] - self.counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
-        scores = scores / torch.where(temperature > 0, temperature, 1)
+        greedy = temperature <= 0.0
+        divided = scores / torch.where(temperature > 0, temperature, 1)
+        scores = torch.where(greedy, scores, divided)
         if self.grammar_masks is None:
             words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
         else:
             words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
         allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
-        self.scores.copy_(torch.where(allowed, scores, -torch.inf))
-        self.maximum.copy_(_sliced(self.scores).amax(-1).amax(-1))
-        self.valid.copy_(live[:, None] & prefix_valid & torch.isfinite(self.maximum))
+        masked = torch.where(allowed, scores, -torch.inf)
+        maximum = _sliced(masked).amax(-1).amax(-1)
+        valid = live[:, None] & prefix_valid & torch.isfinite(maximum)
         if self.grammar_masks is not None:
             count = self.grammar_mask_count[safe, None]
-            self.valid.logical_and_(~state.grammar_enabled[safe, None].bool()
-                                    | ((prefix[None, :] < count) & (count <= 8)))
+            valid.logical_and_(~state.grammar_enabled[safe, None].bool()
+                               | ((prefix[None, :] < count) & (count <= 8)))
         elif columns.numel() > 1:
-            self.valid.logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+            valid.logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+        greedy_ok = greedy.expand_as(masked) & valid[:, :, None]
+        winner = (masked == maximum[:, :, None]).to(torch.int64).argmax(dim=-1)
+        greedy_scores = torch.where(
+            self.vocab_ids[None, None, :] == winner[:, :, None], 0.0, -torch.inf
+        )
+        self.scores.copy_(torch.where(greedy_ok, greedy_scores, masked))
+        self.maximum.copy_(torch.where(greedy_ok[:, :, 0], 0.0, maximum))
+        self.valid.copy_(valid)
         self.packed_top_k.copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(self.valid).reshape(-1))
         self.packed_top_p.copy_(params[:, 1:2].expand_as(self.valid).reshape(-1))
         return safe, params

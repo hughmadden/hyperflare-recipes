@@ -51,7 +51,7 @@ def _target_scores_kernel(
     Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
     TokenLimits, SampleIndices,
     RowOffsets, RowMaskIndex, CompactMasks,
-    Scores, BlockMax,
+    Scores, BlockMax, BlockArgmax,
     hist_stride, mask_row_stride, mask_col_stride, candidate_stride, packed_rows,
     CAPACITY: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
     PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
@@ -69,6 +69,7 @@ def _target_scores_kernel(
     if HAS_TOKEN_LIMITS:
         if col + COL_OFFSET >= tl.load(TokenLimits + row):
             tl.store(BlockMax + pid0 * BLOCKS + block, float("nan"))
+            tl.store(BlockArgmax + pid0 * BLOCKS + block, 0)
             return
     prefix = col + PREFIX_OFFSET
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
@@ -78,6 +79,7 @@ def _target_scores_kernel(
         raw_row = tl.load(SampleIndices + pid0).to(tl.int64)
         if (raw_row < 0) | (raw_row >= packed_rows):
             tl.store(BlockMax + pid0 * BLOCKS + block, float("nan"))
+            tl.store(BlockArgmax + pid0 * BLOCKS + block, 0)
             return
         logit_row = raw_row
     else:
@@ -101,7 +103,8 @@ def _target_scores_kernel(
         adjusted = tl.where(score > 0, tl.math.div_rn(score, repetition), score * repetition)
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
-    score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
+    if temperature > 0.0:
+        score = tl.math.div_rn(score, temperature)
     if HAS_ASYNC_GRAMMAR:
         global_col = col + COL_OFFSET
         row_base = (
@@ -141,7 +144,9 @@ def _target_scores_kernel(
     tl.store(Scores + pid0.to(tl.int64) * V + token, score, mask=inside)
     has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
     maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))
+    arg_id = (block * BLOCK + tl.argmax(tl.where(inside, score, -float("inf")), 0, tie_break_left=True)).to(tl.int32)
     tl.store(BlockMax + pid0 * BLOCKS + block, maximum)
+    tl.store(BlockArgmax + pid0 * BLOCKS + block, arg_id)
 
 
 @triton.jit
@@ -154,7 +159,7 @@ def _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY: tl.c
 
 @triton.jit
 def _target_scores_finish(
-    BlockMax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
+    BlockMax, BlockArgmax, GreedyArgmax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
     Params, GrammarEnabled, GrammarMaskCount, TokenLimits, Maximum, Valid, PackedTopK, PackedTopP,
     candidate_stride, CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr,
     V: tl.constexpr, PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
@@ -169,6 +174,7 @@ def _target_scores_finish(
     prefix = col + PREFIX_OFFSET
     block = tl.arange(0, BLOCK_COUNT)
     maxima = tl.load(BlockMax + pid0 * BLOCKS + block, mask=block < BLOCKS, other=-float("inf"))
+    arg_ids = tl.load(BlockArgmax + pid0 * BLOCKS + block, mask=block < BLOCKS, other=0).to(tl.int32)
     has_nan = tl.max(((block < BLOCKS) & (maxima != maxima)).to(tl.int32), 0)
     maximum = tl.where(has_nan != 0, float("nan"), tl.max(maxima, 0))
     live_rows = tl.load(LiveRows)
@@ -194,11 +200,30 @@ def _target_scores_finish(
         valid &= (~gram_en) | ((prefix < cnt) & (cnt <= GRAMMAR_ROWS))
     elif eff_width > 1:
         valid &= (~gram_en) | (prefix == 0)
-    tl.store(Maximum + pid0, maximum)
+    temperature = tl.load(Params + safe * 6)
+    greedy_ok = (temperature <= 0.0) & valid
+    match = (block < BLOCKS) & (maxima == maximum)
+    winner = tl.min(tl.where(match, arg_ids, 2147483647), 0)
+    winner = tl.where(greedy_ok, winner, -1).to(tl.int32)
+    tl.store(GreedyArgmax + pid0, winner)
+    tl.store(Maximum + pid0, tl.where(greedy_ok, 0.0, maximum))
     tl.store(Valid + pid0, valid)
     top_k = tl.load(TopK + safe)
     tl.store(PackedTopK + pid0, tl.where(top_k > 0, top_k, V))
     tl.store(PackedTopP + pid0, tl.load(Params + safe * 6 + 1))
+
+
+@triton.jit
+def _target_greedy_one_hot_kernel(Scores, GreedyArgmax, V: tl.constexpr, BLOCK: tl.constexpr):
+    pid0 = tl.program_id(0)
+    winner = tl.load(GreedyArgmax + pid0)
+    if winner < 0:
+        return
+    block = tl.program_id(1)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    value = tl.where(token == winner, 0.0, -float("inf"))
+    tl.store(Scores + pid0.to(tl.int64) * V + token, value, mask=inside)
 
 
 @triton.jit
@@ -296,14 +321,20 @@ def _fused_speculative_commit_kernel(
     OutAcceptedDrafts, OutCommitColumn, OutConsumedBefore, OutGeneratedBefore, OutHistoryBefore,
     OutConsumedAfter, OutHistoryAfter,
     consumed_stride, counter_stride, hist_row_stride,
-    BATCH: tl.constexpr, CAPACITY: tl.constexpr, WIDTH: tl.constexpr,
-    TOKEN_CAPACITY: tl.constexpr, VERIFICATION_WIDTH: tl.constexpr,
-    VOCAB_SIZE: tl.constexpr, EOS_WIDTH: tl.constexpr, DRAFT_CONTEXT_LAG: tl.constexpr,
-    HAS_HISTORY: tl.constexpr, HAS_RNG: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
-    HAS_RECORDS: tl.constexpr, HAS_SURVIVAL: tl.constexpr, STAGE_POOL_STATE: tl.constexpr,
-    BLOCK_B: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_W: tl.constexpr,
-    RUNNING_STATE: tl.constexpr, FINISHED_STATE: tl.constexpr, ERROR_STATE: tl.constexpr,
-    ERR_INVALID_DIST: tl.constexpr, ERR_DUP_SLOT: tl.constexpr, ERR_INVALID_SPEC: tl.constexpr,
+    CopyOfferedMask=None,
+    BATCH: tl.constexpr = 1, CAPACITY: tl.constexpr = 1, WIDTH: tl.constexpr = 1,
+    TOKEN_CAPACITY: tl.constexpr = 1, VERIFICATION_WIDTH: tl.constexpr = 1,
+    VOCAB_SIZE: tl.constexpr = 1, EOS_WIDTH: tl.constexpr = 0, DRAFT_CONTEXT_LAG: tl.constexpr = 0,
+    HAS_HISTORY: tl.constexpr = False, HAS_RNG: tl.constexpr = False,
+    HAS_TOKEN_LIMITS: tl.constexpr = False,
+    HAS_RECORDS: tl.constexpr = False, HAS_SURVIVAL: tl.constexpr = False,
+    STAGE_POOL_STATE: tl.constexpr = False,
+    BLOCK_B: tl.constexpr = 1, BLOCK_C: tl.constexpr = 1, BLOCK_W: tl.constexpr = 1,
+    RUNNING_STATE: tl.constexpr = 0, FINISHED_STATE: tl.constexpr = 0,
+    ERROR_STATE: tl.constexpr = 0,
+    ERR_INVALID_DIST: tl.constexpr = 0, ERR_DUP_SLOT: tl.constexpr = 0,
+    ERR_INVALID_SPEC: tl.constexpr = 0,
+    HAS_COPY_OFFERED_MASK: tl.constexpr = False,
 ):
     r = tl.arange(0, BLOCK_B).to(tl.int64)
     w = tl.arange(0, BLOCK_W).to(tl.int64)
@@ -507,7 +538,18 @@ def _fused_speculative_commit_kernel(
         tl.store(rec_ptr + 8, emitted, mask=leader)
         tl.store(rec_ptr + 9, tl.where(live, offered, 0), mask=leader)
         tl.store(rec_ptr + 10, emitted_drafts, mask=leader)
-        tl.store(rec_ptr + 11, zero_b, mask=leader)
+        if HAS_COPY_OFFERED_MASK:
+            raw_copy_mask = tl.load(CopyOfferedMask + src_row, mask=rm, other=0).to(tl.int64)
+            offered_bits = tl.minimum(tl.maximum(offered, 0), 63)
+            valid_copy_bits = tl.where(
+                offered_bits >= 63,
+                tl.full((), 0x7FFFFFFFFFFFFFFF, tl.int64),
+                (tl.full((), 1, tl.int64) << tl.minimum(offered_bits, 62)) - 1,
+            )
+            copy_mask_out = tl.where(live, raw_copy_mask & valid_copy_bits, zero_b)
+        else:
+            copy_mask_out = zero_b
+        tl.store(rec_ptr + 11, copy_mask_out, mask=leader)
         tl.store(rec_ptr + 12, neg1_b, mask=leader)
         tl.store(rec_ptr + 13, ctx_lag, mask=leader)
         tl.store(rec_ptr + 14, zero_b, mask=leader)
@@ -886,13 +928,15 @@ class PreparedSpeculativeDistributions:
             max_packed_rows = gd.max_packed_rows if has_async else 1
             async_words = gd.masks.stride(0) if has_async else 1
             block_max = torch.empty((batch * width, blocks), dtype=torch.float32, device=logits.device)
+            block_argmax = torch.empty((batch * width, blocks), dtype=torch.int32, device=logits.device)
+            greedy_argmax = torch.empty((batch * width,), dtype=torch.int32, device=logits.device)
             torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
                 logits, state.histogram, candidates, slots, state.parameters,
                 gmask, state.grammar_enabled,
                 slots if token_limits is None else token_limits,
                 slots if sample_indices is None else sample_indices,
                 row_offsets_arg, rmi_arg, compact_arg,
-                scratch["scores"], block_max,
+                scratch["scores"], block_max, block_argmax,
                 state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0), packed_rows,
                 CAPACITY=state.capacity, WIDTH=width, V=vocab,
                 PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
@@ -905,7 +949,7 @@ class PreparedSpeculativeDistributions:
                 enable_fp_fusion=False,
             )
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
-                block_max, candidates, slots, generations, live_rows,
+                block_max, block_argmax, greedy_argmax, candidates, slots, generations, live_rows,
                 state.generation, state.status, state.top_k, state.parameters,
                 state.grammar_enabled, gcount,
                 slots if token_limits is None else token_limits,
@@ -917,6 +961,9 @@ class PreparedSpeculativeDistributions:
                 HAS_TOKEN_LIMITS=token_limits is not None,
                 BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
+            )
+            torch.library.wrap_triton(_target_greedy_one_hot_kernel)[(batch * width, blocks)](
+                scratch["scores"], greedy_argmax, V=vocab, BLOCK=_SCORE_BLOCK,
             )
             safe = slots.long().clamp(0, state.capacity - 1)
             return safe, state.parameters[safe]
@@ -948,23 +995,33 @@ class PreparedSpeculativeDistributions:
         scores = torch.where(counts > 0, adjusted, scores)
         scores = scores - (counts > 0) * params[:, None, 4:5] - counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
-        scores = scores / torch.where(temperature > 0, temperature, 1)
+        greedy = temperature <= 0.0
+        divided = scores / torch.where(temperature > 0, temperature, 1)
+        scores = torch.where(greedy, scores, divided)
         if self.grammar_masks is None:
             words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
         else:
             words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
         allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
-        scratch["scores"].copy_(torch.where(allowed, scores, -torch.inf))
-        scratch["maximum"].copy_(_sliced(scratch["scores"]).amax(-1).amax(-1))
-        scratch["valid"].copy_(live[:, None] & prefix_valid & torch.isfinite(scratch["maximum"]))
+        masked = torch.where(allowed, scores, -torch.inf)
+        maximum = _sliced(masked).amax(-1).amax(-1)
+        valid = live[:, None] & prefix_valid & torch.isfinite(maximum)
         if token_limits is not None:
-            scratch["valid"].logical_and_(columns[None, :] < token_limits[:, None])
+            valid.logical_and_(columns[None, :] < token_limits[:, None])
         if self.grammar_masks is not None:
             count = self.grammar_mask_count[safe, None]
-            scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool()
-                                    | ((prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])))
+            valid.logical_and_(~state.grammar_enabled[safe, None].bool()
+                               | ((prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])))
         elif eff_total_width > 1:
-            scratch["valid"].logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+            valid.logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+        greedy_ok = greedy.expand_as(masked) & valid[:, :, None]
+        winner = (masked == maximum[:, :, None]).to(torch.int64).argmax(dim=-1)
+        greedy_scores = torch.where(
+            self.vocab_ids[None, None, :] == winner[:, :, None], 0.0, -torch.inf
+        )
+        scratch["scores"].copy_(torch.where(greedy_ok, greedy_scores, masked))
+        scratch["maximum"].copy_(torch.where(greedy_ok[:, :, 0], 0.0, maximum))
+        scratch["valid"].copy_(valid)
         scratch["packed_top_k"].copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(scratch["valid"]).reshape(-1))
         scratch["packed_top_p"].copy_(params[:, 1:2].expand_as(scratch["valid"]).reshape(-1))
         return safe, params
@@ -1615,7 +1672,7 @@ class PreparedSpeculativeStateCommit:
 
     def __call__(self, logits=None, *, acceptance=None, inputs=None,
                  slots=None, generations=None, live_rows=None, token_limits=None,
-                 sample_indices=None, raw_lse=None):
+                 sample_indices=None, raw_lse=None, copy_offered_mask=None):
         functional = getattr(self, "_functional", False)
         state = self.state
         slots = self.slots if slots is None else slots
@@ -1624,6 +1681,15 @@ class PreparedSpeculativeStateCommit:
         token_limits = self.token_limits if token_limits is None else token_limits
         acceptance = self.acceptance if acceptance is None else acceptance
         inputs = self.inputs if inputs is None else inputs
+        copy_mask_c = None
+        if copy_offered_mask is not None:
+            if not isinstance(copy_offered_mask, torch.Tensor):
+                raise TypeError("copy_offered_mask must be a tensor")
+            if copy_offered_mask.ndim != 1 or copy_offered_mask.shape[0] != self._batch:
+                raise ValueError("copy_offered_mask must have shape [batch]")
+            if copy_offered_mask.device != inputs.device:
+                raise ValueError("copy_offered_mask must share the input device")
+            copy_mask_c = copy_offered_mask.to(torch.int64).contiguous()
         if self._replicated_compact_logits and self.records is not None:
             if logits is None or sample_indices is None:
                 raise ValueError("replicated compact commit requires runtime logits and sample_indices")
@@ -1653,6 +1719,7 @@ class PreparedSpeculativeStateCommit:
             and state.capacity <= 64
             and state.rng_counter.numel() == state.capacity
             and self.verification_width == inputs.shape[1]
+            and copy_offered_mask is None
         ):
             from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
 
@@ -1720,6 +1787,8 @@ class PreparedSpeculativeStateCommit:
             has_limits = token_limits is not None
             has_records = self.records is not None
             has_survival = self.survival is not None
+            has_copy_mask = copy_mask_c is not None
+            copy_mask_arg = copy_mask_c if has_copy_mask else slots_c
             # Under tracing or Inductor compilation, stage strided or aliased pool views through tiny
             # contiguous buffers so functionalization never clones the backing state pool.
             stage_pool = (
@@ -1773,6 +1842,7 @@ class PreparedSpeculativeStateCommit:
                 consumed_stage, history_stage,
                 state.consumed_tokens.stride(0), state.rng_counter.stride(0),
                 self.history.stride(0) if has_history else 0,
+                copy_mask_arg,
                 BATCH=batch, CAPACITY=state.capacity, WIDTH=width,
                 TOKEN_CAPACITY=self.token_capacity, VERIFICATION_WIDTH=self.verification_width,
                 VOCAB_SIZE=state.vocab_size, EOS_WIDTH=state.eos_token_ids.shape[1],
@@ -1783,6 +1853,7 @@ class PreparedSpeculativeStateCommit:
                 RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED, ERROR_STATE=ERROR,
                 ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
                 ERR_INVALID_SPEC=INVALID_SPECULATION,
+                HAS_COPY_OFFERED_MASK=has_copy_mask,
                 num_warps=num_warps, num_stages=1,
             )
             if stage_pool:
@@ -1897,9 +1968,22 @@ class PreparedSpeculativeStateCommit:
             rng_generation = torch.where(advance, generation, self.rng.generation[safe])
         live = enabled & valid
         if self.records is not None:
+            if copy_mask_c is not None:
+                raw_copy = copy_mask_c[row].to(torch.int64)
+                offered_bits = offered.clamp(0, 63)
+                valid_copy_bits = torch.where(
+                    offered_bits >= 63,
+                    torch.full_like(offered_bits, 0x7FFFFFFFFFFFFFFF),
+                    (torch.ones_like(offered_bits) << offered_bits.clamp(max=62)) - 1,
+                )
+                copy_mask_field = torch.where(
+                    live, raw_copy & valid_copy_bits, torch.zeros_like(raw_copy)
+                )
+            else:
+                copy_mask_field = torch.zeros_like(emitted)
             record = torch.cat((torch.stack((generation, self.sequence.expand_as(generation), consumed, generated,
                 torch.where(emitted > 0, pending, -1), status.long(), error.long(), torch.zeros_like(emitted), emitted,
-                torch.where(live, offered, 0), emitted_drafts, torch.zeros_like(emitted),
+                torch.where(live, offered, 0), emitted_drafts, copy_mask_field,
                 torch.full_like(emitted, -1),
                 ((consumed - self.draft_context_lag).clamp_min(0) if self.draft_context_lag is not None
                  else torch.full_like(emitted, -1)),

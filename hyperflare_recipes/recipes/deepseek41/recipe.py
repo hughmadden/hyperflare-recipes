@@ -414,6 +414,17 @@ class DeepSeek41Parameters(RecipeParameters):
              " must divide TP world size, e.g. 2 or 4 on TP=4)",
         status_label=None,
     )
+    copy_drafting: bool = param(
+        False,
+        flag="--copy-drafting",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="override eligible greedy speculative drafts with device-guarded prompt-copied "
+             "tokens and prepare solo wide copy-only verification graphs",
+        status_label=lambda v: "copy drafting" if v else None,
+    )
     global_kv_tap_checkpoint: str | None = param(
         None,
         flag="--global-kv-tap-checkpoint",
@@ -452,6 +463,13 @@ class DeepSeek41Parameters(RecipeParameters):
         except Exception:
             return False
 
+    def _requires_multi_rank_vp_flags(self) -> tuple[str, ...]:
+        """Return active vocabulary-parallel flags that require TP >= 2."""
+        flags: list[str] = []
+        if self.copy_drafting:
+            flags.append("--copy-drafting")
+        return tuple(flags)
+
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
         if _sm89_group(context):
             return (8,)
@@ -462,8 +480,10 @@ class DeepSeek41Parameters(RecipeParameters):
             or self._pcie_dcp_supports_tp3()
         ):
             sizes.append(3)
-        if self.tiered_moe_offload.enabled and not (
-            self.speculation is not None and self.speculation.method == "dfly2"
+        if (
+            self.tiered_moe_offload.enabled
+            and not (self.speculation is not None and self.speculation.method == "dfly2")
+            and not self._requires_multi_rank_vp_flags()
         ):
             sizes.append(1)
         return tuple(sorted(set(sizes)))
@@ -496,6 +516,8 @@ class DeepSeek41Parameters(RecipeParameters):
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
         validate_dcp_degree(self.dcp_degree, allow_none=True)
+        if type(self.copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -806,6 +828,22 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if self.copy_drafting:
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError(
+                    "--copy-drafting is not supported on SM103 reference preparation; "
+                    "select SM120, SM121, or SM89 GPUs"
+                )
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError(
+                    "--copy-drafting requires positive speculative draft depth"
+                )
+            if not self.vocabulary_parallel_sampling:
+                raise UsageError(
+                    "--copy-drafting requires --vocabulary-parallel-sampling"
+                )
+            if context.world_size is not None and context.world_size < 2:
+                raise UsageError("--copy-drafting requires tensor parallelism (TP >= 2)")
         if self.global_kv_tap_checkpoint is not None:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError(
@@ -1427,7 +1465,15 @@ RECIPE = Recipe(
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=1., top_k=-1,
-        ranges={"repetition_penalty": SamplingRange(1., 1.1)},
+        ranges={
+            "temperature": SamplingRange(0.0, 2.0),
+            "top_p": SamplingRange(0.01, 1.0),
+            "top_k": SamplingRange(-1, 100000),
+            "min_p": SamplingRange(0.0, 1.0),
+            "repetition_penalty": SamplingRange(1.0, 1.1),
+            "presence_penalty": SamplingRange(-2.0, 2.0),
+            "frequency_penalty": SamplingRange(-2.0, 2.0),
+        },
     ),
     checkpoints=(
         Checkpoint(
