@@ -939,6 +939,9 @@ class PreparedBailingDSparkDraft:
             workspace=workspace,
         ).functional(session=session)
 
+    def release_outputs(self) -> None:
+        return None
+
     def __call__(self, metadata):
         hidden = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         positions_3d = _positions_3d_for_decode(
