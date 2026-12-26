@@ -12,11 +12,13 @@ from types import MappingProxyType
 
 import torch
 
+from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight, fp8_markov_head
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     MLPWeights,
     prepare_experts_weights,
+    quantize_bf16_linear_as_mxfp8,
 )
 from ignition.preparation.persistent import persistent_cat, persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
@@ -100,14 +102,14 @@ class BailingDSparkWeights:
 
     config: BailingDSparkConfig
     shard: TensorParallelShard
-    target_proj: torch.Tensor
+    target_proj: object
     target_norm: torch.Tensor
-    context_kv_proj: torch.Tensor
+    context_kv_proj: object
     norm: torch.Tensor
     embedding: torch.Tensor | None
     head: torch.Tensor | None
     markov_embedding: torch.Tensor
-    markov_head: torch.Tensor
+    markov_head: torch.Tensor | RowScaledFP8MarkovWeight
     confidence_head: torch.Tensor
     confidence_bias: torch.Tensor
     layers: tuple[DSparkLayerWeights, ...]
@@ -216,11 +218,11 @@ def load_dspark_weights(
     )
     v_cols = (h0 * cfg.v_head_dim, h1 * cfg.v_head_dim)
     r0, r1 = shard.partition(cfg.moe_intermediate_size, alignment=16)
-    use_mxfp8_experts = (
+    is_sm12x = (
         device.type == "cuda"
         and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
-        and (r1 - r0) % 32 == 0
     )
+    use_mxfp8_experts = is_sm12x and (r1 - r0) % 32 == 0
 
     with DirectWeightLoader(
         manifest,
@@ -230,24 +232,36 @@ def load_dspark_weights(
         progress_label="Load DSpark draft weights",
     ) as loader:
         (
-            target_proj,
             target_norm,
             final_layernorm,
             markov_embedding,
-            markov_head,
             confidence_head,
             confidence_bias_raw,
         ) = loader.load_tensors(
             (
-                "dspark.target_proj.weight",
                 "dspark.target_norm.weight",
                 "dspark.final_layernorm.weight",
                 "dspark.markov_head.markov_w1.weight",
-                "dspark.markov_head.markov_w2.weight",
                 "dspark.confidence_head.proj.weight",
                 "dspark.confidence_head.proj.bias",
             )
         )
+        # On SM120/SM121, quantize target_proj [4096, 12288] (100.7 MB -> 51.9 MB MXFP8) and
+        # markov_head [157184, 256] (80.5 MB -> 40.9 MB row-scaled E4M3) from transient BF16 loads.
+        target_proj_raw = loader.load_tensor("dspark.target_proj.weight", temporary=is_sm12x)
+        if is_sm12x:
+            target_proj: object = quantize_bf16_linear_as_mxfp8(target_proj_raw, retain_scale_rows=False)
+            del target_proj_raw
+        else:
+            target_proj = target_proj_raw
+        markov_head_raw = loader.load_tensor("dspark.markov_head.markov_w2.weight", temporary=is_sm12x)
+        if is_sm12x:
+            markov_head: torch.Tensor | RowScaledFP8MarkovWeight = fp8_markov_head(markov_head_raw.contiguous())
+            del markov_head_raw
+            record_numeric_tensor(markov_head.values)
+            record_numeric_tensor(markov_head.scale)
+        else:
+            markov_head = markov_head_raw
         confidence_bias = persistent_copy(confidence_bias_raw.to(torch.float32))
         record_numeric_tensor(confidence_bias)
 
@@ -362,7 +376,13 @@ def load_dspark_weights(
                     post_attention_layernorm=post_norm,
                 )
             )
-        context_kv_proj = persistent_cat(tuple(ctx_kv_parts), dim=0)
+        if is_sm12x:
+            # Quantize fused context_kv_proj [1728, 4096] (14.2 MB -> 7.3 MB MXFP8) on SM120/SM121.
+            ctx_kv_bf16 = torch.cat(tuple(ctx_kv_parts), dim=0)
+            context_kv_proj: object = quantize_bf16_linear_as_mxfp8(ctx_kv_bf16, retain_scale_rows=False)
+            del ctx_kv_bf16
+        else:
+            context_kv_proj = persistent_cat(tuple(ctx_kv_parts), dim=0)
 
     return BailingDSparkWeights(
         config=cfg,

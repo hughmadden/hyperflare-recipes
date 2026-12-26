@@ -228,7 +228,17 @@ class MLAScratch:
     index: IndexScratch
 
     @classmethod
-    def allocate(cls, tokens: int, heads: int, blocks: int, mode: str, device, *, context_ranks: int = 1) -> MLAScratch:
+    def allocate(
+        cls,
+        tokens: int,
+        heads: int,
+        blocks: int,
+        mode: str,
+        device,
+        *,
+        context_ranks: int = 1,
+        shared_page_table: bool | None = None,
+    ) -> MLAScratch:
         if heads not in VALID_MLA_HEADS:
             raise ValueError(f"Ling-3.3-Flash MLA scratch requires TP1/2/4/8 heads {VALID_MLA_HEADS}, got {heads!r}")
 
@@ -241,7 +251,14 @@ class MLAScratch:
         raw_key = csa_input[:, 576 + heads : 704 + heads]
         gate = csa_input[:, 704 + heads : 832 + heads]
         index = IndexScratch.allocate(
-            tokens, blocks, mode, device, context_ranks=context_ranks, raw_key=raw_key, gate=gate
+            tokens,
+            blocks,
+            mode,
+            device,
+            context_ranks=context_ranks,
+            raw_key=raw_key,
+            gate=gate,
+            shared_page_table=shared_page_table,
         )
         return cls(
             q_a=buf(1536),
@@ -259,7 +276,7 @@ class MLAScratch:
             index=index,
         )
 
-    def rows(self, tokens: int, mode: str) -> MLAScratch:
+    def rows(self, tokens: int, mode: str, *, shared_page_table: bool | None = None) -> MLAScratch:
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
             raise ValueError("Ling-3.3-Flash MLA rows exceed scratch capacity")
         return MLAScratch(
@@ -275,7 +292,7 @@ class MLAScratch:
             head_gates=self.head_gates[:tokens],
             output=self.output[:tokens],
             visible=self.visible[:tokens],
-            index=self.index.rows(tokens, mode),
+            index=self.index.rows(tokens, mode, shared_page_table=shared_page_table),
         )
 
 
@@ -428,7 +445,12 @@ class PreparedBailingMLA:
             cache_record_bytes=CSA_LATENT_RECORD_BYTES,
             mode="decode" if mode == "decode" else "extend",
         )
-        self.sm103_prefill = context is None and mode == "prefill" and sm103.is_sm103(source.device)
+        self.sm103_prefill = (
+            context is None
+            and mode == "prefill"
+            and metadata.state_slots.numel() == 1
+            and sm103.is_sm103(source.device)
+        )
         if self.sm103_prefill:
             self.end = torch.zeros(1, dtype=torch.int64, device=source.device)
             self.attention = Sm103PrefillSparseMLA(

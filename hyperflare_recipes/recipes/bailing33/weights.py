@@ -17,6 +17,7 @@ from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
     MLPWeights,
     _aligned_range,
+    quantize_bf16_linear_as_mxfp8,
     retained_storage_context,
 )
 from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
@@ -54,12 +55,30 @@ def dequantize_block_fp8(
         raise ValueError(
             f"expected scale_inv shape {expected_scales} for weight {(rows, cols)}, got {tuple(scale_inv.shape)}"
         )
+    if rows % block_size == 0 and cols % block_size == 0:
+        rb, cb = rows // block_size, cols // block_size
+        dequant = values.view(rb, block_size, cb, block_size).to(torch.float32) * scale_inv.to(torch.float32)[
+            :, None, :, None
+        ]
+        return dequant.reshape(rows, cols).to(out_dtype).contiguous()
     expanded = (
         scale_inv.to(torch.float32)
         .repeat_interleave(block_size, dim=0)
         .repeat_interleave(block_size, dim=1)[:rows, :cols]
     )
     return (values.to(torch.float32) * expanded).to(out_dtype).contiguous()
+
+
+def should_convert_dense_block_fp8_to_mxfp8(capability: tuple[int, int] | None) -> bool:
+    """Convert dense 128x128 Block-FP8 projections to native MXFP8 (1x32 UE8M0) on SM120/SM121.
+
+    On SM120/SM121, native MXFP8 eliminates ``BlockFP8Gemv``'s ``MAX_OUT_FEATURES=4096`` /
+    ``MAX_ROWS=8`` fallback onto untuned ``DenseGemmKernel`` (which causes 33-75% SM starvation
+    on 48-SM GB10 for ``kda.input_proj``, ``dense_mlp.gate_up``, and ``M=9..32`` C2..C4 verify),
+    runs single-launch W8A16 ``MXFP8MultiRowTCGemvKernel`` at ``M=1..28`` with zero activation
+    quant launch, and uses ``Prefill128x256`` BK64 TMA v1.5 at prefill ``M=4096``.
+    """
+    return capability in ((12, 0), (12, 1))
 
 
 def resolve_scale_compression(
@@ -192,6 +211,7 @@ class Bailing33Weights:
             progress=progress if shard.rank == 0 else None,
             expert_activation=expert_activation,
             scale_compression=resolved_compression,
+            capability=capability,
         ) as loader:
             embedding = loader.load_tensor("model.word_embeddings.weight")
             norm = loader.load_tensor("model.norm.weight")
@@ -259,6 +279,7 @@ class BailingWeightLoader(DirectWeightLoader):
         progress=None,
         expert_activation: str = "auto",
         scale_compression: str | None = None,
+        capability: tuple[int, int] | None = None,
     ):
         super().__init__(
             manifest,
@@ -270,6 +291,10 @@ class BailingWeightLoader(DirectWeightLoader):
         self.shard = shard
         self.expert_activation = expert_activation
         self.scale_compression = scale_compression
+        if capability is None and torch.device(device).type == "cuda":
+            capability = torch.cuda.get_device_capability(device)
+        self.capability = capability
+        self.dense_mxfp8 = should_convert_dense_block_fp8_to_mxfp8(capability)
 
     def load_block_fp8_group(
         self,
@@ -314,11 +339,68 @@ class BailingWeightLoader(DirectWeightLoader):
         offset = 0
         for w_src, s_src in zip(weight_slices, scale_slices, strict=True):
             stop = offset + w_src.shape[0]
-            self._copy(values[offset:stop], w_src)
-            self._copy(scales[offset // 128 : stop // 128], s_src)
+            self._copy(values[offset:stop], w_src, numeric=not temporary)
+            self._copy(scales[offset // 128 : stop // 128], s_src, numeric=not temporary)
             offset = stop
         self._session.flush()
         return BlockFP8Weight(values, scales)
+
+    def load_block_fp8_group_as_mxfp8(
+        self,
+        prefixes: tuple[str, ...] | list[str],
+        *,
+        row_ranges=None,
+        column_range=None,
+        temporary: bool = False,
+        retain_scale_rows: bool = False,
+        rows_per_chunk: int = 2048,
+    ):
+        """Load 128x128 Block-FP8 slice(s), dequantize transiently to BF16, and pack as native MXFP8.
+
+        All temporary Block-FP8/BF16/scale staging uses transient ``torch.empty`` so
+        ``CoreStorage.transient()`` never pins temporary allocations; the returned
+        ``MXFP8LinearWeight`` stores ``values`` and ``scale_mma`` in ``persistent_empty``
+        (when ``temporary=False``) with ``record_numeric_tensor`` applied to every retained plane.
+        """
+        block_fp8 = self.load_block_fp8_group(
+            prefixes,
+            row_ranges=row_ranges,
+            column_range=column_range,
+            temporary=True,
+        )
+        bf16 = dequantize_block_fp8(block_fp8.values, block_fp8.scales)
+        del block_fp8
+        packed = quantize_bf16_linear_as_mxfp8(
+            bf16,
+            retain_scale_rows=retain_scale_rows,
+            allocate=torch.empty if temporary else persistent_empty,
+            rows_per_chunk=rows_per_chunk,
+        )
+        del bf16
+        return packed
+
+    def load_dense_block_fp8_group(
+        self,
+        prefixes: tuple[str, ...] | list[str],
+        *,
+        row_ranges=None,
+        column_range=None,
+        temporary: bool = False,
+    ):
+        """Load dense 128x128 Block-FP8 projections as native MXFP8 on SM120/SM121 or Block-FP8 elsewhere."""
+        if self.dense_mxfp8:
+            return self.load_block_fp8_group_as_mxfp8(
+                prefixes,
+                row_ranges=row_ranges,
+                column_range=column_range,
+                temporary=temporary,
+            )
+        return self.load_block_fp8_group(
+            prefixes,
+            row_ranges=row_ranges,
+            column_range=column_range,
+            temporary=temporary,
+        )
 
     def load_block_fp8_as_bf16(
         self,
@@ -380,12 +462,12 @@ class BailingWeightLoader(DirectWeightLoader):
         )
 
     def load_kda_attention(self, layer: int) -> dict[str, object]:
-        """Load one KDA layer with fused 5-way Block-FP8 ``input_proj`` (q, k, v, f, g)."""
+        """Load one KDA layer with fused 5-way ``input_proj`` (q, k, v, f, g) and ``o_proj`` (MXFP8 on SM12x)."""
         prefix = f"model.layers.{layer}.attention"
         h0, h1 = self.shard.partition(self.config.num_attention_heads, alignment=1)
         w0, w1 = h0 * self.config.head_dim, h1 * self.config.head_dim
-        # Fuse q/k/v/f/g into one [5*width, 4096] Block-FP8 projection (189 -> 63 quant+GEMM launches).
-        input_proj = self.load_block_fp8_group(
+        # Fuse q/k/v/f/g into one [5*width, 4096] projection (189 -> 63 GEMM/GEMV launches; MXFP8 on SM12x).
+        input_proj = self.load_dense_block_fp8_group(
             (
                 f"{prefix}.q_proj",
                 f"{prefix}.k_proj",
@@ -395,7 +477,7 @@ class BailingWeightLoader(DirectWeightLoader):
             ),
             row_ranges=((w0, w1),) * 5,
         )
-        o_proj = self.load_block_fp8_group((f"{prefix}.o_proj",), column_range=(w0, w1))
+        o_proj = self.load_dense_block_fp8_group((f"{prefix}.o_proj",), column_range=(w0, w1))
         b_proj = self.load_tensor(f"{prefix}.b_proj.weight", extent=slice(h0, h1))
         conv_parts = self.load_tensors(
             (f"{prefix}.q_conv1d.weight", f"{prefix}.k_conv1d.weight", f"{prefix}.v_conv1d.weight"),
@@ -423,9 +505,9 @@ class BailingWeightLoader(DirectWeightLoader):
         q_rows = (h0 * self.config.qk_head_dim, h1 * self.config.qk_head_dim)
         v_cols = (h0 * self.config.v_head_dim, h1 * self.config.v_head_dim)
 
-        q_a_proj = self.load_block_fp8_group((f"{prefix}.q_a_proj",))
-        q_b_proj = self.load_block_fp8_group((f"{prefix}.q_b_proj",), row_ranges=(q_rows,))
-        dense = self.load_block_fp8_group((f"{prefix}.dense",), column_range=v_cols)
+        q_a_proj = self.load_dense_block_fp8_group((f"{prefix}.q_a_proj",))
+        q_b_proj = self.load_dense_block_fp8_group((f"{prefix}.q_b_proj",), row_ranges=(q_rows,))
+        dense = self.load_dense_block_fp8_group((f"{prefix}.dense",), column_range=v_cols)
 
         # Fuse all 5 BF16 hidden->CSA/indexer projections (kv_a[576], g_proj[H], wk[128], wk_gate[128],
         # weights_proj[32]) into one [864 + H, 4096] BF16 GEMM (cuts 45 -> 9 launches across 9 CSA layers).
@@ -479,26 +561,26 @@ class BailingWeightLoader(DirectWeightLoader):
         }
 
     def load_dense_mlp(self, layer: int) -> MLPWeights:
-        """Load one dense SwiGLU MLP (layers 0..3, intermediate 10240 -> 10240/5120/2560/1280)."""
+        """Load one dense SwiGLU MLP (layers 0..3, intermediate 10240 -> 10240/5120/2560/1280; MXFP8 on SM12x)."""
         prefix = f"model.layers.{layer}.mlp"
         r0, r1 = self.shard.partition(self.config.intermediate_size, alignment=128)
-        gate_up = self.load_block_fp8_group(
+        gate_up = self.load_dense_block_fp8_group(
             (f"{prefix}.gate_proj", f"{prefix}.up_proj"),
             row_ranges=((r0, r1), (r0, r1)),
         )
-        down = self.load_block_fp8_group((f"{prefix}.down_proj",), column_range=(r0, r1))
+        down = self.load_dense_block_fp8_group((f"{prefix}.down_proj",), column_range=(r0, r1))
         return MLPWeights(gate_up=gate_up, down=down)
 
     def load_shared_expert(self, layer: int) -> MLPWeights:
-        """Load one MoE shared expert (Block-FP8 at TP1/TP2; native BF16 at TP4/TP8 — 2-4.6x faster than MXFP8 on SM121)."""
+        """Load one MoE shared expert (MXFP8/Block-FP8 at TP1/TP2; native BF16 at TP4/TP8 — 1.7-4.6x faster on SM121)."""
         prefix = f"model.layers.{layer}.mlp.shared_experts"
         r0, r1 = self.shard.partition(self.config.shared_expert_intermediate_size, alignment=16)
         if self.config.shared_expert_uses_block_fp8(self.shard):
-            gate_up = self.load_block_fp8_group(
+            gate_up = self.load_dense_block_fp8_group(
                 (f"{prefix}.gate_proj", f"{prefix}.up_proj"),
                 row_ranges=((r0, r1), (r0, r1)),
             )
-            down = self.load_block_fp8_group((f"{prefix}.down_proj",), column_range=(r0, r1))
+            down = self.load_dense_block_fp8_group((f"{prefix}.down_proj",), column_range=(r0, r1))
             return MLPWeights(gate_up=gate_up, down=down)
         gate = self.load_block_fp8_as_bf16(f"{prefix}.gate_proj", rows=(r0, r1), temporary=True)
         up = self.load_block_fp8_as_bf16(f"{prefix}.up_proj", rows=(r0, r1), temporary=True)

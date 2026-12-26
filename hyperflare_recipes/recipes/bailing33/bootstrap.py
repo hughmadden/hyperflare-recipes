@@ -19,9 +19,17 @@ from hyperflare_recipes.components.collectives import (
     create_all_reduce_runtime,
     create_dma_all_reduce_runtime,
 )
+from hyperflare_recipes.components.copy_draft import COPY_INPUT_NAMES, CopyDraftInputs
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.image_specs import BAILING_IMAGE_SPEC
+from hyperflare_recipes.components.packed_prefill import (
+    packed_prefill_graph_name,
+    packed_prefill_max_batch,
+    packed_prefill_max_tokens,
+    packed_prefill_shapes as _packed_prefill_shapes,
+    require_packed_prefill_support,
+)
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prefill_capacity import aligned_prefill_capacities
@@ -35,9 +43,11 @@ from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.components.capacity import (
     batch_capacities,
+    packed_speculative_shapes as _packed_speculative_shapes,
     parallel_speculative_shapes,
     request_capacity,
     serving_modes,
+    speculative_shapes as _speculative_shapes,
     speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
@@ -53,6 +63,7 @@ from ignition.preparation.deferred import deferred_mode
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
@@ -158,13 +169,18 @@ def build_graph_input_fields(
     admission_fields: tuple[str, ...] = (),
     command_fields: tuple[str, ...] = (),
     vision_input_fields: tuple[str, ...] = (),
+    packed_speculative: bool = False,
+    copy_drafting: bool = False,
 ) -> tuple[str, ...]:
     """Build exact per-graph-kind semantic upload field tuples for ``GraphSignature``.
 
     - ``prefill`` / ``terminal_prefill``: include ``prefill_positions`` (from ``base_inputs``),
       ``sampling_grammar_mask``, and (when vision is enabled) ``vision_token_indices`` +
-      ``vision_feature_slot``.
+      ``vision_feature_slot`` (packed multi-request prefill sets ``vision_enabled=False``).
     - ``decode``: exclude ``token_ids``, ``query_lengths``, and ``prefill_positions``.
+    - ``speculative``: exclude ``token_ids`` and ``prefill_positions``; when ``packed_speculative``
+      is True, replace ``query_lengths`` with ``speculative_prefix_limits`` (never both); append
+      ``COPY_INPUT_NAMES`` when ``copy_drafting`` is True.
     - ``vision``: ``(*vision_input_fields, "vision_feature_slot")``.
     - ``resume``: row identity inputs + ``sampling_grammar_mask``.
     - ``init`` / ``restore`` / ``snapshot``: maintenance + admission/row + ``page_tables`` + commands.
@@ -183,17 +199,27 @@ def build_graph_input_fields(
             if field_name not in ("token_ids", "query_lengths", "prefill_positions")
         )
     if kind == "speculative":
-        return tuple(
-            field_name
-            for field_name in base_inputs
-            if field_name not in ("token_ids", "prefill_positions")
-        )
+        excluded = {"token_ids", "prefill_positions"}
+        if packed_speculative:
+            excluded.add("query_lengths")
+        fields = tuple(field_name for field_name in base_inputs if field_name not in excluded)
+        if packed_speculative:
+            fields = (*fields, "speculative_prefix_limits")
+        if copy_drafting:
+            fields = (*fields, *COPY_INPUT_NAMES)
+        return fields
     if kind == "resume":
         return (*row_inputs, "sampling_grammar_mask")
     if kind in ("init", "restore", "snapshot"):
         lead = row_inputs if kind == "snapshot" else ("request_state_rows", *admission_fields)
         return (*lead, "page_tables", *command_fields)
     raise ValueError(f"unsupported Ling-3.3-Flash graph kind: {kind!r}")
+
+
+def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
+    if batch < 1 or packed_tokens <= batch or max_drafts < 1:
+        raise ValueError("packed proposal depth requires batch >= 1, packed_tokens > batch, and max_drafts >= 1")
+    return min(max_drafts, packed_tokens - 1)
 
 
 def _tensor_bytes(*owners) -> int:
@@ -270,6 +296,70 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculation is not None and self.draft_checkpoint is not None
 
     @property
+    def copy_drafting(self) -> bool:
+        return self.parameters.copy_drafting
+
+    @property
+    def packed_prefill(self) -> bool:
+        return self.parameters.packed_prefill.enabled
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        return _packed_prefill_shapes(
+            enabled=self.packed_prefill,
+            max_active=self.max_active,
+            request_capacity=self.request_capacity,
+            prefill_chunk_size=self.prefill_chunk_size,
+        )
+
+    @property
+    def packed_prefill_max_tokens(self) -> int:
+        return packed_prefill_max_tokens(self.packed_prefill_shapes)
+
+    @property
+    def packed_prefill_max_batch(self) -> int:
+        return packed_prefill_max_batch(self.packed_prefill_shapes)
+
+    @property
+    def draft_prefix_selection(self) -> str:
+        if not self.drafting or self.parameters.speculation is None:
+            return "cpu"
+        return self.parameters.speculation.draft_prefix_selection
+
+    @property
+    def packed_verification(self) -> bool:
+        return bool(
+            self.drafting
+            and self.parameters.speculation is not None
+            and self.parameters.speculation.packed_verification
+            and self.draft_tokens > 0
+            and self.speculative_fixed_width is None
+        )
+
+    @property
+    def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        if not self.drafting:
+            return ()
+        return tuple(
+            (batch, width)
+            for batch, width in _speculative_shapes(
+                self.max_active, self.speculative_widths, self.speculative_token_capacity
+            )
+            if width == 1
+        )
+
+    @property
+    def packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        if not self.packed_verification:
+            return ()
+        return _packed_speculative_shapes(
+            self.max_active,
+            max(self.speculative_widths),
+            self.speculative_token_capacity,
+            self.speculative_graph_budget,
+        )
+
+    @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
         if not self.drafting:
             return ()
@@ -277,7 +367,7 @@ class PreparationConfig(BasePreparationConfig):
             self.max_active,
             self.speculative_widths,
             self.speculative_token_capacity,
-            self.speculative_graph_budget or 32,
+            self.speculative_graph_budget,
             fixed_width=self.speculative_fixed_width,
         )
 
@@ -287,11 +377,26 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def decode_tokens(self) -> int:
-        return max((p for _, _, p in self.speculative_round_shapes), default=self.request_capacity)
+        return max(
+            (
+                self.request_capacity,
+                *(p for _, p in self.packed_speculative_shapes),
+                *(p for _, _, p in self.speculative_round_shapes),
+            )
+        )
 
     @property
     def decode_samples(self) -> int:
-        return max((b * w for b, w, _ in self.speculative_round_shapes), default=self.request_capacity)
+        return max(
+            (
+                self.request_capacity,
+                *(
+                    b * (_packed_proposal_depth(b, p, self.draft_tokens) + 1)
+                    for b, p in self.packed_speculative_shapes
+                ),
+                *(b * w for b, w, _ in self.speculative_round_shapes),
+            )
+        )
 
     @property
     def native_dense_activations(self) -> bool:
@@ -303,7 +408,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self) -> int:
-        return max((w for _, w, _ in self.speculative_round_shapes), default=1)
+        return max(self.speculative_widths) if self.drafting else 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Bailing33Parameters):
@@ -330,6 +435,15 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(f"Ling-3.3-Flash context must be {self.page_tokens}-aligned in [256, 1048576]")
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("Ling-3.3-Flash prefill_chunk_size must be 64-aligned in [64, context]")
+        require_packed_prefill_support(self.packed_prefill)
+        if type(self.copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
+        if self.copy_drafting and (
+            self.parameters.speculation is None or self.parameters.speculation.draft_tokens < 1
+        ):
+            raise ValueError("--copy-drafting requires enabled speculation with positive draft depth")
+        if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
+            raise ValueError("fixed verification width must belong to the prepared widths")
         request_capacity(self.max_active)
         if not self.language_model_only:
             from ignition.components.capacity import image_capacity
@@ -508,9 +622,9 @@ def prepare_rank(
         collective = prefill_collective = vocabulary_collective = None
         if coordinator is not None and coordinator.spans_hosts:
             # Multi-host DGX Spark (SM121) 4x TP4 RoCEv2 Orbit.
-            decode_cap = max(slots, config.decode_tokens)
             draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
-            gather_rows = max(slots, config.decode_samples, draft_rows)
+            decode_cap = max(slots, config.decode_tokens, draft_rows)
+            gather_rows = max(slots, config.decode_samples, draft_rows, config.packed_prefill_max_batch)
             gather_bytes = compute_roce_gather_bytes(
                 world_size,
                 gather_rows,
@@ -521,7 +635,7 @@ def prepare_rank(
                 group,
                 device,
                 max_tokens=decode_cap,
-                pipe_tokens=config.token_capacity,
+                pipe_tokens=max(config.token_capacity, decode_cap),
                 hidden_size=model_config.hidden_size,
                 gather_bytes=gather_bytes,
                 ring=config.roce_ring,
@@ -530,10 +644,13 @@ def prepare_rank(
                 varlen_bytes=0,
             )
         elif group is not None:
+            draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
             ar_tokens = max(
                 slots,
                 config.decode_tokens,
+                draft_rows,
                 max((c for c in config.prefill_capacities if c < _DMA_PREFILL_TOKENS), default=1),
+                max((p for _, _, p in config.packed_prefill_shapes if p < _DMA_PREFILL_TOKENS), default=1),
             )
             collective = create_all_reduce_runtime(
                 group,
@@ -549,11 +666,10 @@ def prepare_rank(
                 hidden_size=model_config.hidden_size,
                 ipc=ipc,
             )
-            draft_rows = slots * weights.config.draft.block_size if config.drafting else 0
             vocabulary_collective = create_all_gather_runtime(
                 group,
                 device,
-                max_rows=max(slots, config.decode_samples, draft_rows),
+                max_rows=max(slots, config.decode_samples, draft_rows, config.packed_prefill_max_batch),
                 columns=VOCABULARY,
                 ipc=ipc,
             )
@@ -566,6 +682,9 @@ def prepare_rank(
             "contract": "bailing33.graph-inputs.v2",
             "vision": vision_enabled,
             "dspark": config.drafting,
+            "packed_verification": config.packed_verification,
+            "copy_drafting": bool(config.drafting and config.copy_drafting),
+            "packed_prefill": config.packed_prefill,
         }
         forward_namespace: dict[str, object] = {}
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -640,7 +759,7 @@ def prepare_rank(
             "prefill",
             device,
             shard=shard,
-            sample_rows=1,
+            sample_rows=max(1, config.packed_prefill_max_batch),
         )
         decoder_storage = DecoderScratch.allocate(
             max(slots, config.decode_tokens),
@@ -651,9 +770,19 @@ def prepare_rank(
             sample_rows=max(slots, config.decode_samples),
         )
         speculation = None
+        copy_inputs = None
+        confidence = None
         if config.drafting:
             from .dspark import SpeculativePreparation
 
+            if config.copy_drafting and config.draft_tokens > 0:
+                copy_inputs = CopyDraftInputs.allocate(
+                    slots,
+                    max_drafts=config.draft_tokens,
+                    device=device,
+                    persistent=True,
+                )
+                buffers.update(copy_inputs.buffers())
             speculation = SpeculativePreparation(
                 weights,
                 pool,
@@ -673,6 +802,7 @@ def prepare_rank(
                 draft_tokens=config.draft_tokens,
                 max_cache_pages=max_cache_pages,
                 page_tokens=config.page_tokens,
+                copy_inputs=copy_inputs,
             )
 
     modes = serving_modes(config.drafting, config.mtp_only)
@@ -682,9 +812,18 @@ def prepare_rank(
             has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
         )
     )
+    spec_graph_count = (
+        len(config.speculative_shapes) + len(config.packed_speculative_shapes)
+        if config.packed_verification
+        else len(config.speculative_round_shapes)
+    )
     graph_count = (
-        len(modes) * prefill_graph_count(config.prefill_capacities, None, terminal=terminal_capacities)
-        + len(config.speculative_round_shapes)
+        len(modes)
+        * (
+            prefill_graph_count(config.prefill_capacities, None, terminal=terminal_capacities)
+            + len(config.packed_prefill_shapes)
+        )
+        + spec_graph_count
         + (len(modes) * 4 + (1 if (not config.drafting or False in modes) else 0)) * len(config.batch_capacities)
         + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
     )
@@ -700,7 +839,11 @@ def prepare_rank(
             fields: tuple[str, ...],
             *,
             enabled=None,
-            packed: int = 0,
+            packed_tokens: int = 0,
+            draft_tokens: int | None = None,
+            copy_proposals_supported: bool = False,
+            copy_only: bool = False,
+            stochastic_copy_exact: bool = False,
         ):
             forwards[name] = function
             signatures[name] = GraphSignature(
@@ -709,7 +852,12 @@ def prepare_rank(
                 tokens,
                 tuple(fields),
                 speculation_enabled=enabled,
-                packed_token_capacity=packed,
+                packed_token_capacity=packed_tokens,
+                draft_tokens=draft_tokens,
+                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0,
+                copy_proposals_supported=copy_proposals_supported,
+                copy_only=copy_only,
+                stochastic_copy_exact=stochastic_copy_exact,
             )
             stage.update(advance=1)
 
@@ -831,38 +979,271 @@ def prepare_rank(
                             fields,
                             enabled=enabled,
                         )
-
-        if speculation is not None:
-            from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
-
-            spec_fields = build_graph_input_fields(
-                forward_inputs,
-                kind="speculative",
-                vision_enabled=vision_enabled,
-            )
-            for batch_cap, width, packed in sorted(
-                config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
-            ):
-                name = f"speculative{batch_cap}x{width}-tokens{packed}"
-                forward = PreparedParallelDraftRound(
-                    speculation,
-                    batch_cap,
-                    width,
-                    name,
-                    target_token_capacity=packed,
-                    fuse_decode_prologue=True,
+            for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
+                name = packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens, suffix=suffix)
+                metadata[name] = DecoderMetadata.allocate(
+                    packed_tokens, batch_rows, blocks, device, samples=batch_rows
                 )
-                forward.prepare()
+                scratch[name] = prefill_storage.rows(packed_tokens, "prefill", sample_rows=batch_rows)
+                taps = (
+                    weights.dspark.config.target_layer_ids
+                    if (enabled and weights.dspark is not None)
+                    else ()
+                )
+                decoders[name] = PreparedBailingDecoder(
+                    weights,
+                    scratch[name],
+                    pool.decoder,
+                    metadata[name],
+                    mode="prefill",
+                    runtime=(prefill_collective if packed_tokens >= _DMA_PREFILL_TOKENS else collective),
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    workspace=arena,
+                    max_cache_pages=max_cache_pages,
+                    vision=None,
+                    sample=True,
+                    tap_layers=taps,
+                )
+                batch = PreparedBatch(
+                    inputs,
+                    requests,
+                    metadata[name],
+                    mode="prefill",
+                    shard=shard,
+                    pages=pool.memory_capacity[1:],
+                    page_tokens=config.page_tokens,
+                    mrope_position_delta=pool.mrope_position_delta,
+                    validate_prefill=None,
+                    max_query_tokens=req_tokens,
+                )
+                forward = PreparedGeneration(
+                    decoders[name],
+                    batch,
+                    completion,
+                    frame,
+                    sequence,
+                    pool=pool,
+                    runtime=collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.generation",
+                    sample=True,
+                    workspace=arena,
+                    context_factory=(
+                        speculation.forwards.context
+                        if (enabled and speculation is not None)
+                        else None
+                    ),
+                    absorb_context=bool(enabled and speculation is not None),
+                )
+                # Packed multi-request prefill graphs are strictly text-only (no vision inputs).
+                packed_pf_fields = build_graph_input_fields(
+                    forward_inputs,
+                    kind="terminal_prefill",
+                    vision_enabled=False,
+                )
                 add(
                     name,
                     forward,
-                    "speculative",
-                    batch_cap,
-                    width,
-                    spec_fields,
-                    enabled=True,
-                    packed=packed,
+                    "terminal_prefill",
+                    batch_rows,
+                    req_tokens,
+                    packed_pf_fields,
+                    enabled=enabled,
+                    packed_tokens=packed_tokens,
                 )
+
+        if speculation is not None:
+            from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+            from .dspark import BailingCopyTargetRound
+
+            if config.packed_verification:
+                from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+
+                if core_storage is not None:
+                    confidence = core_storage.host_allocate(
+                        "proposal_confidence", (2, slots, config.draft_tokens), torch.float32
+                    )
+                    confidence_device = confidence.device_view
+                else:
+                    confidence_device = persistent_zeros((2, slots, config.draft_tokens), torch.float32, device)
+                buffers["proposal_confidence"] = confidence_device
+                prefix_limits = persistent_zeros(slots, torch.int32, device)
+                buffers["speculative_prefix_limits"] = prefix_limits
+
+                width1_fields = build_graph_input_fields(
+                    forward_inputs,
+                    kind="speculative",
+                    vision_enabled=vision_enabled,
+                    packed_speculative=False,
+                    copy_drafting=False,
+                )
+                packed_batches = {batch_cap for batch_cap, _ in config.packed_speculative_shapes}
+                proposals: dict[tuple[int, int], PreparedParallelDraftRound] = {}
+                for batch_cap in sorted(packed_batches, reverse=True):
+                    depths = sorted(
+                        {
+                            _packed_proposal_depth(batch_cap, packed_tokens, config.draft_tokens)
+                            for b, packed_tokens in config.packed_speculative_shapes
+                            if b == batch_cap
+                        },
+                        reverse=True,
+                    )
+                    widest = depths[0]
+                    widest_name = f"proposal{batch_cap}x{widest + 1}"
+                    source = PreparedParallelDraftRound(
+                        speculation,
+                        batch_cap,
+                        widest + 1,
+                        widest_name,
+                        proposal_only=True,
+                        fuse_decode_prologue=True,
+                    )
+                    source.prepare()
+                    proposals[(batch_cap, widest)] = source
+                    backbone = getattr(source, "draft", None)
+                    for eff_drafts in depths[1:]:
+                        prop_name = f"proposal{batch_cap}x{eff_drafts + 1}"
+                        narrower = PreparedParallelDraftRound(
+                            speculation,
+                            batch_cap,
+                            eff_drafts + 1,
+                            prop_name,
+                            proposal_only=True,
+                            draft_backbone=backbone,
+                            fuse_decode_prologue=True,
+                        )
+                        narrower.prepare()
+                        proposals[(batch_cap, eff_drafts)] = narrower
+
+                logical_width = max(config.speculative_widths)
+                packed_rounds = []
+                for batch_cap, packed_tokens in sorted(
+                    config.packed_speculative_shapes, key=lambda shape: (shape[1], shape[0]), reverse=True
+                ):
+                    eff_drafts = _packed_proposal_depth(batch_cap, packed_tokens, config.draft_tokens)
+                    eff_width = eff_drafts + 1
+                    copy_active = bool(config.copy_drafting and eff_drafts >= 1)
+                    target_name = f"verification{batch_cap}x{eff_width}-tokens{packed_tokens}"
+                    target_cls = BailingCopyTargetRound if copy_active else PreparedParallelDraftRound
+                    target = target_cls(
+                        speculation,
+                        batch_cap,
+                        eff_width,
+                        target_name,
+                        generate_proposals=False,
+                        target_token_capacity=packed_tokens,
+                        reported_verification_width=logical_width,
+                        fuse_decode_prologue=True,
+                        copy_drafting=copy_active,
+                    )
+                    target.prepare()
+                    name = f"packed-speculative{batch_cap}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+                    forward = PreparedPackedSpeculativeRound(
+                        proposals[(batch_cap, eff_drafts)],
+                        target,
+                        prefix_limits,
+                        confidence_device,
+                        name=name,
+                        fuse_decode_prologue=True,
+                        copy_drafting=copy_active,
+                    )
+                    packed_rounds.append(
+                        (name, forward, batch_cap, logical_width, packed_tokens, eff_drafts, copy_active)
+                    )
+
+                for batch_cap, _ in reversed(config.speculative_shapes):
+                    name = f"speculative{batch_cap}x1"
+                    forward = PreparedParallelDraftRound(
+                        speculation,
+                        batch_cap,
+                        1,
+                        name,
+                        fuse_decode_prologue=True,
+                    )
+                    forward.prepare()
+                    add(
+                        name,
+                        forward,
+                        "speculative",
+                        batch_cap,
+                        1,
+                        width1_fields,
+                        enabled=True,
+                        draft_tokens=0,
+                    )
+
+                for (
+                    name,
+                    forward,
+                    batch_cap,
+                    logical_width,
+                    packed_tokens,
+                    eff_drafts,
+                    copy_active,
+                ) in packed_rounds:
+                    packed_spec_fields = build_graph_input_fields(
+                        forward_inputs,
+                        kind="speculative",
+                        vision_enabled=vision_enabled,
+                        packed_speculative=True,
+                        copy_drafting=copy_active,
+                    )
+                    add(
+                        name,
+                        forward,
+                        "speculative",
+                        batch_cap,
+                        logical_width,
+                        packed_spec_fields,
+                        enabled=True,
+                        packed_tokens=packed_tokens,
+                        draft_tokens=eff_drafts,
+                        copy_proposals_supported=copy_active,
+                        copy_only=False,
+                        stochastic_copy_exact=False,
+                    )
+            else:
+                for batch_cap, width, packed in sorted(
+                    config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
+                ):
+                    copy_active = bool(config.copy_drafting and width > 1)
+                    spec_fields = build_graph_input_fields(
+                        forward_inputs,
+                        kind="speculative",
+                        vision_enabled=vision_enabled,
+                        packed_speculative=False,
+                        copy_drafting=copy_active,
+                    )
+                    name = f"speculative{batch_cap}x{width}-tokens{packed}"
+                    round_cls = BailingCopyTargetRound if copy_active else PreparedParallelDraftRound
+                    forward = round_cls(
+                        speculation,
+                        batch_cap,
+                        width,
+                        name,
+                        target_token_capacity=packed,
+                        fuse_decode_prologue=True,
+                        copy_drafting=copy_active,
+                    )
+                    forward.prepare()
+                    add(
+                        name,
+                        forward,
+                        "speculative",
+                        batch_cap,
+                        width,
+                        spec_fields,
+                        enabled=True,
+                        packed_tokens=packed,
+                        draft_tokens=width - 1,
+                        copy_proposals_supported=copy_active,
+                        copy_only=False,
+                        stochastic_copy_exact=False,
+                    )
 
         admission_fields = tuple(admission.__dataclass_fields__)
         command_fields = tuple(commands.buffers())
@@ -1082,6 +1463,8 @@ def prepare_rank(
         "compiled_decoder": config.compile_decoder,
         "breakdown": breakdown,
         "state_row_bytes": pool.backing.nbytes // max(1, state_rows + 1),
+        "packed_prefill": config.packed_prefill,
+        "packed_prefill_shapes": config.packed_prefill_shapes,
     }
 
     assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
@@ -1121,11 +1504,12 @@ def prepare_rank(
             draft_lag=0 if config.drafting else None,
             regions=cache_regions,
             image_slots=config.image_concurrency,
+            copy_drafting=bool(config.drafting and config.copy_drafting),
         ),
     }
     if config.drafting:
         server_config.update(
-            speculative_widths=tuple(sorted({w for _, w, _ in config.speculative_round_shapes})),
+            speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(
                 config.max_active,
                 max(config.speculative_widths),
@@ -1134,8 +1518,13 @@ def prepare_rank(
             speculative_fixed_width=config.speculative_fixed_width,
         )
         memory_report.update(
+            draft_prefix_selection=config.draft_prefix_selection,
+            speculative_shapes=config.speculative_shapes,
+            packed_speculative_shapes=config.packed_speculative_shapes,
+            packed_speculative_graphs=len(config.packed_speculative_shapes),
             speculative_round_shapes=config.speculative_round_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
+            copy_drafting=config.copy_drafting,
         )
     resources = (
         weights,
@@ -1160,6 +1549,8 @@ def prepare_rank(
         vocabulary_collective,
         coordinator,
         speculation,
+        copy_inputs,
+        confidence,
         vision_state,
         vision_inputs,
         vision_prefill,
@@ -1181,7 +1572,7 @@ def prepare_rank(
             if runtime is not None
         ),
     )
-    return PreparedModel(
+    model = PreparedModel(
         rebuild_weights=declare_weights(weights, components=rebuild_components),
         device=config.devices[rank],
         graphs=graphs,
@@ -1197,3 +1588,6 @@ def prepare_rank(
         server_config=server_config,
         memory_report=memory_report,
     )
+    if confidence is not None:
+        model.proposal_confidence = confidence.host_view
+    return model

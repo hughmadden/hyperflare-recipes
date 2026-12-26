@@ -145,12 +145,17 @@ def prepare(
     regions=(),
     image_slots: int = 4,
     steering: bool = False,
+    copy_drafting: bool = False,
 ):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     inputs["vision"] = c.vision_inputs(
         {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
     )
     core_parameters = bind_steering_contract(inputs, enabled=steering)
+    if copy_drafting:
+        from hyperflare_recipes.components.copy_draft import bind_copy_contract
+
+        bind_copy_contract(inputs, enabled=True)
     vision = None
     frontend = dict(FRONTEND)
     if any(s.kind == "vision" for s in signatures.values()):

@@ -1198,7 +1198,8 @@ def test_kda_scratch_contiguous_separate_f_and_g_proj_and_vision_and_conv1d_fixe
         build_vision_rotary_embeddings,
     )
 
-    # W1-P1-6(b): Fused 5-way KDA scratch: zero-copy contiguous views at tokens==1, contiguous staging at tokens>1.
+    # W3: Fused 5-way KDA scratch uses zero-copy strided views (stride=(5*width, 1)) across all token counts,
+    # eliminating 3x .contiguous() split copies (10.57 GB/4k-chunk) while every KDA consumer reads row-strided views.
     for heads in (8, 16, 32, 64):
         width = heads * 128
         sc1 = KDAScratch.allocate(1, heads, "cpu")
@@ -1208,12 +1209,16 @@ def test_kda_scratch_contiguous_separate_f_and_g_proj_and_vision_and_conv1d_fixe
 
         sc64 = KDAScratch.allocate(64, heads, "cpu")
         assert sc64.projected_input.shape == (64, 5 * width)
-        assert sc64.projected_qkv.is_contiguous() and sc64.raw_g.is_contiguous() and sc64.z.is_contiguous()
+        assert sc64.projected_qkv.data_ptr() == sc64.projected_input.data_ptr()
+        assert sc64.projected_qkv.stride() == (5 * width, 1)
+        assert sc64.raw_g.stride() == (5 * width, 1)
+        assert sc64.z.stride() == (5 * width, 1)
         assert sc64.raw_g.data_ptr() != sc64.z.data_ptr()
         sub16 = sc64.rows(16)
-        assert sub16.projected_qkv.is_contiguous() and sub16.raw_g.is_contiguous() and sub16.z.is_contiguous()
-        assert sub16.raw_g.view(16, heads, 128).is_contiguous()
-        assert sub16.z.view(16, heads, 128).is_contiguous()
+        assert sub16.projected_qkv.data_ptr() == sub16.projected_input.data_ptr()
+        assert sub16.projected_qkv.stride() == (5 * width, 1)
+        assert sub16.raw_g.view(16, heads, 128).stride() == (5 * width, 128, 1)
+        assert sub16.z.view(16, heads, 128).stride() == (5 * width, 128, 1)
         sub1 = sc64.rows(1)
         assert sub1.projected_qkv.data_ptr() == sub1.projected_input.data_ptr()
         assert sub1.raw_g.is_contiguous() and sub1.z.is_contiguous()

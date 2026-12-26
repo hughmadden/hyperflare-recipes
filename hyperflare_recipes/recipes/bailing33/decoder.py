@@ -60,6 +60,7 @@ class DecoderScratch:
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 
         heads = 64 // shard.world_size
+        shared_page_table = mode == "prefill" and sample_rows == 1
         return cls(
             embedding=buf(tokens, 4096),
             hidden=buf(tokens, 4096),
@@ -68,7 +69,15 @@ class DecoderScratch:
             local_logits=buf(sample_rows, VOCABULARY // shard.world_size),
             logits=buf(sample_rows, VOCABULARY),
             kda=KDAScratch.allocate(tokens, heads, device),
-            mla=MLAScratch.allocate(tokens, heads, blocks, mode, device, context_ranks=context_ranks),
+            mla=MLAScratch.allocate(
+                tokens,
+                heads,
+                blocks,
+                mode,
+                device,
+                context_ranks=context_ranks,
+                shared_page_table=shared_page_table,
+            ),
             dense=MLPScratch.allocate(tokens, 4096, 10240 // shard.world_size, device),
             moe=MoeScratch.allocate(tokens, shard.world_size, device),
             attention_output=buf(tokens, 4096),
@@ -81,6 +90,7 @@ class DecoderScratch:
             raise ValueError("Ling-3.3-Flash decoder rows exceed scratch capacity")
         if type(samples) is not int or not 0 < samples <= self.selected_hidden.shape[0]:
             raise ValueError("Ling-3.3-Flash sampling rows exceed scratch capacity")
+        shared_page_table = mode == "prefill" and samples == 1
         return DecoderScratch(
             embedding=self.embedding[:tokens],
             hidden=self.hidden[:tokens],
@@ -89,7 +99,7 @@ class DecoderScratch:
             local_logits=self.local_logits[:samples],
             logits=self.logits[:samples],
             kda=self.kda.rows(tokens),
-            mla=self.mla.rows(tokens, mode),
+            mla=self.mla.rows(tokens, mode, shared_page_table=shared_page_table),
             dense=self.dense.rows(tokens),
             moe=self.moe.rows(tokens),
             attention_output=self.attention_output[:tokens],
@@ -178,6 +188,7 @@ class PreparedBailingLayer:
                 workspace=workspace,
             )
             mlp_out_buf = scratch.dense.output
+            use_moe_addend = False
         else:
             self.mlp = PreparedBailingMoe(
                 config,
@@ -191,7 +202,17 @@ class PreparedBailingLayer:
                 prefill=(mode == "prefill"),
                 num_valid_tokens=metadata.recurrent.num_tokens,
             )
-            mlp_out_buf = scratch.moe.output
+            # Fuse rank-partial (routed + shared) inside PreparedAllReduce (sum_r(routed_r + shared_r))
+            # whenever MoE does not already fold shared+routed in-kernel via skip_zero_scatter (prefill)
+            # or PreparedFusedSwiGLUDown residual epilogue. NEVER pass replicated `hidden` as addend.
+            use_moe_addend = (
+                (mode == "decode" or self.mlp.concurrent_shared is not None)
+                and (
+                    self.mlp.concurrent_shared is not None
+                    or not getattr(self.mlp.shared, "supports_residual", False)
+                )
+            )
+            mlp_out_buf = scratch.moe.routed if use_moe_addend else scratch.moe.output
 
         self.mlp_reduce = PreparedAllReduce(
             mlp_out_buf,
@@ -200,6 +221,7 @@ class PreparedBailingLayer:
             coordinator=coordinator,
             session=session,
             name=f"{name}.mlp_reduce",
+            has_addend=use_moe_addend,
         )
 
     def rebind_pages(self) -> None:
@@ -229,6 +251,15 @@ class PreparedBailingLayer:
 
         normed_mlp = torch.empty_like(hidden)
         rms_norm(hidden, self.post_norm_weight, normed_mlp, self.eps, round_before_weight=True)
+        if isinstance(self.mlp, PreparedBailingMoe) and getattr(self.mlp_reduce, "fused_addend", False):
+            # Both routed and shared are rank-partial; fuse sum_r(routed_r + shared_r) inside AllReduce
+            # and add the replicated residual stream `hidden` strictly post-reduce.
+            routed, shared = self.mlp(
+                normed_mlp,
+                num_valid_tokens=metadata.recurrent.num_tokens,
+                combine_output=False,
+            )
+            return hidden + self.mlp_reduce(routed, addend=shared)
         mlp_partial = (
             self.mlp(normed_mlp, num_valid_tokens=metadata.recurrent.num_tokens)
             if isinstance(self.mlp, PreparedBailingMoe)
@@ -272,6 +303,8 @@ class PreparedBailingDecoder:
         self.compact_logits = bool(compact_logits)
         self.eps = weights.config.rms_norm_eps
         self.norm_weight = weights.norm
+        if vision is not None and mode == "prefill" and int(metadata.sample_indices.numel()) != 1:
+            raise ValueError("Ling-3.3-Flash multimodal vision prefill requires a single sequence")
         self.vision = vision if mode == "prefill" else None
         self.tap_layers = tuple(sorted(set(tap_layers)))
         self.auxiliary = (

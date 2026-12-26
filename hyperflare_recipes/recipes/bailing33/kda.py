@@ -41,11 +41,10 @@ class KDAScratch:
     """Caller-owned scratch buffers for one rank's fused 5-way KDA layer (TP1/2/4/8).
 
     - ``projected_input`` holds the fused ``[tokens, 5 * width]`` output of ``(q, k, v, f, g)``.
-    - For ``tokens == 1`` (single-stream decode), ``projected_qkv``, ``raw_g``, and ``z`` are
-      zero-copy contiguous views directly inside ``projected_input`` (zero split-copy kernels).
-    - For ``tokens > 1`` (batched decode / prefill), ``projected_qkv``, ``raw_g``, and ``z`` are
-      separate contiguous buffers so ``short_conv``, ``gdn_decode``, ``kda_prefill``, and
-      ``PreparedGatedRMSNorm`` always bind genuinely contiguous inputs.
+    - ``projected_qkv``, ``raw_g``, and ``z`` are zero-copy row-contiguous strided views
+      (outer stride ``5 * width``, inner stride ``1``) directly inside ``projected_input``.
+      All downstream consumers (``short_conv``, ``kda_prefill``, ``gdn_decode``, ``_FusedVerify``,
+      and ``PreparedGatedRMSNorm``) natively consume padded row strides with zero split copies.
     """
 
     projected_input: torch.Tensor
@@ -71,12 +70,7 @@ class KDAScratch:
             return torch.zeros((tokens, channels), dtype=torch.bfloat16, device=device)
 
         projected_input = buf(5 * width)
-        if tokens == 1:
-            projected_qkv, raw_g, z = projected_input.split((3 * width, width, width), dim=-1)
-        else:
-            projected_qkv = buf(3 * width)
-            raw_g = buf(width)
-            z = buf(width)
+        projected_qkv, raw_g, z = projected_input.split((3 * width, width, width), dim=-1)
         return cls(
             projected_input=projected_input,
             projected_qkv=projected_qkv,
@@ -94,12 +88,7 @@ class KDAScratch:
             raise ValueError("Ling-3.3-Flash KDA rows exceed scratch capacity")
         projected_input = self.projected_input[:tokens]
         width = self.gated.shape[1]
-        if tokens == 1:
-            projected_qkv, raw_g, z = projected_input.split((3 * width, width, width), dim=-1)
-        else:
-            projected_qkv = self.projected_qkv[:tokens]
-            raw_g = self.raw_g[:tokens]
-            z = self.z[:tokens]
+        projected_qkv, raw_g, z = projected_input.split((3 * width, width, width), dim=-1)
         return KDAScratch(
             projected_input=projected_input,
             projected_qkv=projected_qkv,
@@ -117,9 +106,10 @@ class PreparedBailingKDA:
     """One rank's Ling-3.3-Flash KDA branch before row-parallel output all-reduce.
 
     Fuses ``(q_proj, k_proj, v_proj, f_proj, g_proj)`` into a single ``[5 * width, 4096]``
-    Block-FP8 ``input_proj`` (saving 126 input quantizations + 126 GEMM launches per forward).
-    At ``tokens == 1``, split slices are natively contiguous with zero copies; at ``tokens > 1``,
-    contiguous staging views feed ``short_conv``, ``gdn_decode``/``kda_prefill``, and ``o_norm``.
+    projection (native MXFP8 on SM12x, Block-FP8 elsewhere). Downstream ``short_conv``,
+    ``kda_prefill``, ``gdn_decode``, ``_FusedVerify``, and ``PreparedGatedRMSNorm`` consume
+    zero-copy row-contiguous strided views (outer stride ``5 * width``) directly out of
+    ``projected_input`` with zero split copies across all token counts.
     """
 
     def __init__(
@@ -400,10 +390,6 @@ class PreparedBailingKDA:
         device = source.device
         projected = self.projections["input_proj"](source)
         projected_qkv, raw_g_2d, z_2d = projected.split((3 * self.width, self.width, self.width), dim=-1)
-        if tokens > 1:
-            projected_qkv = projected_qkv.contiguous()
-            raw_g_2d = raw_g_2d.contiguous()
-            z_2d = z_2d.contiguous()
         raw_g = raw_g_2d.view(tokens, self.heads, 128)
         z = z_2d.view(tokens, self.heads, 128)
         raw_beta = self.projections["b_proj"](source)

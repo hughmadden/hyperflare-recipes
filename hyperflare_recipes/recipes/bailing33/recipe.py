@@ -19,17 +19,22 @@ from ignition.declaration import (
     SamplingRange,
     SpeculativeMethod,
 )
+from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterScope,
     RecipeParameters,
     SpeculationParameters,
     VisionParameters,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.components.packed_prefill import has_terminal_prefill_op
 from hyperflare_recipes.parameters import (
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
+    PackedPrefillParameters,
     StreamOverlapParameters,
 )
 
@@ -78,6 +83,30 @@ class Bailing33Parameters(RecipeParameters):
         encoding="csf",
         implicit_default=True,
     )
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+    copy_drafting: bool = param(
+        False,
+        flag="--copy-drafting",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="override eligible greedy speculative drafts with device-guarded prompt-copied tokens",
+        status_label=lambda v: "copy drafting" if v else None,
+    )
+
+    def __post_init__(self) -> None:
+        if type(self.copy_drafting) is not bool:
+            raise TypeError("copy_drafting must be a boolean")
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.packed_prefill.enabled and not has_terminal_prefill_op():
+            raise UsageError(
+                "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
+            )
+        if self.copy_drafting and (self.speculation is None or self.speculation.draft_tokens < 1):
+            raise UsageError("--copy-drafting requires positive speculative draft depth")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -221,6 +250,7 @@ RECIPE = Recipe(
             max_draft_tokens=5,
             token_capacity=64,
             packed_verification=True,
+            draft_prefix_selection="gpu",
             graph_budget=32,
             method="dspark",
             supported_methods=("dspark",),

@@ -40,8 +40,13 @@ from hyperflare_recipes.components.linear import (
     UnquantizedProjection,
     prepare_projection,
 )
+from hyperflare_recipes.components.markov_sampling import (
+    PreparedRowScaledFP8MarkovProjection,
+    RowScaledFP8MarkovWeight,
+)
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState, _commit_convolution
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -114,6 +119,7 @@ def _stage_dspark_swa_pages_kernel(
     Lengths,
     StateRows,
     QStartLoc,
+    LiveSeqs,
     StagedPages,
     LengthsOut,
     ring_row_stride,
@@ -131,6 +137,11 @@ def _stage_dspark_swa_pages_kernel(
     """Stage ``[committed SWA-2048 history, current 5-token block]`` into contiguous BF16 pages (1 CTA per 64-tok page)."""
     r = tl.program_id(0).to(tl.int64)
     page_in_row = tl.program_id(1).to(tl.int64)
+    live_seqs = tl.load(LiveSeqs).to(tl.int64)
+    if r >= live_seqs:
+        if page_in_row == 0:
+            tl.store(LengthsOut + r, tl.zeros((), dtype=tl.int32))
+        return
     start = tl.load(Starts + r).to(tl.int64)
     length = tl.load(Lengths + r).to(tl.int64)
     prefix = tl.minimum(tl.maximum(start, 0), WINDOW)
@@ -162,6 +173,111 @@ def _stage_dspark_swa_pages_kernel(
             tok = tl.minimum(tl.maximum(q_start + (off - prefix), 0), MAX_TOKENS - 1)
             tl.store(dst + c512, tl.load(CurKNope + tok * cur_nope_stride + c512))
             tl.store(dst + 512 + c64, tl.load(CurKRope + tok * cur_rope_stride + c64))
+
+
+@triton.jit
+def _apply_copy_point_mass_probs_kernel(
+    Probs,
+    Drafts,
+    CopyMask,
+    prob_row_stride,
+    prob_step_stride,
+    draft_row_stride,
+    draft_step_stride,
+    V: tl.constexpr,
+    DEPTH: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Rewrite copy-overridden draft probability rows to exact one-hot point masses at ``Drafts[row, step]``.
+
+    Exits immediately (1 scalar load) for non-copy-overridden rows/steps so non-copy requests pay ~0 us.
+    """
+    block_v = tl.program_id(0).to(tl.int64)
+    row_step = tl.program_id(1).to(tl.int64)
+    row = row_step // DEPTH
+    step = row_step % DEPTH
+    mask_bits = tl.load(CopyMask + row).to(tl.int64)
+    if ((mask_bits >> step) & 1) == 0:
+        return
+    tok = block_v * BLOCK_V + tl.arange(0, BLOCK_V)
+    inside = tok < V
+    copied_id = tl.load(Drafts + row * draft_row_stride + step * draft_step_stride).to(tl.int64)
+    val = (tok == copied_id).to(tl.float32)
+    tl.store(Probs + row * prob_row_stride + step * prob_step_stride + tok, val, mask=inside)
+
+
+def apply_copy_point_mass_probabilities(
+    probabilities: torch.Tensor,
+    drafts: torch.Tensor,
+    copy_offered_mask: torch.Tensor,
+) -> None:
+    """Convert copy-overridden ``probabilities[row, step]`` rows to one-hot point masses in-place.
+
+    Required for non-VP ``PreparedStochasticVerification`` (FlashInfer ``ChainSpeculativeSampling``):
+    if a greedy copy-overridden draft token ``c != t*`` disagrees with target ``t*`` while the
+    superseded neural draft distribution placed probability 1.0 on ``t*``, ``relu(p - q)`` would
+    vanish everywhere unless ``q`` is updated to ``one_hot(c)``.
+    """
+    if probabilities.ndim != 3 or drafts.ndim != 2 or copy_offered_mask.ndim != 1:
+        raise ValueError("copy point-mass rewrite requires [B, D, V] probs, [B, D] drafts, and [B] mask")
+    batch, depth, vocab = map(int, probabilities.shape)
+    if tuple(drafts.shape) != (batch, depth) or int(copy_offered_mask.shape[0]) != batch:
+        raise ValueError("copy point-mass operands have mismatched batch or draft depth")
+    if depth <= 0:
+        return
+    if probabilities.is_cuda:
+        mask_c = copy_offered_mask.to(device=probabilities.device, dtype=torch.int64).contiguous()
+        torch.library.wrap_triton(_apply_copy_point_mass_probs_kernel)[
+            (triton.cdiv(vocab, 1024), batch * depth)
+        ](
+            probabilities,
+            drafts,
+            mask_c,
+            int(probabilities.stride(0)),
+            int(probabilities.stride(1)),
+            int(drafts.stride(0)),
+            int(drafts.stride(1)),
+            V=vocab,
+            DEPTH=depth,
+            BLOCK_V=1024,
+            num_warps=4,
+        )
+    else:
+        steps = torch.arange(depth, dtype=torch.int64, device=probabilities.device)[None, :]
+        is_copy = ((copy_offered_mask.to(torch.int64)[:, None] >> steps) & 1) != 0
+        vocab_ids = torch.arange(vocab, dtype=torch.int64, device=probabilities.device)[None, None, :]
+        one_hot = (vocab_ids == drafts.to(torch.int64).clamp(0, vocab - 1)[:, :, None]).to(probabilities.dtype)
+        probabilities.copy_(torch.where(is_copy[:, :, None], one_hot, probabilities))
+
+
+class BailingCopyTargetRound(PreparedParallelDraftRound):
+    """Non-VP target round preserving exact Leviathan greedy/point-mass copy verification."""
+
+    def verify(
+        self,
+        proposal_valid=None,
+        *,
+        probabilities,
+        proposal,
+        token_limits=None,
+        prepublished_raw_history=None,
+        copy_offered_mask=None,
+    ):
+        if (
+            copy_offered_mask is not None
+            and probabilities is not None
+            and not self.vocabulary_parallel
+            and self.width > 1
+        ):
+            apply_copy_point_mass_probabilities(probabilities, proposal.drafts, copy_offered_mask)
+        return super().verify(
+            proposal_valid,
+            probabilities=probabilities,
+            proposal=proposal,
+            token_limits=token_limits,
+            prepublished_raw_history=prepublished_raw_history,
+            copy_offered_mask=copy_offered_mask,
+        )
 
 
 @triton.jit
@@ -260,7 +376,6 @@ class PreparedBailingDSparkContext:
         workspace,
         examples=None,
     ):
-        del workspace
         draft: BailingDSparkWeights = weights.dspark
         cfg = draft.config
         tokens, device = auxiliary.shape[0], auxiliary.device
@@ -279,19 +394,24 @@ class PreparedBailingDSparkContext:
         normalized = ex("normalized", cfg.hidden_size)
         latents = ex("latents", len(draft.layers) * 576)
 
-        self.target_proj = UnquantizedProjection(
+        # Auto-dispatches QuantizedProjection when SM12x online MXFP8 weights are loaded, else BF16 GEMV.
+        self.target_proj = prepare_projection(
             auxiliary,
             draft.target_proj,
             projected,
             session=session,
             name=f"{name}.target_proj",
+            workspace=workspace,
+            activation_mode="auto",
         ).functional(session=session)
-        self.context_kv_proj = UnquantizedProjection(
+        self.context_kv_proj = prepare_projection(
             normalized,
             draft.context_kv_proj,
             latents,
             session=session,
             name=f"{name}.context_kv",
+            workspace=workspace,
+            activation_mode="auto",
         ).functional(session=session)
 
         self.kv_norms = tuple(layer.attention["kv_a_layernorm.weight"] for layer in draft.layers)
@@ -687,6 +807,7 @@ class PreparedDraftSwaMLA:
             metadata.lengths,
             metadata.state_rows,
             metadata.query_start_loc,
+            metadata.live_counts[1:],
             staged_pages,
             staged_lengths,
             int(self.ring.stride(0)),
@@ -885,51 +1006,93 @@ class PreparedBailingDSparkDraft:
         workspace,
         vocabulary_parallel: bool = False,
         logit_slice: tuple[int, int] | None = None,
+        backbone: PreparedBailingDSparkDraft | None = None,
         **kwargs,
     ):
         del kwargs, vocabulary_parallel
         draft: BailingDSparkWeights = weights.dspark
         cfg = draft.config
+        rows = int(metadata.starts.numel())
+        self.weights = weights
         self.pool = pool
         self.block = int(block)
         self.eps = cfg.eps
         self.norm_weight = draft.norm
-        self.logit_slice = logit_slice
-        self.logit_pre_sliced = False
-        self.logit_shape = tuple(scratch.logits.shape)
-        self.logit_dtype = scratch.logits.dtype
-        self.local_logit_shape = tuple(scratch.local_logits.shape)
-        self.local_logit_dtype = scratch.local_logits.dtype
+        self.head_hidden_shape = (rows, self.block, cfg.hidden_size)
 
-        self.embedding = PreparedEmbedding(
-            weights.embedding,
-            metadata.token_ids,
-            scratch.embedding,
-            num_rows=metadata.live_counts[:1],
-            session=session,
-            name=f"{name}.embed",
-        ).functional(session=session, dynamic_inputs=True)
-        self.layers = tuple(
-            PreparedDSparkLayer(
-                idx,
-                cfg,
-                layer_w,
-                scratch,
-                metadata,
-                pool,
-                runtime=runtime,
-                coordinator=coordinator,
+        if logit_slice is not None:
+            if (
+                not isinstance(logit_slice, tuple)
+                or len(logit_slice) != 2
+                or type(logit_slice[0]) is not int
+                or type(logit_slice[1]) is not int
+            ):
+                raise ValueError("DSpark draft logit_slice must be an integer (start, stop) pair")
+            start, stop = logit_slice
+            if not (0 <= start < stop <= self.block):
+                raise ValueError(
+                    f"DSpark draft logit_slice {(start, stop)} must satisfy 0 <= start < stop <= {self.block}"
+                )
+            head_rows = rows * (stop - start)
+            self.logit_slice: tuple[int, int] | None = (start, stop)
+            self.logit_pre_sliced = True
+            self.head_hidden_pre_sliced = True
+            head_scratch_in = scratch.hidden[:head_rows]
+            head_local_out = scratch.local_logits[:head_rows]
+            head_out = scratch.logits[:head_rows]
+        else:
+            self.logit_slice = None
+            self.logit_pre_sliced = False
+            self.head_hidden_pre_sliced = False
+            head_scratch_in = scratch.hidden
+            head_local_out = scratch.local_logits
+            head_out = scratch.logits
+
+        self.logit_shape = tuple(head_out.shape)
+        self.logit_dtype = head_out.dtype
+        self.local_logit_shape = tuple(head_local_out.shape)
+        self.local_logit_dtype = head_local_out.dtype
+
+        if backbone is not None:
+            if (
+                not isinstance(backbone, PreparedBailingDSparkDraft)
+                or backbone.weights is not weights
+                or backbone.head_hidden_shape != self.head_hidden_shape
+                or backbone.block != self.block
+            ):
+                raise ValueError("DSpark draft backbone geometry must match caller scratch and weights")
+            self.embedding = backbone.embedding
+            self.layers = backbone.layers
+        else:
+            self.embedding = PreparedEmbedding(
+                weights.embedding,
+                metadata.token_ids,
+                scratch.embedding,
+                num_rows=metadata.live_counts[:1],
                 session=session,
-                name=f"{name}.layer{idx}",
-                workspace=workspace,
+                name=f"{name}.embed",
+            ).functional(session=session, dynamic_inputs=True)
+            self.layers = tuple(
+                PreparedDSparkLayer(
+                    idx,
+                    cfg,
+                    layer_w,
+                    scratch,
+                    metadata,
+                    pool,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.layer{idx}",
+                    workspace=workspace,
+                )
+                for idx, layer_w in enumerate(draft.layers)
             )
-            for idx, layer_w in enumerate(draft.layers)
-        )
         self.head = PreparedVocabularyProjection(
-            scratch.hidden,
+            head_scratch_in,
             weights.head,
-            scratch.local_logits,
-            scratch.logits,
+            head_local_out,
+            head_out,
             runtime=vocabulary_runtime,
             coordinator=coordinator,
             session=session,
@@ -950,16 +1113,29 @@ class PreparedBailingDSparkDraft:
         )
         for layer in self.layers:
             hidden = layer(hidden, metadata, positions_3d)
-        pre_norm_hidden = hidden
-        normed = torch.empty_like(hidden)
-        rms_norm(hidden, self.norm_weight, normed, self.eps, round_before_weight=True)
-        logits = self.head(normed)
         rows = int(metadata.starts.numel())
-        return logits, None, {"head_hidden": pre_norm_hidden.view(rows, self.block, -1)}
+        if self.logit_slice is not None:
+            start, stop = self.logit_slice
+            depth = stop - start
+            if start == 0 and stop == self.block:
+                pre_norm_hidden = hidden
+            else:
+                pre_norm_hidden = (
+                    hidden.view(rows, self.block, -1)[:, start:stop, :]
+                    .reshape(rows * depth, -1)
+                    .contiguous()
+                )
+        else:
+            pre_norm_hidden = hidden
+            depth = self.block
+        normed = torch.empty_like(pre_norm_hidden)
+        rms_norm(pre_norm_hidden, self.norm_weight, normed, self.eps, round_before_weight=True)
+        logits = self.head(normed)
+        return logits, None, {"head_hidden": pre_norm_hidden.view(rows, depth, -1)}
 
 
 class PreparedBailingDSparkMarkov:
-    """Replicated BF16 rank-256 Markov transition head (zero RoCE collective)."""
+    """Replicated rank-256 Markov transition head (row-scaled E4M3 on SM12x, BF16 fallback; zero RoCE)."""
 
     def __init__(self, weights, tokens: torch.Tensor, *, runtime=None, coordinator=None, session, name: str, examples=None):
         del runtime, coordinator
@@ -976,13 +1152,22 @@ class PreparedBailingDSparkMarkov:
             session=session,
             name=f"{name}.embed",
         ).functional(session=session, dynamic_inputs=True)
-        self.projection = UnquantizedProjection(
-            emb,
-            draft.markov_head,
-            logits,
-            session=session,
-            name=f"{name}.head",
-        ).functional(session=session)
+        if isinstance(draft.markov_head, RowScaledFP8MarkovWeight):
+            self.projection = PreparedRowScaledFP8MarkovProjection(
+                emb,
+                draft.markov_head,
+                logits,
+                session=session,
+                name=f"{name}.head",
+            ).functional(session=session)
+        else:
+            self.projection = UnquantizedProjection(
+                emb,
+                draft.markov_head,
+                logits,
+                session=session,
+                name=f"{name}.head",
+            ).functional(session=session)
 
     def __call__(self, tokens: torch.Tensor) -> torch.Tensor:
         return self.projection(self.embed(token_ids=tokens))
@@ -1194,6 +1379,7 @@ class SpeculativePreparation:
         max_cache_pages: int | None = None,
         page_tokens: int = 256,
         examples=None,
+        copy_inputs=None,
     ):
         d = weights.dspark.config
         if not 0 <= draft_tokens <= d.block_size:
@@ -1203,6 +1389,7 @@ class SpeculativePreparation:
         self.pool = pool
         self.requests = requests
         self.inputs = inputs
+        self.copy_inputs = copy_inputs
         self.scratch = _SpecScratchAdapter(scratch)
         self.page_tokens = page_tokens
         self.completion = completion

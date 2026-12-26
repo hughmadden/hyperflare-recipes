@@ -177,6 +177,7 @@ class IndexScratch:
         empty: bool = False,
         raw_key: torch.Tensor | None = None,
         gate: torch.Tensor | None = None,
+        shared_page_table: bool | None = None,
     ) -> IndexScratch:
         if tokens <= 0 or blocks <= 0 or mode not in ("decode", "prefill"):
             raise ValueError("Ling-3.3-Flash index scratch requires positive capacities and decode/prefill mode")
@@ -186,6 +187,8 @@ class IndexScratch:
             return alloc((tokens, width), dtype=dtype, device=device)
 
         ctx_rows = tokens if context_ranks > 1 else 0
+        shared_table = (mode == "prefill") if shared_page_table is None else bool(shared_page_table)
+        page_rows = 1 if shared_table else tokens
         return cls(
             query=buf(4096),
             query_fp8=buf(4096, torch.float8_e4m3fn),
@@ -197,7 +200,7 @@ class IndexScratch:
             pools=buf(512, torch.int32),
             physical=buf(2051, torch.int32),
             selected_lengths=alloc(tokens, dtype=torch.int32, device=device),
-            page_table=alloc((tokens if mode == "decode" else 1, blocks), dtype=torch.int32, device=device),
+            page_table=alloc((page_rows, blocks), dtype=torch.int32, device=device),
             scores=alloc((ctx_rows, 512), dtype=torch.float32, device=device),
             candidates=alloc((ctx_rows, 512, 2), dtype=torch.float32, device=device),
             gathered=alloc((ctx_rows, context_ranks * 512, 2), dtype=torch.float32, device=device),
@@ -208,10 +211,15 @@ class IndexScratch:
             ),
         )
 
-    def rows(self, tokens: int, mode: str) -> IndexScratch:
+    def rows(self, tokens: int, mode: str, *, shared_page_table: bool | None = None) -> IndexScratch:
         if type(tokens) is not int or not 0 < tokens <= self.query.shape[0] or mode not in ("decode", "prefill"):
             raise ValueError("Ling-3.3-Flash index rows exceed scratch capacity")
-        sequences = tokens if mode == "decode" else 1
+        shared_table = (mode == "prefill") if shared_page_table is None else bool(shared_page_table)
+        page_rows = 1 if shared_table else tokens
+        if page_rows > self.page_table.shape[0]:
+            raise ValueError(
+                f"Ling-3.3-Flash index scratch page_table has {self.page_table.shape[0]} rows, need {page_rows}"
+            )
         return IndexScratch(
             query=self.query[:tokens],
             query_fp8=self.query_fp8[:tokens],
@@ -223,7 +231,7 @@ class IndexScratch:
             pools=self.pools[:tokens],
             physical=self.physical[:tokens],
             selected_lengths=self.selected_lengths[:tokens],
-            page_table=self.page_table[:sequences],
+            page_table=self.page_table[:page_rows],
             scores=self.scores[:tokens],
             candidates=self.candidates[:tokens],
             gathered=self.gathered[:tokens],
@@ -280,8 +288,8 @@ class PreparedBailingIndexer:
             or source.device != query_residual.device
         ):
             raise ValueError("Ling-3.3-Flash indexer requires BF16 hidden[rows,4096] and query[rows,1536]")
-        if mode not in ("decode", "prefill") or (mode == "prefill" and metadata.state_slots.numel() != 1):
-            raise ValueError("Ling-3.3-Flash indexer prefill requires a single sequence")
+        if mode not in ("decode", "prefill") or metadata.state_slots.numel() < 1:
+            raise ValueError("Ling-3.3-Flash indexer requires decode/prefill mode and at least one sequence")
 
         self.config = config
         self.scratch = scratch
@@ -289,6 +297,7 @@ class PreparedBailingIndexer:
         self.cache = state.cache
         self.metadata = metadata
         self.mode = mode
+        self.shared_page_table = mode == "prefill" and metadata.state_slots.numel() == 1
         self.blocks = int(metadata.block_table.shape[1])
         self.context = context
 
@@ -359,9 +368,17 @@ class PreparedBailingIndexer:
             ),
         )
 
-        page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
+        if self.shared_page_table:
+            page_table = scratch.page_table[:1].expand(rows, -1)
+        elif scratch.page_table.shape[0] >= rows:
+            page_table = scratch.page_table[:rows]
+        else:
+            page_table = torch.zeros((rows, self.blocks), dtype=torch.int32, device=source.device)
         flat_cache = state.cache.view(state.cache.shape[0], -1)
         step = _SELECT_ROWS if mode == "prefill" else rows
+        # b12x dsa_indexer sets shared_page_table=(caps.mode == "prefill"), which only reads row 0.
+        # Multi-sequence packed prefill needs per-row page tables (mode="decode" in dsa_indexer.Caps).
+        selector_mode = "prefill" if self.shared_page_table else "decode"
         selector_cls = Sm103SparseIndexer if sm103.is_sm103(source.device) else PreparedSparseIndexer
         self.selectors = tuple(
             selector_cls(
@@ -380,7 +397,7 @@ class PreparedBailingIndexer:
                     max_q_rows=end - start,
                     max_page_table_width=page_table.shape[1],
                     topk=512,
-                    mode=mode,
+                    mode=selector_mode,
                 ),
                 session=session,
                 name=f"{name}.select" if end - start == rows else f"{name}.select{start}",
@@ -484,7 +501,7 @@ class PreparedBailingIndexer:
         )
 
         pool_lengths = ((metadata.positions + 1) // 4).clamp_min(0).to(torch.int32)
-        if self.mode == "prefill":
+        if self.shared_page_table:
             page_table = metadata.block_table.expand(rows, -1)
         else:
             page_table = metadata.block_table[metadata.requests.long()]
