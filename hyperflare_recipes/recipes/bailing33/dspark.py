@@ -42,7 +42,7 @@ from hyperflare_recipes.components.linear import (
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
-from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState
+from hyperflare_recipes.components.recurrent import DeltaMetadata, DeltaState, _commit_convolution
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
@@ -89,7 +89,8 @@ def _write_dspark_latent_ring_kernel(
     start = tl.load(Starts + req).to(tl.int64)
     cnt = tl.load(Counts + req).to(tl.int64)
     offset = pos - start
-    if (offset < 0) | (offset >= cnt):
+    min_offset = tl.maximum(cnt - WINDOW, 0)
+    if (offset < min_offset) | (offset >= cnt):
         return
     slot = tl.load(StateRows + req).to(tl.int64)
     if (slot < 0) | (slot >= MAX_SLOTS):
@@ -1085,7 +1086,7 @@ class PreparedBailingSpecTarget:
         records, delta = verification
         self.replay(counts, records, delta)
         channels, columns = self.convolution_shape
-        torch.library.wrap_triton(_commit_convolution_kernel)[
+        torch.library.wrap_triton(_commit_convolution)[
             (self.convolution_offsets.numel(), counts.numel(), triton.cdiv(channels, 128))
         ](
             self.pool.backing.view(torch.bfloat16),

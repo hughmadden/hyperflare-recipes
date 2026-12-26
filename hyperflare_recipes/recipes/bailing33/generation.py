@@ -103,16 +103,18 @@ class PreparedGeneration:
                 name=f"{name}.sampling",
             )
 
+        indexed_metadata = batch.metadata.indexed
+        auxiliary_example = decoder.auxiliary
         self.validation.functional(session=session)
         self.completion.functional(session=session)
         self.batch.functional()
         self.decoder.functional(session=session)
-        self.absorb_context = bool(absorb_context and context_factory is not None and decoder.auxiliary is not None)
+        self.absorb_context = bool(absorb_context and context_factory is not None and auxiliary_example is not None)
         self.context = (
             context_factory(
                 decoder.weights,
-                decoder.auxiliary,
-                batch.metadata.indexed,
+                auxiliary_example,
+                indexed_metadata,
                 pool,
                 session=session,
                 name=f"{name}.context",
