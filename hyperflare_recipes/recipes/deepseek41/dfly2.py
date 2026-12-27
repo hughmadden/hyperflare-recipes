@@ -452,11 +452,18 @@ class PreparedDFly2Draft:
         workspace,
         mla_compute_mode="bf16",
         vocabulary_parallel=False,
+        rank_role: str | None = None,
         examples=None,
     ):
         del vocabulary_runtime
         if not vocabulary_parallel:
             raise ValueError("DeepSeek V4.1 DFly2 draft requires vocabulary_parallel_sampling")
+        if coordinator is None and rank_role != "RANK_ROLE_COORDINATOR":
+            raise ValueError(
+                "DeepSeek V4.1 DFly2 without a collective coordinator requires explicit "
+                "rank_role='RANK_ROLE_COORDINATOR'"
+            )
+        self.rank_role = rank_role
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
         draft_cfg = weights.config.draft
         device = scratch.embedding.device

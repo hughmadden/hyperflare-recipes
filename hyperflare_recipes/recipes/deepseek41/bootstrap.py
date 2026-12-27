@@ -222,6 +222,14 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None, *, conf
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if config is not None:
+        hs_peers = int(getattr(getattr(config, "parameters", None), "hub_spoke_peers", 0) or 0)
+        if hs_peers > 0:
+            ns["topology_kind"] = "hub_spoke"
+            ns["hub_spoke_peers"] = hs_peers
+            ns["expert_tp"] = int(getattr(config, "hub_spoke_expert_tp", None) or hs_peers)
+            ns["hub_spoke_role"] = getattr(config, "hub_spoke_role", None) or "RANK_ROLE_COORDINATOR"
+            ns["roce_shape"] = "star"
+            ns["roce_proxy_abi"] = 16
         if getattr(config, "effective_dynamic_overlays", False):
             ns["dynamic_overlays"] = True
         steering_profiles = getattr(config, "steering_profiles", 1)
@@ -527,11 +535,23 @@ def _forward_factories(mla_compute_mode, *, vision,
                        observatory=None,
                        router_bias=None,
                        untrusted_spans=None,
-                       submission_sequence=None):
+                       submission_sequence=None,
+                       rank_role=None,
+                       remote_moe_transport=None,
+                       hub_spoke_topology=None,
+                       hub_spoke_quant_format="exl3",
+                       hub_spoke_full_rotation=False,
+                       hub_spoke_sequence_id=0,
+                       hub_spoke_overlap_schedule=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     resolved_engram_gather = engram_gather_runtime if engram_gather_runtime is not None else engram_runtime
     draft_factory = (
-        partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
+        partial(
+            PreparedDFly2Draft,
+            mla_compute_mode=mla_compute_mode,
+            rank_role=rank_role,
+            examples=examples,
+        )
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
                 embedding_runtime=embedding_runtime,
@@ -557,6 +577,12 @@ def _forward_factories(mla_compute_mode, *, vision,
         router_bias=router_bias,
         untrusted_spans=untrusted_spans,
         submission_sequence=submission_sequence,
+        remote_moe_transport=remote_moe_transport,
+        hub_spoke_topology=hub_spoke_topology,
+        hub_spoke_quant_format=hub_spoke_quant_format,
+        hub_spoke_full_rotation=hub_spoke_full_rotation,
+        hub_spoke_sequence_id=hub_spoke_sequence_id,
+        hub_spoke_overlap_schedule=hub_spoke_overlap_schedule,
     )
     if dcp_context is not None:
         decoder_kwargs["dcp_context"] = dcp_context
@@ -706,6 +732,13 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_source: object | None = None
     is_exl3: bool = False
     policy: DeepSeek41TP3Policy | None = None
+    hub_spoke_role: str | None = None
+    hub_spoke_rank: int | None = None
+    hub_spoke_expert_rank: int | None = None
+    hub_spoke_expert_tp: int | None = None
+    physical_world_size: int | None = None
+    remote_moe_transport: object | None = None
+    hub_spoke_overlap_schedule: str | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -905,7 +938,35 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
         if type(self.copy_drafting) is not bool:
             raise TypeError("copy_drafting must be a boolean")
-        if self.copy_drafting:
+        if self.hub_spoke_role is not None and self.hub_spoke_role not in (
+            "RANK_ROLE_COORDINATOR",
+            "RANK_ROLE_COMPUTE_PEER",
+        ):
+            raise ValueError(f"unsupported hub_spoke_role {self.hub_spoke_role!r}")
+        is_hs_peer = self.hub_spoke_role == "RANK_ROLE_COMPUTE_PEER"
+        is_hs_coord = (
+            self.parameters.hub_spoke_peers > 0 and not is_hs_peer
+        )
+        if is_hs_peer:
+            exp_tp = self.hub_spoke_expert_tp or self.parameters.hub_spoke_peers
+            if exp_tp < 1:
+                raise ValueError("hub-spoke compute peer requires hub_spoke_expert_tp >= 1")
+            if self.hub_spoke_expert_rank is None or not 0 <= self.hub_spoke_expert_rank < exp_tp:
+                raise ValueError(
+                    f"hub-spoke compute peer requires hub_spoke_expert_rank in 0..{exp_tp - 1}, "
+                    f"got {self.hub_spoke_expert_rank!r}"
+                )
+        if is_hs_coord and (self.language_model_only or not self.image_concurrency):
+            raise ValueError(
+                "hub-spoke coordinator requires MoonViT vision enabled with positive image_concurrency"
+            )
+        if self.is_exl3 and not is_hs_peer and not is_hs_coord and len(self.devices) == 2:
+            if self.language_model_only or not self.image_concurrency:
+                raise ValueError(
+                    "DeepSeek V4.1 EXL3 TP2 serving deployment requires MoonViT vision enabled "
+                    "with positive image_concurrency"
+                )
+        if self.copy_drafting and not is_hs_peer:
             if self.sm103 is not None or (
                 bool(self.preparation_capabilities)
                 and all(cap == (10, 3) for cap in self.preparation_capabilities)
@@ -921,7 +982,7 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError(
                     "--copy-drafting requires --vocabulary-parallel-sampling"
                 )
-            if len(self.devices) <= 1:
+            if len(self.devices) <= 1 and not is_hs_coord:
                 raise ValueError(
                     "--copy-drafting requires tensor parallelism (TP >= 2)"
                 )
@@ -1045,7 +1106,7 @@ class PreparationConfig(BasePreparationConfig):
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
         worlds = (
-            (1,) if self.sm103 is not None
+            (1,) if self.sm103 is not None or self.parameters.hub_spoke_peers > 0
             else (
                 (1, 2, 3, 6) if self.is_exl3
                 else (
@@ -1058,12 +1119,17 @@ class PreparationConfig(BasePreparationConfig):
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
+            if self.parameters.hub_spoke_peers > 0 and isinstance(self.devices, tuple) and len(self.devices) > 1:
+                raise ValueError(
+                    "hub-spoke per-rank PreparationConfig takes one device (devices=(d,)); "
+                    "use afd.build_hub_spoke_rank_assignments(...) to prepare coordinator and peers"
+                )
             raise ValueError(
                 "DeepSeek V4.1 Flash preparation requires three, four, six, or eight distinct GPUs, "
                 "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, TP1/TP2/TP3/TP6 with EXL3, "
                 "or explicit SM103 TP1 preparation"
             )
-        if self.is_dfly2 and len(self.devices) < 2:
+        if self.is_dfly2 and len(self.devices) < 2 and not is_hs_coord and not is_hs_peer:
             raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         resolved_sm121: bool | None = None
@@ -1156,6 +1222,7 @@ class PreparationConfig(BasePreparationConfig):
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
                     else 64
                 ),
+                hub_spoke=self.parameters.hub_spoke_peers > 0,
             )
             object.__setattr__(self, "policy", resolved)
 
@@ -3032,6 +3099,13 @@ def _preparation_identity_payload(
     lora_config: LoraOverlayConfig | None = None,
     steering_profiles: int | None = None,
     router_bias_profiles: int | None = None,
+    topology_kind: str | None = None,
+    rank_role: str | None = None,
+    hub_spoke_peers: int | None = None,
+    expert_tp: int | None = None,
+    rank_architectures: Sequence[Sequence[int]] | None = None,
+    roce_shape: str | None = None,
+    roce_proxy_abi: int | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -3040,6 +3114,20 @@ def _preparation_identity_payload(
         "world_size": world_size,
         "contract": "deepseek41.graph-inputs.v1",
     }
+    if topology_kind is not None:
+        payload["topology_kind"] = topology_kind
+    if rank_role is not None:
+        payload["rank_role"] = rank_role
+    if hub_spoke_peers is not None and hub_spoke_peers > 0:
+        payload["hub_spoke_peers"] = int(hub_spoke_peers)
+    if expert_tp is not None and expert_tp > 0:
+        payload["expert_tp"] = int(expert_tp)
+    if rank_architectures is not None:
+        payload["rank_architectures"] = [list(a) for a in rank_architectures]
+    if roce_shape is not None:
+        payload["roce_shape"] = roce_shape
+    if roce_proxy_abi is not None:
+        payload["roce_proxy_abi"] = int(roce_proxy_abi)
     if expert_scale_compression is not None:
         payload["expert_scale_compression"] = expert_scale_compression
     if trellismx_manifest_sha256 is not None:
@@ -3513,6 +3601,116 @@ class _PreparedL2PrefetchGuard:
         if exc is not None:
             self.close_on_error(exc)
         return False
+def _has_real_moonvit_weights(weights) -> bool:
+    """Return True when checkpoint config and loaded weight map include MoonViT weights."""
+    vision_cfg = getattr(getattr(weights, "config", None), "vision", None)
+    vision = getattr(weights, "vision", None)
+    if vision_cfg is None or not isinstance(vision, Mapping) or not vision:
+        return False
+    return any(
+        isinstance(name, str) and name.startswith(("vision.", "aligner."))
+        for name in vision
+    )
+
+
+def _vision_is_mandatory(config, *, sm89: bool) -> bool:
+    """Return True when Vision weights, slots, and graph contract are required."""
+    is_hs_peer = getattr(config, "hub_spoke_role", None) == "RANK_ROLE_COMPUTE_PEER"
+    if is_hs_peer:
+        return False
+    if sm89:
+        return True
+    if getattr(getattr(config, "parameters", None), "hub_spoke_peers", 0) > 0:
+        return True
+    if getattr(config, "is_exl3", False) and len(getattr(config, "devices", ())) == 2:
+        return True
+    return False
+
+
+@torch.no_grad()
+@with_autotune_effort
+def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    """Prepare one zero-KV, routed-expert-only compute peer rank of a hub-and-spoke cluster."""
+    from .afd import (
+        DeepSeek41AfdPolicy,
+        RANK_ROLE_COMPUTE_PEER,
+        build_peer_ced_catalog,
+    )
+
+    del group
+    if core_storage is None:
+        raise ValueError("hub-spoke compute peer preparation requires core storage")
+    if getattr(config, "hub_spoke_role", None) != RANK_ROLE_COMPUTE_PEER:
+        raise ValueError(
+            "prepare_compute_peer_rank requires config.hub_spoke_role == 'RANK_ROLE_COMPUTE_PEER'"
+        )
+    expert_tp = int(getattr(config, "hub_spoke_expert_tp", None) or config.parameters.hub_spoke_peers)
+    expert_rank = int(config.hub_spoke_expert_rank)
+    if not 0 <= expert_rank < expert_tp:
+        raise ValueError(
+            f"compute peer expert_rank ({expert_rank}) out of range for expert_tp={expert_tp}"
+        )
+    if getattr(config, "remote_moe_transport", None) is None:
+        raise RuntimeError(
+            "hub-spoke compute peer preparation requires a star scatter_gather transport "
+            "(ABI-16 KIND_HUB_SPOKE_SCATTER/KIND_HUB_SPOKE_GATHER)"
+        )
+    snapshot = Path(snapshot).resolve()
+    device = torch.device("cuda", config.devices[0])
+    torch.cuda.set_device(device)
+    with phase(progress, "Inspect checkpoint"):
+        manifest = inspect_indexed_checkpoint(snapshot)
+    expert_shard = TensorParallelShard(expert_rank, expert_tp)
+    coord_arch = getattr(config.parameters, "hub_spoke_coordinator_arch", None) or (12, 0)
+    peer_arch = getattr(config.parameters, "hub_spoke_peer_arch", None) or (12, 1)
+    quant = "exl3" if config.is_exl3 else ("trellismx" if config.trellismx_source is not None else "mxfp4")
+    afd_policy = DeepSeek41AfdPolicy.resolve(
+        expert_tp=expert_tp,
+        coordinator_arch=coord_arch,
+        peer_arch=peer_arch,
+        prefill_chunk_size=config.prefill_chunk_size,
+        image_concurrency=4,
+        quant_format=quant,
+        speculative_method=config.speculative_method,
+        draft_tokens=config.draft_tokens or None,
+    )
+    ced_catalog = build_peer_ced_catalog(
+        afd_policy,
+        decode_tokens=config.decode_tokens,
+        verify_tokens=max((w for _, w in config.speculative_shapes), default=config.decode_tokens),
+        prefill_chunk_size=config.prefill_chunk_size,
+    )
+    with core_storage.transient():
+        weights = ModelWeights.load(
+            manifest,
+            device,
+            shard=TensorParallelShard(0, 1),
+            progress=progress,
+            dspark=False,
+            confidence=False,
+            expert_scale_compression=config.expert_scale_compression,
+            vocabulary_parallel_sampling=False,
+            engram_full_projection=False,
+            row_shard_attention=False,
+            trellismx_source=config.trellismx_source,
+            policy=config.policy,
+            rank_role=RANK_ROLE_COMPUTE_PEER,
+            expert_shard=expert_shard,
+        )
+    return {
+        "rank": rank,
+        "role": RANK_ROLE_COMPUTE_PEER,
+        "expert_rank": expert_rank,
+        "expert_tp": expert_tp,
+        "weights": weights,
+        "ced_catalog": ced_catalog,
+        "zero_kv": True,
+        "owns_engram": False,
+        "owns_vision": False,
+        "owns_lm_head": False,
+    }
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
@@ -3587,7 +3785,32 @@ def _prepare_rank_body(
         raise ValueError("DeepSeek preparation requires core storage")
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
-    if shard.world_size <= 1 and getattr(config, "copy_drafting", False):
+    is_hs_peer = getattr(config, "hub_spoke_role", None) == "RANK_ROLE_COMPUTE_PEER"
+    is_hs_coordinator = (
+        getattr(config.parameters, "hub_spoke_peers", 0) > 0 and not is_hs_peer
+    )
+    if is_hs_peer:
+        return prepare_compute_peer_rank(
+            snapshot, config, rank=rank, group=group, progress=progress, core_storage=core_storage
+        )
+    hub_spoke_topology = None
+    if is_hs_coordinator:
+        from .afd import HubSpokeTopology
+
+        hs_expert_tp = int(
+            getattr(config, "hub_spoke_expert_tp", None) or config.parameters.hub_spoke_peers
+        )
+        hub_spoke_topology = HubSpokeTopology(expert_tp=hs_expert_tp)
+        if getattr(config, "remote_moe_transport", None) is None:
+            raise RuntimeError(
+                "hub-spoke coordinator preparation requires a star scatter_gather transport "
+                "(no silent fallback to local experts)"
+            )
+    if (
+        shard.world_size <= 1
+        and getattr(config, "copy_drafting", False)
+        and not is_hs_coordinator
+    ):
         raise UsageError("--copy-drafting requires tensor parallelism (TP >= 2)")
     lcm_shards = config.lcm_shards
     if lcm_shards is None:
@@ -3723,9 +3946,12 @@ def _prepare_rank_body(
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
                                     policy=policy,
                                     peers=peers,
-                                    global_kv_tap_checkpoint=getattr(config, "global_kv_tap_checkpoint", None))
-        if sm89 and (not weights.vision or not config.image_concurrency):
-            raise ValueError("DeepSeek V4.1 TP8 requires MoonViT vision weights and slots")
+                                    global_kv_tap_checkpoint=getattr(config, "global_kv_tap_checkpoint", None),
+                                    rank_role="RANK_ROLE_COORDINATOR" if is_hs_coordinator else None)
+        if _vision_is_mandatory(config, sm89=sm89) and (
+            not _has_real_moonvit_weights(weights) or not config.image_concurrency
+        ):
+            raise ValueError("Mandatory MoonViT vision weights and positive image slots are required")
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -3988,9 +4214,11 @@ def _prepare_rank_body(
         packed_shapes = config.packed_prefill_shapes_for(all_reduce_capable=prefill_ar_capable)
         packed_max_tokens = packed_prefill_max_tokens(packed_shapes)
         packed_max_batch = packed_prefill_max_batch(packed_shapes)
-        use_vp_sampling = config.vocabulary_parallel_sampling and shard.world_size > 1
+        use_vp_sampling = config.vocabulary_parallel_sampling and (
+            shard.world_size > 1 or is_hs_coordinator
+        )
         sampling_collective = logprob_collective = None
-        if use_vp_sampling:
+        if use_vp_sampling and shard.world_size > 1:
             sampling_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=64 * shard.world_size,
                 ipc=small_ipc))
@@ -3998,7 +4226,12 @@ def _prepare_rank_body(
                 group, device, max_rows=verification_samples, columns=512 * shard.world_size,
                 ipc=small_ipc))
         verification_sampling_collectives = {}
-        if use_vp_sampling and getattr(config, "copy_drafting", False) and getattr(config, "copy_draft_widths", ()):
+        if (
+            use_vp_sampling
+            and shard.world_size > 1
+            and getattr(config, "copy_drafting", False)
+            and getattr(config, "copy_draft_widths", ())
+        ):
             from hyperflare_recipes.components.vocabulary_sampling import (
                 SUMMARY_WORDS as _VERIFY_SUMMARY_WORDS,
                 verification_summary_words as _verification_summary_words,
@@ -4220,6 +4453,7 @@ def _prepare_rank_body(
             raise RuntimeError(
                 "global_kv_tap_checkpoint is configured but weights.draft.global_kv_tap_sha256 is missing"
             )
+        hs_peers_id = int(getattr(config.parameters, "hub_spoke_peers", 0) or 0)
         tuning_payload = _preparation_identity_payload(
             json.loads((metadata_path / "config.json").read_text()),
             [s.header_sha256 for s in manifest.shards],
@@ -4234,6 +4468,24 @@ def _prepare_rank_body(
             lora_config=config.lora_config,
             steering_profiles=config.steering_profiles if config.steering_profiles > 1 else None,
             router_bias_profiles=config.router_bias_profiles if config.router_bias_profiles > 0 else None,
+            topology_kind="hub_spoke" if hs_peers_id > 0 else None,
+            rank_role=(getattr(config, "hub_spoke_role", None) or "RANK_ROLE_COORDINATOR") if hs_peers_id > 0 else None,
+            hub_spoke_peers=hs_peers_id if hs_peers_id > 0 else None,
+            expert_tp=(int(getattr(config, "hub_spoke_expert_tp", None) or hs_peers_id) if hs_peers_id > 0 else None),
+            rank_architectures=(
+                (
+                    config.parameters.hub_spoke_coordinator_arch,
+                    *(config.parameters.hub_spoke_peer_arch,) * hs_peers_id,
+                )
+                if (
+                    hs_peers_id > 0
+                    and config.parameters.hub_spoke_coordinator_arch is not None
+                    and config.parameters.hub_spoke_peer_arch is not None
+                )
+                else None
+            ),
+            roce_shape="star" if hs_peers_id > 0 else None,
+            roce_proxy_abi=16 if hs_peers_id > 0 else None,
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
@@ -4351,7 +4603,9 @@ def _prepare_rank_body(
                 )
         else:
             scored_storage = None
-        has_vision = weights.vision is not None and config.image_concurrency > 0
+        has_vision = _has_real_moonvit_weights(weights) and config.image_concurrency > 0
+        if _vision_is_mandatory(config, sm89=sm89) and not has_vision:
+            raise ValueError("Mandatory MoonViT vision weights and positive image slots are required")
         decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
             core_storage, world_size=shard.world_size, total_memory=total_memory,
             spans_hosts=coordinator is not None and coordinator.spans_hosts,
@@ -4420,7 +4674,12 @@ def _prepare_rank_body(
             observatory=observatory,
             router_bias=router_bias,
             untrusted_spans=untrusted_spans,
-            submission_sequence=sequence)
+            submission_sequence=sequence,
+            rank_role="RANK_ROLE_COORDINATOR" if is_hs_coordinator else getattr(config, "hub_spoke_role", None),
+            remote_moe_transport=getattr(config, "remote_moe_transport", None),
+            hub_spoke_topology=hub_spoke_topology,
+            hub_spoke_quant_format="exl3" if is_exl3 else ("trellismx" if tmx_source is not None else "mxfp4"),
+            hub_spoke_overlap_schedule=getattr(config, "hub_spoke_overlap_schedule", None))
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -5230,6 +5489,15 @@ def _finalize_prepared_rank_model(
     free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
+    is_sm89_final = bool(getattr(config, "is_sm89", False)) or (
+        (8, 9) in (config.preparation_capabilities or ()) and len(config.devices) == 8
+    )
+    if _vision_is_mandatory(config, sm89=is_sm89_final) and (
+        vision_state is None or not any(sig.kind == "vision" for sig in signatures.values())
+    ):
+        raise RuntimeError(
+            "Mandatory MoonViT vision graph contract is missing from prepared serving deployment"
+        )
     server_config = {"identity": identity, "model_id": snapshot.name,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
         "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": page_tokens,

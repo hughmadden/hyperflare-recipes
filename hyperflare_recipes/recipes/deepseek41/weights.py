@@ -297,7 +297,15 @@ class ModelWeights:
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              sharded_embedding=False, shared_mxfp8_head=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None, global_kv_tap_checkpoint=None):
+             host_allocator=None, policy=None, peers=None, global_kv_tap_checkpoint=None,
+             rank_role: str | None = None, expert_shard=None):
+        if rank_role is not None and rank_role not in (
+            "RANK_ROLE_COORDINATOR",
+            "RANK_ROLE_COMPUTE_PEER",
+        ):
+            raise ValueError(f"unsupported rank_role {rank_role!r}")
+        if rank_role == "RANK_ROLE_COMPUTE_PEER" and expert_shard is None:
+            raise ValueError("RANK_ROLE_COMPUTE_PEER weight loading requires explicit expert_shard")
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -307,7 +315,8 @@ class ModelWeights:
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
         zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
-        with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
+        with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress,
+                                 dspark=dspark and rank_role != "RANK_ROLE_COMPUTE_PEER",
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer,
@@ -318,7 +327,24 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers,
-                                 global_kv_tap_checkpoint=global_kv_tap_checkpoint) as loader:
+                                 global_kv_tap_checkpoint=global_kv_tap_checkpoint,
+                                 rank_role=rank_role,
+                                 expert_shard=expert_shard) as loader:
+            if rank_role == "RANK_ROLE_COMPUTE_PEER":
+                layers = tuple(loader.load_layer(i) for i in range(config.layers))
+                return cls(
+                    config,
+                    expert_shard,
+                    None,
+                    None,
+                    None,
+                    layers,
+                    None,
+                    allocated_tensor_bytes(device) - before,
+                    None,
+                    None,
+                    None,
+                )
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -415,9 +441,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
                  host_allocator=None, policy=None, row_shard_attention=False, peers=None,
-                 global_kv_tap_checkpoint=None):
+                 global_kv_tap_checkpoint=None, rank_role: str | None = None, expert_shard=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        if rank_role is not None and rank_role not in (
+            "RANK_ROLE_COORDINATOR",
+            "RANK_ROLE_COMPUTE_PEER",
+        ):
+            raise ValueError(f"unsupported rank_role {rank_role!r}")
+        if rank_role == "RANK_ROLE_COMPUTE_PEER" and expert_shard is None:
+            raise ValueError("RANK_ROLE_COMPUTE_PEER loader requires explicit expert_shard")
+        self.rank_role = rank_role
+        self.expert_shard = expert_shard
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
@@ -979,6 +1014,66 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def load_layer(self, layer, *, draft=False):
         prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
         text, shard = self.config.text, self.shard
+        ffn = prefix + ".ffn"
+        if getattr(self, "rank_role", None) == "RANK_ROLE_COMPUTE_PEER":
+            if draft:
+                raise ValueError("RANK_ROLE_COMPUTE_PEER does not own draft layers")
+            exp_shard = self.expert_shard
+            interval = exp_shard.partition(text["moe_intermediate_size"], alignment=32)
+            if self.tiered_packer is not None:
+                if self.trellismx_source is not None:
+                    from .trellismx import (
+                        ds41_inline_csf_options,
+                        load_trellismx_layer_payload,
+                        release_trellismx_layer_page_cache,
+                    )
+
+                    experts = self.tiered_packer.ingest_trellismx_layer(
+                        layer,
+                        partial(load_trellismx_layer_payload, self.trellismx_source, rank=exp_shard.rank),
+                        global_intermediate_size=text["moe_intermediate_size"],
+                        swiglu_limit=text["swiglu_limit"],
+                        device=self.device,
+                        manifest_sha256=self.trellismx_source.manifest_sha256,
+                        options=ds41_inline_csf_options(local_intermediate=interval[1] - interval[0]),
+                    )
+                    release_trellismx_layer_page_cache(
+                        self.trellismx_source,
+                        layer=layer,
+                        rank=exp_shard.rank,
+                        device=self.device,
+                        collect_gc=True,
+                    )
+                else:
+                    expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]
+                    experts = self.tiered_packer.load_or_ingest(
+                        layer,
+                        lambda: self.load_experts(expert_prefixes, interval, scale_compression=None),
+                        device=self.device,
+                        logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
+                    )
+            else:
+                bypass_scale_compression = bypasses_backbone_scale_compression(
+                    share_expert_slabs=self.share_expert_slabs,
+                    lcm_shards=self.lcm_shards,
+                    trellismx=self.trellismx_source is not None,
+                )
+                experts = self.load_experts(
+                    [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
+                    interval,
+                    scale_compression=None if bypass_scale_compression else ...,
+                    layer=layer,
+                    draft=False,
+                )
+            expert_trellis = None
+            if getattr(self.config, "is_exl3", False):
+                rep = getattr(experts, "representation", None)
+                rep_val = None if rep is None else getattr(rep, "value", None)
+                expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
+                if expert_trellis is None:
+                    raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
+            routed = ExpertWeights(None, None, experts, None, None, expert_trellis=expert_trellis)
+            return LayerWeights({}, routed, {}, None)
         attn = prefix + ".attn"
         first, last = shard.padded_partition(8)
         heads = first * 8 * 512, last * 8 * 512
@@ -1015,7 +1110,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
-        if not draft and self.tiered_packer is not None:
+        skip_backbone_routed = not draft and getattr(self, "rank_role", None) == "RANK_ROLE_COORDINATOR"
+        if skip_backbone_routed:
+            experts = None
+        elif not draft and self.tiered_packer is not None:
             if self.trellismx_source is not None:
                 from .trellismx import (
                     ds41_inline_csf_options,
@@ -1076,7 +1174,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
             row_ranges=(interval, interval)), shared_down)
         expert_trellis = None
-        if getattr(self.config, "is_exl3", False):
+        if not skip_backbone_routed and getattr(self.config, "is_exl3", False):
             rep = getattr(experts, "representation", None)
             rep_val = None if rep is None else getattr(rep, "value", None)
             expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
@@ -1545,24 +1643,27 @@ def annotate_deepseek41_weights(
     unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
     local_intermediate = intermediate_size // shard.world_size
 
-    if shard.world_size > 1 and "hidden_size" in text and weights.embedding.shape[1] * shard.world_size == text["hidden_size"]:
-        embedding_layout = (
-            partition_dim1(weights.embedding, lcm_shards, my_shards)
-            if weights.embedding.shape[1] % atoms_per_rank == 0 else opaque
-        )
-        annotate_partition(weights.embedding, embedding_layout)
-    else:
-        annotate_partition(weights.embedding, replicated)
-    annotate_partition(weights.norm, replicated)
-    if isinstance(weights.head, torch.Tensor):
-        if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
-            annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
+    if weights.embedding is not None:
+        if shard.world_size > 1 and "hidden_size" in text and weights.embedding.shape[1] * shard.world_size == text["hidden_size"]:
+            embedding_layout = (
+                partition_dim1(weights.embedding, lcm_shards, my_shards)
+                if weights.embedding.shape[1] % atoms_per_rank == 0 else opaque
+            )
+            annotate_partition(weights.embedding, embedding_layout)
         else:
-            annotate_partition(weights.head, opaque)
-    elif hasattr(weights.head, "weight") and hasattr(weights.head.weight, "scale_mma"):
-        _annotate_mxfp8_dim0(weights.head, lcm_shards, my_shards, unpadded=unpadded_vocab)
-    else:
-        _annotate_tree(weights.head, opaque)
+            annotate_partition(weights.embedding, replicated)
+    if weights.norm is not None:
+        annotate_partition(weights.norm, replicated)
+    if weights.head is not None:
+        if isinstance(weights.head, torch.Tensor):
+            if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
+                annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
+            else:
+                annotate_partition(weights.head, opaque)
+        elif hasattr(weights.head, "weight") and hasattr(weights.head.weight, "scale_mma"):
+            _annotate_mxfp8_dim0(weights.head, lcm_shards, my_shards, unpadded=unpadded_vocab)
+        else:
+            _annotate_tree(weights.head, opaque)
 
     def _annotate_layer(layer: LayerWeights, *, draft: bool) -> None:
         attn = layer.attention
@@ -1591,24 +1692,27 @@ def annotate_deepseek41_weights(
                 _annotate_tree(attn[key], replicated)
 
         exp = layer.experts
-        annotate_partition(exp.router, replicated)
-        annotate_partition(exp.correction, replicated)
+        if exp.router is not None:
+            annotate_partition(exp.router, replicated)
+        if exp.correction is not None:
+            annotate_partition(exp.correction, replicated)
         if exp.vision_correction is not None:
             annotate_partition(exp.vision_correction, replicated)
-        _annotate_mxfp8_dual_half(
-            exp.shared.gate_up,
-            lcm_shards,
-            my_shards,
-            local_intermediate=local_intermediate,
-            unpadded=unpadded_intermediate,
-        )
-        _annotate_mxfp8_dim1(
-            exp.shared.down,
-            lcm_shards,
-            my_shards,
-            unpadded=unpadded_intermediate,
-            expected_k=local_intermediate,
-        )
+        if exp.shared is not None:
+            _annotate_mxfp8_dual_half(
+                exp.shared.gate_up,
+                lcm_shards,
+                my_shards,
+                local_intermediate=local_intermediate,
+                unpadded=unpadded_intermediate,
+            )
+            _annotate_mxfp8_dim1(
+                exp.shared.down,
+                lcm_shards,
+                my_shards,
+                unpadded=unpadded_intermediate,
+                expected_k=local_intermediate,
+            )
         def _annotate_mul1_trellis(expert_weights: ExpertWeights) -> bool:
             impl = getattr(expert_weights.experts, "_impl", None)
             rep = None if impl is None else getattr(impl, "representation", None)

@@ -1314,6 +1314,11 @@ class PreparedStochasticVerification:
         columns = torch.arange(target_probs.shape[1], device=target_probs.device) if functional else self.columns
         dummy = (torch.arange(target_probs.shape[-1], device=target_probs.device) == 0).float() if functional else self.dummy
         draft_source, target_source = draft_probs, target_probs
+        if draft_source is None:
+            raise ValueError(
+                "dense stochastic verification requires draft_probabilities; "
+                "use vocabulary-parallel point-mass verification for copy-only rounds"
+            )
         safe, live = _live(self.state, slots, generations, live_rows, rows)
         if token_limits is None:
             valid = live & draft_valid.all(-1) & target_valid.all(-1)

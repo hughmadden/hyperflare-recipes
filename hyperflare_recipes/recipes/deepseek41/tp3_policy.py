@@ -872,6 +872,7 @@ class DeepSeek41TP3Policy:
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
+        hub_spoke: bool = False,
     ) -> "DeepSeek41TP3Policy":
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
@@ -914,6 +915,29 @@ class DeepSeek41TP3Policy:
         tight_tp3 = is_tp3_resident and (
             resident_budget_bytes is None or resident_budget_bytes <= (100 << 30)
         )
+        disable_qproj_pins = bool(hub_spoke) or (
+            bool(is_sm121) and bool(is_trellismx_pcie) and world in (1, 2)
+        )
+
+        def _finalize_policy(policy: "DeepSeek41TP3Policy") -> "DeepSeek41TP3Policy":
+            if disable_qproj_pins and (
+                policy.decode.pin_small_qproj or policy.decode.pin_mid_qkv_norm
+            ):
+                return DeepSeek41TP3Policy(
+                    **{
+                        **asdict(policy),
+                        "memory": policy.memory,
+                        "prefill": policy.prefill,
+                        "decode": DecodeFusionPolicy(
+                            **{
+                                **asdict(policy.decode),
+                                "pin_small_qproj": False,
+                                "pin_mid_qkv_norm": False,
+                            }
+                        ),
+                    }
+                )
+            return policy
 
         if is_tp3_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
@@ -1372,8 +1396,8 @@ class DeepSeek41TP3Policy:
                 rotary_once=True,
                 glue_pass2=True,
                 mma_pad_once=True,
-                pin_small_qproj=True,
-                pin_mid_qkv_norm=True,
+                pin_small_qproj=not disable_qproj_pins,
+                pin_mid_qkv_norm=not disable_qproj_pins,
                 a16_qkv=False,
                 qkva_tile_m=32,
                 qkva_split_k=5,
@@ -1404,7 +1428,7 @@ class DeepSeek41TP3Policy:
                 persistent_decode_max_tokens=128,
                 persistent_decode_wire_mode="bf16",
             )
-            return cls(
+            return _finalize_policy(cls(
                 world_size=world,
                 prefill_chunk_size=chunk,
                 row_shard_prefill=bool(row_shard_prefill),
@@ -1414,7 +1438,7 @@ class DeepSeek41TP3Policy:
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
                 dcp_degree=dcp_degree,
-            )
+            ))
 
         if is_trellismx_offload:
             use_dspark_markov = bool(dspark and not is_dfly2)
@@ -1461,8 +1485,8 @@ class DeepSeek41TP3Policy:
                 rotary_once=True,
                 glue_pass2=True,
                 mma_pad_once=True,
-                pin_small_qproj=True,
-                pin_mid_qkv_norm=True,
+                pin_small_qproj=not disable_qproj_pins,
+                pin_mid_qkv_norm=not disable_qproj_pins,
                 a16_qkv=False,
                 qkva_tile_m=32,
                 qkva_split_k=5,
@@ -1489,7 +1513,7 @@ class DeepSeek41TP3Policy:
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
             )
-            return cls(
+            return _finalize_policy(cls(
                 world_size=world,
                 prefill_chunk_size=chunk,
                 row_shard_prefill=bool(row_shard_prefill),
@@ -1500,7 +1524,7 @@ class DeepSeek41TP3Policy:
                 resident_budget_bytes=resident_budget_bytes,
                 tiered_offload=True,
                 dcp_degree=dcp_degree,
-            )
+            ))
 
         # Conservative baseline for SM89, SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
         # SM89 48 GB cards keep 38.4 GiB of resident TP8 weights alongside 128+ exported graphs
@@ -1521,8 +1545,10 @@ class DeepSeek41TP3Policy:
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
             defer_aux_mhc=bool(is_sm89),
+            pin_small_qproj=False,
+            pin_mid_qkv_norm=False,
         )
-        return cls(
+        return _finalize_policy(cls(
             world_size=world,
             prefill_chunk_size=chunk,
             row_shard_prefill=bool(row_shard_prefill),
@@ -1533,7 +1559,7 @@ class DeepSeek41TP3Policy:
             resident_budget_bytes=resident_budget_bytes,
             tiered_offload=bool(tiered_offload),
             dcp_degree=dcp_degree,
-        )
+        ))
 
     def target_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant target-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""

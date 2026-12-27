@@ -548,6 +548,12 @@ class DeepSeek41Parameters(RecipeParameters):
     # TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
+    # Non-zero when preparing ranks of a hub-and-spoke deployment (never CLI flags).
+    hub_spoke_peers: int = 0
+    hub_spoke_role: str | None = None
+    hub_spoke_rank: int | None = None
+    hub_spoke_coordinator_arch: tuple[int, int] | None = None
+    hub_spoke_peer_arch: tuple[int, int] | None = None
 
     @staticmethod
     def _pcie_dcp_supports_tp3() -> bool:
@@ -575,9 +581,12 @@ class DeepSeek41Parameters(RecipeParameters):
         ):
             sizes.append(3)
         if (
-            self.tiered_moe_offload.enabled
-            and not (self.speculation is not None and self.speculation.method == "dfly2")
-            and not self._requires_multi_rank_vp_flags()
+            (self.hub_spoke_peers > 0 and self.hub_spoke_role != "RANK_ROLE_COMPUTE_PEER")
+            or (
+                self.tiered_moe_offload.enabled
+                and not (self.speculation is not None and self.speculation.method == "dfly2")
+                and not self._requires_multi_rank_vp_flags()
+            )
         ):
             sizes.append(1)
         return tuple(sorted(set(sizes)))
@@ -612,6 +621,35 @@ class DeepSeek41Parameters(RecipeParameters):
         validate_dcp_degree(self.dcp_degree, allow_none=True)
         if type(self.copy_drafting) is not bool:
             raise TypeError("copy_drafting must be a boolean")
+        if (
+            isinstance(self.hub_spoke_peers, bool)
+            or not isinstance(self.hub_spoke_peers, int)
+            or not 0 <= self.hub_spoke_peers <= 15
+        ):
+            raise ValueError("hub_spoke_peers must be an integer in 0..15 (physical world <= 16)")
+        if self.hub_spoke_role is not None and self.hub_spoke_role not in (
+            "RANK_ROLE_COORDINATOR",
+            "RANK_ROLE_COMPUTE_PEER",
+        ):
+            raise ValueError(f"unsupported hub_spoke_role {self.hub_spoke_role!r}")
+        if self.hub_spoke_role is not None and self.hub_spoke_peers == 0:
+            raise ValueError("hub_spoke_role requires hub_spoke_peers > 0")
+        if (
+            self.hub_spoke_peers > 0
+            and self.hub_spoke_role != "RANK_ROLE_COMPUTE_PEER"
+            and (
+                self.vision is None
+                or self.vision.language_model_only
+                or (
+                    getattr(self.vision, "image_concurrency", None) is not None
+                    and self.vision.image_concurrency < 1
+                )
+            )
+        ):
+            raise ValueError(
+                "Vision must remain enabled when hub_spoke_peers > 0 "
+                "(vision.language_model_only=False, image_concurrency >= 1)"
+            )
         if type(self.dynamic_overlays) is not bool:
             raise TypeError("dynamic_overlays must be a boolean")
         if type(self.observatory) is not bool:
@@ -812,6 +850,7 @@ class DeepSeek41Parameters(RecipeParameters):
             dcp_degree=self.dcp_degree,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+            hub_spoke=self.hub_spoke_peers > 0,
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
@@ -898,10 +937,87 @@ class DeepSeek41Parameters(RecipeParameters):
             if self.tiered_moe_offload.extents_dir is not None:
                 raise UsageError("--offload-extents-dir is not supported for DeepSeek V4.1 EXL3 checkpoints")
             exl3_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
-            if exl3_world is not None and 2304 % (exl3_world * 128) != 0:
+            if self.hub_spoke_peers == 0 and exl3_world is not None and 2304 % (exl3_world * 128) != 0:
                 raise UsageError(
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
+                )
+            if (
+                self.hub_spoke_peers == 0
+                and exl3_world == 2
+                and (
+                    self.vision is None
+                    or self.vision.language_model_only
+                    or (
+                        getattr(self.vision, "image_concurrency", None) is not None
+                        and self.vision.image_concurrency < 1
+                    )
+                )
+            ):
+                raise UsageError(
+                    "DeepSeek V4.1 EXL3 TP2 serving deployment requires MoonViT vision enabled "
+                    "with positive image_concurrency"
+                )
+        if self.hub_spoke_peers > 0:
+            from .afd import HubSpokeTopology, validate_afd_capability
+
+            if _is_exl3_checkpoint(context.checkpoint):
+                hs_quant = "exl3"
+            elif _trellismx_sidecar_bytes(context.checkpoint) is not None:
+                hs_quant = "trellismx"
+            else:
+                hs_quant = "mxfp4"
+            hs_topo = HubSpokeTopology(expert_tp=self.hub_spoke_peers)
+            hs_gpus = tuple(context.gpus or ())
+            if self.hub_spoke_coordinator_arch is not None:
+                coord_arch = self.hub_spoke_coordinator_arch
+            elif hs_gpus:
+                coord_arch = hs_gpus[0].capability
+            else:
+                coord_arch = (12, 0)
+            if self.hub_spoke_peer_arch is not None:
+                peer_arch = self.hub_spoke_peer_arch
+            elif len(hs_gpus) >= hs_topo.physical_world:
+                peer_arch = hs_gpus[1].capability
+            elif hs_gpus and self.hub_spoke_role == "RANK_ROLE_COMPUTE_PEER":
+                peer_arch = hs_gpus[0].capability
+            else:
+                peer_arch = (12, 1)
+            hs_arches = (
+                tuple(g.capability for g in hs_gpus)
+                if len(hs_gpus) == hs_topo.physical_world
+                else (coord_arch, *(peer_arch,) * hs_topo.expert_tp)
+            )
+            hs_spec_method = None if self.speculation is None else self.speculation.method
+            hs_draft_tokens = None if self.speculation is None else self.speculation.draft_tokens
+            hs_image_conc = (
+                None if self.vision is None else getattr(self.vision, "image_concurrency", None)
+            )
+            hs_vision_enabled = self.vision is not None and not self.vision.language_model_only
+            if hs_vision_enabled and hs_image_conc is not None and hs_image_conc < 1:
+                hs_vision_enabled = False
+            try:
+                validate_afd_capability(
+                    topology_kind="hub_spoke",
+                    quant_format=hs_quant,
+                    speculative_method=hs_spec_method,
+                    draft_tokens=hs_draft_tokens,
+                    vision_enabled=hs_vision_enabled,
+                    image_concurrency=hs_image_conc,
+                    world_size=hs_topo.physical_world,
+                    expert_tp=hs_topo.expert_tp,
+                    rank_architectures=hs_arches,
+                    rank_role=self.hub_spoke_role,
+                )
+            except ValueError as exc:
+                raise UsageError(str(exc)) from exc
+            if (
+                context.world_size is not None
+                and context.world_size not in (1, hs_topo.physical_world)
+            ):
+                raise UsageError(
+                    f"hub-spoke rank world_size must be 1 (per-rank) or {hs_topo.physical_world} "
+                    f"(physical world), got {context.world_size}"
                 )
         explicit_flags = getattr(context, "explicit_flags", frozenset()) or frozenset()
         if (
@@ -1007,7 +1123,14 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(
                     "--copy-drafting requires --vocabulary-parallel-sampling"
                 )
-            if context.world_size is not None and context.world_size < 2:
+            if (
+                context.world_size is not None
+                and context.world_size < 2
+                and (
+                    self.hub_spoke_peers == 0
+                    or self.hub_spoke_role == "RANK_ROLE_COMPUTE_PEER"
+                )
+            ):
                 raise UsageError("--copy-drafting requires tensor parallelism (TP >= 2)")
         if self.global_kv_tap_checkpoint is not None:
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
@@ -1084,6 +1207,96 @@ class DeepSeek41Parameters(RecipeParameters):
     def unified_export_entries(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
     ):
+        if self.hub_spoke_peers > 0 and self.hub_spoke_role != "RANK_ROLE_COMPUTE_PEER":
+            from ignition.parameters import UnifiedExportPlanEntry
+            from .afd import DeepSeek41AfdPolicy, plan_dual_deployment
+
+            if _is_exl3_checkpoint(context.checkpoint):
+                hs_quant = "exl3"
+            elif _trellismx_sidecar_bytes(context.checkpoint) is not None:
+                hs_quant = "trellismx"
+            else:
+                hs_quant = "mxfp4"
+            gpus = tuple(context.gpus or ())
+            coord_arch = (
+                self.hub_spoke_coordinator_arch
+                if self.hub_spoke_coordinator_arch is not None
+                else (gpus[0].capability if gpus else (12, 0))
+            )
+            peer_arch = (
+                self.hub_spoke_peer_arch
+                if self.hub_spoke_peer_arch is not None
+                else (gpus[1].capability if len(gpus) >= 2 else (12, 1))
+            )
+            image_conc = (
+                int(self.vision.image_concurrency)
+                if (self.vision is not None and self.vision.image_concurrency is not None)
+                else 4
+            )
+            if self.vision is None or self.vision.language_model_only or image_conc < 1:
+                raise UsageError(
+                    "unified hub-spoke dual export requires MoonViT vision enabled "
+                    "with positive image_concurrency"
+                )
+            spec_method = None if self.speculation is None else self.speculation.method
+            draft_tokens = None if self.speculation is None else self.speculation.draft_tokens
+            try:
+                afd_policy = DeepSeek41AfdPolicy.resolve(
+                    expert_tp=self.hub_spoke_peers,
+                    coordinator_arch=coord_arch,
+                    peer_arch=peer_arch,
+                    prefill_chunk_size=self.prefill_chunk,
+                    image_concurrency=image_conc,
+                    quant_format=hs_quant,
+                    speculative_method=spec_method,
+                    draft_tokens=draft_tokens,
+                )
+                ckpt_id = (
+                    getattr(context.checkpoint, "repository", None)
+                    or getattr(context.checkpoint, "alias", None)
+                    or "deepseek41"
+                )
+                ckpt_rev = getattr(context.checkpoint, "revision", None) or "unknown"
+                dual = plan_dual_deployment(
+                    checkpoint_id=ckpt_id,
+                    checkpoint_revision=ckpt_rev,
+                    afd_policy=afd_policy,
+                    tp2_arch=peer_arch,
+                )
+            except ValueError as exc:
+                raise UsageError(str(exc)) from exc
+            afd_dep, tp2_dep = dual.deployments
+            afd_params = replace(
+                self,
+                hub_spoke_peers=afd_policy.topology.expert_tp,
+                hub_spoke_role="RANK_ROLE_COORDINATOR",
+                hub_spoke_coordinator_arch=coord_arch,
+                hub_spoke_peer_arch=peer_arch,
+                tensor_parallel=None,
+            )
+            tp2_params = replace(
+                self,
+                hub_spoke_peers=0,
+                hub_spoke_role=None,
+                hub_spoke_rank=None,
+                hub_spoke_coordinator_arch=None,
+                hub_spoke_peer_arch=None,
+                tensor_parallel=2,
+            )
+            return (
+                UnifiedExportPlanEntry(
+                    label=afd_dep.deployment_id,
+                    parameters=afd_params,
+                    strip_flags=("--tensor-parallel",),
+                    extra_args=(),
+                ),
+                UnifiedExportPlanEntry(
+                    label=tp2_dep.deployment_id,
+                    parameters=tp2_params,
+                    strip_flags=(),
+                    extra_args=("--tensor-parallel", "2"),
+                ),
+            )
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
@@ -1219,6 +1432,8 @@ class DeepSeek41Parameters(RecipeParameters):
             # preserve checkpoint-specific rank costs (such as EXL3/TrellisMX TP1/TP2 graph budgets).
             costs = context.checkpoint.ranks[context.world_size]
         costs = super().adjust_rank_costs(costs, context)
+        if self.hub_spoke_peers > 0 and self.hub_spoke_role == "RANK_ROLE_COMPUTE_PEER":
+            return RankCosts(0, costs.page_bytes, costs.graph_bytes)
         if context.world_size is None:
             return costs
         if not _is_exl3_checkpoint(context.checkpoint):
@@ -1302,6 +1517,44 @@ class DeepSeek41Parameters(RecipeParameters):
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
+        if self.hub_spoke_peers > 0:
+            if exl3_estimate is not None:
+                is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
+                include_dspark = self.speculation is not None and not is_dfly2
+                try:
+                    if self.hub_spoke_role == "RANK_ROLE_COMPUTE_PEER":
+                        return exl3_estimate.compute_peer_weights_bytes(self.hub_spoke_peers)
+                    coord_bytes = exl3_estimate.coordinator_weights_bytes(
+                        include_dspark=include_dspark,
+                        vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+                        include_engram_full=False,
+                        draft_head_quantization=(
+                            None if not include_dspark else self.draft_quantization.draft_head_quantization
+                        ),
+                        markov_head_quantization=(
+                            None if not include_dspark else self.draft_quantization.markov_head_quantization
+                        ),
+                        include_confidence_head=bool(
+                            include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
+                        ),
+                        include_vision=True,
+                    )
+                except ValueError as exc:
+                    raise UsageError(str(exc)) from exc
+                if is_dfly2:
+                    dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
+                    assert dfly2_draft is not None
+                    coord_bytes += dfly2_draft
+                if include_dspark and self.global_kv_tap_checkpoint is not None:
+                    coord_bytes += GLOBAL_KV_TAP_DEVICE_BYTES
+                return coord_bytes
+            routed_bytes = (
+                _trellismx_sidecar_bytes(context.checkpoint)
+                or self.tiered_moe_offload.offloaded_expert_bytes
+            )
+            if self.hub_spoke_role == "RANK_ROLE_COMPUTE_PEER":
+                return -(-int(routed_bytes) // self.hub_spoke_peers)
+            return max(0, weights_bytes - int(routed_bytes))
         if exl3_estimate is not None and context.world_size is not None:
             is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
             include_dspark = self.speculation is not None and not is_dfly2
@@ -1412,6 +1665,29 @@ class DeepSeek41Parameters(RecipeParameters):
                 item for item in entries if item[0] not in ("lora_slots", "lora_max_rank", "lora_layers")
             ]
         policy = self.resolve_policy(context)
+        if self.hub_spoke_peers > 0:
+            entries.append(("topology_kind", ParameterScope.DEPLOYMENT, "hub_spoke"))
+            entries.append(("hub_spoke_peers", ParameterScope.DEPLOYMENT, int(self.hub_spoke_peers)))
+            entries.append(("expert_tp", ParameterScope.DEPLOYMENT, int(self.hub_spoke_peers)))
+            entries.append((
+                "hub_spoke_role",
+                ParameterScope.DEPLOYMENT,
+                self.hub_spoke_role or "RANK_ROLE_COORDINATOR",
+            ))
+            entries.append(("roce_shape", ParameterScope.DEPLOYMENT, "star"))
+            entries.append(("roce_proxy_abi", ParameterScope.DEPLOYMENT, 16))
+            if self.hub_spoke_coordinator_arch is not None:
+                entries.append((
+                    "coordinator_arch",
+                    ParameterScope.DEPLOYMENT,
+                    list(self.hub_spoke_coordinator_arch),
+                ))
+            if self.hub_spoke_peer_arch is not None:
+                entries.append((
+                    "peer_arch",
+                    ParameterScope.DEPLOYMENT,
+                    list(self.hub_spoke_peer_arch),
+                ))
         if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
             entries.append((
                 "deepseek41.target_weight_layout_fingerprint",
@@ -1458,13 +1734,25 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.lora_slots == 0:
             for key in ("lora_slots", "lora_max_rank", "lora_layers"):
                 result.pop(key, None)
+        if self.hub_spoke_peers > 0:
+            result["topology_kind"] = "hub_spoke"
+            result["hub_spoke_peers"] = int(self.hub_spoke_peers)
+            result["expert_tp"] = int(self.hub_spoke_peers)
+            result["hub_spoke_role"] = self.hub_spoke_role or "RANK_ROLE_COORDINATOR"
+            result["roce_shape"] = "star"
+            result["roce_proxy_abi"] = 16
+            if self.hub_spoke_coordinator_arch is not None:
+                result["coordinator_arch"] = list(self.hub_spoke_coordinator_arch)
+            if self.hub_spoke_peer_arch is not None:
+                result["peer_arch"] = list(self.hub_spoke_peer_arch)
         return result
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
+    import inspect
     from ignition.preparation.rank_group import prepare_group
-    from .bootstrap import PreparationConfig, prepare_rank
+    from .bootstrap import PreparationConfig, prepare_compute_peer_rank, prepare_rank
 
     global_kv_tap_checkpoint = plan.parameters.global_kv_tap_checkpoint
     if global_kv_tap_checkpoint is not None:
@@ -1551,29 +1839,151 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             else None
         ),
     )
-    config = PreparationConfig(
-        **prep_kwargs,
-        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
-        hosts=None if ranks is None else ranks.hosts,
-        minimum_pages=plan.minimum_pages,
-        draft_checkpoint=draft_checkpoint,
-        draft_is_embedded=draft_is_embedded,
-        sm103=getattr(plan, "sm103", None),
-        is_sm121=is_sm121,
-        is_sm89=(
-            all(gpu.capability == (8, 9) for gpu in plan_gpus)
-            if plan_gpus
-            else None
-        ),
-        lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
-        policy=policy,
-        **extra_config,
-    )
-    if plan.world_size == 1:
-        prepared = prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    if plan.parameters.hub_spoke_peers > 0:
+        from .afd import (
+            DeepSeek41AfdPolicy,
+            RANK_ROLE_COMPUTE_PEER,
+            RANK_ROLE_COORDINATOR,
+            build_hub_spoke_rank_assignments,
+        )
+
+        hs_peers = plan.parameters.hub_spoke_peers
+        hs_quant = "exl3" if is_exl3 else ("trellismx" if tmx_source is not None else "mxfp4")
+        hs_gpus = tuple(plan_gpus)
+        coord_arch = (
+            plan.parameters.hub_spoke_coordinator_arch
+            if plan.parameters.hub_spoke_coordinator_arch is not None
+            else (hs_gpus[0].capability if hs_gpus else (12, 0))
+        )
+        peer_arch = (
+            plan.parameters.hub_spoke_peer_arch
+            if plan.parameters.hub_spoke_peer_arch is not None
+            else (hs_gpus[1].capability if len(hs_gpus) >= 2 else (12, 1))
+        )
+        hs_vision = plan.parameters.vision
+        hs_image_conc = (
+            int(hs_vision.image_concurrency)
+            if (hs_vision is not None and hs_vision.image_concurrency is not None)
+            else 4
+        )
+        hs_spec = plan.parameters.speculation
+        afd_policy = DeepSeek41AfdPolicy.resolve(
+            expert_tp=hs_peers,
+            coordinator_arch=coord_arch,
+            peer_arch=peer_arch,
+            prefill_chunk_size=plan.parameters.prefill_chunk,
+            image_concurrency=hs_image_conc,
+            language_model_only=bool(hs_vision is None or hs_vision.language_model_only),
+            quant_format=hs_quant,
+            speculative_method=None if hs_spec is None else hs_spec.method,
+            draft_tokens=None if hs_spec is None else hs_spec.draft_tokens,
+        )
+        phys_world = afd_policy.topology.physical_world
+        if plan.world_size != phys_world:
+            raise UsageError(
+                f"hub-spoke preparation requires physical world_size={phys_world} "
+                f"(1 coordinator + {hs_peers} peers), got {plan.world_size}"
+            )
+        if "rank_assignments" not in inspect.signature(prepare_group).parameters:
+            raise RuntimeError(
+                "heterogeneous hub-spoke preparation requires Ignition prepare_group(..., rank_assignments=...) support"
+            )
+        all_devices = tuple(range(phys_world)) if ranks is None else (0,) * phys_world
+        all_hosts = None if ranks is None else ranks.hosts
+        coord_params = replace(
+            plan.parameters,
+            hub_spoke_peers=hs_peers,
+            hub_spoke_role=RANK_ROLE_COORDINATOR,
+            hub_spoke_coordinator_arch=coord_arch,
+            hub_spoke_peer_arch=peer_arch,
+        )
+        peer_vision = replace(hs_vision, language_model_only=True, image_concurrency=0) if hs_vision is not None else None
+        peer_params = replace(
+            plan.parameters,
+            hub_spoke_peers=hs_peers,
+            hub_spoke_role=RANK_ROLE_COMPUTE_PEER,
+            hub_spoke_coordinator_arch=coord_arch,
+            hub_spoke_peer_arch=peer_arch,
+            vision=peer_vision,
+        )
+        coord_config = PreparationConfig(
+            **{**prep_kwargs, "parameters": coord_params},
+            devices=(all_devices[0],),
+            hosts=None if all_hosts is None else (all_hosts[0],),
+            minimum_pages=plan.minimum_pages,
+            draft_checkpoint=draft_checkpoint,
+            draft_is_embedded=draft_is_embedded,
+            sm103=None,
+            is_sm121=(coord_arch == (12, 1)),
+            is_sm89=False,
+            lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
+            policy=afd_policy.base,
+            hub_spoke_role=RANK_ROLE_COORDINATOR,
+            hub_spoke_rank=0,
+            hub_spoke_expert_tp=hs_peers,
+            physical_world_size=phys_world,
+            **extra_config,
+        )
+        peer_config = PreparationConfig(
+            **{**prep_kwargs, "parameters": peer_params},
+            devices=(all_devices[1],),
+            hosts=None if all_hosts is None else (all_hosts[1],),
+            minimum_pages=0,
+            draft_checkpoint=None,
+            draft_is_embedded=False,
+            sm103=None,
+            is_sm121=(peer_arch == (12, 1)),
+            is_sm89=False,
+            lcm_shards=None,
+            policy=afd_policy.base,
+            hub_spoke_role=RANK_ROLE_COMPUTE_PEER,
+            hub_spoke_expert_tp=hs_peers,
+            physical_world_size=phys_world,
+            **extra_config,
+        )
+        rank_assignments = build_hub_spoke_rank_assignments(
+            coord_config,
+            peer_config,
+            afd_policy,
+            devices=all_devices,
+            hosts=all_hosts,
+            coordinator_prepare=prepare_rank,
+            peer_prepare=prepare_compute_peer_rank,
+        )
+        prepared = prepare_group(
+            snapshot,
+            coord_config,
+            prepare_rank,
+            progress=progress,
+            core_storage=core_storage,
+            ranks=ranks,
+            checkpoint=plan.checkpoint,
+            rank_assignments=rank_assignments,
+        )
     else:
-        prepared = prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
-                                 ranks=ranks, checkpoint=plan.checkpoint)
+        config = PreparationConfig(
+            **prep_kwargs,
+            devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+            hosts=None if ranks is None else ranks.hosts,
+            minimum_pages=plan.minimum_pages,
+            draft_checkpoint=draft_checkpoint,
+            draft_is_embedded=draft_is_embedded,
+            sm103=getattr(plan, "sm103", None),
+            is_sm121=is_sm121,
+            is_sm89=(
+                all(gpu.capability == (8, 9) for gpu in plan_gpus)
+                if plan_gpus
+                else None
+            ),
+            lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
+            policy=policy,
+            **extra_config,
+        )
+        if plan.world_size == 1:
+            prepared = prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+        else:
+            prepared = prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
+                                     ranks=ranks, checkpoint=plan.checkpoint)
     try:
         if global_kv_tap_checkpoint is not None:
             loaded_tap_digest = _prepared_global_kv_tap_digest(prepared)

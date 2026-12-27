@@ -313,6 +313,40 @@ class Exl3CheckpointBytes:
         )
         return backbone + draft
 
+    def coordinator_weights_bytes(
+        self,
+        *,
+        include_dspark: bool,
+        vocabulary_parallel_sampling: bool = False,
+        include_engram_full: bool = False,
+        draft_head_quantization: str | None = None,
+        markov_head_quantization: str | None = None,
+        include_confidence_head: bool = True,
+        include_vision: bool = True,
+    ) -> int:
+        """Return resident device bytes for a TP1 hub-spoke coordinator (no backbone routed experts)."""
+        total = self.rank_weights_bytes(
+            1,
+            include_dspark=include_dspark,
+            vocabulary_parallel_sampling=vocabulary_parallel_sampling,
+            include_engram_full=include_engram_full,
+            draft_head_quantization=draft_head_quantization,
+            markov_head_quantization=markov_head_quantization,
+            include_confidence_head=include_confidence_head,
+            include_vision=include_vision,
+        )
+        routed = self.backbone_routed_sharded_bytes + self.backbone_routed_replicated_bytes
+        return max(0, total - routed)
+
+    def compute_peer_weights_bytes(self, expert_tp: int) -> int:
+        """Return resident device bytes for one hub-spoke compute peer (routed experts only)."""
+        if isinstance(expert_tp, bool) or not isinstance(expert_tp, int) or expert_tp < 1:
+            raise ValueError(f"expert_tp must be a positive integer, got {expert_tp!r}")
+        return (
+            -(-self.backbone_routed_sharded_bytes // expert_tp)
+            + self.backbone_routed_replicated_bytes
+        )
+
 
 def is_exl3_quantization(quant: object) -> bool:
     """Return whether a checkpoint ``quantization_config`` declares EXL3 weights."""

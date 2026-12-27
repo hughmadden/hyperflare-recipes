@@ -4233,6 +4233,13 @@ class PreparedLayer:
         obs_live_taps: bool = False,
         router_bias: RouterBiasBuffers | None = None,
         untrusted_spans: UntrustedSpansBuffers | None = None,
+        remote_moe_transport=None,
+        hub_spoke_topology=None,
+        hub_spoke_phase: str | None = None,
+        hub_spoke_quant_format: str = "exl3",
+        hub_spoke_full_rotation: bool = False,
+        hub_spoke_sequence_id: int = 0,
+        hub_spoke_overlap_schedule: str | None = None,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -6576,21 +6583,57 @@ class PreparedLayer:
                     num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
                 )
                 router_plan = self.router.plan
-            self.experts = PreparedRoutedExperts(
-                s.ffn_hc.normalized,
-                weights.experts.experts,
-                s.router.ids,
-                s.router.weights,
-                s.routed,
-                session=session,
-                name=name + ".experts",
-                workspace=workspace,
-                router_plan=router_plan,
-                reserve_sms=0 if reserve_sms is None else reserve_sms,
-                # Decode/verify/draft experts never overlap collectives; engram_side joins before attention_reduce.
-                exact_reserve_sms=mode in ("decode", "verify", "draft"),
-                prequant_mxfp8=self.split_mhc,
+            self.hub_spoke_phase = (
+                hub_spoke_phase
+                if hub_spoke_phase is not None
+                else ("encoder_prefill" if encoder_only else mode)
             )
+            self.hub_spoke_overlap_schedule = hub_spoke_overlap_schedule
+            if remote_moe_transport is not None or hub_spoke_topology is not None:
+                from .afd import (
+                    PreparedRemoteRoutedExperts,
+                    REQUIRED_DECODE_VERIFY_OVERLAP_ARMS,
+                )
+
+                if remote_moe_transport is None or hub_spoke_topology is None:
+                    raise RuntimeError(
+                        "hub-spoke coordinator layer requires both remote_moe_transport and "
+                        "hub_spoke_topology (no silent fallback to local experts)"
+                    )
+                if (
+                    hub_spoke_overlap_schedule is not None
+                    and hub_spoke_overlap_schedule not in REQUIRED_DECODE_VERIFY_OVERLAP_ARMS
+                ):
+                    raise ValueError(
+                        f"unsupported hub_spoke_overlap_schedule {hub_spoke_overlap_schedule!r}; "
+                        f"allowed: {REQUIRED_DECODE_VERIFY_OVERLAP_ARMS}"
+                    )
+                self.experts = PreparedRemoteRoutedExperts(
+                    transport=remote_moe_transport,
+                    topology=hub_spoke_topology,
+                    quant_format=hub_spoke_quant_format,
+                    full_rotation=hub_spoke_full_rotation,
+                    layer_idx=self.index,
+                    phase=self.hub_spoke_phase,
+                    sequence_id=hub_spoke_sequence_id,
+                    output_layout=(tuple(s.routed.shape), s.routed.stride(), s.routed.dtype),
+                )
+            else:
+                self.experts = PreparedRoutedExperts(
+                    s.ffn_hc.normalized,
+                    weights.experts.experts,
+                    s.router.ids,
+                    s.router.weights,
+                    s.routed,
+                    session=session,
+                    name=name + ".experts",
+                    workspace=workspace,
+                    router_plan=router_plan,
+                    reserve_sms=0 if reserve_sms is None else reserve_sms,
+                    # Decode/verify/draft experts never overlap collectives; engram_side joins before attention_reduce.
+                    exact_reserve_sms=mode in ("decode", "verify", "draft"),
+                    prequant_mxfp8=self.split_mhc,
+                )
             ffn_shared_encoded = (
                 _split_mhc_ffn_shared_encoded(weights, source, tokens, session, examples)
                 if (self.split_mhc and not use_ffn_fused_mhc)
@@ -6681,6 +6724,7 @@ class PreparedLayer:
                 mode in ("decode", "verify", "draft")
                 and s.ffn_hc.normalized.shape[0] <= 128
                 and workspace.overlap
+                and hub_spoke_overlap_schedule != "serial"
             ):
                 rows = s.ffn_hc.normalized.shape[0]
                 use_split_down = bool(decode_pol.roce_l2_prefetch and rows <= 16)
@@ -12305,6 +12349,12 @@ class PreparedLayer:
         prequant_kw = {"prequant_a_values": prequant_v, "prequant_a_scales": prequant_s} if prequant_v is not None else {}
         if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
             prequant_kw["has_draft_ctx"] = True
+        if getattr(self.experts, "is_remote", False):
+            prequant_kw["num_valid_tokens"] = (
+                metadata.live_counts[:1] if self.has_valid_tokens else None
+            )
+            prequant_kw["layer_idx"] = self.index
+            prequant_kw["phase"] = getattr(self, "hub_spoke_phase", self.mode)
         routed = self.experts(
             normalized,
             ids,
@@ -12639,6 +12689,12 @@ class PreparedDecoder:
         router_bias: RouterBiasBuffers | None = None,
         untrusted_spans: UntrustedSpansBuffers | None = None,
         submission_sequence: torch.Tensor | None = None,
+        remote_moe_transport=None,
+        hub_spoke_topology=None,
+        hub_spoke_quant_format: str = "exl3",
+        hub_spoke_full_rotation: bool = False,
+        hub_spoke_sequence_id: int = 0,
+        hub_spoke_overlap_schedule: str | None = None,
     ):
         if engram_gather_runtime is None and engram_runtime is not None:
             engram_gather_runtime = engram_runtime
@@ -12673,6 +12729,17 @@ class PreparedDecoder:
         self.router_bias = router_bias
         self.untrusted_spans = untrusted_spans
         self.submission_sequence = submission_sequence
+        self.remote_moe_transport = remote_moe_transport
+        self.hub_spoke_topology = hub_spoke_topology
+        self.hub_spoke_quant_format = hub_spoke_quant_format
+        self.hub_spoke_full_rotation = hub_spoke_full_rotation
+        self.hub_spoke_sequence_id = hub_spoke_sequence_id
+        self.hub_spoke_overlap_schedule = hub_spoke_overlap_schedule
+        if (remote_moe_transport is not None) != (hub_spoke_topology is not None):
+            raise RuntimeError(
+                "PreparedDecoder requires both remote_moe_transport and hub_spoke_topology "
+                "for hub-spoke coordinator execution"
+            )
         self._obs_scored_prefill = bool(observatory is not None and scoring is not None)
         self._obs_live_taps = False
         self._lexotomy_vocab_bounds = None
@@ -13772,6 +13839,21 @@ class PreparedDecoder:
                 obs_live_taps=self._obs_live_taps,
                 router_bias=self.router_bias,
                 untrusted_spans=self.untrusted_spans,
+                remote_moe_transport=self.remote_moe_transport,
+                hub_spoke_topology=self.hub_spoke_topology,
+                hub_spoke_phase=(
+                    "encoder_prefill"
+                    if self.encoder_only
+                    else (
+                        "terminal_prefill"
+                        if self.packing is not None
+                        else ("scored_prefill" if scoring is not None else mode)
+                    )
+                ),
+                hub_spoke_quant_format=self.hub_spoke_quant_format,
+                hub_spoke_full_rotation=self.hub_spoke_full_rotation,
+                hub_spoke_sequence_id=self.hub_spoke_sequence_id,
+                hub_spoke_overlap_schedule=self.hub_spoke_overlap_schedule,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
