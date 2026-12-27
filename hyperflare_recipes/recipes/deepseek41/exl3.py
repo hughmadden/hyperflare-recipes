@@ -700,7 +700,7 @@ def expected_exl3_linear_shape(config, prefix: str) -> tuple[int, int] | None:
             engram_in = ngrams * int(text["engram_n_heads"]) * int(text["engram_head_dim"])
             engram_out = (int(text["hc_mult"]) + 1) * hidden
             return (engram_out, engram_in)
-    if kind == "mtp" and suffix == "markov_head.head":
+    if kind == "mtp" and suffix in ("markov_head.head", "markov_head.markov_w2"):
         return (int(text["vocab_size"]), int(text["dspark_markov_rank"]))
     return None
 

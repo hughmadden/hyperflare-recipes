@@ -185,7 +185,14 @@ class DSparkWeights:
         config = loader.config.draft
         text = loader.config.text
         last = f"mtp.{config.layers - 1}"
+        loader_sources = _loader_sources(loader)
         markov_name = last + ".markov_head.head.weight"
+        if (
+            getattr(loader.config, "is_exl3", False)
+            and markov_name not in loader_sources
+            and (last + ".markov_head.markov_w2.weight") in loader_sources
+        ):
+            markov_name = last + ".markov_head.markov_w2.weight"
         temporary = markov_head_quantization in ("nvfp4", "fp8")
         main_rows = main_projection_partition(
             text["hidden_size"], loader.shard, block_size=loader.block_size
@@ -213,6 +220,12 @@ class DSparkWeights:
             global_kv_tap = None
             global_kv_tap_sha256 = None
         embed_name = last + ".markov_head.embed.weight"
+        if (
+            getattr(loader.config, "is_exl3", False)
+            and embed_name not in loader_sources
+            and (last + ".markov_head.markov_w1.weight") in loader_sources
+        ):
+            embed_name = last + ".markov_head.markov_w1.weight"
         if park_markov_embedding is None:
             markov_embedding = loader.load_tensor(embed_name)
         else:
@@ -857,7 +870,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 raise ValueError(
                     f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
                 )
-        elif name.endswith((".markov_head.head.weight", ".markov_head.head.fp8_values")):
+        elif name.endswith((".markov_head.head.weight", ".markov_head.markov_w2.weight", ".markov_head.head.fp8_values")):
             expected = (
                 int(self.config.text["vocab_size"]),
                 int(self.config.text.get("dspark_markov_rank", 256)),
@@ -1182,7 +1195,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None and (not draft or f"{ffn}.gate.bias_vl" in self._sources) else None,
             expert_trellis=expert_trellis)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",

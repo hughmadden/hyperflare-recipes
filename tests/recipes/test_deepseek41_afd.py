@@ -1021,3 +1021,50 @@ def test_preparation_and_cache_identity_distinguish_hub_spoke_topologies():
     assert ns2 != ns3
     assert ns2["expert_tp"] == 2 and ns3["expert_tp"] == 3
     assert ns2["roce_shape"] == "star" and ns2["roce_proxy_abi"] == 16
+
+
+def test_prepare_rank_body_has_is_sm103_and_usage_error_bound():
+    import ast
+    import inspect
+
+    assert bootstrap.UsageError is UsageError
+    src = inspect.getsource(bootstrap._prepare_rank_body)
+    assert "from hyperflare_recipes.components.sm103 import is_sm103" in src
+    tree = ast.parse(inspect.getsource(bootstrap))
+    names = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    assert "is_sm103" in names
+    assert "UsageError" in names
+
+
+def test_exl3_markov_alias_and_draft_bias_vl_guard():
+    import inspect
+    from hyperflare_recipes.recipes.deepseek41 import exl3, weights
+
+    dspark_src = inspect.getsource(weights.DSparkWeights.load)
+    assert "markov_head.markov_w2.weight" in dspark_src
+    assert "markov_head.markov_w1.weight" in dspark_src
+    val_src = inspect.getsource(weights.DeepSeekWeightLoader._validate_padded_source_shape)
+    assert "markov_head.markov_w2.weight" in val_src
+    layer_src = inspect.getsource(weights.DeepSeekWeightLoader.load_layer)
+    assert 'not draft or f"{ffn}.gate.bias_vl" in self._sources' in layer_src
+    exl3_cfg = SimpleNamespace(
+        text={
+            "vocab_size": 129280,
+            "dspark_markov_rank": 256,
+            "hidden_size": 5120,
+            "q_lora_rank": 1536,
+            "num_attention_heads": 64,
+            "head_dim": 128,
+            "o_groups": 4,
+            "o_lora_rank": 512,
+            "moe_intermediate_size": 1536,
+        }
+    )
+    assert exl3.expected_exl3_linear_shape(exl3_cfg, "mtp.2.markov_head.head") == (129280, 256)
+    assert exl3.expected_exl3_linear_shape(exl3_cfg, "mtp.2.markov_head.markov_w2") == (129280, 256)
+
+

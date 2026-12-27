@@ -40,6 +40,7 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.errors import UsageError
 from ignition.parameters import (
     PromptLogprobsParameters,
     SpeculationParameters,
@@ -3855,6 +3856,8 @@ def _prepare_rank_body(
         if cfg_file.is_file():
             is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
     if is_exl3:
+        from hyperflare_recipes.components.sm103 import is_sm103
+
         if is_sm103(device):
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
