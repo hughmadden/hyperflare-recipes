@@ -3670,7 +3670,7 @@ def _create_hub_spoke_runtime(
         rank=int(rank),
         world_size=int(world_size),
         wire_dtype=wire_dtype,
-        copy_blocks_schedule=((1, 8), (8, 8), (64, 16), (4096, 32)),
+        copy_blocks_schedule=((1, 16), (64, 32), (512, 64), (4096, 128)),
         core_storage=core_storage,
     )
     if (
