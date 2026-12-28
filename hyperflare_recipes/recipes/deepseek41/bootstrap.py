@@ -3665,6 +3665,7 @@ def _create_hub_spoke_runtime(
         rank=int(rank),
         world_size=int(world_size),
         wire_dtype=wire_dtype,
+        copy_blocks_schedule=((1, 8), (8, 8), (64, 16), (4096, 32)),
         core_storage=core_storage,
     )
     if (
@@ -4208,7 +4209,6 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
             "state_rows": 0,
             "snapshots": 0,
             "page_tokens": config.page_tokens,
-            "zero_kv": True,
             "assets": {},
             "model_contract": model_contract,
         }
