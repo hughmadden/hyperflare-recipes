@@ -4249,7 +4249,7 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
             dict.fromkeys(c for c in (owned_transport,) if c is not None)
         )
         model = PreparedModel(
-            rebuild_weights=declare_weights(weights, components=()),
+            rebuild_weights=declare_weights(weights, components=(), layers=("layers",)),
             device=config.devices[0],
             graphs=graphs,
             buffers=buffers,
