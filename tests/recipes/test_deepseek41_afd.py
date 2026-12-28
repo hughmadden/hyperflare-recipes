@@ -1175,7 +1175,8 @@ def test_split_phase_overlap_ordering_fallback_and_decode_verify_race(monkeypatc
     assert sync_adapter.supports_split_phase is False
     pending_sync = sync_adapter.begin_scatter(hidden, ids, weights, num_valid_tokens=2, layer_idx=3)
     out_sync = sync_adapter.finish_gather(pending_sync)
-    assert torch.allclose(out_sync, hidden.float() * 2.0)
+    assert torch.allclose(out_sync[:2], hidden[:2].float() * 2.0)
+    assert torch.equal(out_sync[2:], torch.zeros_like(out_sync[2:]))
     assert len(sync_transport.coordinator_events) == 1
     assert sync_transport.coordinator_events[0].t_live == 2
 
