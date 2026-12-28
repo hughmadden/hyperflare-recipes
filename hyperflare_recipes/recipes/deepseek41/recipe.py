@@ -574,6 +574,17 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"hub-spoke wire {v}" if v != "bf16" else None,
         in_dict=False,
     )
+    hub_spoke_only: bool = param(
+        False,
+        flag="--hub-spoke-only",
+        group="multi-host tensor parallelism",
+        scope=ParameterScope.DEPLOYMENT,
+        enabled_fn=lambda _g, ctx: ctx.command in (None, "export"),
+        default_label="dual co-packaged export",
+        help="export only the hub-and-spoke AFD deployment without co-packaging a symmetric TP2 fallback",
+        status_label=lambda v: "hub-spoke only" if v else None,
+        in_dict=False,
+    )
     # Internal per-rank role metadata (never CLI flags).
     hub_spoke_role: str | None = None
     hub_spoke_rank: int | None = None
@@ -989,6 +1000,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
         if self.hub_spoke_peers == 0 and self.hub_spoke_wire_dtype != "bf16":
             raise UsageError("--hub-spoke-wire-dtype requires --hub-spoke-peers > 0")
+        if self.hub_spoke_only and self.hub_spoke_peers == 0:
+            raise UsageError("--hub-spoke-only requires --hub-spoke-peers > 0")
         if self.hub_spoke_peers > 0:
             from .afd import HubSpokeTopology, validate_afd_capability
 
@@ -1235,10 +1248,21 @@ class DeepSeek41Parameters(RecipeParameters):
             and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
         )
 
+    def without_speculation(self):
+        return replace(
+            super().without_speculation(),
+            copy_drafting=False,
+            vocabulary_parallel_sampling=False,
+        )
+
     def unified_export_entries(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
     ):
-        if self.hub_spoke_peers > 0 and self.hub_spoke_role != "RANK_ROLE_COMPUTE_PEER":
+        if (
+            self.hub_spoke_peers > 0
+            and not self.hub_spoke_only
+            and self.hub_spoke_role != "RANK_ROLE_COMPUTE_PEER"
+        ):
             from ignition.parameters import UnifiedExportPlanEntry
             from .afd import DeepSeek41AfdPolicy, plan_dual_deployment
 
