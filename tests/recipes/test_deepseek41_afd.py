@@ -1418,6 +1418,8 @@ def test_hub_spoke_graph_schedule_ced_parity_and_peer_moe_graph():
     assert "hs_remote_names = tuple(e.name for e in expected_schedule)" in coord_src
     assert "local_names = tuple(n for n in forwards if n not in remote_set)" in coord_src
     assert "torch.distributed.barrier(group=group)" in peer_src
+    assert 'entry.name.startswith("copy-speculative")' in peer_src
+    assert '"copy_proposals_supported": True' in peer_src
 
 
 def test_cli_hub_spoke_flags_parsing_and_validation():

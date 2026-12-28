@@ -4121,6 +4121,8 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
 
         forwards = {}
         signatures = {}
+        copy_drafting = bool(getattr(config, "copy_drafting", False))
+        copy_only_exact = bool(getattr(config, "vocabulary_parallel_sampling", False))
         for entry in peer_graph_schedule:
             forwards[entry.name] = PreparedPeerMoEGraph(
                 entry,
@@ -4129,6 +4131,24 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
                 routed_moe=routed_moe,
             )
             sig_inputs = ("prompt_target_tokens",) if entry.kind == "scored_prefill" else ()
+            copy_kwargs: dict[str, bool] = {}
+            if copy_drafting and entry.kind == "speculative":
+                if entry.name.startswith("copy-speculative"):
+                    copy_kwargs = {
+                        "copy_proposals_supported": True,
+                        "copy_only": True,
+                        "stochastic_copy_exact": copy_only_exact,
+                    }
+                elif (
+                    entry.name.startswith("packed-speculative")
+                    and entry.draft_tokens is not None
+                    and entry.draft_tokens >= 1
+                ):
+                    copy_kwargs = {
+                        "copy_proposals_supported": True,
+                        "copy_only": False,
+                        "stochastic_copy_exact": False,
+                    }
             signatures[entry.name] = GraphSignature(
                 entry.kind,
                 entry.batch_rows,
@@ -4137,6 +4157,7 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
                 speculation_enabled=entry.enabled,
                 packed_token_capacity=entry.packed_tokens,
                 draft_tokens=entry.draft_tokens,
+                **copy_kwargs,
             )
 
         with phase(progress, "Prepare and tune peer MoE kernels") as stage, core_storage.transient():
