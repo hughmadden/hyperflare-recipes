@@ -548,8 +548,33 @@ class DeepSeek41Parameters(RecipeParameters):
     # TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
-    # Non-zero when preparing ranks of a hub-and-spoke deployment (never CLI flags).
-    hub_spoke_peers: int = 0
+    hub_spoke_peers: int = param(
+        0,
+        flag="--hub-spoke-peers",
+        metavar="N",
+        value_type=int,
+        group="multi-host tensor parallelism",
+        scope=ParameterScope.DEPLOYMENT,
+        enabled_fn=lambda _g, ctx: ctx.command in (None, "export"),
+        default_label="0",
+        help="number of disaggregated routed-expert compute peers in a hub-and-spoke deployment "
+             "(physical world = 1 + N; 0 disables)",
+        status_label=lambda v: f"hub-spoke ({v} peers)" if v else None,
+        in_dict=False,
+    )
+    hub_spoke_wire_dtype: str = param(
+        "bf16",
+        flag="--hub-spoke-wire-dtype",
+        choices=("bf16", "fp8"),
+        group="multi-host tensor parallelism",
+        scope=ParameterScope.DEPLOYMENT,
+        enabled_fn=lambda _g, ctx: ctx.command in (None, "export"),
+        default_label="bf16",
+        help="wire activation dtype for hub-and-spoke RoCE scatter/gather",
+        status_label=lambda v: f"hub-spoke wire {v}" if v != "bf16" else None,
+        in_dict=False,
+    )
+    # Internal per-rank role metadata (never CLI flags).
     hub_spoke_role: str | None = None
     hub_spoke_rank: int | None = None
     hub_spoke_coordinator_arch: tuple[int, int] | None = None
@@ -627,6 +652,10 @@ class DeepSeek41Parameters(RecipeParameters):
             or not 0 <= self.hub_spoke_peers <= 15
         ):
             raise ValueError("hub_spoke_peers must be an integer in 0..15 (physical world <= 16)")
+        if self.hub_spoke_wire_dtype not in ("bf16", "fp8"):
+            raise ValueError(
+                f"hub_spoke_wire_dtype must be 'bf16' or 'fp8', got {self.hub_spoke_wire_dtype!r}"
+            )
         if self.hub_spoke_role is not None and self.hub_spoke_role not in (
             "RANK_ROLE_COORDINATOR",
             "RANK_ROLE_COMPUTE_PEER",
@@ -958,6 +987,8 @@ class DeepSeek41Parameters(RecipeParameters):
                     "DeepSeek V4.1 EXL3 TP2 serving deployment requires MoonViT vision enabled "
                     "with positive image_concurrency"
                 )
+        if self.hub_spoke_peers == 0 and self.hub_spoke_wire_dtype != "bf16":
+            raise UsageError("--hub-spoke-wire-dtype requires --hub-spoke-peers > 0")
         if self.hub_spoke_peers > 0:
             from .afd import HubSpokeTopology, validate_afd_capability
 
@@ -1277,6 +1308,7 @@ class DeepSeek41Parameters(RecipeParameters):
             tp2_params = replace(
                 self,
                 hub_spoke_peers=0,
+                hub_spoke_wire_dtype="bf16",
                 hub_spoke_role=None,
                 hub_spoke_rank=None,
                 hub_spoke_coordinator_arch=None,
@@ -1293,7 +1325,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 UnifiedExportPlanEntry(
                     label=tp2_dep.deployment_id,
                     parameters=tp2_params,
-                    strip_flags=(),
+                    strip_flags=("--hub-spoke-peers", "--hub-spoke-wire-dtype"),
                     extra_args=("--tensor-parallel", "2"),
                 ),
             )
@@ -1676,6 +1708,7 @@ class DeepSeek41Parameters(RecipeParameters):
             ))
             entries.append(("roce_shape", ParameterScope.DEPLOYMENT, "star"))
             entries.append(("roce_proxy_abi", ParameterScope.DEPLOYMENT, 16))
+            entries.append(("hub_spoke_wire_dtype", ParameterScope.DEPLOYMENT, self.hub_spoke_wire_dtype))
             if self.hub_spoke_coordinator_arch is not None:
                 entries.append((
                     "coordinator_arch",
@@ -1741,6 +1774,7 @@ class DeepSeek41Parameters(RecipeParameters):
             result["hub_spoke_role"] = self.hub_spoke_role or "RANK_ROLE_COORDINATOR"
             result["roce_shape"] = "star"
             result["roce_proxy_abi"] = 16
+            result["hub_spoke_wire_dtype"] = self.hub_spoke_wire_dtype
             if self.hub_spoke_coordinator_arch is not None:
                 result["coordinator_arch"] = list(self.hub_spoke_coordinator_arch)
             if self.hub_spoke_peer_arch is not None:

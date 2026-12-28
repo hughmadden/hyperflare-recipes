@@ -1068,3 +1068,365 @@ def test_exl3_markov_alias_and_draft_bias_vl_guard():
     assert exl3.expected_exl3_linear_shape(exl3_cfg, "mtp.2.markov_head.markov_w2") == (129280, 256)
 
 
+class _RecordingSplitPhaseTransport:
+    """Mock ABI-16 hub-spoke transport recording split-phase and peer call order."""
+
+    abi_version = 16
+    topology = "hub_spoke"
+
+    def __init__(self, trace: list[tuple], *, peer_scale: float = 2.0) -> None:
+        self.trace = trace
+        self.peer_scale = peer_scale
+        self.sync_calls = 0
+
+    def begin_scatter(
+        self,
+        hidden,
+        topk_ids,
+        topk_weights,
+        *,
+        num_valid_tokens=None,
+        layer_idx=0,
+        stream=None,
+    ):
+        self.trace.append(("begin_scatter", layer_idx, tuple(hidden.shape), num_valid_tokens, stream))
+        self._last_hidden = hidden
+        self._last_ids = topk_ids
+        self._last_weights = topk_weights
+
+    def finish_gather(
+        self,
+        out,
+        *,
+        num_valid_tokens=None,
+        layer_idx=0,
+        bucket_tokens=None,
+        stream=None,
+    ):
+        self.trace.append(("finish_gather", layer_idx, bucket_tokens, num_valid_tokens, stream))
+        out.copy_(self._last_hidden.to(out.dtype) * self.peer_scale)
+        return out
+
+    def scatter_gather(self, *args, **kwargs):
+        self.sync_calls += 1
+        self.trace.append(("scatter_gather", kwargs.get("event")))
+        return args[0] * self.peer_scale
+
+    def peer_recv(
+        self,
+        hidden_out,
+        topk_ids_out,
+        topk_weights_out,
+        num_valid_tokens_out=None,
+        *,
+        layer_idx=0,
+        max_tokens=None,
+        stream=None,
+    ):
+        self.trace.append(("peer_recv", layer_idx, max_tokens, num_valid_tokens_out is not None))
+        hidden_out.fill_(1.0)
+        topk_ids_out.fill_(0)
+        topk_weights_out.fill_(0.5)
+        if num_valid_tokens_out is not None:
+            num_valid_tokens_out.fill_(min(2, max_tokens or int(hidden_out.shape[0])))
+
+    def peer_gather_send(self, partial_out, *, num_valid_tokens=None, layer_idx=0, stream=None):
+        self.trace.append(("peer_gather_send", layer_idx, int(num_valid_tokens[0].item())))
+
+    def roce_spec(self):
+        return {"proxy_abi": 16, "topology": "hub_spoke", "world_size": 3, "rank": 0}
+
+
+def test_split_phase_overlap_ordering_fallback_and_decode_verify_race(monkeypatch):
+    trace: list[tuple] = []
+    hidden = torch.ones((4, 8), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 6), dtype=torch.int32)
+    weights = torch.full((4, 6), 1.0 / 6.0, dtype=torch.float32)
+    t_live = torch.tensor([2], dtype=torch.int32)
+
+    split_transport = _RecordingSplitPhaseTransport(trace)
+    topo = afd.HubSpokeTopology(expert_tp=2)
+    adapter = afd.PreparedRemoteRoutedExperts(
+        transport=split_transport,
+        topology=topo,
+        layer_idx=7,
+        phase="decode",
+        output_layout=((4, 8), (8, 1), torch.bfloat16),
+    )
+    assert adapter.supports_split_phase is True
+    pending = adapter.begin_scatter(hidden, ids, weights, num_valid_tokens=t_live, layer_idx=7)
+    trace.append(("shared_experts", 7))
+    routed = adapter.finish_gather(pending)
+    assert [step[0] for step in trace] == ["begin_scatter", "shared_experts", "finish_gather"]
+    assert trace[0][1] == 7 and trace[2][1] == 7 and trace[2][2] == 4
+    assert split_transport.sync_calls == 0
+    assert torch.equal(routed, hidden * 2.0)
+
+    # Fallback to synchronous scatter_gather when transport lacks split-phase hooks.
+    sync_transport = afd.ReferenceHubSpokeTransport(
+        (lambda x, i, w: x.float(), lambda x, i, w: x.float())
+    )
+    sync_adapter = afd.PreparedRemoteRoutedExperts(
+        transport=sync_transport,
+        topology=topo,
+        layer_idx=3,
+        phase="decode",
+    )
+    assert sync_adapter.supports_split_phase is False
+    pending_sync = sync_adapter.begin_scatter(hidden, ids, weights, num_valid_tokens=2, layer_idx=3)
+    out_sync = sync_adapter.finish_gather(pending_sync)
+    assert torch.allclose(out_sync, hidden.float() * 2.0)
+    assert len(sync_transport.coordinator_events) == 1
+    assert sync_transport.coordinator_events[0].t_live == 2
+
+    # Decode/verify overlap race accepts ("serial", "shared_overlaps_afd_roundtrip")
+    # and defaults safely to "shared_overlaps_afd_roundtrip" when cache_policy == "off".
+    pair_cands = {
+        "serial": _PreparedFakeComposition("serial"),
+        "shared_overlaps_afd_roundtrip": _PreparedFakeComposition("overlap"),
+    }
+    assert (
+        afd.select_afd_decode_verify_schedule(
+            pair_cands,
+            session=SimpleNamespace(autotune=True),
+            coordinator=object(),
+            cache_policy="off",
+            geometry={},
+            numerics={},
+            workload={},
+        )
+        == "shared_overlaps_afd_roundtrip"
+    )
+    import ignition.preparation.composition_tuning as ct
+
+    captured_race = []
+    monkeypatch.setattr(
+        ct,
+        "race_compositions",
+        lambda cands, **kw: (
+            captured_race.append((tuple(cands.keys()), kw["default"])),
+            {"implementation": "shared_overlaps_afd_roundtrip"},
+        )[1],
+    )
+    assert (
+        afd.select_afd_decode_verify_schedule(
+            pair_cands,
+            session=SimpleNamespace(autotune=True),
+            coordinator=object(),
+            cache_policy="default",
+            geometry={},
+            numerics={},
+            workload={},
+        )
+        == "shared_overlaps_afd_roundtrip"
+    )
+    assert captured_race == [(("serial", "shared_overlaps_afd_roundtrip"), "shared_overlaps_afd_roundtrip")]
+
+    # Decoder source guard: split-phase executes shared_experts between begin_scatter and finish_gather.
+    import inspect
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    dec_src = inspect.getsource(decoder)
+    assert "shared_overlaps_afd_roundtrip" in dec_src
+    assert "ALLOWED_DECODE_VERIFY_OVERLAP_ARMS" in dec_src
+    idx_begin = dec_src.index("pending_remote = self.experts.begin_scatter(")
+    idx_shared = dec_src.index("precomputed_shared = (", idx_begin)
+    idx_finish = dec_src.index("routed = self.experts.finish_gather(pending_remote)", idx_shared)
+    assert idx_begin < idx_shared < idx_finish
+
+
+def test_role_weight_ownership_assertions_and_roce_descriptor():
+    coord_ok = SimpleNamespace(
+        layers=(
+            SimpleNamespace(experts=SimpleNamespace(experts=None, expert_trellis=None)),
+            SimpleNamespace(experts=SimpleNamespace(experts=None, expert_trellis=None)),
+        ),
+        draft=SimpleNamespace(layers=(SimpleNamespace(experts=SimpleNamespace(experts=object())),)),
+    )
+    afd.assert_coordinator_has_no_routed_experts(coord_ok)
+
+    coord_bad = SimpleNamespace(
+        layers=(
+            SimpleNamespace(experts=SimpleNamespace(experts=None, expert_trellis=None)),
+            SimpleNamespace(experts=SimpleNamespace(experts=object(), expert_trellis=None)),
+        )
+    )
+    with pytest.raises(AssertionError, match=r"layers \[1\]"):
+        afd.assert_coordinator_has_no_routed_experts(coord_bad)
+
+    peer_ok = SimpleNamespace(
+        embedding=None,
+        norm=None,
+        head=None,
+        vision=None,
+        draft=None,
+        steering=None,
+        layers=(
+            SimpleNamespace(
+                attention={},
+                residual={},
+                engram=None,
+                experts=SimpleNamespace(
+                    router=None, correction=None, shared=None, vision_correction=None, experts=object()
+                ),
+            ),
+        ),
+    )
+    afd.assert_compute_peer_owns_only_routed_experts(peer_ok)
+
+    peer_bad_head = SimpleNamespace(**{**peer_ok.__dict__, "head": object()})
+    with pytest.raises(AssertionError, match="head"):
+        afd.assert_compute_peer_owns_only_routed_experts(peer_bad_head)
+
+    peer_bad_shared = SimpleNamespace(
+        **{
+            **peer_ok.__dict__,
+            "layers": (
+                SimpleNamespace(
+                    attention={},
+                    residual={},
+                    engram=None,
+                    experts=SimpleNamespace(
+                        router=None, correction=None, shared=object(), vision_correction=None, experts=object()
+                    ),
+                ),
+            ),
+        }
+    )
+    with pytest.raises(AssertionError, match="shared"):
+        afd.assert_compute_peer_owns_only_routed_experts(peer_bad_shared)
+
+    trace: list[tuple] = []
+    rt = _RecordingSplitPhaseTransport(trace)
+    assert afd.extract_roce_descriptor(rt) == {
+        "proxy_abi": 16,
+        "topology": "hub_spoke",
+        "world_size": 3,
+        "rank": 0,
+    }
+
+
+def test_hub_spoke_graph_schedule_ced_parity_and_peer_moe_graph():
+    schedule = afd.build_hub_spoke_graph_schedule(
+        prefill_capacities=(128, 512, 4096),
+        batch_capacities=(8, 4, 2, 1),
+        terminal_capacities=(512, 4096),
+        scored_capacities=(128, 512),
+        packed_prefill_shapes=((4, 128, 512), (4, 512, 2048)),
+        speculative_shapes=((1, 1), (4, 1)),
+        packed_speculative_shapes=((1, 8), (4, 32)),
+        speculative_widths=(1, 2, 4, 8),
+        draft_tokens=7,
+        dspark=True,
+        mtp_only=False,
+        prompt_logprobs=True,
+        copy_drafting=True,
+        copy_draft_widths=(16, 32),
+    )
+    by_name = {entry.name: entry for entry in schedule}
+    # Encoder-only prefill runs 0..20 at prefill capacity.
+    assert by_name["prefill4096"].layer_ranges == ((0, 20),)
+    assert by_name["prefill4096"].stage_capacities == (4096,)
+    assert by_name["prefill512-no-mtp"].layer_ranges == ((0, 20),)
+    # Terminal prefill (>128) runs 0..20 @ cap + 20..40 @ 128.
+    assert by_name["terminal_prefill4096"].layer_ranges == ((0, 20), (20, 40))
+    assert by_name["terminal_prefill4096"].stage_capacities == (4096, 128)
+    # Packed terminal prefill matches decoder.py PreparedDecoderSuffix rules:
+    # W <= 128 keeps full P across 0..40; W > 128 packs decoder suffix to B * 128.
+    assert by_name["packed-terminal-prefill-b4-w128-p512"].layer_ranges == ((0, 40),)
+    assert by_name["packed-terminal-prefill-b4-w128-p512"].stage_capacities == (512,)
+    assert by_name["packed-terminal-prefill-b4-w512-p2048"].layer_ranges == ((0, 20), (20, 40))
+    assert by_name["packed-terminal-prefill-b4-w512-p2048"].stage_capacities == (2048, 512)
+    # Speculative / packed-speculative / copy-speculative / decode / scored_prefill run 0..40.
+    assert by_name["speculative1x1"].layer_ranges == ((0, 40),)
+    assert by_name["packed-speculative1x8-drafts7-tokens8"].layer_ranges == ((0, 40),)
+    assert by_name["packed-speculative1x8-drafts7-tokens8"].stage_capacities == (8,)
+    assert by_name["copy-speculative1x32"].layer_ranges == ((0, 40),)
+    assert by_name["decode8"].layer_ranges == ((0, 40),)
+    assert by_name["scored_prefill512"].layer_ranges == ((0, 40),)
+
+    afd.verify_hub_spoke_graph_names(list(by_name.keys()), [e.name for e in schedule])
+    with pytest.raises(ValueError, match="missing_on_peer"):
+        afd.verify_hub_spoke_graph_names(["prefill4096", "extra"], ["prefill4096"])
+
+    # PreparedPeerMoEGraph executes peer_recv -> routed_moe[L](..., num_valid_tokens=t_live) -> peer_gather_send.
+    trace: list[tuple] = []
+    transport = _RecordingSplitPhaseTransport(trace)
+    entry = by_name["packed-speculative1x8-drafts7-tokens8"]
+    stage_buffers = {
+        8: bootstrap._PeerStageBuffers(
+            hidden=torch.zeros((8, 16), dtype=torch.bfloat16),
+            ids=torch.zeros((8, 6), dtype=torch.int32),
+            weights=torch.zeros((8, 6), dtype=torch.float32),
+            t_live=torch.zeros((1,), dtype=torch.int32),
+            out=torch.zeros((8, 16), dtype=torch.bfloat16),
+        )
+    }
+
+    def _fake_moe(layer_idx):
+        def _call(hidden, ids, weights, *, output=None, num_valid_tokens=None):
+            trace.append(("routed_moe", layer_idx, tuple(hidden.shape), int(num_valid_tokens[0].item())))
+            output.fill_(float(layer_idx))
+            return output
+        return _call
+
+    routed_moe = {(8, layer_idx): _fake_moe(layer_idx) for layer_idx in range(40)}
+    peer_graph = bootstrap.PreparedPeerMoEGraph(
+        entry, transport=transport, stage_buffers=stage_buffers, routed_moe=routed_moe
+    )
+    peer_graph()
+    assert len(trace) == 120
+    assert [trace[i][0] for i in range(0, 120, 3)] == ["peer_recv"] * 40
+    assert [trace[i][0] for i in range(1, 120, 3)] == ["routed_moe"] * 40
+    assert [trace[i][0] for i in range(2, 120, 3)] == ["peer_gather_send"] * 40
+    assert all(trace[i][3] == 2 for i in range(1, 120, 3))
+
+    # Static check: prepare_compute_peer_rank returns a real PreparedModel (no stub dict).
+    import inspect
+
+    peer_src = inspect.getsource(bootstrap.prepare_compute_peer_rank)
+    assert "PreparedModel(" in peer_src
+    assert "create_hub_spoke_runtime" in peer_src
+    assert "assert_compute_peer_owns_only_routed_experts" in peer_src
+    assert "capture_forwards(" in peer_src
+
+
+def test_cli_hub_spoke_flags_parsing_and_validation():
+    from hyperflare_recipes.recipes import recipes as load_recipes
+    from ignition.cli import parse_args
+
+    args = parse_args(
+        ["export", "deepseek-v4.1-flash", "--hub-spoke-peers", "2", "--hub-spoke-wire-dtype", "fp8"],
+        recipes=load_recipes(),
+    )
+    assert args.hub_spoke_peers == 2
+    assert args.hub_spoke_wire_dtype == "fp8"
+
+    ckpt = _exl3_checkpoint()
+    base = DeepSeek41Parameters(
+        speculation=SpeculationParameters(
+            draft_tokens=7, max_draft_tokens=7, packed_verification=True, draft_prefix_selection="gpu"
+        ),
+        vision=VisionParameters(image_concurrency=4),
+        mla_compute_mode="auto",
+        vocabulary_parallel_sampling=True,
+    )
+    with pytest.raises(ValueError, match="hub_spoke_wire_dtype"):
+        replace(base, hub_spoke_wire_dtype="int4")
+    with pytest.raises(UsageError, match="--hub-spoke-wire-dtype requires --hub-spoke-peers > 0"):
+        replace(base, hub_spoke_wire_dtype="fp8").validate(
+            ParameterContext(recipe=RECIPE, checkpoint=ckpt, root=replace(base, hub_spoke_wire_dtype="fp8"), gpus=_sm12_gpus((12, 0), 1), world_size=1)
+        )
+    hs_fp8 = replace(base, hub_spoke_peers=2, hub_spoke_wire_dtype="fp8")
+    ctx_fp8 = ParameterContext(recipe=RECIPE, checkpoint=ckpt, root=hs_fp8, gpus=(*_sm12_gpus((12, 0), 1), *_sm12_gpus((12, 1), 2)), world_size=3)
+    hs_fp8.validate(ctx_fp8)
+    assert hs_fp8.to_dict(ctx_fp8)["hub_spoke_wire_dtype"] == "fp8"
+    assert dict((k, v) for k, _, v in hs_fp8.manifest_parameters(ctx_fp8))["hub_spoke_wire_dtype"] == "fp8"
+    entries = hs_fp8.unified_export_entries(ctx_fp8, kernel_cache="/tmp")
+    assert entries is not None
+    assert entries[0].parameters.hub_spoke_wire_dtype == "fp8"
+    assert entries[1].parameters.hub_spoke_wire_dtype == "bf16"
+    assert "--hub-spoke-peers" in entries[1].strip_flags
+    assert "--hub-spoke-wire-dtype" in entries[1].strip_flags
+
+

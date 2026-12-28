@@ -6588,11 +6588,15 @@ class PreparedLayer:
                 if hub_spoke_phase is not None
                 else ("encoder_prefill" if encoder_only else mode)
             )
-            self.hub_spoke_overlap_schedule = hub_spoke_overlap_schedule
+            self.hub_spoke_overlap_schedule = (
+                hub_spoke_overlap_schedule
+                if hub_spoke_overlap_schedule is not None
+                else ("shared_overlaps_afd_roundtrip" if remote_moe_transport is not None else None)
+            )
             if remote_moe_transport is not None or hub_spoke_topology is not None:
                 from .afd import (
+                    ALLOWED_DECODE_VERIFY_OVERLAP_ARMS,
                     PreparedRemoteRoutedExperts,
-                    REQUIRED_DECODE_VERIFY_OVERLAP_ARMS,
                 )
 
                 if remote_moe_transport is None or hub_spoke_topology is None:
@@ -6602,11 +6606,11 @@ class PreparedLayer:
                     )
                 if (
                     hub_spoke_overlap_schedule is not None
-                    and hub_spoke_overlap_schedule not in REQUIRED_DECODE_VERIFY_OVERLAP_ARMS
+                    and hub_spoke_overlap_schedule not in ALLOWED_DECODE_VERIFY_OVERLAP_ARMS
                 ):
                     raise ValueError(
                         f"unsupported hub_spoke_overlap_schedule {hub_spoke_overlap_schedule!r}; "
-                        f"allowed: {REQUIRED_DECODE_VERIFY_OVERLAP_ARMS}"
+                        f"allowed: {ALLOWED_DECODE_VERIFY_OVERLAP_ARMS}"
                     )
                 self.experts = PreparedRemoteRoutedExperts(
                     transport=remote_moe_transport,
@@ -6725,6 +6729,7 @@ class PreparedLayer:
                 and s.ffn_hc.normalized.shape[0] <= 128
                 and workspace.overlap
                 and hub_spoke_overlap_schedule != "serial"
+                and not getattr(self.experts, "is_remote", False)
             ):
                 rows = s.ffn_hc.normalized.shape[0]
                 use_split_down = bool(decode_pol.roce_l2_prefetch and rows <= 16)
@@ -6787,6 +6792,7 @@ class PreparedLayer:
                 and s.ffn_hc.normalized.shape[0] <= 128
                 and isinstance(workspace, ScratchArena)
                 and workspace.overlap
+                and not getattr(self.experts, "is_remote", False)
             ):
                 from hyperflare_recipes.components import side_streams
 
@@ -12068,26 +12074,53 @@ class PreparedLayer:
             else:
                 ids_a = route_a.ids
             expert_kwargs_a = {"has_draft_ctx": True} if (has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False)) else {}
-            routed_a = self.experts(
-                norm_a,
-                ids_a,
-                route_a.weights,
-                router_logits=logits_a,
-                selected_logits=route_a.selected_logits,
-                image_mask=mask_a,
-                **expert_kwargs_a,
-            )
+            if getattr(self.experts, "is_remote", False):
+                expert_kwargs_a["num_valid_tokens"] = (
+                    valid.clamp(0, h).to(torch.int32) if valid is not None else None
+                )
+                expert_kwargs_a["layer_idx"] = self.index
+                expert_kwargs_a["phase"] = getattr(self, "hub_spoke_phase", self.mode)
             shared_lora_a = _shared_lora_kwargs(self, lora_a)
-            if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
-                partial_a = self.shared(norm_a, residual=routed_a, **shared_lora_a)
-            elif steering is not None and h_pad == h:
-                shared_a = self.shared(norm_a, **shared_lora_a)
-                partial_a = steer_shared_expert(shared_a, steering, token_scale[:h], addend=routed_a)
-            else:
+            if (
+                getattr(self.experts, "is_remote", False)
+                and getattr(self, "hub_spoke_overlap_schedule", None) != "serial"
+                and callable(getattr(self.experts, "begin_scatter", None))
+                and callable(getattr(self.experts, "finish_gather", None))
+            ):
+                pending_a = self.experts.begin_scatter(
+                    norm_a,
+                    ids_a,
+                    route_a.weights,
+                    router_logits=logits_a,
+                    selected_logits=route_a.selected_logits,
+                    image_mask=mask_a,
+                    **expert_kwargs_a,
+                )
                 shared_a = self.shared(norm_a, **shared_lora_a)
                 if steering is not None:
                     shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
+                routed_a = self.experts.finish_gather(pending_a)
                 partial_a = _add_and_pad_rows(routed_a, shared_a, h_pad)
+            else:
+                routed_a = self.experts(
+                    norm_a,
+                    ids_a,
+                    route_a.weights,
+                    router_logits=logits_a,
+                    selected_logits=route_a.selected_logits,
+                    image_mask=mask_a,
+                    **expert_kwargs_a,
+                )
+                if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
+                    partial_a = self.shared(norm_a, residual=routed_a, **shared_lora_a)
+                elif steering is not None and h_pad == h:
+                    shared_a = self.shared(norm_a, **shared_lora_a)
+                    partial_a = steer_shared_expert(shared_a, steering, token_scale[:h], addend=routed_a)
+                else:
+                    shared_a = self.shared(norm_a, **shared_lora_a)
+                    if steering is not None:
+                        shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
+                    partial_a = _add_and_pad_rows(routed_a, shared_a, h_pad)
             att_b_raw = self.cr_att_1.finish(p_att_b, partial_a)
             att_b = _unpad_rows(att_b_raw, h)
             p_mlp_a = _start_concurrent(
@@ -12116,26 +12149,54 @@ class PreparedLayer:
                 ids_b = torch.where(route_b.ids >= 0, mapped_b, route_b.ids)
             else:
                 ids_b = route_b.ids
-            routed_b = self.experts(
-                norm_b,
-                ids_b,
-                route_b.weights,
-                router_logits=logits_b,
-                selected_logits=route_b.selected_logits,
-                image_mask=mask_b,
-                **expert_kwargs_a,
-            )
+            expert_kwargs_b = {"has_draft_ctx": True} if (has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False)) else {}
+            if getattr(self.experts, "is_remote", False):
+                expert_kwargs_b["num_valid_tokens"] = (
+                    (valid - h).clamp(0, h).to(torch.int32) if valid is not None else None
+                )
+                expert_kwargs_b["layer_idx"] = self.index
+                expert_kwargs_b["phase"] = getattr(self, "hub_spoke_phase", self.mode)
             shared_lora_b = _shared_lora_kwargs(self, lora_b)
-            if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
-                partial_b = self.shared(norm_b, residual=routed_b, **shared_lora_b)
-            elif steering is not None and h_pad == h:
-                shared_b = self.shared(norm_b, **shared_lora_b)
-                partial_b = steer_shared_expert(shared_b, steering, token_scale[h:], addend=routed_b)
-            else:
+            if (
+                getattr(self.experts, "is_remote", False)
+                and getattr(self, "hub_spoke_overlap_schedule", None) != "serial"
+                and callable(getattr(self.experts, "begin_scatter", None))
+                and callable(getattr(self.experts, "finish_gather", None))
+            ):
+                pending_b = self.experts.begin_scatter(
+                    norm_b,
+                    ids_b,
+                    route_b.weights,
+                    router_logits=logits_b,
+                    selected_logits=route_b.selected_logits,
+                    image_mask=mask_b,
+                    **expert_kwargs_b,
+                )
                 shared_b = self.shared(norm_b, **shared_lora_b)
                 if steering is not None:
                     shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
+                routed_b = self.experts.finish_gather(pending_b)
                 partial_b = _add_and_pad_rows(routed_b, shared_b, h_pad)
+            else:
+                routed_b = self.experts(
+                    norm_b,
+                    ids_b,
+                    route_b.weights,
+                    router_logits=logits_b,
+                    selected_logits=route_b.selected_logits,
+                    image_mask=mask_b,
+                    **expert_kwargs_b,
+                )
+                if steering is None and h_pad == h and getattr(self.shared, "supports_residual", False):
+                    partial_b = self.shared(norm_b, residual=routed_b, **shared_lora_b)
+                elif steering is not None and h_pad == h:
+                    shared_b = self.shared(norm_b, **shared_lora_b)
+                    partial_b = steer_shared_expert(shared_b, steering, token_scale[h:], addend=routed_b)
+                else:
+                    shared_b = self.shared(norm_b, **shared_lora_b)
+                    if steering is not None:
+                        shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
+                    partial_b = _add_and_pad_rows(routed_b, shared_b, h_pad)
             mlp_a_raw = self.cr_mlp_0.finish(p_mlp_a, partial_b)
             mlp_a = _unpad_rows(mlp_a_raw, h)
             mlp1_anchors = (mlp_a,) if (self.defer_mlp_b or self.post is not None) else (res_a,)
@@ -12355,25 +12416,63 @@ class PreparedLayer:
             )
             prequant_kw["layer_idx"] = self.index
             prequant_kw["phase"] = getattr(self, "hub_spoke_phase", self.mode)
-        routed = self.experts(
-            normalized,
-            ids,
-            route.weights,
-            router_logits=router_logits,
-            selected_logits=route.selected_logits,
-            image_mask=image_mask,
-            **prequant_kw,
-        )
         shared_kw = {} if shared_encoded_bases is None else {"encoded_bases": shared_encoded_bases}
         shared_kw.update(_shared_lora_kwargs(self, lora_params))
+        precomputed_shared = None
+        precomputed_shared_steered = False
+        precomputed_ffn_hc_finished = False
+        split_phase_remote = (
+            getattr(self.experts, "is_remote", False)
+            and getattr(self, "hub_spoke_overlap_schedule", None) != "serial"
+            and callable(getattr(self.experts, "begin_scatter", None))
+            and callable(getattr(self.experts, "finish_gather", None))
+        )
+        if split_phase_remote:
+            pending_remote = self.experts.begin_scatter(
+                normalized,
+                ids,
+                route.weights,
+                router_logits=router_logits,
+                selected_logits=route.selected_logits,
+                image_mask=image_mask,
+                **prequant_kw,
+            )
+            # Overlap coordinator shared experts (and independent steering / Sinkhorn finish)
+            # with the RoCE + compute-peer MoE round-trip.
+            precomputed_shared = (
+                self.shared(normalized, **shared_kw)
+                if self.concurrent_shared is None
+                else self.concurrent_shared.finish(pending, normalized)
+            )
+            if steering is not None:
+                precomputed_shared = steer_shared_expert(precomputed_shared, steering, token_scale)
+                precomputed_shared_steered = True
+            if not getattr(self, "defer_ffn_sinkhorn", False) and pending_ffn_hc is not None:
+                post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, precomputed_shared)
+                precomputed_ffn_hc_finished = True
+            routed = self.experts.finish_gather(pending_remote)
+        else:
+            routed = self.experts(
+                normalized,
+                ids,
+                route.weights,
+                router_logits=router_logits,
+                selected_logits=route.selected_logits,
+                image_mask=image_mask,
+                **prequant_kw,
+            )
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
             p_eng_handoff.append(joined_blk0)
             packed_blk0_dep = p_eng_b0.proj_block_dep(joined_blk0)
         if getattr(self, "defer_ffn_sinkhorn", False):
-            shared = self.shared(normalized, **shared_kw) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
-            if steering is not None:
+            shared = (
+                precomputed_shared
+                if precomputed_shared is not None
+                else (self.shared(normalized, **shared_kw) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
+            if steering is not None and not precomputed_shared_steered:
                 shared = steer_shared_expert(shared, steering, token_scale)
             incoming = (routed, shared, residual)
             next_mix = None
@@ -12381,16 +12480,22 @@ class PreparedLayer:
             observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
             return incoming, next_mix, records, selection, observations
         if pending_ffn_hc is not None:
-            shared = self.shared(normalized, **shared_kw) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
-            if steering is not None:
+            shared = (
+                precomputed_shared
+                if precomputed_shared is not None
+                else (self.shared(normalized, **shared_kw) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
+            if steering is not None and not precomputed_shared_steered:
                 shared = steer_shared_expert(shared, steering, token_scale)
-            post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
+            if not precomputed_ffn_hc_finished:
+                post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
             incoming = (routed, shared, residual, post, comb)
             observations = {"attention." + key: value for key, value in observations.items()}
             observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
             return incoming, next_mix, records, selection, observations
         fuse_shared_residual = (
             self.concurrent_shared is None
+            and precomputed_shared is None
             and steering is None
             and not getattr(self.mlp_reduce, "fused_addend", False)
             and full_pad == tokens
@@ -12414,9 +12519,14 @@ class PreparedLayer:
                     else self.mlp_reduce(summed, **ar_live_kw)
                 )
         else:
-            shared = self.shared(normalized, **shared_kw) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            shared = (
+                precomputed_shared
+                if precomputed_shared is not None
+                else (self.shared(normalized, **shared_kw) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
             fuse_steered_add = (
                 steering is not None
+                and not precomputed_shared_steered
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and full_pad == tokens
             )
@@ -12432,7 +12542,7 @@ class PreparedLayer:
                     else self.mlp_reduce(mlp_src, **ar_live_kw)
                 )
             else:
-                if steering is not None:
+                if steering is not None and not precomputed_shared_steered:
                     shared = steer_shared_expert(shared, steering, token_scale)
                 if split_mhc:
                     pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)

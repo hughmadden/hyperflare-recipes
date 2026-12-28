@@ -51,6 +51,14 @@ REQUIRED_DECODE_VERIFY_OVERLAP_ARMS: tuple[str, ...] = (
     "shared_expert_overlap",
     "shared_expert_l2_prefetch",
 )
+ALLOWED_DECODE_VERIFY_OVERLAP_ARMS: tuple[str, ...] = (
+    *REQUIRED_DECODE_VERIFY_OVERLAP_ARMS,
+    "shared_overlaps_afd_roundtrip",
+)
+SPLIT_PHASE_DECODE_VERIFY_ARMS: tuple[str, ...] = (
+    "serial",
+    "shared_overlaps_afd_roundtrip",
+)
 ALLOWED_CACHE_POLICIES: tuple[str, ...] = ("off", "default", "audit")
 REQUIRED_CED_PREFILL_FAMILIES: tuple[str, ...] = (
     "encoder_prefill",
@@ -792,6 +800,30 @@ class ReferenceHubSpokeTransport:
         return acc
 
 
+@dataclass(frozen=True)
+class _PendingRemoteScatter:
+    """In-flight coordinator scatter handle returned by ``begin_scatter``."""
+
+    is_split_phase: bool
+    layer_idx: int
+    phase: str
+    bucket_tokens: int
+    source_shape: tuple[int, ...]
+    source_dtype: torch.dtype
+    device: torch.device
+    num_valid_tokens: Any = None
+    stream: Any = None
+    event: RemoteMoeEvent | None = None
+    payload: torch.Tensor | None = None
+    ids: torch.Tensor | None = None
+    weights: torch.Tensor | None = None
+    scales: torch.Tensor | None = None
+    router_logits: torch.Tensor | None = None
+    selected_logits: torch.Tensor | None = None
+    image_mask: torch.Tensor | None = None
+    has_draft_ctx: bool = False
+
+
 class PreparedRemoteRoutedExperts:
     """Coordinator-side MoE adapter routing expert computation to compute peers.
 
@@ -896,32 +928,65 @@ class PreparedRemoteRoutedExperts:
             raise ValueError(f"num_valid_tokens ({raw}) must be in 0..{bucket_tokens}")
         return raw
 
-    def __call__(
+    @property
+    def supports_split_phase(self) -> bool:
+        """Return True when the underlying transport exposes non-blocking scatter/gather."""
+        return callable(getattr(self.transport, "begin_scatter", None)) and callable(
+            getattr(self.transport, "finish_gather", None)
+        )
+
+    def _is_cuda_tensor(self, value: Any) -> bool:
+        return isinstance(value, torch.Tensor) and bool(getattr(value, "is_cuda", False))
+
+    def _validate_output_buffer(
         self,
-        source: torch.Tensor | None = None,
-        ids: torch.Tensor | None = None,
-        weights: torch.Tensor | None = None,
+        target_out: torch.Tensor,
         *,
-        router_logits: torch.Tensor | None = None,
-        selected_logits: torch.Tensor | None = None,
-        image_mask: torch.Tensor | None = None,
-        num_valid_tokens: Any = None,
-        prequant_a_values: torch.Tensor | None = None,
-        prequant_a_scales: torch.Tensor | None = None,
-        a_scales: torch.Tensor | None = None,
-        output: torch.Tensor | None = None,
-        skip_zero_scatter: bool = False,
-        pre_phase2_stream: int = 0,
-        pre_phase2_event_slot: int = 0,
-        scale_storage: list[torch.Tensor] | None = None,
-        skip_w1_csf_decode: bool = False,
-        return_scale_storage: bool = False,
-        has_draft_ctx: bool = False,
-        layer_idx: int | None = None,
-        phase: str | None = None,
-        sequence_id: int | None = None,
+        source_shape: tuple[int, ...],
+        source_device: torch.device,
+    ) -> None:
+        if self.output_layout is not None:
+            shape, stride, dtype = self.output_layout
+            if (
+                tuple(target_out.shape) != shape
+                or target_out.stride() != stride
+                or target_out.dtype != dtype
+                or target_out.device != source_device
+            ):
+                raise ValueError(
+                    "caller-provided expert output must match prepared output_layout and device"
+                )
+        elif tuple(target_out.shape) != source_shape or target_out.device != source_device:
+            raise ValueError(
+                "caller-provided expert output must match source shape and device"
+            )
+
+    def _allocate_output_buffer(
+        self,
+        *,
+        source_shape: tuple[int, ...],
+        source_dtype: torch.dtype,
+        source_device: torch.device,
     ) -> torch.Tensor:
-        del pre_phase2_stream, pre_phase2_event_slot
+        if self.output_layout is not None:
+            shape, stride, dtype = self.output_layout
+            return torch.empty_strided(shape, stride, dtype=dtype, device=source_device)
+        return torch.empty(source_shape, dtype=source_dtype, device=source_device)
+
+    def _validate_scatter_inputs(
+        self,
+        source: torch.Tensor | None,
+        ids: torch.Tensor | None,
+        weights: torch.Tensor | None,
+        *,
+        prequant_a_values: torch.Tensor | None,
+        prequant_a_scales: torch.Tensor | None,
+        a_scales: torch.Tensor | None,
+        skip_zero_scatter: bool,
+        scale_storage: list[torch.Tensor] | None,
+        skip_w1_csf_decode: bool,
+        return_scale_storage: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if skip_zero_scatter:
             raise ValueError("PreparedRemoteRoutedExperts does not support skip_zero_scatter=True")
         if skip_w1_csf_decode:
@@ -944,36 +1009,22 @@ class PreparedRemoteRoutedExperts:
             raise TypeError(
                 f"topk_weights must remain float32 for routing precision, got {weights.dtype}"
             )
-        if output is not None:
-            if self.output_layout is not None:
-                shape, stride, dtype = self.output_layout
-                if (
-                    tuple(output.shape) != shape
-                    or output.stride() != stride
-                    or output.dtype != dtype
-                    or output.device != source.device
-                ):
-                    raise ValueError(
-                        "caller-provided expert output must match prepared output_layout and device"
-                    )
-            elif tuple(output.shape) != tuple(source.shape) or output.device != source.device:
-                raise ValueError(
-                    "caller-provided expert output must match source shape and device"
-                )
-        bucket_tokens = int(source.shape[0])
-        t_live = self._resolve_t_live(bucket_tokens, num_valid_tokens)
-        seq = self._sequence_id if sequence_id is None else sequence_id
-        if sequence_id is None:
-            self._sequence_id += 1
-        event = RemoteMoeEvent(
-            sequence_id=seq,
-            layer_idx=self.layer_idx if layer_idx is None else layer_idx,
-            phase=self.phase if phase is None else phase,
-            t_live=t_live,
-            bucket_tokens=bucket_tokens,
-        )
-        payload = source if prequant_a_values is None else prequant_a_values
-        scales = a_scales if prequant_a_values is None else prequant_a_scales
+        return source, ids, weights
+
+    def _invoke_sync_scatter_gather(
+        self,
+        payload: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        scales: torch.Tensor | None,
+        router_logits: torch.Tensor | None,
+        selected_logits: torch.Tensor | None,
+        image_mask: torch.Tensor | None,
+        has_draft_ctx: bool,
+        event: RemoteMoeEvent,
+        target_out: torch.Tensor | None,
+    ) -> torch.Tensor:
         try:
             routed = self.transport.scatter_gather(
                 payload,
@@ -1001,11 +1052,259 @@ class PreparedRemoteRoutedExperts:
                 image_mask=image_mask,
                 has_draft_ctx=has_draft_ctx,
             )
-        target_out = self.output if output is None else output
         if target_out is not None:
-            target_out.copy_(routed.to(target_out.dtype))
+            if routed is not target_out:
+                target_out.copy_(routed.to(target_out.dtype))
             return target_out
         return routed
+
+    def begin_scatter(
+        self,
+        source: torch.Tensor | None = None,
+        ids: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        *,
+        router_logits: torch.Tensor | None = None,
+        selected_logits: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
+        num_valid_tokens: Any = None,
+        prequant_a_values: torch.Tensor | None = None,
+        prequant_a_scales: torch.Tensor | None = None,
+        a_scales: torch.Tensor | None = None,
+        skip_zero_scatter: bool = False,
+        pre_phase2_stream: int = 0,
+        pre_phase2_event_slot: int = 0,
+        scale_storage: list[torch.Tensor] | None = None,
+        skip_w1_csf_decode: bool = False,
+        return_scale_storage: bool = False,
+        has_draft_ctx: bool = False,
+        layer_idx: int | None = None,
+        phase: str | None = None,
+        sequence_id: int | None = None,
+        stream: Any = None,
+    ) -> _PendingRemoteScatter:
+        """Start a split-phase scatter so coordinator shared experts overlap the round-trip.
+
+        Forwards directly to ``transport.begin_scatter(...)`` without reading CUDA
+        ``num_valid_tokens`` scalars back to the host (CUDA-graph safe). When the
+        transport lacks split-phase methods, captures inputs so ``finish_gather``
+        falls back transparently to synchronous ``scatter_gather``.
+        """
+        del pre_phase2_stream, pre_phase2_event_slot
+        src, validated_ids, validated_weights = self._validate_scatter_inputs(
+            source,
+            ids,
+            weights,
+            prequant_a_values=prequant_a_values,
+            prequant_a_scales=prequant_a_scales,
+            a_scales=a_scales,
+            skip_zero_scatter=skip_zero_scatter,
+            scale_storage=scale_storage,
+            skip_w1_csf_decode=skip_w1_csf_decode,
+            return_scale_storage=return_scale_storage,
+        )
+        bucket_tokens = int(src.shape[0])
+        resolved_layer = self.layer_idx if layer_idx is None else layer_idx
+        resolved_phase = self.phase if phase is None else phase
+        seq = self._sequence_id if sequence_id is None else sequence_id
+        if sequence_id is None:
+            self._sequence_id += 1
+        if self.supports_split_phase:
+            self.transport.begin_scatter(
+                src,
+                validated_ids,
+                validated_weights,
+                num_valid_tokens=num_valid_tokens,
+                layer_idx=resolved_layer,
+                stream=stream,
+            )
+            return _PendingRemoteScatter(
+                is_split_phase=True,
+                layer_idx=resolved_layer,
+                phase=resolved_phase,
+                bucket_tokens=bucket_tokens,
+                source_shape=tuple(src.shape),
+                source_dtype=src.dtype,
+                device=src.device,
+                num_valid_tokens=num_valid_tokens,
+                stream=stream,
+            )
+        t_live = self._resolve_t_live(bucket_tokens, num_valid_tokens)
+        event = RemoteMoeEvent(
+            sequence_id=seq,
+            layer_idx=resolved_layer,
+            phase=resolved_phase,
+            t_live=t_live,
+            bucket_tokens=bucket_tokens,
+        )
+        payload = src if prequant_a_values is None else prequant_a_values
+        scales = a_scales if prequant_a_values is None else prequant_a_scales
+        return _PendingRemoteScatter(
+            is_split_phase=False,
+            layer_idx=resolved_layer,
+            phase=resolved_phase,
+            bucket_tokens=bucket_tokens,
+            source_shape=tuple(src.shape),
+            source_dtype=src.dtype,
+            device=src.device,
+            num_valid_tokens=num_valid_tokens,
+            stream=stream,
+            event=event,
+            payload=payload,
+            ids=validated_ids,
+            weights=validated_weights,
+            scales=scales,
+            router_logits=router_logits,
+            selected_logits=selected_logits,
+            image_mask=image_mask,
+            has_draft_ctx=has_draft_ctx,
+        )
+
+    def finish_gather(
+        self,
+        pending: _PendingRemoteScatter,
+        *,
+        output: torch.Tensor | None = None,
+        num_valid_tokens: Any = None,
+        layer_idx: int | None = None,
+        bucket_tokens: int | None = None,
+        stream: Any = None,
+    ) -> torch.Tensor:
+        """Complete a split-phase scatter/gather started by ``begin_scatter``."""
+        if not isinstance(pending, _PendingRemoteScatter):
+            raise TypeError(
+                f"finish_gather requires a pending handle from begin_scatter, got {type(pending).__name__}"
+            )
+        target_out = self.output if output is None else output
+        if target_out is not None:
+            self._validate_output_buffer(
+                target_out,
+                source_shape=pending.source_shape,
+                source_device=pending.device,
+            )
+        if pending.is_split_phase:
+            out_buf = (
+                target_out
+                if target_out is not None
+                else self._allocate_output_buffer(
+                    source_shape=pending.source_shape,
+                    source_dtype=pending.source_dtype,
+                    source_device=pending.device,
+                )
+            )
+            routed = self.transport.finish_gather(
+                out_buf,
+                num_valid_tokens=pending.num_valid_tokens if num_valid_tokens is None else num_valid_tokens,
+                layer_idx=pending.layer_idx if layer_idx is None else layer_idx,
+                bucket_tokens=pending.bucket_tokens if bucket_tokens is None else bucket_tokens,
+                stream=pending.stream if stream is None else stream,
+            )
+            if routed is not out_buf:
+                out_buf.copy_(routed.to(out_buf.dtype))
+                return out_buf
+            return routed
+        assert pending.event is not None and pending.payload is not None
+        assert pending.ids is not None and pending.weights is not None
+        return self._invoke_sync_scatter_gather(
+            pending.payload,
+            pending.ids,
+            pending.weights,
+            scales=pending.scales,
+            router_logits=pending.router_logits,
+            selected_logits=pending.selected_logits,
+            image_mask=pending.image_mask,
+            has_draft_ctx=pending.has_draft_ctx,
+            event=pending.event,
+            target_out=target_out,
+        )
+
+    def __call__(
+        self,
+        source: torch.Tensor | None = None,
+        ids: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        *,
+        router_logits: torch.Tensor | None = None,
+        selected_logits: torch.Tensor | None = None,
+        image_mask: torch.Tensor | None = None,
+        num_valid_tokens: Any = None,
+        prequant_a_values: torch.Tensor | None = None,
+        prequant_a_scales: torch.Tensor | None = None,
+        a_scales: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+        skip_zero_scatter: bool = False,
+        pre_phase2_stream: int = 0,
+        pre_phase2_event_slot: int = 0,
+        scale_storage: list[torch.Tensor] | None = None,
+        skip_w1_csf_decode: bool = False,
+        return_scale_storage: bool = False,
+        has_draft_ctx: bool = False,
+        layer_idx: int | None = None,
+        phase: str | None = None,
+        sequence_id: int | None = None,
+    ) -> torch.Tensor:
+        del pre_phase2_stream, pre_phase2_event_slot
+        src, validated_ids, validated_weights = self._validate_scatter_inputs(
+            source,
+            ids,
+            weights,
+            prequant_a_values=prequant_a_values,
+            prequant_a_scales=prequant_a_scales,
+            a_scales=a_scales,
+            skip_zero_scatter=skip_zero_scatter,
+            scale_storage=scale_storage,
+            skip_w1_csf_decode=skip_w1_csf_decode,
+            return_scale_storage=return_scale_storage,
+        )
+        target_out = self.output if output is None else output
+        if target_out is not None:
+            self._validate_output_buffer(
+                target_out,
+                source_shape=tuple(src.shape),
+                source_device=src.device,
+            )
+        # Avoid host sync via .item() when num_valid_tokens is a CUDA tensor on a split-phase runtime.
+        if self.supports_split_phase and self._is_cuda_tensor(num_valid_tokens):
+            pending = self.begin_scatter(
+                src,
+                validated_ids,
+                validated_weights,
+                router_logits=router_logits,
+                selected_logits=selected_logits,
+                image_mask=image_mask,
+                num_valid_tokens=num_valid_tokens,
+                has_draft_ctx=has_draft_ctx,
+                layer_idx=layer_idx,
+                phase=phase,
+                sequence_id=sequence_id,
+            )
+            return self.finish_gather(pending, output=target_out)
+        bucket_tokens = int(src.shape[0])
+        t_live = self._resolve_t_live(bucket_tokens, num_valid_tokens)
+        seq = self._sequence_id if sequence_id is None else sequence_id
+        if sequence_id is None:
+            self._sequence_id += 1
+        event = RemoteMoeEvent(
+            sequence_id=seq,
+            layer_idx=self.layer_idx if layer_idx is None else layer_idx,
+            phase=self.phase if phase is None else phase,
+            t_live=t_live,
+            bucket_tokens=bucket_tokens,
+        )
+        payload = src if prequant_a_values is None else prequant_a_values
+        scales = a_scales if prequant_a_values is None else prequant_a_scales
+        return self._invoke_sync_scatter_gather(
+            payload,
+            validated_ids,
+            validated_weights,
+            scales=scales,
+            router_logits=router_logits,
+            selected_logits=selected_logits,
+            image_mask=image_mask,
+            has_draft_ctx=has_draft_ctx,
+            event=event,
+            target_out=target_out,
+        )
 
 
 @dataclass(frozen=True)
@@ -1106,6 +1405,328 @@ def build_peer_ced_catalog(
         )
         for family in policy.ced_graph_families
     )
+
+
+def assert_coordinator_has_no_routed_experts(weights: Any) -> None:
+    """Assert zero backbone routed-expert tensors are allocated on the hub-spoke coordinator."""
+    layers = getattr(weights, "layers", ()) or ()
+    offenders: list[int] = []
+    for idx, layer in enumerate(layers):
+        exp_group = getattr(layer, "experts", None)
+        if exp_group is None:
+            continue
+        if (
+            getattr(exp_group, "experts", None) is not None
+            or getattr(exp_group, "expert_trellis", None) is not None
+        ):
+            offenders.append(idx)
+    if offenders:
+        raise AssertionError(
+            "hub-spoke coordinator rank must allocate zero backbone routed-expert tensors; "
+            f"found routed experts on layers {offenders}"
+        )
+
+
+def assert_compute_peer_owns_only_routed_experts(weights: Any) -> None:
+    """Assert a hub-spoke compute peer owns only backbone routed-expert tensors."""
+    forbidden = [
+        name
+        for name in ("embedding", "norm", "head", "vision", "draft", "steering")
+        if getattr(weights, name, None) is not None
+    ]
+    if forbidden:
+        raise AssertionError(
+            f"hub-spoke compute peer must not own non-routed model components: {forbidden}"
+        )
+    layers = getattr(weights, "layers", ()) or ()
+    if not layers:
+        raise AssertionError("hub-spoke compute peer must load backbone routed-expert layers")
+    for idx, layer in enumerate(layers):
+        if getattr(layer, "attention", None):
+            raise AssertionError(f"compute peer layer {idx} must not own attention weights")
+        if getattr(layer, "residual", None):
+            raise AssertionError(f"compute peer layer {idx} must not own residual/mHC weights")
+        if getattr(layer, "engram", None) is not None:
+            raise AssertionError(f"compute peer layer {idx} must not own Engram weights")
+        exp_group = getattr(layer, "experts", None)
+        if exp_group is None or getattr(exp_group, "experts", None) is None:
+            raise AssertionError(f"compute peer layer {idx} is missing routed expert weights")
+        for attr in ("router", "correction", "shared", "vision_correction"):
+            if getattr(exp_group, attr, None) is not None:
+                raise AssertionError(
+                    f"compute peer layer {idx} must not own non-routed expert field {attr!r}"
+                )
+
+
+def extract_roce_descriptor(transport: Any) -> dict[str, Any] | None:
+    """Extract a serializable RoCE descriptor from a hub-spoke runtime if available."""
+    if transport is None:
+        return None
+    for method_name in ("roce_spec", "native_description"):
+        fn = getattr(transport, method_name, None)
+        if callable(fn):
+            desc = fn()
+            if desc is not None:
+                return dict(desc)
+    return None
+
+
+@dataclass(frozen=True)
+class HubSpokeGraphEntry:
+    """Exact 1-to-1 MoE graph name, signature geometry, and CED layer schedule."""
+
+    name: str
+    kind: str
+    batch_rows: int
+    token_capacity: int
+    packed_tokens: int
+    draft_tokens: int | None
+    enabled: bool | None
+    encoder_only: bool
+    layer_ranges: tuple[tuple[int, int], ...]
+    stage_capacities: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("graph name must be non-empty")
+        if not self.layer_ranges or len(self.layer_ranges) != len(self.stage_capacities):
+            raise ValueError("layer_ranges and stage_capacities must be non-empty and equal length")
+        for (start, end), cap in zip(self.layer_ranges, self.stage_capacities, strict=True):
+            if start < 0 or end <= start:
+                raise ValueError(f"invalid layer range ({start}, {end}) for graph {self.name!r}")
+            if cap < 1:
+                raise ValueError(f"invalid stage capacity {cap} for graph {self.name!r}")
+
+
+def build_hub_spoke_graph_schedule(
+    *,
+    prefill_capacities: Sequence[int],
+    batch_capacities: Sequence[int],
+    terminal_capacities: Sequence[int] = (),
+    scored_capacities: Sequence[int] = (),
+    packed_prefill_shapes: Sequence[tuple[int, int, int]] = (),
+    speculative_shapes: Sequence[tuple[int, int]] = (),
+    packed_speculative_shapes: Sequence[tuple[int, int]] = (),
+    speculative_widths: Sequence[int] = (1,),
+    draft_tokens: int = 0,
+    dspark: bool = False,
+    mtp_only: bool = False,
+    is_dfly2: bool = False,
+    prompt_logprobs: bool = False,
+    copy_drafting: bool = False,
+    copy_draft_widths: Sequence[int] = (),
+    packed_proposal_depth_fn: Callable[[int, int, int], int] | None = None,
+    num_layers: int = DEEPSEEK41_NUM_LAYERS,
+    decoder_start: int = DEEPSEEK41_DECODER_START,
+    sliding_window: int = DEEPSEEK41_SLIDING_WINDOW,
+) -> tuple[HubSpokeGraphEntry, ...]:
+    """Generate the exact MoE-calling graph catalog shared by Coordinator and Compute Peers.
+
+    Mirrors ``bootstrap.py`` graph naming and ``decoder.py`` ``PreparedDecoderSuffix`` rules:
+    - ``prefill*`` encoder-only splits run layers ``0..decoder_start`` at ``capacity``.
+    - ``terminal_prefill*`` (``batch == 1, capacity > sliding_window``) runs
+      ``0..decoder_start @ capacity`` + ``decoder_start..num_layers @ sliding_window``.
+    - ``packed-terminal-prefill-b{B}-w{W}-p{P}*`` packs the decoder suffix when
+      ``B > 1 and W > sliding_window`` (``0..decoder_start @ P`` +
+      ``decoder_start..num_layers @ B * sliding_window``), and runs ``0..num_layers @ P``
+      when ``W <= sliding_window``.
+    - ``scored_prefill*``, ``decode*``, ``speculative*``, ``packed-speculative*``, and
+      ``copy-speculative*`` run all layers ``0..num_layers`` at their token capacity.
+    """
+    terminal_set = frozenset(int(c) for c in terminal_capacities)
+    modes = (True,) if mtp_only else ((True, False) if dspark else (False,))
+    entries: list[HubSpokeGraphEntry] = []
+
+    for enabled in modes:
+        suffix = "-no-mtp" if dspark and not enabled else ""
+        for capacity in reversed(tuple(int(c) for c in prefill_capacities)):
+            if capacity in terminal_set:
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"prefill{capacity}{suffix}",
+                        kind="prefill",
+                        batch_rows=1,
+                        token_capacity=capacity,
+                        packed_tokens=0,
+                        draft_tokens=None,
+                        enabled=enabled,
+                        encoder_only=True,
+                        layer_ranges=((0, decoder_start),),
+                        stage_capacities=(capacity,),
+                    )
+                )
+                if capacity > sliding_window:
+                    term_ranges = ((0, decoder_start), (decoder_start, num_layers))
+                    term_caps = (capacity, sliding_window)
+                else:
+                    term_ranges = ((0, num_layers),)
+                    term_caps = (capacity,)
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"terminal_prefill{capacity}{suffix}",
+                        kind="terminal_prefill",
+                        batch_rows=1,
+                        token_capacity=capacity,
+                        packed_tokens=0,
+                        draft_tokens=None,
+                        enabled=enabled,
+                        encoder_only=False,
+                        layer_ranges=term_ranges,
+                        stage_capacities=term_caps,
+                    )
+                )
+            else:
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"prefill{capacity}{suffix}",
+                        kind="prefill",
+                        batch_rows=1,
+                        token_capacity=capacity,
+                        packed_tokens=0,
+                        draft_tokens=None,
+                        enabled=enabled,
+                        encoder_only=False,
+                        layer_ranges=((0, num_layers),),
+                        stage_capacities=(capacity,),
+                    )
+                )
+        if prompt_logprobs:
+            for capacity in reversed(tuple(int(c) for c in scored_capacities)):
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"scored_prefill{capacity}{suffix}",
+                        kind="scored_prefill",
+                        batch_rows=1,
+                        token_capacity=capacity,
+                        packed_tokens=0,
+                        draft_tokens=None,
+                        enabled=enabled,
+                        encoder_only=False,
+                        layer_ranges=((0, num_layers),),
+                        stage_capacities=(capacity,),
+                    )
+                )
+        if not enabled:
+            for capacity in tuple(int(c) for c in batch_capacities):
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"decode{capacity}",
+                        kind="decode",
+                        batch_rows=capacity,
+                        token_capacity=1,
+                        packed_tokens=0,
+                        draft_tokens=None,
+                        enabled=enabled,
+                        encoder_only=False,
+                        layer_ranges=((0, num_layers),),
+                        stage_capacities=(capacity,),
+                    )
+                )
+        for batch_rows, req_tokens, packed_tokens in packed_prefill_shapes:
+            b = int(batch_rows)
+            w = int(req_tokens)
+            p = int(packed_tokens)
+            if b > 1 and w > sliding_window:
+                ranges = ((0, decoder_start), (decoder_start, num_layers))
+                caps = (p, b * sliding_window)
+            else:
+                ranges = ((0, num_layers),)
+                caps = (p,)
+            entries.append(
+                HubSpokeGraphEntry(
+                    name=f"packed-terminal-prefill-b{b}-w{w}-p{p}{suffix}",
+                    kind="terminal_prefill",
+                    batch_rows=b,
+                    token_capacity=w,
+                    packed_tokens=p,
+                    draft_tokens=None,
+                    enabled=enabled,
+                    encoder_only=False,
+                    layer_ranges=ranges,
+                    stage_capacities=caps,
+                )
+            )
+
+    if dspark:
+        for batch, _width in reversed(tuple(speculative_shapes)):
+            b = int(batch)
+            entries.append(
+                HubSpokeGraphEntry(
+                    name=f"speculative{b}x1",
+                    kind="speculative",
+                    batch_rows=b,
+                    token_capacity=1,
+                    packed_tokens=b,
+                    draft_tokens=0,
+                    enabled=True,
+                    encoder_only=False,
+                    layer_ranges=((0, num_layers),),
+                    stage_capacities=(b,),
+                )
+            )
+        if packed_speculative_shapes:
+            logical_width = max(int(w) for w in speculative_widths)
+            for batch, packed_tokens in sorted(
+                packed_speculative_shapes,
+                key=lambda shape: (shape[1], shape[0]),
+                reverse=True,
+            ):
+                b = int(batch)
+                p = int(packed_tokens)
+                if is_dfly2:
+                    eff_drafts = int(draft_tokens)
+                elif packed_proposal_depth_fn is not None:
+                    eff_drafts = int(packed_proposal_depth_fn(b, p, int(draft_tokens)))
+                else:
+                    eff_drafts = min(int(draft_tokens), p - 1)
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"packed-speculative{b}x{logical_width}-drafts{eff_drafts}-tokens{p}",
+                        kind="speculative",
+                        batch_rows=b,
+                        token_capacity=logical_width,
+                        packed_tokens=p,
+                        draft_tokens=eff_drafts,
+                        enabled=True,
+                        encoder_only=False,
+                        layer_ranges=((0, num_layers),),
+                        stage_capacities=(p,),
+                    )
+                )
+        if copy_drafting:
+            for copy_width in sorted((int(w) for w in copy_draft_widths), reverse=True):
+                entries.append(
+                    HubSpokeGraphEntry(
+                        name=f"copy-speculative1x{copy_width}",
+                        kind="speculative",
+                        batch_rows=1,
+                        token_capacity=copy_width,
+                        packed_tokens=copy_width,
+                        draft_tokens=copy_width - 1,
+                        enabled=True,
+                        encoder_only=False,
+                        layer_ranges=((0, num_layers),),
+                        stage_capacities=(copy_width,),
+                    )
+                )
+
+    return tuple(entries)
+
+
+def verify_hub_spoke_graph_names(
+    coordinator_graph_names: Sequence[str],
+    peer_graph_names: Sequence[str],
+) -> None:
+    """Assert exact 1-to-1 graph name parity between Coordinator MoE graphs and Compute Peer graphs."""
+    coord_set = set(coordinator_graph_names)
+    peer_set = set(peer_graph_names)
+    if coord_set != peer_set:
+        missing_on_peer = sorted(coord_set - peer_set)
+        extra_on_peer = sorted(peer_set - coord_set)
+        raise ValueError(
+            "hub-spoke graph name mismatch between coordinator and compute peer: "
+            f"missing_on_peer={missing_on_peer}, extra_on_peer={extra_on_peer}"
+        )
 
 
 def verify_ced_schedule_match(
@@ -1291,19 +1912,35 @@ def select_afd_decode_verify_schedule(
     geometry: Any,
     numerics: Any,
     workload: Any,
-    default: str = "serial",
+    default: str | None = None,
     cold_l2: bool = True,
     holdout_verified: bool = True,
     reference_validated: bool = True,
     race_session: Any = None,
 ) -> str:
-    """Race the three decode/verify overlap compositions via Ignition's ``race_compositions``."""
-    if not set(REQUIRED_DECODE_VERIFY_OVERLAP_ARMS).issubset(candidates.keys()) and cache_policy != "off":
-        missing = sorted(set(REQUIRED_DECODE_VERIFY_OVERLAP_ARMS) - set(candidates.keys()))
+    """Race decode/verify overlap compositions via Ignition's ``race_compositions``.
+
+    Accepts either the legacy three-arm set
+    ``("serial", "shared_expert_overlap", "shared_expert_l2_prefetch")`` or the
+    split-phase hub-spoke arm pair ``("serial", "shared_overlaps_afd_roundtrip")``.
+    When ``default`` is omitted, defaults to ``"shared_overlaps_afd_roundtrip"``
+    if present in ``candidates``, otherwise ``"serial"``.
+    """
+    arm_names = set(candidates.keys())
+    has_legacy_three = set(REQUIRED_DECODE_VERIFY_OVERLAP_ARMS).issubset(arm_names)
+    has_split_pair = set(SPLIT_PHASE_DECODE_VERIFY_ARMS).issubset(arm_names)
+    if cache_policy != "off" and not (has_legacy_three or has_split_pair):
+        missing = sorted(set(REQUIRED_DECODE_VERIFY_OVERLAP_ARMS) - arm_names)
         raise ValueError(
-            f"decode/verify overlap race requires all three arms "
-            f"{REQUIRED_DECODE_VERIFY_OVERLAP_ARMS!r}; missing {missing!r}"
+            "decode/verify overlap race requires either all three legacy arms "
+            f"{REQUIRED_DECODE_VERIFY_OVERLAP_ARMS!r} or split-phase pair "
+            f"{SPLIT_PHASE_DECODE_VERIFY_ARMS!r}; missing {missing!r}"
         )
+    resolved_default = (
+        default
+        if default is not None
+        else ("shared_overlaps_afd_roundtrip" if "shared_overlaps_afd_roundtrip" in candidates else "serial")
+    )
     race_numerics = {**dict(numerics), "reference_validated": bool(reference_validated)}
     race_workload = {
         **dict(workload),
@@ -1312,7 +1949,7 @@ def select_afd_decode_verify_schedule(
     }
     return _run_composition_race(
         candidates,
-        allowed_arms=REQUIRED_DECODE_VERIFY_OVERLAP_ARMS,
+        allowed_arms=ALLOWED_DECODE_VERIFY_OVERLAP_ARMS,
         operation="deepseek41.hub_spoke_decode_verify_overlap",
         session=session,
         coordinator=coordinator,
@@ -1320,7 +1957,7 @@ def select_afd_decode_verify_schedule(
         geometry=geometry,
         numerics=race_numerics,
         workload=race_workload,
-        default=default,
+        default=resolved_default,
         race_session=race_session,
     )
 
@@ -1453,6 +2090,7 @@ def plan_dual_deployment(
 
 __all__ = [
     "ALLOWED_CACHE_POLICIES",
+    "ALLOWED_DECODE_VERIFY_OVERLAP_ARMS",
     "ALLOWED_PREFILL_OVERLAP_ARMS",
     "CAPABILITY_MATRIX",
     "CLUSTER_TOPOLOGY_HUB_SPOKE",
@@ -1469,6 +2107,7 @@ __all__ = [
     "DeploymentEntry",
     "DeepSeek41AfdPolicy",
     "DualDeploymentPlan",
+    "HubSpokeGraphEntry",
     "HubSpokeScatterGatherTransport",
     "HubSpokeTopology",
     "HubSpokeWeightOwnership",
@@ -1481,11 +2120,16 @@ __all__ = [
     "REQUIRED_CED_GRAPH_FAMILIES",
     "REQUIRED_CED_PREFILL_FAMILIES",
     "REQUIRED_DECODE_VERIFY_OVERLAP_ARMS",
+    "SPLIT_PHASE_DECODE_VERIFY_ARMS",
     "ReferenceHubSpokeTransport",
     "RemoteMoeEvent",
     "SUPPORTED_EP_BIT_WIDTHS",
+    "assert_compute_peer_owns_only_routed_experts",
+    "assert_coordinator_has_no_routed_experts",
+    "build_hub_spoke_graph_schedule",
     "build_hub_spoke_rank_assignments",
     "build_peer_ced_catalog",
+    "extract_roce_descriptor",
     "is_w4a16_ep_plan_qualified",
     "plan_dual_deployment",
     "role_weight_plan",
@@ -1497,4 +2141,5 @@ __all__ = [
     "validate_deployment_id",
     "validate_runtime_core_proto_bindings",
     "verify_ced_schedule_match",
+    "verify_hub_spoke_graph_names",
 ]

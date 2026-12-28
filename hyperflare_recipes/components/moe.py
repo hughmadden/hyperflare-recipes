@@ -1434,6 +1434,36 @@ def resolve_moe_reserve_sms(
     return reserve_sms
 
 
+def _op_supports_num_valid_tokens(op) -> bool:
+    try:
+        return "num_valid_tokens" in inspect.signature(op).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _mask_invalid_routes(
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    num_valid_tokens: int | torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask padded rows >= num_valid_tokens to (ids=-1, weights=0.0) without host sync."""
+    rows = int(ids.shape[0])
+    if isinstance(num_valid_tokens, torch.Tensor):
+        live = num_valid_tokens.reshape(1, 1).to(dtype=torch.int32, device=ids.device)
+    else:
+        live = int(num_valid_tokens)
+        if live >= rows:
+            return ids, weights
+        if live <= 0:
+            return torch.full_like(ids, -1), torch.zeros_like(weights)
+    row_idx = torch.arange(rows, device=ids.device, dtype=torch.int32).unsqueeze(1)
+    valid = row_idx < live
+    return (
+        torch.where(valid, ids, torch.full_like(ids, -1)),
+        torch.where(valid, weights, torch.zeros_like(weights)),
+    )
+
+
 class PreparedRoutedExperts:
     """Prepared native expert execution with fixed source and route storage.
 
@@ -1524,6 +1554,11 @@ class PreparedRoutedExperts:
             _b12x_moe_op_supports_skip_w1_csf(prepared_moe_mxfp8_out)
             and _b12x_moe_op_supports_skip_w1_csf(prepared_moe_out)
             and _b12x_moe_op_supports_skip_w1_csf(prepared_moe_prequant_out)
+        )
+        self._op_accepts_num_valid_tokens = bool(
+            _op_supports_num_valid_tokens(prepared_moe_mxfp8_out)
+            and _op_supports_num_valid_tokens(prepared_moe_out)
+            and _op_supports_num_valid_tokens(prepared_moe_prequant_out)
         )
         self._async_csf_enabled = bool(async_csf_decode)
         self._moe_asym_csf_enabled = bool(moe_asym_csf)
@@ -2094,6 +2129,14 @@ class PreparedRoutedExperts:
                 if getattr(self, "_op_accepts_skip_w1_csf", False)
                 else {}
             )
+            valid_tok_kw = {}
+            call_ids = ids
+            call_weights = weights
+            if not self.integrated_routing and num_valid_tokens is not None:
+                if getattr(self, "_op_accepts_num_valid_tokens", False):
+                    valid_tok_kw["num_valid_tokens"] = num_valid_tokens
+                else:
+                    call_ids, call_weights = _mask_invalid_routes(ids, weights, num_valid_tokens)
             if self.integrated_routing:
                 if router_logits is None or selected_logits is None:
                     raise ValueError("integrated experts require router logits and selected-logit destinations")
@@ -2105,19 +2148,19 @@ class PreparedRoutedExperts:
             elif getattr(self, "prequantized_input", False):
                 if a_scales is None:
                     raise ValueError("prequantized functional experts require a_scales")
-                prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, call_scale_inputs,
+                prepared_moe_mxfp8_out(source, a_scales, call_weights, call_ids, output, scratch, call_scale_inputs,
                     call_scale_storage, self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
+                    self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw, **valid_tok_kw)
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None:
-                prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
+                prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, call_weights, call_ids, output,
                     scratch, call_scale_inputs, call_scale_storage, self.plan.handle, True, None, None, None,
-                    None, None, False, self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
+                    None, None, False, self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw, **valid_tok_kw)
             else:
-                prepared_moe_out(source, weights, ids, output, scratch, call_scale_inputs, call_scale_storage,
+                prepared_moe_out(source, call_weights, call_ids, output, scratch, call_scale_inputs, call_scale_storage,
                     self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw)
+                    self.precision.get("a4_prefill"), **preinit_kw, **asym_csf_kw, **valid_tok_kw)
             result = output
             if self.grouped_output:
                 from hyperflare_recipes.components.collectives import WeightedGroupSource

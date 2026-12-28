@@ -231,6 +231,7 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None, *, conf
             ns["hub_spoke_role"] = getattr(config, "hub_spoke_role", None) or "RANK_ROLE_COORDINATOR"
             ns["roce_shape"] = "star"
             ns["roce_proxy_abi"] = 16
+            ns["hub_spoke_wire_dtype"] = getattr(config, "hub_spoke_wire_dtype", "bf16")
         if getattr(config, "effective_dynamic_overlays", False):
             ns["dynamic_overlays"] = True
         steering_profiles = getattr(config, "steering_profiles", 1)
@@ -740,6 +741,10 @@ class PreparationConfig(BasePreparationConfig):
     physical_world_size: int | None = None
     remote_moe_transport: object | None = None
     hub_spoke_overlap_schedule: str | None = None
+
+    @property
+    def hub_spoke_wire_dtype(self) -> str:
+        return getattr(self.parameters, "hub_spoke_wire_dtype", "bf16")
 
     @property
     def native_dense_activations(self) -> bool:
@@ -3107,6 +3112,7 @@ def _preparation_identity_payload(
     rank_architectures: Sequence[Sequence[int]] | None = None,
     roce_shape: str | None = None,
     roce_proxy_abi: int | None = None,
+    hub_spoke_wire_dtype: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -3129,6 +3135,8 @@ def _preparation_identity_payload(
         payload["roce_shape"] = roce_shape
     if roce_proxy_abi is not None:
         payload["roce_proxy_abi"] = int(roce_proxy_abi)
+    if hub_spoke_wire_dtype is not None:
+        payload["hub_spoke_wire_dtype"] = hub_spoke_wire_dtype
     if expert_scale_compression is not None:
         payload["expert_scale_compression"] = expert_scale_compression
     if trellismx_manifest_sha256 is not None:
@@ -3628,17 +3636,263 @@ def _vision_is_mandatory(config, *, sm89: bool) -> bool:
     return False
 
 
+def _create_hub_spoke_runtime(
+    group,
+    device,
+    *,
+    max_tokens: int,
+    hidden_size: int = 5120,
+    topk: int = 6,
+    rank: int,
+    world_size: int,
+    wire_dtype: str = "bf16",
+    core_storage=None,
+):
+    """Instantiate Ignition's ABI-16 hub-and-spoke RoCE runtime and register it for export."""
+    try:
+        from ignition.preparation.collectives import create_hub_spoke_roce_runtime
+    except ImportError as exc:
+        raise RuntimeError(
+            "hub-spoke preparation requires ignition.preparation.collectives."
+            "create_hub_spoke_roce_runtime (no silent fallback to local experts)"
+        ) from exc
+    runtime = create_hub_spoke_roce_runtime(
+        group,
+        device,
+        max_tokens=int(max_tokens),
+        hidden_size=int(hidden_size),
+        topk=int(topk),
+        rank=int(rank),
+        world_size=int(world_size),
+        wire_dtype=wire_dtype,
+        core_storage=core_storage,
+    )
+    if (
+        core_storage is not None
+        and hasattr(core_storage, "transports")
+        and runtime not in core_storage.transports
+        and callable(getattr(runtime, "native_description", None))
+    ):
+        core_storage.transports.append(runtime)
+    return runtime
+
+
+def _resolve_hub_spoke_overlap_schedule(config, transport) -> str:
+    explicit = getattr(config, "hub_spoke_overlap_schedule", None)
+    if explicit is not None:
+        return explicit
+    has_split_phase = (
+        callable(getattr(transport, "begin_scatter", None))
+        and callable(getattr(transport, "finish_gather", None))
+    )
+    if has_split_phase:
+        return "shared_overlaps_afd_roundtrip"
+    return "serial"
+
+
+def _resolve_terminal_capacities(config, decoder_start: int | None, *, has_terminal_op: bool) -> frozenset[int]:
+    """Compute the terminal-prefill split capacities shared by Coordinator and Compute Peers."""
+    if not (has_terminal_op and decoder_start is not None):
+        return frozenset()
+    policy = getattr(config, "policy", None)
+    skip_spec = None if policy is None else policy.prefill.prefill_skip_suffix
+    if skip_spec is not None:
+        return frozenset(
+            encoder_capacities(skip_spec, config.prefill_capacities, chunk=config.prefill_chunk_size)
+        )
+    return frozenset(
+        terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=True)
+    )
+
+
+def _build_hub_spoke_schedule_for_config(
+    config,
+    *,
+    num_layers: int,
+    decoder_start: int,
+    has_terminal_op: bool,
+    packed_shapes: Sequence[tuple[int, int, int]],
+    scoring_enabled: bool,
+):
+    """Build the canonical 1-to-1 MoE graph schedule for Coordinator and Compute Peers."""
+    from hyperflare_recipes.components.prompt_logprobs import scored_prefill_capacities
+    from .afd import DEEPSEEK41_SLIDING_WINDOW, build_hub_spoke_graph_schedule
+
+    terminal_caps = _resolve_terminal_capacities(
+        config, decoder_start, has_terminal_op=has_terminal_op
+    )
+    scored_caps = (
+        tuple(scored_prefill_capacities(max(config.prefill_capacities)))
+        if (scoring_enabled and config.prefill_capacities)
+        else ()
+    )
+    return build_hub_spoke_graph_schedule(
+        prefill_capacities=config.prefill_capacities,
+        batch_capacities=config.batch_capacities,
+        terminal_capacities=tuple(terminal_caps),
+        scored_capacities=scored_caps,
+        packed_prefill_shapes=packed_shapes,
+        speculative_shapes=config.speculative_shapes,
+        packed_speculative_shapes=config.packed_speculative_shapes,
+        speculative_widths=config.speculative_widths,
+        draft_tokens=config.draft_tokens,
+        dspark=config.dspark,
+        mtp_only=config.mtp_only,
+        is_dfly2=config.is_dfly2,
+        prompt_logprobs=scoring_enabled,
+        copy_drafting=getattr(config, "copy_drafting", False),
+        copy_draft_widths=getattr(config, "copy_draft_widths", ()),
+        packed_proposal_depth_fn=lambda batch, packed, max_d: _packed_proposal_depth(
+            batch, packed, max_d, device=None
+        ),
+        num_layers=num_layers,
+        decoder_start=decoder_start,
+        sliding_window=DEEPSEEK41_SLIDING_WINDOW,
+    )
+
+
+def _create_dedicated_capture_stream(device):
+    """Dedicated capture stream outside PyTorch's round-robin pool."""
+    try:
+        from weakref import finalize
+        from cuda.bindings import driver as cuda
+
+        with torch.cuda.device(device):
+            _st, _sh = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+            if _st != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"cannot create capture stream: {_st}")
+            st = torch.cuda.ExternalStream(int(_sh), device=device)
+        finalize(st, cuda.cuStreamDestroy, _sh).atexit = False
+        return st
+    except Exception:
+        return torch.cuda.Stream(device=device)
+
+
+def _resolve_arch_pair(device, fallback: Sequence[int]) -> list[int]:
+    if device.type == "cuda" and torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(device)
+        return [int(major), int(minor)]
+    return [int(fallback[0]), int(fallback[1])]
+
+
+def _attach_hub_spoke_metadata(
+    model,
+    server_config: dict,
+    memory: dict,
+    *,
+    topology,
+    role: str,
+    architecture: Sequence[int],
+    roce_desc: dict | None,
+    export_id: str,
+) -> None:
+    cluster_meta = topology.to_cluster_metadata(export_id)
+    engram_meta = topology.to_engram_metadata()
+    arch_list = [int(architecture[0]), int(architecture[1])]
+    server_config["cluster"] = cluster_meta
+    server_config["role"] = role
+    server_config["architecture"] = arch_list
+    server_config["engram"] = engram_meta
+    memory["cluster"] = cluster_meta
+    memory["role"] = role
+    memory["architecture"] = arch_list
+    memory["peer_group_size"] = topology.expert_tp
+    memory["engram"] = engram_meta
+    if roce_desc is not None:
+        memory["roce"] = roce_desc
+    model.cluster_metadata = cluster_meta
+    model.role = role
+    model.architecture = arch_list
+    model.engram_owner_ranks = list(engram_meta["owner_ranks"])
+    model.roce_descriptor = roce_desc
+    existing_sidecars = dict(getattr(model, "package_sidecars", None) or {})
+    existing_sidecars["hub-spoke-cluster.json"] = {
+        "cluster": cluster_meta,
+        "role": role,
+        "architecture": arch_list,
+        "engram": engram_meta,
+        **({"roce": roce_desc} if roce_desc is not None else {}),
+    }
+    model.package_sidecars = existing_sidecars
+
+
+@dataclass(frozen=True)
+class _PeerStageBuffers:
+    """Reusable per-capacity device buffers for compute-peer CED graph execution."""
+
+    hidden: torch.Tensor
+    ids: torch.Tensor
+    weights: torch.Tensor
+    t_live: torch.Tensor
+    out: torch.Tensor
+
+
+class PreparedPeerMoEGraph:
+    """Compute-peer CUDA-graph body looping ``peer_recv -> routed_moe -> peer_gather_send``."""
+
+    def __init__(self, entry, *, transport, stage_buffers: Mapping[int, _PeerStageBuffers], routed_moe):
+        self.entry = entry
+        self.transport = transport
+        self.stage_buffers = stage_buffers
+        self.routed_moe = routed_moe
+
+    def __call__(self) -> None:
+        for (start_layer, end_layer), cap in zip(
+            self.entry.layer_ranges, self.entry.stage_capacities, strict=True
+        ):
+            bufs = self.stage_buffers[cap]
+            for layer_idx in range(start_layer, end_layer):
+                self.transport.peer_recv(
+                    bufs.hidden,
+                    bufs.ids,
+                    bufs.weights,
+                    bufs.t_live,
+                    layer_idx=layer_idx,
+                    max_tokens=cap,
+                )
+                self.routed_moe[(cap, layer_idx)](
+                    bufs.hidden,
+                    bufs.ids,
+                    bufs.weights,
+                    output=bufs.out,
+                    num_valid_tokens=bufs.t_live,
+                )
+                self.transport.peer_gather_send(
+                    bufs.out,
+                    num_valid_tokens=bufs.t_live,
+                    layer_idx=layer_idx,
+                )
+
+
+def _close_quietly(resource) -> None:
+    if resource is None:
+        return
+    close = getattr(resource, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
     """Prepare one zero-KV, routed-expert-only compute peer rank of a hub-and-spoke cluster."""
     from .afd import (
+        DEEPSEEK41_DECODER_START,
+        DEEPSEEK41_NUM_LAYERS,
         DeepSeek41AfdPolicy,
+        HubSpokeTopology,
         RANK_ROLE_COMPUTE_PEER,
+        assert_compute_peer_owns_only_routed_experts,
         build_peer_ced_catalog,
+        extract_roce_descriptor,
     )
+    from .exl3 import is_exl3_quantization
+    from .trellismx import release_integrated_page_cache, resolve_trellismx_source
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
 
-    del group
     if core_storage is None:
         raise ValueError("hub-spoke compute peer preparation requires core storage")
     if getattr(config, "hub_spoke_role", None) != RANK_ROLE_COMPUTE_PEER:
@@ -3651,20 +3905,38 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
         raise ValueError(
             f"compute peer expert_rank ({expert_rank}) out of range for expert_tp={expert_tp}"
         )
-    if getattr(config, "remote_moe_transport", None) is None:
-        raise RuntimeError(
-            "hub-spoke compute peer preparation requires a star scatter_gather transport "
-            "(ABI-16 KIND_HUB_SPOKE_SCATTER/KIND_HUB_SPOKE_GATHER)"
-        )
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.devices[0])
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+    metadata_path = manifest.metadata_path
+    is_exl3 = config.is_exl3
+    if not is_exl3:
+        cfg_file = metadata_path / "config.json"
+        if cfg_file.is_file():
+            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+    if is_exl3:
+        from hyperflare_recipes.components.sm103 import is_sm103
+
+        if is_sm103(device):
+            raise ValueError(
+                "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+            )
+    tmx_source = (
+        None
+        if is_exl3
+        else (
+            config.trellismx_source
+            if config.trellismx_source is not None
+            else resolve_trellismx_source(manifest.snapshot, world_size=expert_tp)
+        )
+    )
     expert_shard = TensorParallelShard(expert_rank, expert_tp)
+    hub_spoke_topology = HubSpokeTopology(expert_tp=expert_tp)
     coord_arch = getattr(config.parameters, "hub_spoke_coordinator_arch", None) or (12, 0)
     peer_arch = getattr(config.parameters, "hub_spoke_peer_arch", None) or (12, 1)
-    quant = "exl3" if config.is_exl3 else ("trellismx" if config.trellismx_source is not None else "mxfp4")
+    quant = "exl3" if is_exl3 else ("trellismx" if tmx_source is not None else "mxfp4")
     afd_policy = DeepSeek41AfdPolicy.resolve(
         expert_tp=expert_tp,
         coordinator_arch=coord_arch,
@@ -3681,35 +3953,348 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
         verify_tokens=max((w for _, w in config.speculative_shapes), default=config.decode_tokens),
         prefill_chunk_size=config.prefill_chunk_size,
     )
-    with core_storage.transient():
-        weights = ModelWeights.load(
-            manifest,
-            device,
-            shard=TensorParallelShard(0, 1),
-            progress=progress,
-            dspark=False,
-            confidence=False,
-            expert_scale_compression=config.expert_scale_compression,
-            vocabulary_parallel_sampling=False,
-            engram_full_projection=False,
-            row_shard_attention=False,
-            trellismx_source=config.trellismx_source,
-            policy=config.policy,
-            rank_role=RANK_ROLE_COMPUTE_PEER,
-            expert_shard=expert_shard,
+    packed_shapes = config.packed_prefill_shapes_for(all_reduce_capable=True)
+    hs_max_tokens = max(
+        config.prefill_chunk_size,
+        config.decode_tokens,
+        packed_prefill_max_tokens(packed_shapes),
+    )
+    hs_transport = getattr(config, "remote_moe_transport", None)
+    owned_transport = None
+    session = None
+    stream = None
+    graphs = {}
+    hs_transport_owned_by_model = False
+    try:
+        if hs_transport is None:
+            hs_transport = _create_hub_spoke_runtime(
+                group,
+                device,
+                max_tokens=hs_max_tokens,
+                hidden_size=5120,
+                topk=6,
+                rank=rank,
+                world_size=hub_spoke_topology.physical_world,
+                wire_dtype=config.hub_spoke_wire_dtype,
+                core_storage=core_storage,
+            )
+            owned_transport = hs_transport
+        if not (
+            callable(getattr(hs_transport, "peer_recv", None))
+            and callable(getattr(hs_transport, "peer_gather_send", None))
+        ):
+            raise RuntimeError(
+                "hub-spoke compute peer transport must expose peer_recv() and peer_gather_send() "
+                "(ABI-16 KIND_HUB_SPOKE_SCATTER/KIND_HUB_SPOKE_GATHER)"
+            )
+        coordinator = CollectivePreparation(group) if group is not None else None
+        with core_storage.transient():
+            weights = ModelWeights.load(
+                manifest,
+                device,
+                shard=TensorParallelShard(0, 1),
+                progress=progress,
+                dspark=False,
+                confidence=False,
+                expert_scale_compression=config.expert_scale_compression,
+                vocabulary_parallel_sampling=False,
+                engram_full_projection=False,
+                row_shard_attention=False,
+                trellismx_source=tmx_source,
+                policy=config.policy,
+                rank_role=RANK_ROLE_COMPUTE_PEER,
+                expert_shard=expert_shard,
+            )
+            release_unused()
+        release_integrated_page_cache(manifest.shard_paths, device=device)
+        assert_compute_peer_owns_only_routed_experts(weights)
+        hidden_size = int(weights.config.text["hidden_size"])
+        topk = int(weights.config.text.get("num_experts_per_tok", 6))
+        num_layers = int(getattr(weights.config, "layers", DEEPSEEK41_NUM_LAYERS))
+        decoder_start = (
+            int(weights.config.decoder_start)
+            if weights.config.decoder_start is not None
+            else DEEPSEEK41_DECODER_START
         )
-    return {
-        "rank": rank,
-        "role": RANK_ROLE_COMPUTE_PEER,
-        "expert_rank": expert_rank,
-        "expert_tp": expert_tp,
-        "weights": weights,
-        "ced_catalog": ced_catalog,
-        "zero_kv": True,
-        "owns_engram": False,
-        "owns_vision": False,
-        "owns_lm_head": False,
-    }
+        has_terminal_op = _has_terminal_prefill_op()
+        if packed_shapes and not has_terminal_op:
+            raise ValueError(
+                "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
+            )
+        peer_graph_schedule = _build_hub_spoke_schedule_for_config(
+            config,
+            num_layers=num_layers,
+            decoder_start=decoder_start,
+            has_terminal_op=has_terminal_op,
+            packed_shapes=packed_shapes,
+            scoring_enabled=bool(config.prompt_logprobs),
+        )
+        tuning_payload = _preparation_identity_payload(
+            json.loads((metadata_path / "config.json").read_text()),
+            [s.header_sha256 for s in manifest.shards],
+            world_size=expert_tp,
+            expert_scale_compression=config.expert_scale_compression,
+            trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
+            topology_kind="hub_spoke",
+            rank_role=RANK_ROLE_COMPUTE_PEER,
+            hub_spoke_peers=expert_tp,
+            expert_tp=expert_tp,
+            rank_architectures=(coord_arch, *(peer_arch,) * expert_tp),
+            roce_shape="star",
+            roce_proxy_abi=16,
+            hub_spoke_wire_dtype=config.hub_spoke_wire_dtype,
+        )
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        forward_ns = build_forward_namespace(weights, config.policy, config=config)
+        # CollectivePreparation + RecordedPreparationSession automatically form the
+        # homogeneous (1..expert_tp) TuningCohort for 2-way sharded fused_moe tuning
+        # while driving cross-cohort (0..expert_tp) collective tuning in lockstep.
+        session = RecordedPreparationSession(
+            compile_workers=config.compile_workers,
+            autotune_effort=config.autotune_effort,
+            tuning_replica=config.tuning_replica,
+            native_dense_activations=config.native_dense_activations,
+            lock_gpu_clocks=config.lock_gpu_clocks,
+            device=device,
+            checkpoint=tuning_identity,
+            forward_namespace=forward_ns,
+            workload_schema="deepseek41-hub-spoke-peer",
+            numerical_policy="default",
+            coordinator=coordinator,
+            headroom_bytes=config.headroom_bytes,
+            benchmark_storage=core_storage,
+        )
+        session.__enter__()
+        arena = ScratchArena(device, overlap=config.stream_overlap)
+        session.register_scratch(arena)
+        del manifest
+
+        sequence = persistent_zeros(1, torch.int64, device)
+        frame = persistent_zeros(1, torch.int32, device)
+        slots = config.request_capacity
+        completion, _ = _pack_dataclass_persistent(
+            CompletionOutputs.allocate(
+                (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity),
+                device=device,
+            )
+        )
+        buffers = {
+            "frame_index": frame,
+            "submission_sequence": sequence,
+            **completion.buffers(),
+        }
+        if any(entry.kind == "scored_prefill" for entry in peer_graph_schedule):
+            buffers["prompt_target_tokens"] = persistent_zeros(1, torch.int64, device)
+
+        distinct_caps = sorted(
+            {cap for entry in peer_graph_schedule for cap in entry.stage_capacities}
+        )
+        stage_buffers: dict[int, _PeerStageBuffers] = {}
+        routed_moe: dict[tuple[int, int], PreparedRoutedExperts] = {}
+        for cap in distinct_caps:
+            bufs = _PeerStageBuffers(
+                hidden=persistent_zeros((cap, hidden_size), torch.bfloat16, device),
+                ids=persistent_zeros((cap, topk), torch.int32, device),
+                weights=persistent_zeros((cap, topk), torch.float32, device),
+                t_live=persistent_copy(torch.tensor([cap], dtype=torch.int32, device=device)),
+                out=persistent_zeros((cap, hidden_size), torch.bfloat16, device),
+            )
+            stage_buffers[cap] = bufs
+            for layer_idx in range(num_layers):
+                moe = PreparedRoutedExperts(
+                    bufs.hidden,
+                    weights.layers[layer_idx].experts.experts,
+                    bufs.ids,
+                    bufs.weights,
+                    bufs.out,
+                    session=session,
+                    name=f"peer.cap{cap}.layer{layer_idx}.experts",
+                    workspace=arena,
+                    exact_reserve_sms=cap <= 128,
+                )
+                moe.functional(session=session)
+                routed_moe[(cap, layer_idx)] = moe
+
+        forwards = {}
+        signatures = {}
+        for entry in peer_graph_schedule:
+            forwards[entry.name] = PreparedPeerMoEGraph(
+                entry,
+                transport=hs_transport,
+                stage_buffers=stage_buffers,
+                routed_moe=routed_moe,
+            )
+            sig_inputs = ("prompt_target_tokens",) if entry.kind == "scored_prefill" else ()
+            signatures[entry.name] = GraphSignature(
+                entry.kind,
+                entry.batch_rows,
+                entry.token_capacity,
+                sig_inputs,
+                speculation_enabled=entry.enabled,
+                packed_token_capacity=entry.packed_tokens,
+                draft_tokens=entry.draft_tokens,
+            )
+
+        with phase(progress, "Prepare and tune peer MoE kernels") as stage, core_storage.transient():
+            tuning = session.tune(
+                show_progress=progress is not None and expert_rank == 0,
+                console=stage.console,
+            )
+        stream = _create_dedicated_capture_stream(device)
+        graph_pool = core_storage.graph_pool.id
+        arena.release_preparation()
+        release_unused()
+        torch.cuda.empty_cache()
+
+        def _materialize_peer() -> None:
+            for cap, bufs in stage_buffers.items():
+                bufs.t_live.fill_(cap)
+                bufs.out.zero_()
+
+        capture_collectives = (
+            hs_transport if callable(getattr(hs_transport, "capture", None)) else None
+        )
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=stream,
+            pool=graph_pool,
+            collective=capture_collectives,
+            coordinator=coordinator,
+            compile_decoder=False,
+            progress=progress,
+            cache_root=config.kernel_cache,
+            retain_graphs=config.retain_graphs,
+            materialize=_materialize_peer,
+            warmup_storage=core_storage,
+        )
+        session.freeze()
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        release_unused()
+        if group is not None:
+            torch.distributed.barrier(group=group)
+        free, total = device_memory_info(device)
+        roce_desc = extract_roce_descriptor(hs_transport)
+        resolved_peer_arch = _resolve_arch_pair(device, peer_arch)
+        model_contract = {
+            "page_tokens": config.page_tokens,
+            "regions": [],
+            "vision": {
+                "features_per_request": 0,
+                "max_images": 0,
+                "patches_per_feature": 0,
+                "patch_capacities": [],
+            },
+            "graphs": [
+                {
+                    "graph": name,
+                    "kind": sig.kind,
+                    "batch_capacity": sig.batch_capacity,
+                    "token_capacity": sig.token_capacity,
+                    "packed_token_capacity": sig.packed_token_capacity,
+                }
+                for name, sig in signatures.items()
+            ],
+        }
+        server_config = {
+            "identity": tuning_identity,
+            "model_id": snapshot.name,
+            "max_sequence_tokens": config.context,
+            "prefill_chunk_size": config.prefill_chunk_size,
+            "pages": 0,
+            "state_rows": 0,
+            "snapshots": 0,
+            "page_tokens": config.page_tokens,
+            "zero_kv": True,
+            "assets": {},
+            "model_contract": model_contract,
+        }
+        memory = {
+            "rank": rank,
+            "world_size": hub_spoke_topology.physical_world,
+            "expert_rank": expert_rank,
+            "expert_tp": expert_tp,
+            "device": config.devices[0],
+            "weights_bytes": weights.allocated_bytes,
+            "pages": 0,
+            "state_rows": 0,
+            "kv_bytes": 0,
+            "zero_kv": True,
+            "owns_engram": False,
+            "owns_vision": False,
+            "owns_lm_head": False,
+            "completion_output_bytes": completion.nbytes,
+            "operator_scratch_bytes": arena.nbytes,
+            "graphs": len(graphs),
+            "graph_names": tuple(graphs.keys()),
+            "prefill_capacities": config.prefill_capacities,
+            "hub_spoke_wire_dtype": config.hub_spoke_wire_dtype,
+            "free_device_bytes": free,
+            "total_device_bytes": total,
+            "headroom_bytes": config.headroom_bytes,
+            "allocated_bytes": torch.cuda.memory_allocated(device),
+            "reserved_bytes": torch.cuda.memory_reserved(device),
+            "tuning": tuning,
+            "compiled_decoder": False,
+        }
+        close_res = tuple(
+            dict.fromkeys(c for c in (owned_transport,) if c is not None)
+        )
+        model = PreparedModel(
+            rebuild_weights=declare_weights(weights, components=()),
+            device=config.devices[0],
+            graphs=graphs,
+            buffers=buffers,
+            signatures=signatures,
+            max_active=config.max_active,
+            session=session,
+            server_config=server_config,
+            memory_report=memory,
+            export_zero_ranges=(*completion.zero_ranges(),),
+            resources=(
+                weights,
+                forwards,
+                compiled,
+                stream,
+                graph_pool,
+                session,
+                coordinator,
+                completion,
+                frame,
+                sequence,
+                tuple(stage_buffers.values()),
+                owned_transport,
+            ),
+            close_resources=close_res,
+        )
+        model.zero_kv = True
+        model.ced_catalog = ced_catalog
+        model.graph_schedule = peer_graph_schedule
+        _attach_hub_spoke_metadata(
+            model,
+            server_config,
+            memory,
+            topology=hub_spoke_topology,
+            role=RANK_ROLE_COMPUTE_PEER,
+            architecture=resolved_peer_arch,
+            roce_desc=roce_desc,
+            export_id=snapshot.name,
+        )
+        hs_transport_owned_by_model = True
+        return model
+    except BaseException:
+        if not hs_transport_owned_by_model:
+            if not cuda_work_quarantined():
+                reset_failed_preparation_graphs(
+                    graphs.values() if isinstance(graphs, Mapping) else (),
+                    device=device,
+                    owners=(session, stream, owned_transport),
+                )
+            _close_quietly(owned_transport)
+        raise
 
 
 @torch.no_grad()
@@ -3795,6 +4380,9 @@ def _prepare_rank_body(
             snapshot, config, rank=rank, group=group, progress=progress, core_storage=core_storage
         )
     hub_spoke_topology = None
+    hs_transport = getattr(config, "remote_moe_transport", None)
+    owned_remote_moe_transport = None
+    resolved_hs_overlap_schedule = getattr(config, "hub_spoke_overlap_schedule", None)
     if is_hs_coordinator:
         from .afd import HubSpokeTopology
 
@@ -3802,11 +4390,6 @@ def _prepare_rank_body(
             getattr(config, "hub_spoke_expert_tp", None) or config.parameters.hub_spoke_peers
         )
         hub_spoke_topology = HubSpokeTopology(expert_tp=hs_expert_tp)
-        if getattr(config, "remote_moe_transport", None) is None:
-            raise RuntimeError(
-                "hub-spoke coordinator preparation requires a star scatter_gather transport "
-                "(no silent fallback to local experts)"
-            )
     if (
         shard.world_size <= 1
         and getattr(config, "copy_drafting", False)
@@ -3823,6 +4406,28 @@ def _prepare_rank_body(
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     _validate_live_device_sm103_flags(config, device)
+    if is_hs_coordinator:
+        if hs_transport is None:
+            hs_packed_shapes = config.packed_prefill_shapes_for(all_reduce_capable=True)
+            hs_max_tokens = max(
+                config.prefill_chunk_size,
+                config.decode_tokens,
+                packed_prefill_max_tokens(hs_packed_shapes),
+            )
+            hs_transport = _create_hub_spoke_runtime(
+                group,
+                device,
+                max_tokens=hs_max_tokens,
+                hidden_size=5120,
+                topk=6,
+                rank=0,
+                world_size=hub_spoke_topology.physical_world,
+                wire_dtype=config.hub_spoke_wire_dtype,
+                core_storage=core_storage,
+            )
+            owned_remote_moe_transport = hs_transport
+            _dcp_cleanup.append(owned_remote_moe_transport)
+        resolved_hs_overlap_schedule = _resolve_hub_spoke_overlap_schedule(config, hs_transport)
     policy = config.policy
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
@@ -3951,6 +4556,10 @@ def _prepare_rank_body(
                                     peers=peers,
                                     global_kv_tap_checkpoint=getattr(config, "global_kv_tap_checkpoint", None),
                                     rank_role="RANK_ROLE_COORDINATOR" if is_hs_coordinator else None)
+        if is_hs_coordinator:
+            from .afd import assert_coordinator_has_no_routed_experts
+
+            assert_coordinator_has_no_routed_experts(weights)
         if _vision_is_mandatory(config, sm89=sm89) and (
             not _has_real_moonvit_weights(weights) or not config.image_concurrency
         ):
@@ -4489,6 +5098,7 @@ def _prepare_rank_body(
             ),
             roce_shape="star" if hs_peers_id > 0 else None,
             roce_proxy_abi=16 if hs_peers_id > 0 else None,
+            hub_spoke_wire_dtype=config.hub_spoke_wire_dtype if hs_peers_id > 0 else None,
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
@@ -4679,10 +5289,10 @@ def _prepare_rank_body(
             untrusted_spans=untrusted_spans,
             submission_sequence=sequence,
             rank_role="RANK_ROLE_COORDINATOR" if is_hs_coordinator else getattr(config, "hub_spoke_role", None),
-            remote_moe_transport=getattr(config, "remote_moe_transport", None),
+            remote_moe_transport=hs_transport,
             hub_spoke_topology=hub_spoke_topology,
             hub_spoke_quant_format="exl3" if is_exl3 else ("trellismx" if tmx_source is not None else "mxfp4"),
-            hub_spoke_overlap_schedule=getattr(config, "hub_spoke_overlap_schedule", None))
+            hub_spoke_overlap_schedule=resolved_hs_overlap_schedule)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -4769,18 +5379,9 @@ def _prepare_rank_body(
             "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
         )
     has_terminal_prefill = has_terminal_op and weights.config.decoder_start is not None
-    if has_terminal_prefill:
-        skip_spec = None if policy is None else policy.prefill.prefill_skip_suffix
-        if skip_spec is not None:
-            terminal_capacities = frozenset(
-                encoder_capacities(skip_spec, config.prefill_capacities, chunk=config.prefill_chunk_size)
-            )
-        else:
-            terminal_capacities = frozenset(
-                terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
-            )
-    else:
-        terminal_capacities = frozenset()
+    terminal_capacities = _resolve_terminal_capacities(
+        config, weights.config.decoder_start, has_terminal_op=has_terminal_op
+    )
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
                            + len(terminal_capacities)
                            + len(packed_shapes)
@@ -5009,6 +5610,27 @@ def _prepare_rank_body(
         confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
             forward_inputs=forward_inputs,
             host_allocate=core_storage.host_allocate, device=device)
+        if is_hs_coordinator:
+            from .afd import DEEPSEEK41_DECODER_START, verify_hub_spoke_graph_names
+
+            coord_moe_names = [
+                g_name
+                for g_name, g_sig in signatures.items()
+                if g_sig.kind not in ("vision", "resume", "init", "restore", "snapshot")
+            ]
+            expected_schedule = _build_hub_spoke_schedule_for_config(
+                config,
+                num_layers=int(weights.config.layers),
+                decoder_start=(
+                    int(weights.config.decoder_start)
+                    if weights.config.decoder_start is not None
+                    else DEEPSEEK41_DECODER_START
+                ),
+                has_terminal_op=has_terminal_op,
+                packed_shapes=packed_shapes,
+                scoring_enabled=bool(scoring),
+            )
+            verify_hub_spoke_graph_names(coord_moe_names, [e.name for e in expected_schedule])
         if vision_state is not None:
             stage_vision = bool(policy is not None and policy.memory.vision_stage)
             if stage_vision and not vision_host_parked(weights.vision, core_storage.host_regions):
@@ -5121,21 +5743,7 @@ def _prepare_rank_body(
                 global_kv_index_state.reset()
 
     def _create_capture_stream():
-        # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
-        # aliases persistent auxiliary/DMA side streams and serializes captured graphs.
-        try:
-            from weakref import finalize
-            from cuda.bindings import driver as cuda
-
-            with torch.cuda.device(device):
-                _st, _sh = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
-                if _st != cuda.CUresult.CUDA_SUCCESS:
-                    raise RuntimeError(f"cannot create capture stream: {_st}")
-                st = torch.cuda.ExternalStream(int(_sh), device=device)
-            finalize(st, cuda.cuStreamDestroy, _sh).atexit = False
-            return st
-        except Exception:
-            return torch.cuda.Stream(device=device)
+        return _create_dedicated_capture_stream(device)
 
     graphs = {}
     repack_tuning_graphs = None
@@ -5227,6 +5835,7 @@ def _prepare_rank_body(
         capture_collectives = _capture_collective_target(
             collective,
             prefill_collective,
+            hs_transport if callable(getattr(hs_transport, "capture", None)) else None,
             *(dcp_context.capture_collectives() if dcp_context is not None else ()),
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
@@ -5386,6 +5995,10 @@ def _prepare_rank_body(
         router_bias=router_bias,
         untrusted_spans=untrusted_spans,
         cuda_backing=backing,
+        hub_spoke_topology=hub_spoke_topology,
+        remote_moe_transport=hs_transport,
+        owned_remote_moe_transport=owned_remote_moe_transport,
+        dcp_cleanup=_dcp_cleanup,
     )
 
 
@@ -5471,6 +6084,10 @@ def _finalize_prepared_rank_model(
     router_bias=None,
     untrusted_spans=None,
     cuda_backing=None,
+    hub_spoke_topology=None,
+    remote_moe_transport=None,
+    owned_remote_moe_transport=None,
+    dcp_cleanup=None,
 ):
     if cuda_backing is not None:
         with guard_cuda_backing(*cuda_backing, graphs, compiled, tiered_export, repack_resources):
@@ -5702,6 +6319,7 @@ def _finalize_prepared_rank_model(
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, global_kv_sync_collective, embedding_collective, small_peer_slab,
             *(dcp_context.close_resources() if dcp_context is not None else ()),
             dcp_subgroup_closer,
+            owned_remote_moe_transport,
             coordinator, speculation, confidence,
             *verification_sampling_collectives,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), global_kv_index_state,
@@ -5709,12 +6327,31 @@ def _finalize_prepared_rank_model(
         close_resources=tuple(dict.fromkeys(c for c in
             (l2_prefetch_closer, router_closer, scoring, sampling_collective, logprob_collective, *verification_sampling_collectives, result_collective, prefill_collective, kv_collective, context_collective, global_kv_sync_collective, embedding_collective, vocabulary_collective, draft_vocabulary_collective, collective,
              *(dcp_context.close_resources() if dcp_context is not None else ()),
-             small_peer_slab, dcp_subgroup_closer,
+             small_peer_slab, dcp_subgroup_closer, owned_remote_moe_transport,
              getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+    if owned_remote_moe_transport is not None and dcp_cleanup is not None:
+        while owned_remote_moe_transport in dcp_cleanup:
+            dcp_cleanup.remove(owned_remote_moe_transport)
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
         model.package_sidecars = {"tp3-policy.json": policy.to_metadata()}
+    if hub_spoke_topology is not None:
+        from .afd import RANK_ROLE_COORDINATOR, extract_roce_descriptor
+
+        coord_arch_fallback = (
+            getattr(config.parameters, "hub_spoke_coordinator_arch", None) or (12, 0)
+        )
+        _attach_hub_spoke_metadata(
+            model,
+            server_config,
+            memory,
+            topology=hub_spoke_topology,
+            role=RANK_ROLE_COORDINATOR,
+            architecture=_resolve_arch_pair(device, coord_arch_fallback),
+            roce_desc=extract_roce_descriptor(remote_moe_transport),
+            export_id=snapshot.name,
+        )
     return model
 
 
