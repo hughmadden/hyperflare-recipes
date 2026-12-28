@@ -4684,7 +4684,11 @@ def _prepare_rank_body(
         if config.kv_pages is not None:
             pages = config.kv_pages
         bytes_per_page = page_bytes(weights.config)
-        total_memory = virtual_device_memory(device, group, tuning_replica=config.tuning_replica)
+        total_memory = virtual_device_memory(
+            device,
+            None if is_hs_coordinator else group,
+            tuning_replica=config.tuning_replica,
+        )
         max_row_bytes = min(total_memory, 64 << 30)
         pool = ContinuationPool.allocate(weights.config, state_rows + 1, pages, device,
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
@@ -5374,7 +5378,8 @@ def _prepare_rank_body(
                 copy_inputs=copy_inputs)
             l2_prefetch_guard.arm_extra(speculation)
 
-    scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
+    scoring = PromptScoring.allocate(config, device, buffers, frame=frame,
+        group=None if is_hs_coordinator else group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator, workspace=arena)
     del manifest
     modes = serving_modes(config.dspark, config.mtp_only)
