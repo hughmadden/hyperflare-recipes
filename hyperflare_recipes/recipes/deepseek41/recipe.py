@@ -1722,6 +1722,10 @@ class DeepSeek41Parameters(RecipeParameters):
             ]
         policy = self.resolve_policy(context)
         if self.hub_spoke_peers > 0:
+            entries = [
+                item for item in entries
+                if item[0] not in ("hub_spoke_peers", "hub_spoke_wire_dtype")
+            ]
             entries.append(("topology_kind", ParameterScope.DEPLOYMENT, "hub_spoke"))
             entries.append(("hub_spoke_peers", ParameterScope.DEPLOYMENT, int(self.hub_spoke_peers)))
             entries.append(("expert_tp", ParameterScope.DEPLOYMENT, int(self.hub_spoke_peers)))
