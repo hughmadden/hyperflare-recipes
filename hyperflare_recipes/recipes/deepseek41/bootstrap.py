@@ -5135,9 +5135,11 @@ def _prepare_rank_body(
         l2_prefetch_guard.arm_session(session)
         session.__enter__()
         # Local TP4 split layers must agree on the fused channel before any rank tunes.
+        # Hub-spoke compute peers never construct session.fused_mhc, so creating it on
+        # the coordinator would deadlock validate()/prepare() on the world control group.
         session.fused_mhc = (
             None
-            if coordinator is None
+            if coordinator is None or is_hs_coordinator
             else FusedMhcPreparation(
                 collective,
                 coordinator,
