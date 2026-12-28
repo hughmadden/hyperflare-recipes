@@ -1391,6 +1391,34 @@ def test_hub_spoke_graph_schedule_ced_parity_and_peer_moe_graph():
     assert "assert_compute_peer_owns_only_routed_experts" in peer_src
     assert "capture_forwards(" in peer_src
 
+    # Verify _attach_hub_spoke_metadata keeps ServingContract (server_config) clean.
+    server_cfg = {"max_active": 8}
+    memory_rep = {}
+    fake_model = SimpleNamespace(package_sidecars={})
+    topo = afd.HubSpokeTopology(expert_tp=2)
+    bootstrap._attach_hub_spoke_metadata(
+        fake_model,
+        server_cfg,
+        memory_rep,
+        topology=topo,
+        role=afd.RANK_ROLE_COORDINATOR,
+        architecture=(12, 0),
+        roce_desc={"proxy_abi": 16},
+        export_id="exp-clean",
+    )
+    for forbidden in ("cluster", "role", "architecture", "engram"):
+        assert forbidden not in server_cfg
+    assert memory_rep["cluster"]["topology"] == "TOPOLOGY_HUB_SPOKE"
+    assert fake_model.cluster_metadata["topology"] == "TOPOLOGY_HUB_SPOKE"
+    assert fake_model.engram_owner_ranks == [0]
+    assert "hub-spoke-cluster.json" in fake_model.package_sidecars
+
+    # Verify coordinator Phase A / Phase B split uses exact peer remote graph names.
+    coord_src = inspect.getsource(bootstrap._prepare_rank_body)
+    assert "hs_remote_names = tuple(e.name for e in expected_schedule)" in coord_src
+    assert "local_names = tuple(n for n in forwards if n not in remote_set)" in coord_src
+    assert "torch.distributed.barrier(group=group)" in peer_src
+
 
 def test_cli_hub_spoke_flags_parsing_and_validation():
     from hyperflare_recipes.recipes import recipes as load_recipes

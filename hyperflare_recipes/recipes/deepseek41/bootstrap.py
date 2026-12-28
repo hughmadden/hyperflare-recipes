@@ -3789,10 +3789,8 @@ def _attach_hub_spoke_metadata(
     cluster_meta = topology.to_cluster_metadata(export_id)
     engram_meta = topology.to_engram_metadata()
     arch_list = [int(architecture[0]), int(architecture[1])]
-    server_config["cluster"] = cluster_meta
-    server_config["role"] = role
-    server_config["architecture"] = arch_list
-    server_config["engram"] = engram_meta
+    # Do not write cluster/role/architecture/engram into server_config because
+    # native ServingContract deserialization strictly rejects unknown fields.
     memory["cluster"] = cluster_meta
     memory["role"] = role
     memory["architecture"] = arch_list
@@ -4151,6 +4149,8 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
                 bufs.t_live.fill_(cap)
                 bufs.out.zero_()
 
+        if group is not None:
+            torch.distributed.barrier(group=group)
         capture_collectives = (
             hs_transport if callable(getattr(hs_transport, "capture", None)) else None
         )
@@ -5631,6 +5631,9 @@ def _prepare_rank_body(
                 scoring_enabled=bool(scoring),
             )
             verify_hub_spoke_graph_names(coord_moe_names, [e.name for e in expected_schedule])
+            hs_remote_names = tuple(e.name for e in expected_schedule)
+        else:
+            hs_remote_names = ()
         if vision_state is not None:
             stage_vision = bool(policy is not None and policy.memory.vision_stage)
             if stage_vision and not vision_host_parked(weights.vision, core_storage.host_regions):
@@ -5841,12 +5844,67 @@ def _prepare_rank_body(
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
         with compile_scope:
-            graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-                pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
-                progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
-                materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
-                compile_options=pdl_compile_options(device),
-                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+            if is_hs_coordinator and hs_transport is not None:
+                remote_set = set(hs_remote_names)
+                missing_remote = [n for n in hs_remote_names if n not in forwards]
+                if missing_remote:
+                    raise RuntimeError(
+                        f"coordinator missing hub-spoke remote graphs: {missing_remote}"
+                    )
+                local_names = tuple(n for n in forwards if n not in remote_set)
+                graphs, compiled = {}, {}
+                if local_names:
+                    local_graphs, local_compiled = capture_forwards(
+                        {n: forwards[n] for n in local_names},
+                        {n: signatures[n] for n in local_names},
+                        session=session,
+                        device=device,
+                        stream=stream,
+                        pool=graph_pool,
+                        collective=None,
+                        coordinator=None,
+                        compile_decoder=config.compile_decoder,
+                        progress=progress,
+                        cache_root=config.kernel_cache,
+                        retain_graphs=config.retain_graphs,
+                        materialize=materialize,
+                        warmup_storage=core_storage,
+                        before_run=_before_run,
+                        compile_options=pdl_compile_options(device),
+                        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+                    )
+                    graphs.update(local_graphs)
+                    compiled.update(local_compiled)
+                if group is not None:
+                    torch.distributed.barrier(group=group)
+                remote_graphs, remote_compiled = capture_forwards(
+                    {n: forwards[n] for n in hs_remote_names},
+                    {n: signatures[n] for n in hs_remote_names},
+                    session=session,
+                    device=device,
+                    stream=stream,
+                    pool=graph_pool,
+                    collective=capture_collectives,
+                    coordinator=coordinator,
+                    compile_decoder=False,
+                    progress=progress,
+                    cache_root=config.kernel_cache,
+                    retain_graphs=config.retain_graphs,
+                    materialize=None if local_names else materialize,
+                    warmup_storage=core_storage,
+                    before_run=_before_run,
+                    compile_options=pdl_compile_options(device),
+                    compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"),
+                )
+                graphs.update(remote_graphs)
+                compiled.update(remote_compiled)
+            else:
+                graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+                    pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
+                    progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+                    materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
+                    compile_options=pdl_compile_options(device),
+                    compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
         if core_storage is not None and config.stream_overlap and config.retain_graphs:
             for g_name, graph in graphs.items():
                 if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
