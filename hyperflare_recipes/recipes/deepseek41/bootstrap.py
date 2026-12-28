@@ -1251,7 +1251,12 @@ class PreparationConfig(BasePreparationConfig):
         request_capacity(self.max_active)
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
             raise ValueError("fixed verification width must belong to the prepared widths")
-        if self.minimum_pages <= 0 or self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
+        if (
+            self.minimum_pages < 0
+            or (not is_hs_peer and self.minimum_pages == 0)
+            or self.snapshot_budget_bytes <= 0
+            or self.headroom_bytes < 0
+        ):
             raise ValueError("page and snapshot budgets must be positive and headroom nonnegative")
         if self.kv_pages is not None and (type(self.kv_pages) is not int or self.kv_pages < self.minimum_pages):
             raise ValueError("kv_pages must cover the minimum page capacity")
