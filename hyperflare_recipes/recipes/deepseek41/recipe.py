@@ -1995,6 +1995,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             lcm_shards=None,
             policy=afd_policy.base,
             hub_spoke_role=RANK_ROLE_COMPUTE_PEER,
+            hub_spoke_rank=1,
+            hub_spoke_expert_rank=0,
             hub_spoke_expert_tp=hs_peers,
             physical_world_size=phys_world,
             **extra_config,
