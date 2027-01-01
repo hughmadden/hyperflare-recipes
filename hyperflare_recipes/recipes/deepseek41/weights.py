@@ -951,11 +951,16 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
             from .trellismx import load_ds41_trellis_experts
 
+            expert_shard = (
+                self.expert_shard
+                if getattr(self, "expert_shard", None) is not None
+                else self.shard
+            )
             return load_ds41_trellis_experts(
                 self.trellismx_source,
                 layer=layer,
-                rank=self.shard.rank,
-                world_size=self.shard.world_size,
+                rank=expert_shard.rank,
+                world_size=expert_shard.world_size,
                 hidden_size=text["hidden_size"],
                 global_intermediate_size=text["moe_intermediate_size"],
                 num_experts=text["n_routed_experts"],

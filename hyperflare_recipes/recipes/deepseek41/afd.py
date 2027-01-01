@@ -1165,6 +1165,7 @@ class PreparedRemoteRoutedExperts:
         pending: _PendingRemoteScatter,
         *,
         output: torch.Tensor | None = None,
+        addend: torch.Tensor | None = None,
         num_valid_tokens: Any = None,
         layer_idx: int | None = None,
         bucket_tokens: int | None = None,
@@ -1192,20 +1193,29 @@ class PreparedRemoteRoutedExperts:
                     source_device=pending.device,
                 )
             )
-            routed = self.transport.finish_gather(
-                out_buf,
-                num_valid_tokens=pending.num_valid_tokens if num_valid_tokens is None else num_valid_tokens,
-                layer_idx=pending.layer_idx if layer_idx is None else layer_idx,
-                bucket_tokens=pending.bucket_tokens if bucket_tokens is None else bucket_tokens,
-                stream=pending.stream if stream is None else stream,
-            )
+            fg_kwargs: dict[str, Any] = {
+                "num_valid_tokens": pending.num_valid_tokens if num_valid_tokens is None else num_valid_tokens,
+                "layer_idx": pending.layer_idx if layer_idx is None else layer_idx,
+                "bucket_tokens": pending.bucket_tokens if bucket_tokens is None else bucket_tokens,
+                "stream": pending.stream if stream is None else stream,
+            }
+            if addend is not None and getattr(self.transport, "supports_gather_addend", False):
+                fg_kwargs["addend"] = addend
+                routed = self.transport.finish_gather(out_buf, **fg_kwargs)
+                if routed is not out_buf:
+                    out_buf.copy_(routed.to(out_buf.dtype))
+                    return out_buf
+                return routed
+            routed = self.transport.finish_gather(out_buf, **fg_kwargs)
             if routed is not out_buf:
                 out_buf.copy_(routed.to(out_buf.dtype))
-                return out_buf
+                routed = out_buf
+            if addend is not None:
+                return routed + addend
             return routed
         assert pending.event is not None and pending.payload is not None
         assert pending.ids is not None and pending.weights is not None
-        return self._invoke_sync_scatter_gather(
+        routed = self._invoke_sync_scatter_gather(
             pending.payload,
             pending.ids,
             pending.weights,
@@ -1217,6 +1227,9 @@ class PreparedRemoteRoutedExperts:
             event=pending.event,
             target_out=target_out,
         )
+        if addend is not None:
+            return routed + addend
+        return routed
 
     def __call__(
         self,
@@ -1485,17 +1498,57 @@ class HubSpokeGraphEntry:
     encoder_only: bool
     layer_ranges: tuple[tuple[int, int], ...]
     stage_capacities: tuple[int, ...]
+    ping_pong_halves: tuple[bool, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("graph name must be non-empty")
         if not self.layer_ranges or len(self.layer_ranges) != len(self.stage_capacities):
             raise ValueError("layer_ranges and stage_capacities must be non-empty and equal length")
-        for (start, end), cap in zip(self.layer_ranges, self.stage_capacities, strict=True):
+        if not self.ping_pong_halves:
+            object.__setattr__(self, "ping_pong_halves", (False,) * len(self.layer_ranges))
+        elif len(self.ping_pong_halves) != len(self.layer_ranges):
+            raise ValueError("ping_pong_halves must match layer_ranges length when specified")
+        for (start, end), cap, pp in zip(
+            self.layer_ranges, self.stage_capacities, self.ping_pong_halves, strict=True
+        ):
             if start < 0 or end <= start:
                 raise ValueError(f"invalid layer range ({start}, {end}) for graph {self.name!r}")
             if cap < 1:
                 raise ValueError(f"invalid stage capacity {cap} for graph {self.name!r}")
+            if pp and (cap < 512 or cap % 256 != 0):
+                raise ValueError(
+                    f"ping-pong stage capacity {cap} for graph {self.name!r} must be >= 512 and divisible by 256"
+                )
+
+    def peer_stage_capacities(self) -> tuple[int, ...]:
+        """Return per-stage MoE buffer capacity executed on compute peers."""
+        return tuple(
+            cap // 2 if pp else cap
+            for cap, pp in zip(self.stage_capacities, self.ping_pong_halves, strict=True)
+        )
+
+
+def resolve_hub_spoke_prefill_ping_pong_min_cap(quant_format: str | None = None) -> int:
+    """Minimum chunk size that enables 2-microbatch ping-pong prefill halving.
+
+    For TrellisMX on unified-memory peers, halving a <=8192 chunk doubles
+    routed-expert weight reads per layer and regresses prefill throughput, so
+    default to 16384.
+    """
+    return 16384 if str(quant_format or "").lower() == "trellismx" else 512
+
+
+def hub_spoke_prefill_ping_pong_eligible(
+    capacity: int, *, batch_rows: int = 1, kind: str = "prefill", min_capacity: int = 512
+) -> bool:
+    """Return True when a hub-spoke prefill stage uses 2-microbatch ping-pong overlap."""
+    return (
+        kind in ("prefill", "terminal_prefill", "scored_prefill")
+        and int(batch_rows) == 1
+        and int(capacity) >= max(512, int(min_capacity))
+        and int(capacity) % 256 == 0
+    )
 
 
 def build_hub_spoke_graph_schedule(
@@ -1519,6 +1572,8 @@ def build_hub_spoke_graph_schedule(
     num_layers: int = DEEPSEEK41_NUM_LAYERS,
     decoder_start: int = DEEPSEEK41_DECODER_START,
     sliding_window: int = DEEPSEEK41_SLIDING_WINDOW,
+    prefill_ping_pong: bool = False,
+    ping_pong_min_capacity: int = 512,
 ) -> tuple[HubSpokeGraphEntry, ...]:
     """Generate the exact MoE-calling graph catalog shared by Coordinator and Compute Peers.
 
@@ -1537,6 +1592,16 @@ def build_hub_spoke_graph_schedule(
     modes = (True,) if mtp_only else ((True, False) if dspark else (False,))
     entries: list[HubSpokeGraphEntry] = []
 
+    def _pp_flags(kind: str, batch_rows: int, caps: tuple[int, ...]) -> tuple[bool, ...]:
+        if not prefill_ping_pong:
+            return (False,) * len(caps)
+        return tuple(
+            hub_spoke_prefill_ping_pong_eligible(
+                c, batch_rows=batch_rows, kind=kind, min_capacity=ping_pong_min_capacity
+            )
+            for c in caps
+        )
+
     for enabled in modes:
         suffix = "-no-mtp" if dspark and not enabled else ""
         for capacity in reversed(tuple(int(c) for c in prefill_capacities)):
@@ -1553,6 +1618,7 @@ def build_hub_spoke_graph_schedule(
                         encoder_only=True,
                         layer_ranges=((0, decoder_start),),
                         stage_capacities=(capacity,),
+                        ping_pong_halves=_pp_flags("prefill", 1, (capacity,)),
                     )
                 )
                 if capacity > sliding_window:
@@ -1573,6 +1639,7 @@ def build_hub_spoke_graph_schedule(
                         encoder_only=False,
                         layer_ranges=term_ranges,
                         stage_capacities=term_caps,
+                        ping_pong_halves=_pp_flags("terminal_prefill", 1, term_caps),
                     )
                 )
             else:
@@ -1588,6 +1655,7 @@ def build_hub_spoke_graph_schedule(
                         encoder_only=False,
                         layer_ranges=((0, num_layers),),
                         stage_capacities=(capacity,),
+                        ping_pong_halves=_pp_flags("prefill", 1, (capacity,)),
                     )
                 )
         if prompt_logprobs:
@@ -1604,6 +1672,7 @@ def build_hub_spoke_graph_schedule(
                         encoder_only=False,
                         layer_ranges=((0, num_layers),),
                         stage_capacities=(capacity,),
+                        ping_pong_halves=_pp_flags("scored_prefill", 1, (capacity,)),
                     )
                 )
         if not enabled:
@@ -2130,6 +2199,8 @@ __all__ = [
     "build_hub_spoke_rank_assignments",
     "build_peer_ced_catalog",
     "extract_roce_descriptor",
+    "hub_spoke_prefill_ping_pong_eligible",
+    "resolve_hub_spoke_prefill_ping_pong_min_cap",
     "is_w4a16_ep_plan_qualified",
     "plan_dual_deployment",
     "role_weight_plan",

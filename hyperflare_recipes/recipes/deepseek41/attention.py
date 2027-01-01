@@ -3253,7 +3253,7 @@ class PreparedAttention:
 
         if dfly_target_layer is not None and mode != "draft":
             raise ValueError("dfly_target_layer is only valid in draft attention mode")
-        if pipelined_mode not in (None, "full", "mla_wo"):
+        if pipelined_mode not in (None, "full", "mla_wo", "ping_pong"):
             raise ValueError(f"unsupported pipelined attention mode: {pipelined_mode!r}")
         if qkv_encoded is not None and (
             (mode == "prefill" and pipelined_mode != "full")
@@ -3264,6 +3264,8 @@ class PreparedAttention:
             raise ValueError("full pipelined attention requires a non-source, non-indexer layer")
         if pipelined_mode == "mla_wo" and "compressor" not in weights and "index_q" not in weights:
             raise ValueError("mla_wo pipelined attention requires a source or indexer layer")
+        if pipelined_mode == "ping_pong" and mode != "prefill":
+            raise ValueError("ping_pong pipelined attention requires prefill mode")
         sharded = shard_rows is not None
         if sharded and pipelined_mode is not None:
             raise ValueError("row-sharded attention cannot be combined with half-chunk pipelined attention")
@@ -3349,8 +3351,8 @@ class PreparedAttention:
             window_tokens = self.half_tokens
         else:
             self.shard_tokens = 0
-            prefix_tokens = self.half_tokens if pipelined_mode == "full" else tokens
-            mla_tokens = self.half_tokens if pipelined_mode in ("full", "mla_wo") else tokens
+            prefix_tokens = self.half_tokens if pipelined_mode in ("full", "ping_pong") else tokens
+            mla_tokens = self.half_tokens if pipelined_mode in ("full", "mla_wo", "ping_pong") else tokens
             window_tokens = prefix_tokens
         max_superpages = int(metadata.page_table.shape[1]) if self.dcp_enabled else 0
         self.dcp_prefill_recon = bool(
@@ -3649,7 +3651,11 @@ class PreparedAttention:
                 else DeepSeek41TP3Policy().decode.pin_mid_qkv_norm_plans(prefix_tokens)
             )
 
-        idx_tokens = self.shard_tokens if self.row_shard_attention else tokens
+        idx_tokens = (
+            self.shard_tokens
+            if self.row_shard_attention
+            else (self.half_tokens if self.pipelined_mode == "ping_pong" else tokens)
+        )
         index_q_will_use_norm_quant = bool(
             "index_q" in weights
             and use_b12x_mxfp8
@@ -3810,8 +3816,16 @@ class PreparedAttention:
                 layer, weights, source, scratch, metadata, pool, rotary,
                 session=session, name=name, indices=window_metadata, deferred=mode == "verify",
                 examples=examples,
-                proj_tokens=self.shard_tokens if self.row_shard_attention else None,
-                compress_tokens=self.half_tokens if self.row_shard_attention else None,
+                proj_tokens=(
+                    self.shard_tokens
+                    if self.row_shard_attention
+                    else (self.half_tokens if self.pipelined_mode == "ping_pong" else None)
+                ),
+                compress_tokens=(
+                    self.half_tokens
+                    if (self.row_shard_attention or self.pipelined_mode == "ping_pong")
+                    else None
+                ),
                 row_shard=sharded, runtime=runtime, coordinator=coordinator, workspace=workspace,
             )
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
@@ -4346,7 +4360,7 @@ class PreparedAttention:
             dec is not None
             and getattr(dec, "roce_l2_prefetch", False)
             and mode in ("decode", "verify", "draft")
-            and 1 <= tokens <= 16
+            and 1 <= tokens <= (64 if int(world) == 1 else 16)
             and not sharded
             and not self.row_shard_attention
             and device.type == "cuda"
@@ -4357,10 +4371,19 @@ class PreparedAttention:
             )
 
             if self.output_projection is not None and not self.external_tail:
+                wo_tensors = extract_wo_prefetch_tensors(output_weight)
+                if int(world) == 1:
+                    pf_tensors = wo_tensors[1:3] if len(wo_tensors) >= 2 else wo_tensors
+                    pf_max_ns, pf_pace_ns, pf_grid_x = 20_000, 0, 8
+                else:
+                    pf_tensors = wo_tensors
+                    pf_max_ns, pf_pace_ns, pf_grid_x = 10_000, 250, 4
                 wo_pf = PreparedL2Prefetch(
-                    extract_wo_prefetch_tensors(output_weight),
+                    pf_tensors,
                     device=device,
-                    max_ns=10_000,
+                    max_ns=pf_max_ns,
+                    pace_ns=pf_pace_ns,
+                    grid_x=pf_grid_x,
                     purpose="ds41-l2-prefetch",
                     session=session,
                 )
@@ -5941,13 +5964,18 @@ class PreparedAttention:
         already_mapped = bool(
             getattr(self, "dedup_map_indexed", False) and self.ratio and selected is not None and selected.is_cuda
         )
+        idx_sel = (
+            None
+            if selected is None
+            else (selected if selected.shape[0] == h else selected[sl])
+        )
         if self.dcp_enabled and self.dcp_tiled_mla:
             tiled_deps = (sel_cands, sel_counts) if (sel_cands is not None and sel_counts is not None) else ()
             attended = self._dcp_run_tiled_mla(
                 query,
                 indices.window_indices[sl],
                 indices.window_lengths[sl],
-                global_selected=selected[sl],
+                global_selected=idx_sel,
                 idx_len=geometry.index_lengths[sl],
                 metadata=m,
                 window_cache=window_cache,
@@ -5964,7 +5992,7 @@ class PreparedAttention:
             _, output = self._attend_and_project(
                 query, indices.window_indices[sl], indices.window_lengths[sl],
                 indexed=dcp_kv,
-                indexed_indices=selected[sl] if self.ratio else None,
+                indexed_indices=idx_sel if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
                 page_table=None if (self.dcp_enabled or already_mapped) else (m.token_page_table[sl] if self.ratio else None),
                 window=window_cache,
@@ -5979,7 +6007,7 @@ class PreparedAttention:
             self.attention(
                 query, indices.window_indices[sl], indices.window_lengths[sl],
                 indexed=dcp_kv,
-                indexed_indices=selected[sl] if self.ratio else None,
+                indexed_indices=idx_sel if self.ratio else None,
                 indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
                 page_table=None if (self.dcp_enabled or already_mapped) else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
                 window=window_cache,
@@ -6001,7 +6029,7 @@ class PreparedAttention:
         attended = self.attention(
             query, indices.window_indices[sl], indices.window_lengths[sl],
             indexed=dcp_kv,
-            indexed_indices=selected[sl] if self.ratio else None,
+            indexed_indices=idx_sel if self.ratio else None,
             indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
             page_table=None if (self.dcp_enabled or already_mapped) else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
             window=window_cache,
@@ -6012,6 +6040,265 @@ class PreparedAttention:
             attended, positions=self.token_offsets[:h], cos_sin_cache=layer_angles,
             pad_rows=pad_rows, lora_params=lora_params,
         )
+
+    def run_ping_pong_half(
+        self,
+        source_half,
+        metadata,
+        selection_half,
+        *,
+        indices,
+        window_cache,
+        half_idx,
+        pending_compress=None,
+        committed_selected_capture=None,
+        lora_params=None,
+    ):
+        """Run one causal half-chunk [h, 5120] including global KV compression and indexer."""
+        if self.global_kv is None and not self.selectors:
+            out = self.run_half(
+                source_half,
+                metadata,
+                selection_half,
+                indices=indices,
+                window_cache=window_cache,
+                half_idx=half_idx,
+                lora_params=lora_params,
+            )
+            return out, selection_half, pending_compress
+        m = metadata
+        h = self.half_tokens
+        sl = slice(0, h) if half_idx == 0 else slice(h, 2 * h)
+        qkv = self.projections["qkv_a"]
+        if (
+            _is_quantized_projection(qkv)
+            or getattr(qkv, "encoded_layout", None) is not None
+        ):
+            qkv_encoded_bases = (
+                None
+                if getattr(qkv, "encoded_layout", None) is None
+                else tuple(
+                    torch.empty(shape, dtype=dtype, device=source_half.device)
+                    for shape, dtype in qkv.encoded_layout
+                )
+            )
+            projected = qkv(source_half, encoded_bases=qkv_encoded_bases)
+        else:
+            projected = qkv(source_half)
+            qkv_encoded_bases = None
+        if lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qkv_lora(
+                projected, source_half, lora_params, qkv_encoded=qkv_encoded_bases
+            )
+        encoded_bases = None
+        layer_angles = indices.angles[(bool(self.ratio), 0)][sl]
+        if self.fused_qkv_norm_rope:
+            query_low, window_values = _q_kv_norm_rope(
+                projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps,
+            )
+        elif self.norm_quant is None:
+            query_low = self.query_norm(projected[:, :1280])
+            window_values = self.window_norm(projected[:, 1280:])
+            self.angles.apply(window_values, layer_angles)
+        elif getattr(self, "norm_quant_fused_kv_rope", False):
+            query_low, window_values, encoded_bases = self.norm_quant(
+                projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:],
+            )
+        else:
+            fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
+            query_low, window_values, encoded_bases = (
+                self.norm_quant(projected, angles=layer_angles)
+                if fuse_kv
+                else self.norm_quant(projected)
+            )
+            if not fuse_kv:
+                self.angles.apply(window_values, layer_angles)
+        query = self._project_q_b_with_rope(
+            query_low, layer_angles, encoded_bases=encoded_bases
+        )
+        if lora_params is not None and getattr(self, "lora_overlay", None) is not None:
+            self._apply_qb_lora(
+                query, query_low, layer_angles, lora_params, encoded_bases=encoded_bases
+            )
+        self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
+        geometry = indices.compressed(self.ratio) if self.ratio else None
+        if self.global_kv is not None:
+            if half_idx == 0 and self.ratio == 2:
+                pending_compress = self.global_kv.compressor.init_pending(
+                    m, source_half.device
+                )
+            values_half, gates_half = self.global_kv.compressor.project_shard(source_half)
+            self.global_kv.run_half(
+                values_half,
+                gates_half,
+                self.selectors[0],
+                m,
+                geometry,
+                half_idx=half_idx,
+                pending=pending_compress,
+                angles=indices.angles[(True, self.ratio)],
+            )
+        selected, candidates, candidate_counts = selection_half
+        if self.selectors:
+            iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
+            index_query = self._project_index_q_with_rope(
+                query_low,
+                indices.angles[(True, 0)][sl],
+                query_low.shape[0],
+                encoded_bases=iq_bases,
+            )
+            index_weights = self.index_weight(source_half)
+            pages, lengths = m.token_page_table[sl], geometry.lengths[sl]
+            active_w = geometry.active_width
+            step = self.indexer_query_rows
+            quantized_list = None
+            if len(self.selectors) > 1 and index_query.is_cuda:
+                iq_rows = index_query.shape[0]
+                q_mxfp4_all = torch.empty(
+                    (iq_rows, 32, 64), dtype=torch.uint8, device=source_half.device
+                )
+                q_scales_all = torch.empty(
+                    (iq_rows, 32, 4), dtype=torch.uint8, device=source_half.device
+                )
+                _index_quantize(
+                    index_query, q_mxfp4_all, q_scales_all, self.selectors[0].plan.handle
+                )
+                quantized_list = tuple(
+                    (
+                        q_mxfp4_all[i * step : min(iq_rows, (i + 1) * step)],
+                        q_scales_all[i * step : min(iq_rows, (i + 1) * step)],
+                    )
+                    for i in range(len(self.selectors))
+                )
+            selected = torch.empty(
+                (index_query.shape[0], 512), dtype=torch.int32, device=source_half.device
+            )
+            use_request_pt = getattr(self, "use_request_page_table", False)
+            is_producer = (
+                self.is_candidate_producer
+                if self.is_candidate_producer is not None
+                else (self.layer == self.candidate_source)
+            )
+            uses_cands = (
+                self.uses_candidates
+                if self.uses_candidates is not None
+                else (self.layer > self.candidate_source)
+            )
+            candidate_outputs, count_outputs = [], []
+            nt_half = (
+                (m.live_counts[:1] - (0 if half_idx == 0 else h)).clamp(0, h).to(torch.int32)
+            )
+            for ordinal, selector in enumerate(self.selectors):
+                first = ordinal * step
+                last = min(index_query.shape[0], first + step)
+                use_req = use_request_pt and getattr(selector, "uses_multiquery", False)
+                selector_pages = m.page_table if use_req else pages[first:last]
+                nt_slice = (nt_half - first).clamp(0, last - first).to(torch.int32)
+                qsl_slice = torch.cat((m.query_start_loc[:1], nt_slice), dim=0)
+                request_mapping = {"query_start_loc": qsl_slice} if use_req else {}
+                result = selector(
+                    index_query[first:last],
+                    index_weights[first:last],
+                    selector_pages,
+                    lengths[first:last],
+                    active_w,
+                    candidates=candidates[first:last] if uses_cands else None,
+                    counts=candidate_counts[first:last] if uses_cands else None,
+                    quantized=None if quantized_list is None else quantized_list[ordinal],
+                    output=selected[first:last],
+                    **request_mapping,
+                )
+                if is_producer:
+                    _, next_candidates, next_counts = result
+                    candidate_outputs.append(next_candidates)
+                    count_outputs.append(next_counts)
+            if is_producer:
+                candidates = (
+                    candidate_outputs[0]
+                    if len(candidate_outputs) == 1
+                    else torch.cat(candidate_outputs, dim=0)
+                )
+                candidate_counts = (
+                    count_outputs[0]
+                    if len(count_outputs) == 1
+                    else torch.cat(count_outputs, dim=0)
+                )
+            if committed_selected_capture is not None:
+                committed_selected_capture.append((selected,))
+            if getattr(self, "dedup_map_indexed", False) and selected.is_cuda:
+                use_req_pt = getattr(self, "mla_uses_request_page_table", False)
+                map_pt = m.page_table if use_req_pt else m.token_page_table[sl]
+                map_req = m.requests[sl].to(torch.int32).contiguous() if use_req_pt else None
+                selected = self._map_indexed_once(selected, geometry.index_lengths[sl], map_pt, map_req)
+        next_selection = (selected, candidates, candidate_counts)
+        already_mapped = bool(
+            getattr(self, "dedup_map_indexed", False)
+            and self.ratio
+            and selected is not None
+            and selected.is_cuda
+        )
+        use_req_pt = getattr(self, "mla_uses_request_page_table", False)
+        if getattr(self, "fused_mxfp8_wo", False):
+            _, output = self._attend_and_project(
+                query,
+                indices.window_indices[sl],
+                indices.window_lengths[sl],
+                indexed=None,
+                indexed_indices=selected if self.ratio else None,
+                indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
+                page_table=None if already_mapped else (m.token_page_table[sl] if self.ratio else None),
+                window=window_cache,
+                positions=self.token_offsets[:h],
+                layer_angles=layer_angles,
+                lora_params=lora_params,
+            )
+            return output, next_selection, pending_compress
+        if getattr(self, "mla_fuses_mxfp8_wo", False):
+            wo_scratch = self.output_projection.allocate_scratch(query.device)
+            self.attention(
+                query,
+                indices.window_indices[sl],
+                indices.window_lengths[sl],
+                indexed=None,
+                indexed_indices=selected if self.ratio else None,
+                indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
+                page_table=None if already_mapped else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
+                window=window_cache,
+                **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+                **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+                wo_scratch=wo_scratch,
+                wo_handle=self.output_projection.plan.handle,
+                inv_rope_angles=layer_angles,
+            )
+            pre_wo_a, post_chunk = (
+                self._make_prequantized_wo_lora_callbacks(lora_params)
+                if (lora_params is not None and getattr(self, "lora_overlay", None) is not None)
+                else (None, None)
+            )
+            output = self.output_projection.run_prequantized(
+                wo_scratch,
+                **({} if pre_wo_a is None else {"pre_wo_a": pre_wo_a, "post_chunk": post_chunk}),
+            )
+            return output, next_selection, pending_compress
+        attended = self.attention(
+            query,
+            indices.window_indices[sl],
+            indices.window_lengths[sl],
+            indexed=None,
+            indexed_indices=selected if self.ratio else None,
+            indexed_lengths=geometry.index_lengths[sl] if self.ratio else None,
+            page_table=None if already_mapped else ((m.page_table if use_req_pt else m.token_page_table[sl]) if self.ratio else None),
+            window=window_cache,
+            **({"request_ids": m.requests[sl].to(torch.int32).contiguous()} if (self.ratio and use_req_pt and not already_mapped) else {}),
+            **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
+        )
+        output = self._call_output_projection(
+            attended,
+            positions=self.token_offsets[:h],
+            cos_sin_cache=layer_angles,
+            lora_params=lora_params,
+        )
+        return output, next_selection, pending_compress
 
     def run_prefix(self, source, metadata, selection, *, indices, window_cache=None,
                    dcp_recon_kv=None, dcp_recon_index=None, committed_selected_capture=None, lora_params=None):

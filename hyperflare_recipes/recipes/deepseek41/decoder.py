@@ -4087,14 +4087,16 @@ def _can_use_fused_router_topk(
     top_k,
     weights_experts,
     router_bias=None,
+    allow_single_rank_remote: bool = False,
 ) -> bool:
     del experts, top_k
+    max_tokens = 32 if allow_single_rank_remote else 16
     return bool(
         router_bias is None
         and policy is not None
         and getattr(getattr(policy, "decode", None), "fused_router_topk", False)
-        and use_ffn_fused_mhc
-        and 1 <= tokens <= 16
+        and (use_ffn_fused_mhc or allow_single_rank_remote)
+        and 1 <= tokens <= max_tokens
         and isinstance(getattr(weights_experts, "router", None), torch.Tensor)
         and supports_fused_router_topk(device)
     )
@@ -4103,6 +4105,7 @@ def _can_use_fused_router_topk(
 class PreparedLayer:
     hot_map = None
     fused_router_topk = None
+    next_layer_l2_prefetch = None
     steering = None
     has_valid_tokens = False
     incoming_post = None
@@ -4240,6 +4243,7 @@ class PreparedLayer:
         hub_spoke_full_rotation: bool = False,
         hub_spoke_sequence_id: int = 0,
         hub_spoke_overlap_schedule: str | None = None,
+        hub_spoke_ping_pong: bool = False,
     ):
         s, text = scratch, pool.config.text
         tokens = s.attention.output.shape[0]
@@ -4290,6 +4294,18 @@ class PreparedLayer:
         self.pipelined_ffn = bool(pipelined_ffn)
         self.pipelined_attn_hc = bool(pipelined_attn_hc)
         self.pipelined_attn = pipelined_attn
+        self.hub_spoke_ping_pong = bool(hub_spoke_ping_pong)
+        if self.hub_spoke_ping_pong:
+            if tokens < 512 or tokens % 256 != 0:
+                raise ValueError(
+                    f"hub_spoke_ping_pong requires tokens >= 512 and divisible by 256, got {tokens}"
+                )
+            self.pipelined_attn = "ping_pong"
+            self.half_tokens = tokens // 2
+            self.half_pad_tokens = self.half_tokens
+            carry = False
+            defer_post = False
+            self.carry = False
         self.defer_mlp_b = bool(defer_mlp_b)
         self.pace_mlp_b = bool(pace_mlp_b)
         self.mlp_reduce_1a = self.mlp_reduce_1b = None
@@ -4866,6 +4882,20 @@ class PreparedLayer:
             )
             if boundary is not None:
                 self.attention_hc = None
+            elif self.hub_spoke_ping_pong:
+                h_pp = self.half_tokens
+                self.attention_hc = PreparedMHC(
+                    (source[:h_pp],),
+                    _mhc_weights(weights, "attn", "attn_norm"),
+                    s.attention_hc.rows(h_pp),
+                    session=session,
+                    name=name + ".attn_hc",
+                    workspace=workspace,
+                    pre_mix=s.pre_mix[:h_pp],
+                    pre_out=s.attn_mix[:h_pp],
+                    in_place_pre=True,
+                    **options,
+                )
             else:
                 inner_attn_hc = PreparedMHC(
                     incoming,
@@ -4962,7 +4992,11 @@ class PreparedLayer:
                         attn_qkv_encoded = full_encoded
                         attn_gather_in = local_packed
                         attn_gather_out = full_packed
-        attn_source = s.attention_hc.normalized[: self.shard_tokens] if self.row_shard_attn else s.attention_hc.normalized
+        attn_source = (
+            s.attention_hc.normalized[: self.shard_tokens]
+            if self.row_shard_attn
+            else s.attention_hc.normalized
+        )
         attn_scratch = shard_attention_scratch if (self.row_shard_attn and shard_attention_scratch is not None) else s.attention
         attn_rep_weights = replicated_attention if (self.row_shard_attention or self.row_shard_attn) else None
         attn_window_target = (
@@ -6470,6 +6504,120 @@ class PreparedLayer:
                 parallel_plans=(self.post.plan,) if self.post is not None else ffn_plans,
                 copy_input=False,
             )
+        elif self.hub_spoke_ping_pong:
+            from .afd import (
+                ALLOWED_DECODE_VERIFY_OVERLAP_ARMS,
+                ALLOWED_PREFILL_OVERLAP_ARMS,
+                PreparedRemoteRoutedExperts,
+            )
+
+            self.att_reduce_0 = self.att_reduce_1 = self.mlp_reduce_0 = self.mlp_reduce_1 = None
+            self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
+            self.attention_reduce = None
+            self.mlp_reduce = None
+            self.concurrent_shared = None
+            self._split_shared_after_route = False
+            self.dynamic_live_rows = False
+            self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
+            h_pp = self.half_tokens
+            if remote_moe_transport is None or hub_spoke_topology is None:
+                raise RuntimeError(
+                    "hub_spoke_ping_pong layer requires both remote_moe_transport and "
+                    "hub_spoke_topology"
+                )
+            if (
+                hub_spoke_overlap_schedule is not None
+                and hub_spoke_overlap_schedule not in ALLOWED_DECODE_VERIFY_OVERLAP_ARMS
+                and hub_spoke_overlap_schedule not in ALLOWED_PREFILL_OVERLAP_ARMS
+            ):
+                raise ValueError(
+                    f"unsupported hub_spoke_overlap_schedule {hub_spoke_overlap_schedule!r}"
+                )
+            self.hub_spoke_phase = (
+                hub_spoke_phase
+                if hub_spoke_phase is not None
+                else ("encoder_prefill" if encoder_only else mode)
+            )
+            self.hub_spoke_overlap_schedule = (
+                hub_spoke_overlap_schedule
+                if hub_spoke_overlap_schedule is not None
+                else "two_stream_overlap"
+            )
+            ffn_hc_scratch = s.ffn_hc.rows(h_pp)
+            self.ffn_hc = PreparedMHC(
+                (
+                    s.attention_output[:h_pp],
+                    s.attention_hc.residual[:h_pp],
+                    s.attention_hc.post[:h_pp],
+                    s.attention_hc.comb[:h_pp],
+                ),
+                _mhc_weights(weights, "ffn", "ffn_norm"),
+                ffn_hc_scratch,
+                session=session,
+                name=name + ".ffn_hc",
+                workspace=workspace,
+                pre_mix=s.attn_mix[:h_pp],
+                pre_out=s.pre_mix[:h_pp],
+                **({"in_place_post_pre": True} if h_pp >= POST_PRE_INPLACE_MIN_TOKENS else {}),
+                **options,
+            )
+            self.router_projection = UnquantizedProjection(
+                ffn_hc_scratch.normalized,
+                weights.experts.router,
+                s.router_logits[:h_pp],
+                session=session,
+                name=name + ".router",
+            )
+            router_scratch = s.router.rows(h_pp)
+            self.router = PreparedRouter(
+                s.router_logits[:h_pp],
+                router_scratch,
+                session=session,
+                name=name + ".topk",
+                score_func=text["scoring_func"],
+                renormalize=text["norm_topk_prob"],
+                routed_scaling_factor=text["routed_scaling_factor"],
+                correction_bias=weights.experts.correction,
+                image_correction_bias=(
+                    weights.experts.vision_correction if self.image_mask is not None else None
+                ),
+                image_mask=None if self.image_mask is None else self.image_mask[:h_pp],
+                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+            )
+            routed_h = s.routed[:h_pp]
+            self.experts = PreparedRemoteRoutedExperts(
+                transport=remote_moe_transport,
+                topology=hub_spoke_topology,
+                quant_format=hub_spoke_quant_format,
+                full_rotation=hub_spoke_full_rotation,
+                layer_idx=self.index,
+                phase=self.hub_spoke_phase,
+                sequence_id=hub_spoke_sequence_id,
+                output_layout=(tuple(routed_h.shape), routed_h.stride(), routed_h.dtype),
+            )
+            shared_scratch = s.shared.rows(h_pp)
+            self.shared = PreparedMLP(
+                ffn_hc_scratch.normalized,
+                weights.experts.shared,
+                shared_scratch.gate_up,
+                shared_scratch.intermediate,
+                shared_scratch.output,
+                session=session,
+                name=name + ".shared",
+                workspace=workspace,
+                swiglu_limit=text["swiglu_limit"],
+                round_silu=False,
+                activation_mode="auto",
+            )
+            self.post = PreparedMHCPost(
+                s.mlp_output[:h_pp],
+                ffn_hc_scratch.residual,
+                ffn_hc_scratch.post,
+                ffn_hc_scratch.comb,
+                s.residual[:h_pp],
+                session=session,
+                name=name + ".post",
+            )
         else:
             self.att_reduce_0 = self.att_reduce_1 = self.mlp_reduce_0 = self.mlp_reduce_1 = None
             self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
@@ -6546,6 +6694,7 @@ class PreparedLayer:
                 top_k=int(s.router.ids.shape[1]),
                 weights_experts=weights.experts,
                 router_bias=self.router_bias,
+                allow_single_rank_remote=remote_moe_transport is not None,
             ):
                 self.fused_router_topk = PreparedFusedRouterTopK(
                     s.ffn_hc.normalized,
@@ -6993,12 +7142,19 @@ class PreparedLayer:
             self.shared = None
 
     def l2_prefetch_resources(self) -> tuple:
+        out = []
         attn = getattr(self, "attention", None)
         resources = getattr(attn, "l2_prefetch_resources", None)
         if callable(resources):
-            return tuple(resources())
-        pf = getattr(attn, "wo_l2_prefetch", None)
-        return (pf,) if pf is not None else ()
+            out.extend(resources())
+        else:
+            pf = getattr(attn, "wo_l2_prefetch", None)
+            if pf is not None:
+                out.append(pf)
+        next_pf = getattr(self, "next_layer_l2_prefetch", None)
+        if next_pf is not None:
+            out.append(next_pf)
+        return tuple(out)
 
     def fused_router_resources(self) -> tuple:
         fused = getattr(self, "fused_router_topk", None)
@@ -7006,6 +7162,13 @@ class PreparedLayer:
 
     def close(self) -> None:
         first_error = None
+        next_pf = getattr(self, "next_layer_l2_prefetch", None)
+        if next_pf is not None:
+            try:
+                next_pf.close()
+                self.next_layer_l2_prefetch = None
+            except BaseException as error:
+                first_error = error
         fused_router = getattr(self, "fused_router_topk", None)
         if fused_router is not None:
             try:
@@ -7014,7 +7177,8 @@ class PreparedLayer:
                     closer()
                 self.fused_router_topk = None
             except BaseException as error:
-                first_error = error
+                if first_error is None:
+                    first_error = error
         attn = getattr(self, "attention", None)
         if attn is not None:
             try:
@@ -7060,6 +7224,132 @@ class PreparedLayer:
     @staticmethod
     def _slice_lora_params(lora_params, sl):
         return _slice_lora_params(lora_params, sl)
+
+    def ping_pong_begin(
+        self,
+        micro_idx: int,
+        incoming_half,
+        pre_mix_half,
+        metadata,
+        selection_half,
+        indices,
+        window_cache,
+        pending_compress=None,
+        *,
+        image_mask_half=None,
+        live_half=None,
+        token_scale_half=None,
+        lora_half=None,
+        router_profiles_half=None,
+        steer_profiles_half=None,
+        untrusted_mask_half=None,
+        committed_selected_capture=None,
+        has_draft_ctx: bool = False,
+    ):
+        """Run attn -> ffn_hc -> router -> begin_scatter -> shared for one ping-pong half."""
+        h = self.half_tokens
+        token_offset = 0 if micro_idx == 0 else h
+        attn_mix_h = torch.empty_like(pre_mix_half)
+        res_h, post_h, comb_h, norm_h = _call_hc(
+            self.attention_hc,
+            incoming_half,
+            pre_mix=pre_mix_half,
+            pre_out=attn_mix_h,
+            metadata=metadata,
+            token_offset=token_offset,
+            steer_token_profiles=steer_profiles_half,
+            untrusted_mask=untrusted_mask_half,
+        )
+        att_h, next_sel_h, pending_compress = self.attention.run_ping_pong_half(
+            norm_h,
+            metadata,
+            selection_half,
+            indices=indices,
+            window_cache=window_cache,
+            half_idx=micro_idx,
+            pending_compress=pending_compress,
+            committed_selected_capture=committed_selected_capture,
+            lora_params=lora_half,
+        )
+        if micro_idx == 1 and self.attention.mode == "prefill":
+            self.attention.commit(metadata.lengths, (window_cache, None), metadata)
+        steering = getattr(self, "steering", None)
+        if steering is not None and token_scale_half is not None:
+            att_h = steer_attention(att_h, steering, token_scale_half)
+        next_mix_h = torch.empty_like(attn_mix_h)
+        res_h, post_h, comb_h, ffn_norm_h = self.ffn_hc(
+            att_h, res_h, post_h, comb_h, pre_mix=attn_mix_h, pre_out=next_mix_h
+        )
+        logits_h = self.router_projection(ffn_norm_h)
+        if self.router_bias is not None and router_profiles_half is not None:
+            apply_router_bias(
+                logits_h,
+                self.router_bias,
+                layer_idx=self.index,
+                token_profiles=router_profiles_half,
+            )
+        route_kwargs = {"image_mask": image_mask_half}
+        if live_half is not None:
+            route_kwargs["num_valid_tokens"] = live_half
+        route_h = self.router(logits_h, **route_kwargs)
+        ids_h = route_h.ids
+        if getattr(self, "hot_map", None) is not None:
+            safe_h = ids_h.clamp_min(0)
+            mapped_h = torch.index_select(self.hot_map, 0, safe_h.reshape(-1)).view(ids_h.shape)
+            ids_h = torch.where(ids_h >= 0, mapped_h, ids_h)
+        expert_kw = {
+            "num_valid_tokens": live_half,
+            "layer_idx": self.index,
+            "phase": getattr(self, "hub_spoke_phase", self.mode),
+        }
+        if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
+            expert_kw["has_draft_ctx"] = True
+        pending_remote = self.experts.begin_scatter(
+            ffn_norm_h,
+            ids_h,
+            route_h.weights,
+            router_logits=logits_h,
+            selected_logits=route_h.selected_logits,
+            image_mask=image_mask_half,
+            **expert_kw,
+        )
+        shared_h = self.shared(ffn_norm_h, **_shared_lora_kwargs(self, lora_half))
+        if steering is not None and token_scale_half is not None:
+            shared_h = steer_shared_expert(shared_h, steering, token_scale_half)
+        return (
+            pending_remote,
+            shared_h,
+            res_h,
+            post_h,
+            comb_h,
+            next_mix_h,
+            next_sel_h,
+            pending_compress,
+        )
+
+    def ping_pong_finish(
+        self,
+        pending_remote,
+        shared_h,
+        res_h,
+        post_h,
+        comb_h,
+        metadata,
+        *,
+        token_offset: int,
+        steer_profiles_half=None,
+        untrusted_mask_half=None,
+    ):
+        """Join remote MoE gather fused with shared_h addend and run MHC post."""
+        mlp_h = self.experts.finish_gather(pending_remote, addend=shared_h)
+        return _apply_post_steering(
+            self,
+            self.post(mlp_h, res_h, post_h, comb_h),
+            metadata,
+            token_offset=token_offset,
+            steer_token_profiles=steer_profiles_half,
+            untrusted_mask=untrusted_mask_half,
+        )
 
     def __call__(
         self,
@@ -12427,6 +12717,7 @@ class PreparedLayer:
             and callable(getattr(self.experts, "begin_scatter", None))
             and callable(getattr(self.experts, "finish_gather", None))
         )
+        fused_gather_addend = False
         if split_phase_remote:
             pending_remote = self.experts.begin_scatter(
                 normalized,
@@ -12450,7 +12741,28 @@ class PreparedLayer:
             if not getattr(self, "defer_ffn_sinkhorn", False) and pending_ffn_hc is not None:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, precomputed_shared)
                 precomputed_ffn_hc_finished = True
-            routed = self.experts.finish_gather(pending_remote)
+            next_l2_pf = getattr(self, "next_layer_l2_prefetch", None)
+            next_l2_tok = None
+            if next_l2_pf is not None and getattr(next_l2_pf, "active", False):
+                next_l2_tok = next_l2_pf.start(
+                    precomputed_shared if precomputed_shared is not None else normalized
+                )
+            can_fuse_gather_add = (
+                not getattr(self, "defer_ffn_sinkhorn", False)
+                and pending_ffn_hc is None
+                and not getattr(self.mlp_reduce, "fused_addend", False)
+                and not split_mhc
+                and full_pad == tokens
+                and precomputed_shared is not None
+                and (steering is None or precomputed_shared_steered)
+            )
+            if can_fuse_gather_add:
+                routed = self.experts.finish_gather(pending_remote, addend=precomputed_shared)
+                fused_gather_addend = True
+            else:
+                routed = self.experts.finish_gather(pending_remote)
+            if next_l2_tok is not None:
+                next_l2_pf.finish(next_l2_tok, routed)
         else:
             routed = self.experts(
                 normalized,
@@ -12518,6 +12830,13 @@ class PreparedLayer:
                     if packed_blk0_dep is not None
                     else self.mlp_reduce(summed, **ar_live_kw)
                 )
+        elif fused_gather_addend:
+            mlp_deps = (packed_blk0_dep,) if packed_blk0_dep is not None else ()
+            output = (
+                self.mlp_reduce(routed, dependencies=mlp_deps, **ar_live_kw)
+                if mlp_deps
+                else self.mlp_reduce(routed, **ar_live_kw)
+            )
         else:
             shared = (
                 precomputed_shared
@@ -12671,6 +12990,22 @@ def configure_engram_side(
             # Never run _run_side or _run_side_stage2 on RoCE: both execute a collective
             # on the side stream concurrently with main-stream RoCE AllReduce and would
             # race on the shared RoCE epoch counter.
+            continue
+        if not getattr(engram, "sharded", True):
+            target_idx = (
+                int(stage2_layer)
+                if (
+                    stage2_layer is not None
+                    and 0 <= int(stage2_layer) < index
+                    and _engram_side_slot_free(layers[int(stage2_layer)])
+                )
+                else (index - 1 if _engram_side_slot_free(layers[index - 1]) else None)
+            )
+            if target_idx is None:
+                continue
+            target = layers[target_idx]
+            target.engram_side = engram.enable_side()
+            target.engram_side_consumer = index
             continue
         if split and index >= 2:
             s1_idx, s2_idx = index - 2, index - 1
@@ -13557,6 +13892,40 @@ class PreparedDecoder:
             if self.row_shard_roce
             else set()
         )
+        layer_hs_pp = [False] * len(active_layers)
+        if (
+            remote_moe_transport is not None
+            and mode == "prefill"
+            and metadata.starts.numel() == 1
+            and self.hub_spoke_overlap_schedule != "serial"
+            and self.observatory is None
+        ):
+            from .afd import (
+                hub_spoke_prefill_ping_pong_eligible,
+                resolve_hub_spoke_prefill_ping_pong_min_cap,
+            )
+
+            hs_pp_min_cap = resolve_hub_spoke_prefill_ping_pong_min_cap(self.hub_spoke_quant_format)
+            hs_pp_kind = (
+                "terminal_prefill"
+                if self.packing is not None
+                else ("scored_prefill" if scoring is not None else "prefill")
+            )
+            for _pp_idx in range(len(active_layers)):
+                if (
+                    not (self.packing is not None and _pp_idx == decoder_start)
+                    and _pp_idx not in self.aux_layers
+                    and (
+                        (decoder_start is not None and _pp_idx < decoder_start)
+                        or (self.packing is None and not self.encoder_only)
+                    )
+                ):
+                    layer_hs_pp[_pp_idx] = hub_spoke_prefill_ping_pong_eligible(
+                        _layer_tokens(_pp_idx),
+                        batch_rows=1,
+                        kind=hs_pp_kind,
+                        min_capacity=hs_pp_min_cap,
+                    )
         for index, layer in enumerate(active_layers):
             boundary = replay_start = None
             layer_scratch, layer_metadata = scratch, metadata
@@ -13625,6 +13994,10 @@ class PreparedDecoder:
                 and weights.layers[index + 1].engram is None
                 and (defer_aux_mhc or index + 1 not in self.aux_layers)
             )
+            hs_pp_enabled = layer_hs_pp[index]
+            next_hs_pp = index + 1 < len(active_layers) and layer_hs_pp[index + 1]
+            if hs_pp_enabled or next_hs_pp:
+                defer = False
             pipelined_ffn = layer_pipelined[index] and boundary is None
             layer_row_shard_dma = self.row_shard_dma and index < decoder_start and pipelined_ffn
             layer_row_shard_roce = self.row_shard_roce and index < decoder_start
@@ -13964,6 +14337,7 @@ class PreparedDecoder:
                 hub_spoke_full_rotation=self.hub_spoke_full_rotation,
                 hub_spoke_sequence_id=self.hub_spoke_sequence_id,
                 hub_spoke_overlap_schedule=self.hub_spoke_overlap_schedule,
+                hub_spoke_ping_pong=hs_pp_enabled,
             )
             if pipelined_attn_hc:
                 prev_l = self.layers[index - 1]
@@ -14418,6 +14792,54 @@ class PreparedDecoder:
             stage2_layer=decode_pol.engram2_stage2_layer,
             runtime=runtime,
         )
+        if (
+            self.remote_moe_transport is not None
+            and mode in ("decode", "verify")
+            and 1 <= metadata.positions.numel() <= 64
+            and decode_pol.roce_l2_prefetch
+            and scratch.embedding.device.type == "cuda"
+        ):
+            from hyperflare_recipes.components._l2_prefetch_cute import (
+                PreparedL2Prefetch,
+                extract_linear_prefetch_tensors,
+                extract_wo_prefetch_tensors,
+            )
+
+            pf_dev = scratch.embedding.device
+            last_idx = len(self.layers) - 1
+            for _pf_idx, _pf_layer in enumerate(self.layers):
+                _pf_tensors = ()
+                _pf_max_ns = 60_000
+                if _pf_idx + 1 < len(self.layers) and _pf_idx + 1 < len(weights.layers):
+                    _next_attn = weights.layers[_pf_idx + 1].attention
+                    _qkv_t = extract_linear_prefetch_tensors(_next_attn.get("qkv_a"))
+                    _qb_t = extract_linear_prefetch_tensors(_next_attn.get("q_b"))
+                    _wo_t = extract_wo_prefetch_tensors(_next_attn.get("output"))
+                    _pf_tensors = tuple(
+                        t for t in (_qkv_t[:1] + _qb_t[:1] + _wo_t[:1]) if t is not None
+                    )
+                elif (
+                    _pf_idx == last_idx
+                    and weights.draft is not None
+                    and getattr(weights.draft, "layers", ())
+                ):
+                    _draft_attn = weights.draft.layers[0].attention
+                    _qkv_t = extract_linear_prefetch_tensors(_draft_attn.get("qkv_a"))
+                    _qb_t = extract_linear_prefetch_tensors(_draft_attn.get("q_b"))
+                    _pf_tensors = tuple(t for t in (_qkv_t[:1] + _qb_t[:1]) if t is not None)
+                    _pf_max_ns = 50_000
+                if _pf_tensors:
+                    _pf = PreparedL2Prefetch(
+                        _pf_tensors,
+                        device=pf_dev,
+                        max_ns=_pf_max_ns,
+                        pace_ns=0,
+                        grid_x=16,
+                        purpose="ds41-l2-prefetch",
+                        session=session,
+                    )
+                    if _pf.active:
+                        _pf_layer.next_layer_l2_prefetch = _pf
         _mma_layouts = list(
             mma_pad_layouts(layer.attention for layer in self.layers)
             if decode_pol.mma_pad_once and mode in ("decode", "verify", "draft") and self.packing is None
@@ -15245,7 +15667,179 @@ class PreparedDecoder:
         )
         decoder_start = self.weights.config.decoder_start
         captured_aux_layers: set[int] = set()
+        pp_active = False
+        pp_out_a = pp_mix_a = pp_sel_a = pp_sel_b = pp_prev_b = None
+
+        def _flush_pp_b():
+            nonlocal incoming, pre_mix, selection, pp_active, pp_out_a, pp_mix_a, pp_sel_a, pp_sel_b, pp_prev_b
+            if not pp_active or pp_prev_b is None:
+                return
+            pb_layer, pb_idx, pb_pen, pb_sh, pb_res, pb_post, pb_comb, pb_nmix = pp_prev_b
+            pb_h = pb_layer.half_tokens
+            pb_steer_b = None if steer_token_profiles is None else steer_token_profiles[pb_h : 2 * pb_h]
+            pb_untr_b = None if untrusted_mask is None else untrusted_mask[pb_h : 2 * pb_h]
+            out_b = pb_layer.ping_pong_finish(
+                pb_pen,
+                pb_sh,
+                pb_res,
+                pb_post,
+                pb_comb,
+                metadata,
+                token_offset=pb_h,
+                steer_profiles_half=pb_steer_b,
+                untrusted_mask_half=pb_untr_b,
+            )
+            incoming = (torch.cat((pp_out_a, out_b), dim=0),)
+            pre_mix = torch.cat((pp_mix_a, pb_nmix), dim=0)
+            if pp_sel_a is not None and pp_sel_b is not None:
+                selection = tuple(
+                    (None if (a is None or b is None) else torch.cat((a, b), dim=0))
+                    for a, b in zip(pp_sel_a, pp_sel_b, strict=True)
+                )
+            pp_out_a = pp_mix_a = pp_sel_a = pp_sel_b = pp_prev_b = None
+            pp_active = False
+
         for index, layer in enumerate(self.layers):
+            if getattr(layer, "hub_spoke_ping_pong", False):
+                h_pp = layer.half_tokens
+                sl_a = slice(0, h_pp)
+                sl_b = slice(h_pp, 2 * h_pp)
+                live_a = (
+                    metadata.live_counts[:1].clamp(0, h_pp).to(torch.int32)
+                    if getattr(layer, "has_valid_tokens", False)
+                    else None
+                )
+                live_b = (
+                    (metadata.live_counts[:1] - h_pp).clamp(0, h_pp).to(torch.int32)
+                    if getattr(layer, "has_valid_tokens", False)
+                    else None
+                )
+                if layer.engram is not None:
+                    saved_sel_a, saved_sel_b = pp_sel_a, pp_sel_b
+                    if pp_active:
+                        _flush_pp_b()
+                    eng_ip_kw = getattr(layer, "_engram_inplace_kw", {})
+                    incoming = (layer.engram(incoming[0], metadata, **eng_ip_kw),)
+                    in_a, in_b = incoming[0][sl_a], incoming[0][sl_b]
+                    mix_a, mix_b = pre_mix[sl_a], pre_mix[sl_b]
+                    if saved_sel_a is not None and saved_sel_b is not None:
+                        sel_a, sel_b = saved_sel_a, saved_sel_b
+                    else:
+                        sel_a = tuple(None if t is None else t[sl_a] for t in selection)
+                        sel_b = tuple(None if t is None else t[sl_b] for t in selection)
+                elif not pp_active:
+                    in_a, in_b = incoming[0][sl_a], incoming[0][sl_b]
+                    mix_a, mix_b = pre_mix[sl_a], pre_mix[sl_b]
+                    sel_a = tuple(None if t is None else t[sl_a] for t in selection)
+                    sel_b = tuple(None if t is None else t[sl_b] for t in selection)
+                else:
+                    in_a = pp_out_a
+                    mix_a = pp_mix_a
+                    sel_a = pp_sel_a
+                    sel_b = pp_sel_b
+                    in_b = None
+                    mix_b = None
+                wc = None if staging is None else staging[index]
+                im_a = None if image_mask is None else image_mask[sl_a]
+                im_b = None if image_mask is None else image_mask[sl_b]
+                ts_a = None if token_scale is None else token_scale[sl_a]
+                ts_b = None if token_scale is None else token_scale[sl_b]
+                lora_a = _slice_lora_params(lora_params, sl_a)
+                lora_b = _slice_lora_params(lora_params, sl_b)
+                rp_a = None if router_token_profiles is None else router_token_profiles[sl_a]
+                rp_b = None if router_token_profiles is None else router_token_profiles[sl_b]
+                sp_a = None if steer_token_profiles is None else steer_token_profiles[sl_a]
+                sp_b = None if steer_token_profiles is None else steer_token_profiles[sl_b]
+                um_a = None if untrusted_mask is None else untrusted_mask[sl_a]
+                um_b = None if untrusted_mask is None else untrusted_mask[sl_b]
+                cap_slot = (
+                    []
+                    if (global_kv_index_layer is not None and index == global_kv_index_layer)
+                    else None
+                )
+                pen_a, sh_a, res_a, post_a, comb_a, nmix_a, nsel_a, pcomp = layer.ping_pong_begin(
+                    0,
+                    in_a,
+                    mix_a,
+                    metadata,
+                    sel_a,
+                    indices,
+                    wc,
+                    None,
+                    image_mask_half=im_a,
+                    live_half=live_a,
+                    token_scale_half=ts_a,
+                    lora_half=lora_a,
+                    router_profiles_half=rp_a,
+                    steer_profiles_half=sp_a,
+                    untrusted_mask_half=um_a,
+                    committed_selected_capture=cap_slot,
+                    has_draft_ctx=has_draft_ctx,
+                )
+                if pp_prev_b is not None:
+                    pb_layer, pb_idx, pb_pen, pb_sh, pb_res, pb_post, pb_comb, pb_nmix = pp_prev_b
+                    pb_h = pb_layer.half_tokens
+                    pb_sp = None if steer_token_profiles is None else steer_token_profiles[pb_h : 2 * pb_h]
+                    pb_um = None if untrusted_mask is None else untrusted_mask[pb_h : 2 * pb_h]
+                    in_b = pb_layer.ping_pong_finish(
+                        pb_pen,
+                        pb_sh,
+                        pb_res,
+                        pb_post,
+                        pb_comb,
+                        metadata,
+                        token_offset=pb_h,
+                        steer_profiles_half=pb_sp,
+                        untrusted_mask_half=pb_um,
+                    )
+                    mix_b = pb_nmix
+                    pp_prev_b = None
+                pen_b, sh_b, res_b, post_b, comb_b, nmix_b, nsel_b, _ = layer.ping_pong_begin(
+                    1,
+                    in_b,
+                    mix_b,
+                    metadata,
+                    sel_b,
+                    indices,
+                    wc,
+                    pcomp,
+                    image_mask_half=im_b,
+                    live_half=live_b,
+                    token_scale_half=ts_b,
+                    lora_half=lora_b,
+                    router_profiles_half=rp_b,
+                    steer_profiles_half=sp_b,
+                    untrusted_mask_half=um_b,
+                    committed_selected_capture=cap_slot,
+                    has_draft_ctx=has_draft_ctx,
+                )
+                pp_out_a = layer.ping_pong_finish(
+                    pen_a,
+                    sh_a,
+                    res_a,
+                    post_a,
+                    comb_a,
+                    metadata,
+                    token_offset=0,
+                    steer_profiles_half=sp_a,
+                    untrusted_mask_half=um_a,
+                )
+                pp_mix_a = nmix_a
+                pp_sel_a = nsel_a
+                pp_sel_b = nsel_b
+                pp_prev_b = (layer, index, pen_b, sh_b, res_b, post_b, comb_b, nmix_b)
+                pp_active = True
+                if cap_slot is not None:
+                    committed_selected_metadata = metadata
+                    committed_selected_buf = (
+                        cap_slot[0][0]
+                        if len(cap_slot) == 1
+                        else torch.cat([item[0] for item in cap_slot], dim=0)
+                    )
+                records.append((wc, None))
+                continue
+            if pp_active:
+                _flush_pp_b()
             boundary = None
             if layer.boundary is not None:
                 suffix, state, attn_mix = layer.boundary(
@@ -15517,6 +16111,8 @@ class PreparedDecoder:
             if packed_blk0_handoff:
                 packed_engram_blk0_by_consumer[packed_blk0_consumer] = packed_blk0_handoff[0]
             records.append(record)
+        if pp_active:
+            _flush_pp_b()
         if self.encoder_only:
             self.encoder_boundary(
                 incoming,

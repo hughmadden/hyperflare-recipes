@@ -1461,3 +1461,156 @@ def test_cli_hub_spoke_flags_parsing_and_validation():
     assert "--hub-spoke-wire-dtype" in entries[1].strip_flags
 
 
+def test_hub_spoke_coordinator_arch_decode_policy_flags():
+    sm120 = afd.DeepSeek41AfdPolicy.resolve(
+        expert_tp=2,
+        coordinator_arch=(12, 0),
+        peer_arch=(12, 1),
+        image_concurrency=4,
+        quant_format="trellismx",
+    ).base.decode
+    assert sm120.a16_qkv is False
+    assert sm120.persistent_decode is True
+    assert sm120.persistent_decode_max_tokens == 128
+    assert sm120.persistent_decode_wire_mode == "bf16"
+    assert sm120.hoist_decode_l1_engram is True
+    assert sm120.engram_side_layers == frozenset({1, 14})
+    assert sm120.engram_side_split is False
+    assert sm120.engram2_dsa_overlap is True
+    assert sm120.engram2_stage1_layer is None
+    assert sm120.engram2_stage2_layer == 13
+    assert sm120.engram_low_prio_mode == "stream_only"
+    assert sm120.overlap_host_embed is True
+    assert sm120.roce_l2_prefetch is True
+    assert sm120.fused_router_topk is True
+    assert sm120.pin_small_qproj is False
+    assert sm120.pin_mid_qkv_norm is False
+
+    sm121 = afd.DeepSeek41AfdPolicy.resolve(
+        expert_tp=2,
+        coordinator_arch=(12, 1),
+        peer_arch=(12, 1),
+        image_concurrency=4,
+        quant_format="trellismx",
+    ).base.decode
+    assert sm121.a16_qkv is True
+    assert sm121.persistent_decode is False
+    assert sm121.pin_small_qproj is False
+    assert sm121.pin_mid_qkv_norm is False
+
+
+def test_fused_router_topk_single_rank_remote_gate(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds41_decoder
+
+    monkeypatch.setattr(ds41_decoder, "supports_fused_router_topk", lambda _dev: True)
+    pol = SimpleNamespace(decode=SimpleNamespace(fused_router_topk=True))
+    w_exp = SimpleNamespace(router=torch.empty((384, 5120), dtype=torch.bfloat16))
+    assert (
+        ds41_decoder._can_use_fused_router_topk(
+            policy=pol,
+            use_ffn_fused_mhc=False,
+            tokens=32,
+            device=torch.device("cpu"),
+            experts=384,
+            top_k=6,
+            weights_experts=w_exp,
+            allow_single_rank_remote=True,
+        )
+        is True
+    )
+    assert (
+        ds41_decoder._can_use_fused_router_topk(
+            policy=pol,
+            use_ffn_fused_mhc=False,
+            tokens=33,
+            device=torch.device("cpu"),
+            experts=384,
+            top_k=6,
+            weights_experts=w_exp,
+            allow_single_rank_remote=True,
+        )
+        is False
+    )
+    assert (
+        ds41_decoder._can_use_fused_router_topk(
+            policy=pol,
+            use_ffn_fused_mhc=False,
+            tokens=8,
+            device=torch.device("cpu"),
+            experts=384,
+            top_k=6,
+            weights_experts=w_exp,
+            allow_single_rank_remote=False,
+        )
+        is False
+    )
+    assert (
+        ds41_decoder._can_use_fused_router_topk(
+            policy=pol,
+            use_ffn_fused_mhc=True,
+            tokens=17,
+            device=torch.device("cpu"),
+            experts=384,
+            top_k=6,
+            weights_experts=w_exp,
+            allow_single_rank_remote=False,
+        )
+        is False
+    )
+
+
+def test_configure_engram_side_unsharded_l0_l1_and_l13_l14():
+    from hyperflare_recipes.recipes.deepseek41.decoder import configure_engram_side
+
+    class _FakeUnshardedEngram:
+        def __init__(self):
+            self.sharded = False
+            self.enabled_calls = []
+
+        def enable_side(self, **kw):
+            self.enabled_calls.append(kw)
+            return self
+
+    layers = [
+        SimpleNamespace(
+            boundary=None,
+            engram=None,
+            engram_side=None,
+            engram_side_consumer=None,
+            engram_side_stage1=None,
+            engram_side_stage1_consumer=None,
+            engram_side_stage2=None,
+            engram_side_stage2_consumer=None,
+        )
+        for _ in range(16)
+    ]
+    eng1 = _FakeUnshardedEngram()
+    eng14 = _FakeUnshardedEngram()
+    layers[1].engram = eng1
+    layers[14].engram = eng14
+
+    configure_engram_side(
+        layers,
+        frozenset({1, 14}),
+        "decode",
+        split=False,
+        dsa_overlap=True,
+        tokens=8,
+        stage1_layer=None,
+        stage2_layer=13,
+        runtime=None,
+    )
+    assert layers[0].engram_side is eng1
+    assert layers[0].engram_side_consumer == 1
+    assert layers[13].engram_side is eng14
+    assert layers[13].engram_side_consumer == 14
+    assert eng1.enabled_calls == [{}]
+    assert eng14.enabled_calls == [{}]
+    for idx, lyr in enumerate(layers):
+        if idx not in (0, 13):
+            assert lyr.engram_side is None
+        assert lyr.engram_side_stage1 is None
+        assert lyr.engram_side_stage2 is None
+
+
+

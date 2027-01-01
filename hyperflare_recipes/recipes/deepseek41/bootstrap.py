@@ -14,6 +14,7 @@ import math
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -3696,6 +3697,16 @@ def _resolve_hub_spoke_overlap_schedule(config, transport) -> str:
     return "serial"
 
 
+def _resolve_hub_spoke_prefill_overlap(config) -> str:
+    explicit = getattr(config, "hub_spoke_prefill_overlap", None)
+    if explicit is not None:
+        return str(explicit)
+    overlap_sched = getattr(config, "hub_spoke_overlap_schedule", None)
+    if overlap_sched == "serial":
+        return "sequential"
+    return "two_stream_overlap"
+
+
 def _resolve_terminal_capacities(config, decoder_start: int | None, *, has_terminal_op: bool) -> frozenset[int]:
     """Compute the terminal-prefill split capacities shared by Coordinator and Compute Peers."""
     if not (has_terminal_op and decoder_start is not None):
@@ -3722,7 +3733,11 @@ def _build_hub_spoke_schedule_for_config(
 ):
     """Build the canonical 1-to-1 MoE graph schedule for Coordinator and Compute Peers."""
     from hyperflare_recipes.components.prompt_logprobs import scored_prefill_capacities
-    from .afd import DEEPSEEK41_SLIDING_WINDOW, build_hub_spoke_graph_schedule
+    from .afd import (
+        DEEPSEEK41_SLIDING_WINDOW,
+        build_hub_spoke_graph_schedule,
+        resolve_hub_spoke_prefill_ping_pong_min_cap,
+    )
 
     terminal_caps = _resolve_terminal_capacities(
         config, decoder_start, has_terminal_op=has_terminal_op
@@ -3754,6 +3769,10 @@ def _build_hub_spoke_schedule_for_config(
         num_layers=num_layers,
         decoder_start=decoder_start,
         sliding_window=DEEPSEEK41_SLIDING_WINDOW,
+        prefill_ping_pong=(_resolve_hub_spoke_prefill_overlap(config) == "two_stream_overlap"),
+        ping_pong_min_capacity=resolve_hub_spoke_prefill_ping_pong_min_cap(
+            "trellismx" if getattr(config, "trellismx_source", None) is not None else "exl3"
+        ),
     )
 
 
@@ -3834,38 +3853,121 @@ class _PeerStageBuffers:
 class PreparedPeerMoEGraph:
     """Compute-peer CUDA-graph body looping ``peer_recv -> routed_moe -> peer_gather_send``."""
 
-    def __init__(self, entry, *, transport, stage_buffers: Mapping[int, _PeerStageBuffers], routed_moe):
+    def __init__(
+        self,
+        entry,
+        *,
+        transport,
+        stage_buffers: Mapping[int, _PeerStageBuffers],
+        routed_moe,
+        fused_p8_plans: Mapping[tuple[int, int], tuple[Any, Any, torch.Tensor, dict[str, Any]]] | None = None,
+    ):
         self.entry = entry
         self.transport = transport
         self.stage_buffers = stage_buffers
         self.routed_moe = routed_moe
+        self.fused_p8_plans = fused_p8_plans or {}
 
     def __call__(self) -> None:
-        for (start_layer, end_layer), cap in zip(
-            self.entry.layer_ranges, self.entry.stage_capacities, strict=True
+        pp_flags = getattr(self.entry, "ping_pong_halves", ()) or (False,) * len(
+            self.entry.layer_ranges
+        )
+        transport_masks = bool(getattr(self.transport, "masks_invalid_routes", False))
+        for (start_layer, end_layer), cap, pp in zip(
+            self.entry.layer_ranges, self.entry.stage_capacities, pp_flags, strict=True
         ):
-            bufs = self.stage_buffers[cap]
+            eff_cap = cap // 2 if pp else cap
+            bufs = self.stage_buffers[eff_cap]
+            microbatches = 2 if pp else 1
             for layer_idx in range(start_layer, end_layer):
-                self.transport.peer_recv(
-                    bufs.hidden,
-                    bufs.ids,
-                    bufs.weights,
-                    bufs.t_live,
-                    layer_idx=layer_idx,
-                    max_tokens=cap,
-                )
-                self.routed_moe[(cap, layer_idx)](
-                    bufs.hidden,
-                    bufs.ids,
-                    bufs.weights,
-                    output=bufs.out,
-                    num_valid_tokens=bufs.t_live,
-                )
-                self.transport.peer_gather_send(
-                    bufs.out,
-                    num_valid_tokens=bufs.t_live,
-                    layer_idx=layer_idx,
-                )
+                moe = self.routed_moe[(eff_cap, layer_idx)]
+                fused = self.fused_p8_plans.get((eff_cap, layer_idx))
+                for _mb in range(microbatches):
+                    if fused is not None:
+                        p8_rt, p8_cfg, p8_scratch, p8_views = fused
+                        self.transport.peer_recv_p8_prepack(
+                            p8_views["packed_a"],
+                            p8_views["scale_flat"],
+                            p8_views["gate_up_suh"],
+                            bufs.ids,
+                            bufs.weights,
+                            bufs.t_live,
+                            input_mode=p8_views["p8_input_mode"],
+                            rp2_stride=p8_views["rp2_stride"],
+                            layer_idx=layer_idx,
+                            max_tokens=eff_cap,
+                        )
+                        route_out, fp16_ro = p8_rt.run_routed_fc1_fc2(
+                            bufs.weights,
+                            bufs.ids,
+                            scratch=p8_scratch,
+                            config=p8_cfg,
+                            reserve_sms=moe.reserve_sms,
+                            prepacked_input=True,
+                        )
+                        self.transport.peer_gather_send_p8_coupled(
+                            route_out,
+                            bufs.ids,
+                            bufs.weights,
+                            p8_views["down_svh"],
+                            fp16_route_output=fp16_ro,
+                            num_experts=p8_rt.experts,
+                            num_valid_tokens=bufs.t_live,
+                            layer_idx=layer_idx,
+                            max_tokens=eff_cap,
+                        )
+                    else:
+                        self.transport.peer_recv(
+                            bufs.hidden,
+                            bufs.ids,
+                            bufs.weights,
+                            bufs.t_live,
+                            layer_idx=layer_idx,
+                            max_tokens=eff_cap,
+                        )
+                        moe(
+                            bufs.hidden,
+                            bufs.ids,
+                            bufs.weights,
+                            output=bufs.out,
+                            num_valid_tokens=None if transport_masks else bufs.t_live,
+                        )
+                        self.transport.peer_gather_send(
+                            bufs.out,
+                            num_valid_tokens=bufs.t_live,
+                            layer_idx=layer_idx,
+                        )
+
+
+_TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES = 2 << 30
+
+
+@contextlib.contextmanager
+def _tuning_headroom_scope(
+    device, *, world_size: int, is_trellismx: bool = False
+):
+    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX."""
+    props = torch.cuda.get_device_properties(device)
+    if not (
+        props.is_integrated
+        and getattr(props, "total_memory", 0) > (64 << 30)
+        and is_trellismx
+        and world_size == 2
+    ):
+        yield
+        return
+    from ignition.preparation import host_memory as _host_memory
+
+    prev_headroom = _host_memory._HEADROOM_BYTES
+    release_unused()
+    torch.cuda.empty_cache()
+    _host_memory._HEADROOM_BYTES = min(
+        prev_headroom, _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
+    )
+    try:
+        yield
+    finally:
+        _host_memory._HEADROOM_BYTES = prev_headroom
 
 
 def _close_quietly(resource) -> None:
@@ -3927,12 +4029,20 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
             )
+    cfg_tmx = config.trellismx_source
+    tmx_matches_peer = cfg_tmx is not None and (
+        (getattr(cfg_tmx, "needs_tp2_reshard", False) and getattr(cfg_tmx, "target_world_size", None) == expert_tp)
+        or (
+            not getattr(cfg_tmx, "needs_tp2_reshard", False)
+            and getattr(cfg_tmx, "source_tp_size", None) == expert_tp
+        )
+    )
     tmx_source = (
         None
         if is_exl3
         else (
-            config.trellismx_source
-            if config.trellismx_source is not None
+            cfg_tmx
+            if tmx_matches_peer
             else resolve_trellismx_source(manifest.snapshot, world_size=expert_tp)
         )
     )
@@ -4091,7 +4201,15 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
             buffers["prompt_target_tokens"] = persistent_zeros(1, torch.int64, device)
 
         distinct_caps = sorted(
-            {cap for entry in peer_graph_schedule for cap in entry.stage_capacities}
+            {
+                cap
+                for entry in peer_graph_schedule
+                for cap in (
+                    entry.peer_stage_capacities()
+                    if hasattr(entry, "peer_stage_capacities")
+                    else entry.stage_capacities
+                )
+            }
         )
         stage_buffers: dict[int, _PeerStageBuffers] = {}
         routed_moe: dict[tuple[int, int], PreparedRoutedExperts] = {}
@@ -4160,11 +4278,71 @@ def prepare_compute_peer_rank(snapshot, config, *, rank, group, progress=None, c
                 **copy_kwargs,
             )
 
-        with phase(progress, "Prepare and tune peer MoE kernels") as stage, core_storage.transient():
+        with (
+            phase(progress, "Prepare and tune peer MoE kernels") as stage,
+            core_storage.transient(),
+            _tuning_headroom_scope(
+                device,
+                world_size=expert_tp,
+                is_trellismx=(tmx_source is not None),
+            ),
+        ):
             tuning = session.tune(
                 show_progress=progress is not None and expert_rank == 0,
                 console=stage.console,
             )
+
+        # Wire zero-BF16-roundtrip fused peer FP8 RoCE <-> P8 kernels when supported.
+        peer_fused_p8_enabled = (
+            config.hub_spoke_wire_dtype == "fp8"
+            and tmx_source is not None
+            and callable(getattr(hs_transport, "peer_recv_p8_prepack", None))
+            and callable(getattr(hs_transport, "peer_gather_send_p8_coupled", None))
+        )
+        peer_p8_scratch: dict[int, torch.Tensor] = {}
+        fused_p8_plans: dict[tuple[int, int], tuple[Any, Any, torch.Tensor, dict[str, Any]]] = {}
+        if peer_fused_p8_enabled:
+            import logging as _logging
+
+            from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
+
+            _log = _logging.getLogger(__name__)
+            for eff_cap in distinct_caps:
+                max_ws = max(
+                    int(getattr(routed_moe[(eff_cap, l_idx)], "workspace_nbytes", 0))
+                    for l_idx in range(num_layers)
+                )
+                if max_ws <= 0:
+                    continue
+                arena_cap = persistent_zeros(max_ws, torch.uint8, device)
+                peer_p8_scratch[eff_cap] = arena_cap
+                for l_idx in range(num_layers):
+                    moe = routed_moe[(eff_cap, l_idx)]
+                    entry_p8 = trellismx_p8_attachment(moe.experts)
+                    p8_rt = getattr(entry_p8, "runtime", None) if entry_p8 is not None else None
+                    prepared = getattr(moe.plan, "_prepared", None)
+                    state = getattr(prepared, "state", None)
+                    if p8_rt is None or state is None or not hasattr(p8_rt, "scratch_views"):
+                        continue
+                    variant = state.for_tokens(eff_cap) if hasattr(state, "for_tokens") else state
+                    p8_cfg = getattr(variant, "config", None)
+                    try:
+                        views = p8_rt.scratch_views(eff_cap, arena_cap, config=p8_cfg)
+                    except Exception as _exc:
+                        _log.warning(
+                            "fused P8 peer wire disabled for cap=%d layer=%d: %s",
+                            eff_cap,
+                            l_idx,
+                            _exc,
+                        )
+                        continue
+                    if views.get("supports_prepacked_input"):
+                        fused_p8_plans[(eff_cap, l_idx)] = (p8_rt, p8_cfg, arena_cap, views)
+            for forward in forwards.values():
+                forward.fused_p8_plans = fused_p8_plans
+            if fused_p8_plans and callable(getattr(hs_transport, "_ensure_p8_fused_launchers", None)):
+                hs_transport._ensure_p8_fused_launchers()
+
         stream = _create_dedicated_capture_stream(device)
         graph_pool = core_storage.graph_pool.id
         arena.release_preparation()

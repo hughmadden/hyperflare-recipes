@@ -4170,7 +4170,10 @@ class PreparedEngram:
         if self.chunked or len(self.bounds) != 1:
             raise ValueError("the Engram side stream needs a graph that projects in one chunk (decode/verify)")
         if not self.sharded:
-            raise ValueError("the Engram side stream is for tensor-parallel ranks")
+            self.side_task = register(
+                self._run_side_stage1, self.SIDE_PURPOSE, self.columns.device, low_priority=low_priority
+            )
+            return self
         if stage1_only:
             self.side_stage1_task = register(
                 self._run_side_stage1, self.SIDE_PURPOSE, self.columns.device, low_priority=low_priority
@@ -4247,16 +4250,27 @@ class PreparedEngram:
         device = anchor.device
         barrier_input, barrier_output = self.lookup.wait.operands(anchor)
         partial, workspace, bases = self.projection.allocate(device)
-        projected = torch.empty((tokens, 25600), dtype=partial.dtype, device=device)
-        if self.direct_local:
-            shape, dtype = self.lookup.output_layout
-            local = torch.empty(shape, dtype=dtype, device=device)
-            outputs = [barrier_input, barrier_output, local, partial, workspace, projected, *(bases or ())]
+        if not self.sharded:
+            if self.direct_local:
+                shape, dtype = self.lookup.output_layout
+                local = torch.empty(shape, dtype=dtype, device=device)
+                outputs = [barrier_input, barrier_output, local, partial, workspace, *(bases or ())]
+            else:
+                shape, dtype = self.lookup.output_layout
+                gathered = torch.zeros(shape, dtype=dtype, device=device)
+                local = torch.empty((tokens, self.columns.numel()), dtype=gathered.dtype, device=device)
+                outputs = [gathered, barrier_input, barrier_output, local, partial, workspace, *(bases or ())]
         else:
-            shape, dtype = self.lookup.output_layout
-            gathered = torch.zeros(shape, dtype=dtype, device=device)
-            local = torch.empty((tokens, self.columns.numel()), dtype=gathered.dtype, device=device)
-            outputs = [gathered, barrier_input, barrier_output, local, partial, workspace, projected, *(bases or ())]
+            projected = torch.empty((tokens, 25600), dtype=partial.dtype, device=device)
+            if self.direct_local:
+                shape, dtype = self.lookup.output_layout
+                local = torch.empty(shape, dtype=dtype, device=device)
+                outputs = [barrier_input, barrier_output, local, partial, workspace, projected, *(bases or ())]
+            else:
+                shape, dtype = self.lookup.output_layout
+                gathered = torch.zeros(shape, dtype=dtype, device=device)
+                local = torch.empty((tokens, self.columns.numel()), dtype=gathered.dtype, device=device)
+                outputs = [gathered, barrier_input, barrier_output, local, partial, workspace, projected, *(bases or ())]
         inputs = [anchor, metadata.live_counts[:1]]
         self.side_task.launch(anchor, inputs, outputs)
         return inputs, outputs
@@ -4264,6 +4278,8 @@ class PreparedEngram:
     def finish_side(self, pending, attended):
         inputs, outputs = pending
         self.side_task.join(inputs[0], inputs, [*outputs, attended])
+        if not self.sharded:
+            return outputs[3 if self.direct_local else 4]
         return outputs[5 if self.direct_local else 6]
 
     def start_stage1(self, anchor, metadata, *, tokens: int | None = None):

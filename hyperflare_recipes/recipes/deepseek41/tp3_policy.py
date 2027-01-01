@@ -908,7 +908,7 @@ class DeepSeek41TP3Policy:
             and not trellismx
             and world in (3, 4)
         )
-        is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
+        is_trellismx_pcie = not is_sm103 and not is_roce and not hub_spoke and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
         # Tight VRAM on 96 GiB SM120 cards at TP=3 all-resident (HOT=384, 0 parked experts).
@@ -938,6 +938,89 @@ class DeepSeek41TP3Policy:
                     }
                 )
             return policy
+
+        if hub_spoke:
+            use_dspark_markov = bool(dspark and not is_dfly2)
+            use_vp = bool(vocabulary_parallel_sampling)
+            memory = MemoryPlacementPolicy(
+                embed_host=True,
+                embed_rows=True,
+                host_embed_max_ctas=128,
+                vision_host=True,
+                vision_stage=True,
+                vision_stage_copy="kernel",
+                vision_arena_host=True,
+                shared_vision_slab=True,
+                markov_embed_host=False,
+                peer_slab=False,
+                zero_rep_attention=False,
+                rep_wob=False,
+                share_engram_token_map=True,
+                trim_vocab_gather=use_vp,
+                skip_draft_vocab_gather=use_vp and use_dspark_markov,
+                share_vocab_columns=use_vp,
+                share_engram_residual=True,
+                engram_projection_gather=False,
+                engram_full_projection=True,
+                engram_single_chunk_decode=True,
+                scratch_pool_split=8,
+                examples_pool_flush_bytes=16 << 20,
+            )
+            prefill = PrefillSchedulePolicy(
+                staged_compile=False,
+                index_side_prefill=True,
+                prefill_shared_overlap=False,
+                wo_micro_chunk=True,
+                engram_lookup_mode="vec4",
+                engram_no_readiness_barrier=True,
+            )
+            decode = DecodeFusionPolicy(
+                spec_graph_budget=int(speculative_graph_budget),
+                fuse_decode_prologue=True,
+                rotary_once=True,
+                glue_pass2=True,
+                mma_pad_once=True,
+                fuse_window_writer=True,
+                a16_qkv=bool(is_sm121),
+                pin_small_qproj=False,
+                pin_mid_qkv_norm=False,
+                hoist_decode_l1_engram=True,
+                engram_side_layers=frozenset({1, 14}),
+                engram_side_split=False,
+                engram2_dsa_overlap=True,
+                engram2_stage1_layer=None,
+                engram2_stage2_layer=13,
+                engram_low_prio_mode="stream_only",
+                index_side_stream=True,
+                dsa_r2_hoist_kva=True,
+                context_side_stream=use_dspark_markov,
+                overlap_host_embed=True,
+                defer_aux_mhc=True,
+                vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
+                markov_batched_opt=3,
+                draft_head_auto_act=True,
+                verify_score_block=2048,
+                verify_correction_block=256,
+                logprob_single_exchange=use_vp,
+                single_row_commit=True,
+                persistent_decode=not bool(is_sm121),
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
+                roce_l2_prefetch=True,
+                fused_router_topk=True,
+            )
+            return _finalize_policy(cls(
+                world_size=world,
+                prefill_chunk_size=chunk,
+                row_shard_prefill=bool(row_shard_prefill),
+                row_shard_attention=bool(row_shard_attention),
+                memory=memory,
+                prefill=prefill,
+                decode=decode,
+                resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
+            ))
 
         if is_tp3_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)

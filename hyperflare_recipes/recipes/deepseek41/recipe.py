@@ -1838,7 +1838,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         raise UsageError(
             "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
         )
-    tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    tmx_world_size = (
+        plan.parameters.hub_spoke_peers
+        if plan.parameters.hub_spoke_peers > 0
+        else plan.world_size
+    )
+    tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=tmx_world_size)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
